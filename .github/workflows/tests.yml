@@ -961,17 +961,31 @@ jobs:
         # kernels carried per-function `@cython.boundscheck(False)` decorators overriding
         # the build mode (since removed -- the directives are central in setup.py).
         #
-        # Kept pointed at a small, collective-heavy file: the value is the multi-rank
-        # instrumentation, not this particular test.
+        # Kept pointed at small, collective-heavy files: the value is the multi-rank
+        # instrumentation, not these particular tests. Both drive DistributedSparseMatrix.apply
+        # -- the distributed matvec and its exchange buffers, where that crash lived -- one
+        # directly and one under the array Lanczos, each with an empty-last-rank partition.
+        #
+        # The target was test_gs_max_block_width.py until 888fb554 deleted it (2026-10-15).
+        # pytest then exited 4 ("file or directory not found") and, because a nonzero exit is
+        # only reported here, the step stayed green for six weeks having run nothing. Exit
+        # 4/5 (usage error / nothing collected) is a broken step, not a sanitizer finding, so
+        # it fails the step below.
         if: always() && steps.asan_layout.outcome == 'success'
         run: |
           rc=0
           rm -f /tmp/asan_report.* 2>/dev/null || true
           mpiexec -n 2 -genv LD_PRELOAD "$ASAN_LIB" -genv ASAN_OPTIONS "$ASAN_OPTIONS" \
             $ASAN_SETARCH python -m pytest -v --capture=tee-sys --with-mpi \
-            src/impurityModel/test/lanczos/test_gs_max_block_width.py \
+            src/impurityModel/test/lanczos/test_block_apply_exchange.py \
+            src/impurityModel/test/lanczos/test_array_lanczos_column_operator.py \
             > /tmp/asan_mpi2.log 2>&1 || rc=$?
           echo "exit=$rc, $(wc -l < /tmp/asan_mpi2.log) lines"
+          if [ "$rc" -eq 4 ] || [ "$rc" -eq 5 ]; then
+            echo "::error::ASan at 2 ranks ran no tests (pytest exit $rc) -- the target is missing or empty"
+            cat /tmp/asan_mpi2.log
+            exit 1
+          fi
           # Printed only on failure: the whole listing is the full run
           # and the line count above already says it ran.
           if [ "$rc" -ne 0 ]; then cat /tmp/asan_mpi2.log; fi
