@@ -1190,13 +1190,23 @@ jobs:
           # minutes on a runner, which is what prompted this -- the first version ran
           # everything because that was the obvious thing to do, not because the coverage
           # justified it.
+          #
+          # Hard-capped with SIGKILL and run with -v, so a hang ends here with the stuck test as
+          # the last line of the tail below. TSan defers asynchronous signals to a safe point that
+          # a thread blocked on a lock never reaches, so SIGTERM/SIGINT do nothing -- and the job
+          # timeout cancels the step before the tail runs. That is how a subprocess-spawn deadlock
+          # under libtsan (see test_routing_hash.py) burned the job's 90 minutes on every run for
+          # two weeks without naming a test. The step takes ~4 minutes; 20 is the cap.
           rm -f /tmp/tsan_report.* 2>/dev/null || true
           rc=0
-          LD_PRELOAD="$TSAN_LIB" python -m pytest -q --cache-clear \
+          LD_PRELOAD="$TSAN_LIB" timeout -s KILL 1200 python -m pytest -v --cache-clear \
             src/impurityModel/test/operators \
             src/impurityModel/test/lanczos \
             src/impurityModel/test/basis > /tmp/tsan_suite.log 2>&1 || rc=$?
           echo "exit=$rc, $(wc -l < /tmp/tsan_suite.log) lines"
+          if [ "$rc" -eq 137 ]; then
+            echo "::error::the TSan suite was killed at its 20-minute cap -- the last test below hung"
+          fi
           tail -20 /tmp/tsan_suite.log
           # Count data races specifically. Any other ThreadSanitizer class that shows up is
           # worth reading but should not fail a job whose stated purpose is races -- and the
