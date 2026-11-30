@@ -148,16 +148,41 @@ def test_the_stop_clock_is_twice_the_last_admission_and_at_least_the_quiet_floor
     assert not sc.quiet()
     sc.blocks = 16
     assert sc.quiet()  # nothing ever admitted: the floor alone
-    sc.last_admission = 20
+    sc.last_active = 20
     sc.blocks = 39
     assert not sc.quiet()
     sc.blocks = 40
     assert sc.quiet()
-    sc.last_admission = 4
+    sc.last_active = 4
     sc.blocks = 19
     assert not sc.quiet()
     sc.blocks = 20
     assert sc.quiet()  # the floor (16 quiet blocks) outweighs "twice the last admission" (8)
+
+
+def _decide(sc, block, mass_over_tau, n_admitted):
+    """One scored decision as the growth books it: the cut weighs the frontier, then the decision is noted."""
+    sc.blocks = block
+    sc.cutoff(np.array([mass_over_tau * sc.tau]))
+    sc.note_decision(n_admitted)
+
+
+def test_a_trickle_of_admissions_at_the_budget_does_not_keep_the_growth_alive():
+    """LMO Mn7 (gf_pt2_tol 1e-6): after an early burst the frontier's mass sat at ~tau, and the cut admitted a row
+    whenever it crept over (1.0-1.5 tau). Each such row reset the stop clock: 49,843 blocks instead of ~350. An
+    admission from a frontier within PT2_ACTIVE_MASS tau is not activity; the burst is."""
+    sc = GrowthScorer(np.linspace(-1, 1, 3) + 0.1j, 1e-6, None)
+    for block, m in ((8, 4.0), (12, 22.0), (16, 2.04)):
+        _decide(sc, block, m, 50)
+    assert sc.last_active == 16
+    stopped = None
+    for block in range(20, 50_000, 4):
+        _decide(sc, block, 1.05 + 0.5 * ((block // 4) % 2), 1)  # one row at every decision, the mass at 1.05-1.55 tau
+        if sc.quiet():
+            stopped = block
+            break
+    assert stopped == 32, "twice the last admission from a frontier above 2 tau (block 16)"
+    assert sc.last_admission == stopped and sc.admitted == 150 + (stopped - 16) // 4
 
 
 def test_a_frontier_whose_score_mass_is_still_rising_keeps_the_growth_alive():

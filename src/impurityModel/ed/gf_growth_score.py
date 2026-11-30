@@ -54,6 +54,15 @@ PT2_DROP_BLOCKS = 10
 #: still rising has rows on their way to the cut, however long it admits nothing (SMO: the first admission by the rule
 #: comes after more than 16 blocks, and stopping before it left 3e-2 in ``G`` against 1e-4).
 PT2_QUIET_BLOCKS = 16
+#: An admission is activity for the quiet stop only when the frontier's score mass before the cut exceeded this many
+#: ``tau``. The cut admits *something* whenever that mass is above ``tau``, and a frontier can sit there: on LMO Mn7
+#: (``gf_pt2_tol 1e-6``, DMFT iteration 15) the mass hovered at 0.4-1.5 ``tau`` from block 20 on, every admission after
+#: block 24 took 1-4 rows at at most 1.53 ``tau``, and in production that trickle (one row every ~14 blocks) kept the
+#: stop from firing for 49,843 blocks (7,400 s; the same unit grew for 345 blocks in the iterations either side, and the
+#: self-energy did not move). The rows below the bar are still admitted; they only no longer keep the growth alive, so
+#: the stop leaves at most this many ``tau`` of mass out. (Identical traces with a ``complex128`` accumulator: not a
+#: rounding floor.)
+PT2_ACTIVE_MASS = 2.0
 
 
 def pt2_mesh(eval_meshes, n_points=PT2_MESH_POINTS):
@@ -114,6 +123,10 @@ class GrowthScorer:
         #: Decisions that scored the frontier, and the block of the last one that admitted a row (replicated).
         self.scored = 0
         self.last_admission = None
+        #: The block of the last admission that counts as activity (:data:`PT2_ACTIVE_MASS`), and the frontier's
+        #: global score mass before the latest cut (replicated).
+        self.last_active = None
+        self.frontier_mass = 0.0
         #: Largest per-point frontier score mass seen, and the block that set it (replicated: the mass is global).
         self.peak_mass = 0.0
         self.last_rise = None
@@ -204,7 +217,10 @@ class GrowthScorer:
         return s, mass
 
     def cutoff(self, s):
-        """The score above which a row is admitted: one global tail cut of mass ``tau``. **Collective.**"""
+        """The score above which a row is admitted: one global tail cut of mass ``tau``. Also books the frontier's
+        global mass before the cut (:attr:`frontier_mass`, what :meth:`note_decision` weighs). **Collective.**"""
+        total = float(s.sum())
+        self.frontier_mass = self.comm.allreduce(total, op=MPI.SUM) if self.comm is not None else total
         return collective_mass_cutoff(s, self.tau, self.comm)
 
     def note_mass(self, mass):
@@ -227,12 +243,13 @@ class GrowthScorer:
                 self.kept = self.kept[self._live]
 
     def quiet(self, retained=None):
-        """Whether the growth is over (replicated): the blocks since the last activity (an admission, or a record of
-        the frontier's score mass; the start, when there was neither) are at least :data:`PT2_QUIET_BLOCKS` and at
-        least the blocks that preceded it, i.e. the run is twice as old as its last activity."""
+        """Whether the growth is over (replicated): the blocks since the last activity (an admission from a frontier
+        above :data:`PT2_ACTIVE_MASS` ``tau``, or a record of the frontier's score mass; the start, when there was
+        neither) are at least :data:`PT2_QUIET_BLOCKS` and at least the blocks that preceded it, i.e. the run is
+        twice as old as its last activity."""
         if self.n_start is not None and retained is not None and retained <= self.n_start:
             return False
-        last = max(self.last_admission or 0, self.last_rise or 0)
+        last = max(self.last_active or 0, self.last_rise or 0)
         return self.blocks - last >= max(PT2_QUIET_BLOCKS, last)
 
     def release(self):
@@ -246,8 +263,10 @@ class GrowthScorer:
         self._beta_prev = None
 
     def note_decision(self, n_admitted):
-        """Book a scored decision (replicated counts)."""
+        """Book a scored decision (replicated counts; :attr:`frontier_mass` is the one :meth:`cutoff` booked)."""
         self.scored += 1
         if n_admitted > 0:
             self.last_admission = self.blocks
             self.admitted += int(n_admitted)
+            if self.frontier_mass > PT2_ACTIVE_MASS * self.tau:
+                self.last_active = self.blocks

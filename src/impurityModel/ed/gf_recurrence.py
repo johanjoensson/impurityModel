@@ -29,7 +29,7 @@ import numpy as np
 from mpi4py import MPI
 from scipy.linalg.blas import zgemm as _zgemm
 
-from impurityModel.ed import config
+from impurityModel.ed import config, gf_growth_score
 from impurityModel.ed.basis_transcription import comm_support_filter
 from impurityModel.ed.BlockLanczosCore import apply_and_redistribute, divergence_guard
 from impurityModel.ed.DistributedSparseMatrix import DistributedSparseMatrix, stage
@@ -1632,7 +1632,7 @@ def block_Green_discovered(
             ("the memory guard" if support.memory_frozen else "the cap")
             if support.cap_hit
             else (
-                ("twice its last admission" if sc.last_admission is not None else "its quiet floor")
+                ("twice its last admission" if sc.last_active is not None else "its quiet floor")
                 if growth_status == "quiet"
                 else growth_status
             )
@@ -1646,10 +1646,16 @@ def block_Green_discovered(
                 "mesh_thinned": bool(sc.thinned),
                 "blocks": int(sc.blocks),
                 "last_admission": sc.last_admission,
+                "last_active": sc.last_active,
                 "stop": why_stop,
             }
         if verbose and rank == 0:
             last = "never" if sc.last_admission is None else f"block {sc.last_admission}"
+            if sc.last_admission is not None and sc.last_active != sc.last_admission:
+                # Admissions from a frontier within PT2_ACTIVE_MASS tau did not keep the growth alive: say so, or a
+                # stop long after "twice the last admission" reads as a broken rule.
+                active = "none" if sc.last_active is None else f"block {sc.last_active}"
+                last += f" (last above {gf_growth_score.PT2_ACTIVE_MASS:g} x gf_pt2_tol: {active})"
             print(
                 f"GF second-order growth: {n_first:,} rows from the first shell, {n_rule:,} from the rule, "
                 f"{sc.kept.size} of {sc.zs0.size} mesh points kept"
