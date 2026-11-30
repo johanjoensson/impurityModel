@@ -57,6 +57,14 @@ def test_the_other_solver_attributes_are_passed_on_too(tmp_path):
     assert build_options(workload, gf_min_weight=0.5)[3].gf_min_weight == 0.5
 
 
+def test_the_second_order_growth_tolerance_is_replayed(tmp_path):
+    """An LMO archive (``gf_pt2_tol 1e-6``, ``hyb_tol 0.05``) was refused as ignoring both: the growth rule is a solver
+    option, and the hybridizing-shell threshold is the interface's, already applied to the archived datasets."""
+    workload = load_workload(_archive(tmp_path / "a.h5", gf_pt2_tol=1e-6, hyb_tol=0.05))
+    assert workload["ignored_attrs"] == []
+    assert build_options(workload)[3].gf_pt2_tol == 1e-6
+
+
 def test_an_attribute_nobody_consumes_is_reported_not_dropped(tmp_path):
     workload = load_workload(_archive(tmp_path / "a.h5", excitation_budget=8, mystery_option=3))
     assert workload["ignored_attrs"] == ["mystery_option"]

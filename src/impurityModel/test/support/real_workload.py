@@ -55,6 +55,7 @@ _CONSUMED_ATTRS = frozenset(
         "gf_real_tol",
         "gf_prune_tol",
         "gf_first_shell_tol",
+        "gf_pt2_tol",
         "gf_refine_rounds",
         "gf_refine_tol",
         "gf_refine_swap",
@@ -100,6 +101,9 @@ _BATH_FIT_ONLY = frozenset(
         "warm_start",
         "warm_tol",
         "symm_prec",
+        # Which shells count as hybridizing: the interface decides it before the solver call, and the archive's
+        # datasets already carry the result.
+        "hyb_tol",
         "DC damping alpha",
         "DC ground state sector",
         "DC guess fingerprint",
@@ -228,6 +232,7 @@ def load_workload(h5_path, cluster=None, iteration=None):
         "interaction_merges_blocks": _optional_bool(_attr(attrs, "interaction_merges_blocks")),
         "gf_prune_tol": _optional(attrs, "gf_prune_tol", float),
         "gf_first_shell_tol": _optional(attrs, "gf_first_shell_tol", float),
+        "gf_pt2_tol": _optional(attrs, "gf_pt2_tol", float),
         "gf_refine_rounds": _optional(attrs, "gf_refine_rounds", int),
         "gf_refine_tol": _optional(attrs, "gf_refine_tol", float),
         "gf_refine_swap": _optional(attrs, "gf_refine_swap", float),
@@ -339,6 +344,7 @@ def build_options(
     for key in (
         "gf_prune_tol",
         "gf_first_shell_tol",
+        "gf_pt2_tol",
         "gf_refine_rounds",
         "gf_refine_tol",
         "gf_refine_swap",
