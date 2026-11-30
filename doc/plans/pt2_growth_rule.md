@@ -64,6 +64,14 @@ as an opt-in rule first; the default switches only after the open decisions belo
    when scored every block), cap fill order, `-n 1/2/3` identical bases.
 4. **Growth stop.** End growth at 2x the block of the last admission (at least 16 quiet blocks), decided from replicated
    state. Tests: stop leaves the basis identical to an unstopped run on a model that keeps running.
+   *Amended 2026-11-30 (LMO Mn7, DMFT iteration 15, `gf_pt2_tol 1e-6`):* only an admission from a frontier whose score
+   mass before the cut exceeds `PT2_ACTIVE_MASS = 2` tau counts. The cut admits a row whenever the mass is above tau,
+   and a frontier can sit there: that unit admitted one row every ~14 blocks and grew for 49,843 blocks (7,400 s;
+   345 in the iterations either side, Sigma unmoved) until the divergence guard. A replay traces the mass at 0.4-1.5
+   tau from block 20 on, identically with a `complex128` accumulator (so not a rounding floor). With the bar the
+   replay's growth ends at block 48 instead of 176, |P| 53,716 vs 53,723. Tried and dropped: a growth ceiling at |P|
+   vectors that admissions never reset -- on the 18-determinant SIAM at the default cadence it cut rows that carry
+   weight (G off by 17 %); past |P| vectors a *growing* support's scores are not ghosts. `stalled` is unchanged.
 5. **Reporting.** One user-readable line per unit (rows from the first shell / from the rule, mesh points kept, block of
    the last admission, stop reason), and the option in the settings table.
 6. **Replay parity.** `freeze_replay` / `real_workload` pass `gf_pt2_tol`; rerun SMO u7, NiO AFM, FCC Ni member N_imp=6
