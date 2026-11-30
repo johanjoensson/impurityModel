@@ -86,6 +86,19 @@ def test_a_hop_shifts_the_hash_by_a_determinant_independent_constant(lmo_shaped,
     assert len(deltas) == 1
 
 
+#: Spawning a process hangs the parent forever under gcc-12's libtsan once MPI is initialised (pytest-mpi imports
+#: mpi4py at plugin load, and MPICH's libfabric starts threads): the main thread blocks on glibc's ``atfork_lock``
+#: and no child ever appears, so ``subprocess.run(timeout=...)`` never fires, and TSan defers SIGTERM/SIGINT so the
+#: process cannot be interrupted either. Measured on ubuntu-22.04 (MPICH 4.0, glibc 2.35): every spawn hangs with
+#: MPI initialised -- with or without LD_PRELOAD in the child, fork or vfork -- and none without MPI or without
+#: TSan. It burned the test-tsan job's 90 minutes on every run from the commit that added these tests. They check
+#: an environment-knob dispatch, not threaded code, so TSan loses nothing by skipping them.
+_SPAWN_HANGS_UNDER_TSAN = pytest.mark.skipif(
+    "libtsan" in os.environ.get("LD_PRELOAD", ""),
+    reason="subprocess spawn deadlocks under a preloaded libtsan once MPI is initialised",
+)
+
+
 def _hash_in_subprocess(mode_env):
     env = {k: v for k, v in os.environ.items() if k != "IMPURITYMODEL_ROUTING_HASH"}
     if mode_env is not None:
@@ -100,6 +113,7 @@ def _hash_in_subprocess(mode_env):
     )
 
 
+@_SPAWN_HANGS_UNDER_TSAN
 @pytest.mark.parametrize("mode, expected", [(None, "True False"), ("nibble", "True False"), ("orbital", "False True")])
 def test_routing_hash_dispatches_on_the_environment_knob(mode, expected):
     done = _hash_in_subprocess(mode)
@@ -107,6 +121,7 @@ def test_routing_hash_dispatches_on_the_environment_knob(mode, expected):
     assert done.stdout.strip() == expected
 
 
+@_SPAWN_HANGS_UNDER_TSAN
 def test_an_unknown_mode_aborts_instead_of_falling_back():
     # A rank that silently fell back would disagree with the others about who owns what.
     done = _hash_in_subprocess("bogus")
