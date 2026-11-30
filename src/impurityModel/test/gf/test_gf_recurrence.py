@@ -140,8 +140,20 @@ def test_the_stage_table_names_the_recurrences_stages(comm, mode, monkeypatch):
     assert all(calls > 0 and sec >= 0.0 for sec, calls, _rss in discovered_matrix._STAGES.values())
 
 
+@pytest.fixture
+def pinned_rss(monkeypatch):
+    """Hold the resident set still. The budget tests below derive a budget from the RSS one ``choose_matrix_mode``
+    call reports and assert on a later call, which samples RSS again; the slack between the modes is a few KiB on
+    this fixture, so any allocator drift in between flips the answer (it did, under ASan, whose heap only grows).
+    ``choose_matrix_mode`` imports ``resident_set_bytes`` inside its body, so the source module is the one patched."""
+    from impurityModel.ed import gf_recurrence, memory_estimate
+
+    monkeypatch.setattr(memory_estimate, "resident_set_bytes", lambda: 10**9)
+    monkeypatch.setattr(gf_recurrence, "resident_set_bytes", lambda: 10**9)
+
+
 @pytest.mark.parametrize("comm", COMMS)
-def test_the_mode_follows_the_memory_budget(comm):
+def test_the_mode_follows_the_memory_budget(comm, pinned_rss):
     """No budget: the matrix. A budget the matrix does not fit but the ``P H P`` matrix does: retained. Neither:
     the operator on every block. Replicated on every rank."""
     from impurityModel.ed.gf_recurrence import MATRIX_MEMORY_SAFETY, choose_matrix_mode
@@ -173,7 +185,7 @@ def test_the_mode_follows_the_memory_budget(comm):
 
 
 @pytest.mark.parametrize("comm", COMMS)
-def test_the_scoring_accumulator_is_priced_and_a_unit_that_cannot_hold_it_runs_retained(comm):
+def test_the_scoring_accumulator_is_priced_and_a_unit_that_cannot_hold_it_runs_retained(comm, pinned_rss):
     from impurityModel.ed.gf_recurrence import MATRIX_MEMORY_SAFETY, REFINE_SKEW, choose_matrix_mode
     from impurityModel.test.basis.test_sparse_matrix_build import _basis
     from impurityModel.test.support.gf_chain_fixtures import N_ORB, chain_operator, chain_seeds
