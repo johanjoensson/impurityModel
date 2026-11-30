@@ -297,9 +297,7 @@ class SpinLayout:
         Valid whether or not the bath is paired, unlike the ``S_z`` of :func:`make_spin_operators` on the pairs.
         """
         keep = None if orbitals is None else {int(o) for o in orbitals}
-        return ManyBodyOperator(
-            {((o, "c"), (o, "a")): 0.5 * w for o, w in self.two_sz if keep is None or o in keep}
-        )
+        return ManyBodyOperator({((o, "c"), (o, "a")): 0.5 * w for o, w in self.two_sz if keep is None or o in keep})
 
     def bath_spin_operators(self, impurity_orbitals):
         """``(S_+, S_-, S_z)`` of the bath: ladders over the (possibly partial) bath pairs, ``S_z`` over every
@@ -420,7 +418,9 @@ def _operators_inconsistency(impurity_orbitals, operators):
         return f"the supplied S_+ is {operators.s_plus.shape[0]}x{operators.s_plus.shape[1]} but the impurity has {n} orbitals"
     if operators.sz is not None:
         if operators.sz.shape != (n, n):
-            return f"the supplied S_z is {operators.sz.shape[0]}x{operators.sz.shape[1]} but the impurity has {n} orbitals"
+            return (
+                f"the supplied S_z is {operators.sz.shape[0]}x{operators.sz.shape[1]} but the impurity has {n} orbitals"
+            )
         sp, sz = operators.s_plus, operators.sz
         if np.abs(sz @ sp - sp @ sz - sp).max() > 1e-6:
             return "the supplied S_z and S_+ do not satisfy [S_z, S_+] = S_+ (S_+ transposed, or a different spin convention)"
@@ -438,7 +438,9 @@ def _impurity_candidates(impurity_orbitals, rot_to_spherical, tol, shell_ls=None
         if inconsistent is not None:
             rejected_first.append(f"operators: {inconsistent}")
         elif supplied is None:
-            rejected_first.append("operators: the supplied S_+ is not a clean dn -> up permutation (spin-orbit coupling?)")
+            rejected_first.append(
+                "operators: the supplied S_+ is not a clean dn -> up permutation (spin-orbit coupling?)"
+            )
         else:
             supplied = sorted((int(dn), int(up)) for dn, up in supplied)
             bad = _invalid_pairs(supplied, imp_orbs, True)

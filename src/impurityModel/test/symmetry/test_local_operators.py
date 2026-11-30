@@ -95,7 +95,7 @@ def test_antiunitary_rotation():
     u = _random_unitary(4, 4)
     Q = _random_unitary(4, 5)
     ops = LocalOperators(sz=np.zeros((4, 4)), symmetry_ops=[(u, True)])
-    (got, anti), = ops.rotated(Q).symmetry_ops
+    ((got, anti),) = ops.rotated(Q).symmetry_ops
     assert anti
     np.testing.assert_allclose(got, Q.conj().T @ u @ Q.conj(), atol=1e-13)
 
@@ -138,11 +138,26 @@ def test_h0_header_roundtrip(tmp_path):
 
     ops = LocalOperators.from_spherical(np.eye(6), (1,))
     d = np.random.default_rng(0).normal(size=(3, 6, 6)) + 0j
-    ops = LocalOperators(sz=ops.sz, s_plus=ops.s_plus, lz=ops.lz, l_plus=ops.l_plus, dipole=d,
-                         symmetry_ops=[(np.eye(6), False), (_random_unitary(6, 9), True)], source="rspt", frame="global")
+    ops = LocalOperators(
+        sz=ops.sz,
+        s_plus=ops.s_plus,
+        lz=ops.lz,
+        l_plus=ops.l_plus,
+        dipole=d,
+        symmetry_ops=[(np.eye(6), False), (_random_unitary(6, 9), True)],
+        source="rspt",
+        frame="global",
+    )
     path = tmp_path / "x.h0"
-    write_h0_file(path, np.diag(np.arange(6.0)), impurity_orbitals={1: list(range(6))}, operators=ops, basis="spherical",
-                  spin_ordering="down_first", rot_to_spherical=np.eye(6))
+    write_h0_file(
+        path,
+        np.diag(np.arange(6.0)),
+        impurity_orbitals={1: list(range(6))},
+        operators=ops,
+        basis="spherical",
+        spin_ordering="down_first",
+        rot_to_spherical=np.eye(6),
+    )
     got = read_h0_file(path).operators
     assert got.source == "rspt" and got.frame == "global"
     for name in ("sz", "s_plus", "lz", "l_plus", "dipole"):

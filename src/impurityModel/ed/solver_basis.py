@@ -374,7 +374,14 @@ def prepare_solver_basis(
         if deep_groups and len(deep_groups) < len(impurity_orbitals):
             seed_window = SeedWindow(deep_groups)
     spin_layout = resolve_spin_layout(
-        h, impurity_orbitals, bath_states, rot_to_spherical, n_spin_orbitals, comm=comm, shell_ls=shell_ls, operators=operators
+        h,
+        impurity_orbitals,
+        bath_states,
+        rot_to_spherical,
+        n_spin_orbitals,
+        comm=comm,
+        shell_ls=shell_ls,
+        operators=operators,
     )
     return SolverBasis(
         h=h,
