@@ -143,3 +143,28 @@ fraction may be similar or larger at high rank counts -- measured below, paid fo
   Recommend dropping the user's `gf_real_tol 1e-4` workaround only if "on at 1e-6" costs no more wall than
   "off at 1e-4" and is more accurate; otherwise say so.
 * NiO workload GF (array path) A/B: real-axis Sigma on the whole mesh, Matsubara Sigma, wall, stop reasons.
+
+## Replay result (2026-12-01, LMO Mn7 it-15 unit 1, production code, `IMPMOD_MATVEC_PROF=1`)
+
+Restart only. Error = worst |G - G_ref| / max|G| on the monitor's 64-point real mesh, against a 2,000-block
+local-reort recurrence on the same P H P (itself 2.9e-13 from the GMRES-exact points); Matsubara <= 3e-14 in
+every cell.
+
+| ranks | local reort | gf_real_tol | blocks | restart wall | stop | real-axis error |
+|---|---|---|---|---|---|---|
+| 3 | off | 1e-6 (default) | 8,028 | 227 s | plateau | 1.7e-6 (floor) |
+| 3 | on  | 1e-6 (default) | 283 | 9.0 s | converged | 7.0e-7 |
+| 4 | off | 1e-6 (default) | 502 | 14.6 s | converged | 1.2e-6 |
+| 4 | on  | 1e-6 (default) | 280 | 9.0 s | converged | 9.8e-7 |
+| 3 | off | 1e-4 | 112 | 3.1 s | converged | 1.1e-4 |
+| 3 | on  | 1e-4 | 111 | 3.6 s | converged | 1.1e-4 |
+| 4 | off | 1e-4 | 106 | 3.1 s | converged | 1.2e-4 |
+| 4 | on  | 1e-4 | 109 | 3.5 s | converged | 6.8e-5 |
+
+* The pass costs 4.1-4.5 ms per block against ~28 ms (+13-16 %; the offline +40 % was a serial scipy matvec).
+* On, the default tolerance stops where it should (~280 blocks, error just under 1e-6) at both rank counts;
+  off it stops by chance (502 blocks at 4 ranks) or runs into the floor (8,028 blocks, plateau, at 3).
+* `gf_real_tol 1e-4` is ~3x cheaper in restart wall than "on at 1e-6" (3.1 s vs 9.0 s) and ~100x less
+  accurate on the real axis. It is no longer needed to avoid the runaway; keeping it is a plain accuracy/time
+  trade. The criterion "on at 1e-6 costs no more than off at 1e-4" is therefore *not* met in restart wall.
+* |P| differs between 3 and 4 ranks (62,336 vs 62,201): the growth's rank-layout dependence, not this change.
