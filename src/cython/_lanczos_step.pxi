@@ -3,8 +3,8 @@
 # ===========================================================================
 # One three-term block step (lanczos_step) and the full recurrence driver
 # (block_lanczos) that serves the whole frequency mesh from a single recurrence. The
-# reorthogonalization mode (NONE/FULL) and the EA16
-# shrinking-block deflation policy are dispatched from here.
+# reorthogonalization (full against the stored basis, else local against the previous two blocks --
+# LOCAL_REORT) and the EA16 shrinking-block deflation policy are dispatched from here.
 
 def _keep_global_top(st, max_size, comm):
     """Keep the ``max_size`` largest-amplitude rows of the distributed width-1 state ``st``, in place.
@@ -24,6 +24,39 @@ def _keep_global_top(st, max_size, comm):
     st.keep_rows(ManyBodyState.from_keys([keys[i] for i in np.flatnonzero(mask)]))
 
 
+def _local_reort(wp, q_prev, q_curr, bint use_prev, bint mpi, comm):
+    """Two classical Gram-Schmidt passes of the residual ``wp`` against ``q_prev`` (when ``use_prev``) and
+    ``q_curr``; returns ``wp`` (a ``ManyBodyState`` block is rebuilt, an array one updated in place). The
+    coefficients are discarded, as full reorthogonalization discards its own.
+
+    The rank-local overlaps share one buffer and one ``Allreduce`` per pass, unconditional on every rank of a
+    multi-rank run (an empty rank contributes zeros); the blocks are never stacked. ``use_prev`` must be
+    replicated: the caller passes ``it > 0`` on the step's *absolute* index, as the three-term subtraction does
+    (a fresh start's ``q_prev`` is a zero placeholder, a warm start's at step 0 a copy of ``q_curr``).
+    See :data:`LOCAL_REORT`.
+    """
+    blocks = [q_prev, q_curr] if use_prev else [q_curr]
+    cdef list widths = [block_cols(b) for b in blocks]
+    cdef int total = sum(widths)
+    cdef int p = block_cols(wp)
+    cdef int lo, w, k
+    for _ in range(2):
+        coef = np.empty((total, p), dtype=complex)
+        lo = 0
+        for k in range(len(blocks)):
+            w = widths[k]
+            coef[lo:lo + w] = block_inner(blocks[k], wp, False, None)
+            lo += w
+        if mpi:
+            comm.Allreduce(MPI.IN_PLACE, coef, op=MPI.SUM)
+        lo = 0
+        for k in range(len(blocks)):
+            w = widths[k]
+            wp = block_add_scaled(wp, blocks[k], -coef[lo:lo + w])
+            lo += w
+    return wp
+
+
 def lanczos_step(
     matvec,
     q_prev,
@@ -40,6 +73,7 @@ def lanczos_step(
     locked=None,
     double h_norm_est=0.0,
     double deflate_tol=-1.0,
+    local_reort=None,
 ):
     r"""One step of the block-Lanczos three-term recurrence -- the only one, for every block representation.
 
@@ -54,9 +88,10 @@ def lanczos_step(
     primitives of ``_block_ops.pxi`` (``block_inner``, ``block_add_scaled``, ``apply_full_reort``,
     ``factor_residual``); ``store`` is the Krylov store (``reort`` projects against it); ``matvec`` is the representation's ``A X`` (the driver builds it: a
     ``DistributedSparseMatrix`` exchange, or ``ManyBodyOperator`` apply + redistribute + the cut on the
-    summed rows). Between the recurrence and the TSQR it projects out the ``locked`` columns and, in
-    full-reort mode, the stored Krylov basis; after it, a ``ManyBodyState`` block is truncated
-    (``slaterWeightMin``, ``truncation_threshold``) and re-factored.
+    summed rows). Between the recurrence and the TSQR it projects out, in full-reort mode, the stored
+    Krylov basis -- otherwise, with ``local_reort`` (``None``: :data:`LOCAL_REORT`), the previous two blocks
+    (:func:`_local_reort`) -- and then the ``locked`` columns; after it, a ``ManyBodyState`` block is
+    truncated (``slaterWeightMin``, ``truncation_threshold``) and re-factored.
 
     **Collective** when ``mpi``: the ``p x p`` overlap ``Allreduce``\ s, the TSQR's ``Allgather`` and
     the reorthogonalization's passes -- every rank takes the same branches because every decision is
@@ -92,9 +127,13 @@ def lanczos_step(
     if it > 0:
         wp = block_add_scaled(wp, q_prev, -np.conj(betas[it - 1, :p, :n_prev].T))
 
-    # --- 3b. Full reorthogonalization against the stored basis ------------
+    # --- 3b. Reorthogonalization: full against the stored basis, else local ---
+    # The block recurrence, unlike the scalar one, does not keep consecutive blocks orthogonal in floating point
+    # (LOCAL_REORT). `it > 0` is the replicated gate the three-term subtraction above uses.
     if reort:
         wp = apply_full_reort(wp, store, mpi, comm)
+    elif (LOCAL_REORT if local_reort is None else local_reort):
+        wp = _local_reort(wp, q_prev, q_curr, it > 0, mpi, comm)
 
     # --- 4b. Locking deflation -------------------------------------------
     # Keep the residual orthogonal to the already-converged ("locked") Ritz vectors *before* forming
@@ -238,6 +277,7 @@ def _block_lanczos_array(
     locked=None,
     tail=None,
     return_tail=False,
+    local_reort=None,
 ):
     """The array setup of :func:`block_lanczos`: ``h_op`` (a :class:`DistributedSparseMatrix`) applied to
     ``(N_local, p)`` blocks. The array front end of :func:`_lanczos_loop`: this function only builds
@@ -353,7 +393,7 @@ def _block_lanczos_array(
     it, termination, q_prev, q_curr, q_next, deflated_tail = _lanczos_loop(
         matvec, q_prev, q_curr, store, alphas_buf, betas_buf, start_it, budget, block_widths, converged, reort,
         mpi, comm, None, 0.0, 0.0, locked_arr, deflate_tol, verbose, t_norm_max, h_norm_est, guard_seeded,
-        append_before_check=False, keep_deflated=not keep_krylov,
+        append_before_check=False, keep_deflated=not keep_krylov, local_reort=local_reort,
     )
     # The loop's step counter is relative to start_it.
     it += start_it
@@ -384,7 +424,7 @@ def _lanczos_loop(
     matvec, q_prev, q_curr, store, alphas_buf, betas_buf, int start_it, int budget, list block_widths,
     converged_fn, reort, bint mpi, comm, basis, double slaterWeightMin, truncation_threshold, locked,
     double deflate_tol, bint verbose, double t_norm_max, double h_norm_est, bint guard_seeded,
-    bint append_before_check, bint keep_deflated,
+    bint append_before_check, bint keep_deflated, local_reort=None,
 ):
     """The recurrence loop -- the one driver of :func:`lanczos_step`, for every block representation.
 
@@ -448,6 +488,7 @@ def _lanczos_loop(
             locked=locked,
             h_norm_est=max(h_norm_est, t_norm_max),
             deflate_tol=deflate_tol,
+            local_reort=local_reort,
         )
 
         if breakdown:
@@ -578,6 +619,7 @@ def _block_lanczos_mbs(
     store_krylov=True,
     krylov_dtype=None,
     deflate_tol=-1.0,
+    local_reort=None,
 ):
     """The ``ManyBodyState`` setup of :func:`block_lanczos` (distributed block Lanczos iteration).
 
@@ -842,7 +884,7 @@ def _block_lanczos_mbs(
         matvec, q_prev, q_curr, Q_basis if store_krylov else None, alphas_buf, betas_buf, start_it, _buf_size,
         block_widths, converged_fn, reort, mpi, comm, basis, slaterWeightMin, truncation_threshold, locked,
         deflate_tol, verbose, t_norm_max, h_norm_est, guard_seeded,
-        append_before_check=True, keep_deflated=False,
+        append_before_check=True, keep_deflated=False, local_reort=local_reort,
     )
 
     return _pack_result(
@@ -874,6 +916,7 @@ def block_lanczos(
     return_widths=False,
     return_status=False,
     return_tail=False,
+    local_reort=None,
 ):
     """Block Lanczos: the one entry point, for either block representation.
 
@@ -885,7 +928,9 @@ def block_lanczos(
 
     ``converged(alphas, betas, **kw) -> bool`` is called on every rank with replicated data after each
     accepted step; ``reort=True`` projects each new block against the stored Krylov basis (two
-    passes), ``False`` does not. ``alphas_init``/``betas_init``/``Q_init``/``block_widths_init`` resume
+    passes); ``False`` projects it against the previous two blocks only, when ``local_reort`` (``None``:
+    :data:`LOCAL_REORT`) is on, which keeps the consecutive blocks orthogonal that the block recurrence
+    alone does not. ``alphas_init``/``betas_init``/``Q_init``/``block_widths_init`` resume
     a previous run (see "Warm-start / resume protocol" in doc/lanczos_invariants.md);
     ``store_krylov=False`` (needs ``reort=False``, no ``locked`` set and a fresh start) keeps only the
     last two blocks. The return is ``(alphas, betas, Q)`` plus ``block_widths`` (``return_widths``),
@@ -914,7 +959,7 @@ def block_lanczos(
             psi0, h_op, converged, verbose=verbose, reort=reort, alphas=alphas_init, betas=betas_init, Q=Q_init,
             comm=comm, return_widths=return_widths, return_status=return_status, build_krylov_basis=store_krylov,
             deflate_tol=deflate_tol, max_iter=max_iter, block_widths_init=block_widths_init, locked=locked,
-            tail=tail, return_tail=return_tail,
+            tail=tail, return_tail=return_tail, local_reort=local_reort,
         )
     if tail is not None or return_tail:
         raise ValueError("tail / return_tail apply to array blocks only")
@@ -924,5 +969,5 @@ def block_lanczos(
         alphas_init=alphas_init, betas_init=betas_init, Q_init=Q_init, return_widths=return_widths,
         return_status=return_status, block_widths_init=block_widths_init, locked=locked,
         store_krylov=True if store_krylov is None else store_krylov, krylov_dtype=krylov_dtype,
-        deflate_tol=deflate_tol,
+        deflate_tol=deflate_tol, local_reort=local_reort,
     )

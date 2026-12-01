@@ -151,3 +151,185 @@ def test_the_pass_removes_the_floor_on_ranks_one_of_which_is_empty():
     _, _, serial, _, _ = _diag_recurrence(None, True) if comm.rank == 0 else (None, None, None, None, None)
     serial = comm.bcast(None if serial is None else np.array(serial[:PREFIX]), root=0)
     np.testing.assert_allclose(np.array(alphas[:PREFIX]), serial, rtol=0, atol=inner_atol(N_DIAG, 8.0))
+
+
+# --- The Cython step (_lanczos_step.pxi): array and ManyBodyState blocks, and the array kernel --------------------
+
+
+def _cython_one_step(representation, local_reort):
+    """The Cython step at ``it = 1`` fed ``betas[0] = 0``, on the 70-determinant tight-binding fixture."""
+    from impurityModel.ed.BlockLanczosCore import apply_and_redistribute
+    from impurityModel.ed.BlockLanczosCore import lanczos_step as cy_step
+    from impurityModel.ed.ManyBodyUtils import ManyBodyState
+    from impurityModel.test.support.lanczos_fixtures import (
+        MockBasis,
+        build_dense_matrix_from_manybody,
+        get_test_system,
+    )
+
+    h_op, n, _ev, basis_states = get_test_system()
+    h_dense = build_dense_matrix_from_manybody(h_op, basis_states)
+    q = _orthonormal(np.random.default_rng(11), n, 2 * P_SMALL)
+    alphas = np.zeros((2, P_SMALL, P_SMALL), dtype=complex)
+    betas = np.zeros((2, P_SMALL, P_SMALL), dtype=complex)
+    if representation == "array":
+        x_prev, x = np.ascontiguousarray(q[:, :P_SMALL]), np.ascontiguousarray(q[:, P_SMALL:])
+        q_next, *_rest = cy_step(
+            lambda v: h_dense @ v, x_prev, x, None, alphas, betas, 1, False, False, None, local_reort=local_reort
+        )
+        return np.linalg.norm(x_prev.conj().T @ q_next, 2), np.linalg.norm(x.conj().T @ q_next, 2)
+
+    def states(cols):
+        out = []
+        for col in cols:
+            st = ManyBodyState()
+            for i, b in enumerate(basis_states):
+                st += b * q[i, col]
+            out.append(st)
+        return ManyBodyState.from_states(out)
+
+    basis = MockBasis(n)
+    x_prev, x = states(range(P_SMALL)), states(range(P_SMALL, 2 * P_SMALL))
+    q_next, *_rest = cy_step(
+        lambda v: apply_and_redistribute(h_op, v, basis, 0.0, False, 1),
+        x_prev,
+        x,
+        None,
+        alphas,
+        betas,
+        1,
+        False,
+        False,
+        None,
+        local_reort=local_reort,
+    )
+    from impurityModel.ed.BlockLanczosCore import block_inner
+
+    return np.linalg.norm(block_inner(x_prev, q_next), 2), np.linalg.norm(block_inner(x, q_next), 2)
+
+
+@pytest.mark.parametrize("representation", ["array", "manybody"])
+def test_the_cython_step_projects_against_both_previous_blocks(representation):
+    atol = inner_atol(70, 1.0)
+    off_prev, _ = _cython_one_step(representation, False)
+    assert off_prev > 0.1, "premise: a zero beta_prev must leave an O(1) component along q_prev"
+    on_prev, on_curr = _cython_one_step(representation, True)
+    assert on_prev <= atol, f"q_prev not projected out: {on_prev:.1e}"
+    assert on_curr <= atol, f"q_curr not projected out: {on_curr:.1e}"
+
+
+@pytest.mark.mpi
+@pytest.mark.skipif(MPI.COMM_WORLD.size == 1, reason="the partition leaves the last rank empty only at -n 2+")
+def test_the_cython_manybodystate_step_projects_on_ranks_one_of_which_is_empty():
+    """Every determinant on rank 0, the other ranks empty: the overlaps' Allreduce must still be joined by all."""
+    from impurityModel.ed.BlockLanczosCore import apply_and_redistribute, block_inner
+    from impurityModel.ed.BlockLanczosCore import lanczos_step as cy_step
+    from impurityModel.ed.ManyBodyUtils import ManyBodyState
+    from impurityModel.test.support.lanczos_fixtures import MockBasis, get_test_system
+
+    comm = MPI.COMM_WORLD
+    h_op, n, _ev, basis_states = get_test_system()
+    q = _orthonormal(np.random.default_rng(11), n, 2 * P_SMALL)
+
+    def states(cols):
+        if comm.rank != 0:
+            return ManyBodyState(width=len(cols))
+        out = []
+        for col in cols:
+            st = ManyBodyState()
+            for i, b in enumerate(basis_states):
+                st += b * q[i, col]
+            out.append(st)
+        return ManyBodyState.from_states(out)
+
+    basis = MockBasis(n)
+    x_prev, x = states(range(P_SMALL)), states(range(P_SMALL, 2 * P_SMALL))
+    alphas = np.zeros((2, P_SMALL, P_SMALL), dtype=complex)
+    betas = np.zeros((2, P_SMALL, P_SMALL), dtype=complex)
+    q_next, *_rest = cy_step(
+        lambda v: apply_and_redistribute(h_op, v, basis, 0.0, False, 1),
+        x_prev,
+        x,
+        None,
+        alphas,
+        betas,
+        1,
+        False,
+        True,
+        comm,
+        local_reort=True,
+    )
+    atol = inner_atol(n, 1.0)
+    assert np.linalg.norm(block_inner(x_prev, q_next, True, comm), 2) <= atol
+    assert np.linalg.norm(block_inner(x, q_next, True, comm), 2) <= atol
+
+
+def _diag_kernel(comm, local_reort):
+    """The reproducer through the array kernel (``block_lanczos``), ``STEPS`` blocks."""
+    import scipy.sparse as sps
+
+    from impurityModel.ed.BlockLanczosCore import block_lanczos
+
+    ev = np.r_[ISOLATED, np.linspace(-1.0, 1.0, N_DIAG - len(ISOLATED))]
+    q0 = _orthonormal(np.random.default_rng(SEED), N_DIAG, P_DIAG)
+    rows = _split(N_DIAG, comm) if comm is not None else slice(0, N_DIAG)
+    idx = np.arange(rows.start, rows.stop)
+    h_local = sps.csr_matrix((ev[idx], (idx, idx - rows.start)), shape=(N_DIAG, len(idx)))
+    alphas, betas, *_ = block_lanczos(
+        psi0=np.ascontiguousarray(q0[rows]),
+        h_op=h_local,
+        converged=lambda a, b, **_: False,
+        max_iter=STEPS,
+        reort=False,
+        store_krylov=False,
+        deflate_tol=DEFLATE_TOL_SEEDS,
+        comm=comm,
+        local_reort=local_reort,
+    )
+    return ev, q0, list(alphas), list(betas[: len(alphas)])
+
+
+def test_the_array_kernel_pass_removes_the_floor_on_g():
+    ev, q0, a_off, b_off = _diag_kernel(None, False)
+    _, _, a_on, b_on = _diag_kernel(None, True)
+    err_off, err_on = _g_error(ev, q0, a_off, b_off), _g_error(ev, q0, a_on, b_on)
+    assert err_on <= ON_G_MAX, f"G error with the pass {err_on:.1e}"
+    assert err_off >= GAIN_MIN * err_on, f"no gain: {err_off:.1e} off vs {err_on:.1e} on"
+
+
+@pytest.mark.mpi
+@pytest.mark.skipif(MPI.COMM_WORLD.size == 1, reason="the partition leaves the last rank empty only at -n 2+")
+def test_the_array_kernel_pass_removes_the_floor_on_ranks_one_of_which_is_empty():
+    ev, q0, alphas, betas = _diag_kernel(MPI.COMM_WORLD, True)
+    assert _g_error(ev, q0, alphas, betas) <= ON_G_MAX
+
+
+@pytest.mark.parametrize("k", [0, 1, 4, 9])
+def test_a_tail_resume_with_the_pass_is_the_uninterrupted_run(k):
+    """The pass's ``q_prev`` gate is the step's absolute index: a resume continues exactly (a gate on the steps taken
+    by this call would drop ``q_prev`` on the first resumed step)."""
+    from impurityModel.test.lanczos import test_block_lanczos_array_tail_resume as tr
+
+    h_local, psi0 = tr._pieces()
+    whole = tr._run(h_local, None, tr.STEPS, psi0=psi0, local_reort=True)
+    if k == 0:
+        width = psi0.shape[1]
+        alphas = np.empty((0, width, width), dtype=complex)
+        betas = np.empty((0, width, width), dtype=complex)
+        tail, widths = (np.zeros_like(psi0), psi0), []
+    else:
+        alphas, betas, _, widths, _, tail = tr._run(h_local, None, k, psi0=psi0, local_reort=True)
+        alphas, betas = alphas.copy(), betas.copy()
+    resumed = tr._run(
+        h_local,
+        None,
+        tr.STEPS - k,
+        psi0=None,
+        alphas_init=alphas,
+        betas_init=betas,
+        tail=tail,
+        block_widths_init=widths,
+        local_reort=True,
+    )
+    np.testing.assert_array_equal(resumed[0], whole[0])
+    np.testing.assert_array_equal(resumed[1], whole[1])

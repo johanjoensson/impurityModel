@@ -774,11 +774,13 @@ def _arm_plateau(converged):
         arm()
 
 
-def _continue_on_array_kernel(operator, comm, converged, alphas, betas, widths, blocks, deflate_tol, stage_name):
+def _continue_on_array_kernel(
+    operator, comm, converged, alphas, betas, widths, blocks, deflate_tol, stage_name, local_reort=None
+):
     """The recurrence carried on by the array kernel (``BlockLanczosCore.block_lanczos``) over the frozen
     ``P H P`` ``operator``, from the blocks ``[x_prev, x]`` (``x_prev`` ``None`` on the first step; the list is
     emptied) the growth loop stopped at: what the frozen continuation of the ManyBodyState kernel has always
-    run. Returns what :func:`block_lanczos_discovered` does."""
+    run. ``local_reort`` is forwarded to the kernel. Returns what :func:`block_lanczos_discovered` does."""
     from impurityModel.ed.BlockLanczosCore import block_lanczos
     from impurityModel.ed.gf_solvers import _csr_continue_budget
 
@@ -817,6 +819,7 @@ def _continue_on_array_kernel(operator, comm, converged, alphas, betas, widths, 
                 return_status=True,
                 return_tail=True,
                 deflate_tol=deflate_tol,
+                local_reort=local_reort,
             )
         if status != "max_iter":
             break
@@ -874,8 +877,8 @@ def block_lanczos_discovered(
     ``"frozen"`` on the first block after the support froze (the cap or the memory guard), provided it returns true:
     the caller restarts from the seeds on the frozen ``P`` anyway, so the frozen continuation of the growth would be
     discarded. A run that starts frozen (a restart, a rerun) never stops this way. The caller **must** run that restart.
-    ``local_reort`` (``None``: :data:`~impurityModel.ed.BlockLanczosCore.LOCAL_REORT`) is forwarded to every step; it is
-    moot with ``reort``.
+    ``local_reort`` (``None``: :data:`~impurityModel.ed.BlockLanczosCore.LOCAL_REORT`) is forwarded to every step, the
+    array-kernel continuation included; it is moot with ``reort``.
     """
     comm = matrix.comm
     admission = _Admission(support, slater_weight_min)
@@ -929,7 +932,16 @@ def block_lanczos_discovered(
                 if shifted is None:
                     _arm_plateau(converged)
                 return _continue_on_array_kernel(
-                    operator, comm, converged, alphas[:it], betas[:it], widths, blocks, deflate_tol, "frozen_kernel"
+                    operator,
+                    comm,
+                    converged,
+                    alphas[:it],
+                    betas[:it],
+                    widths,
+                    blocks,
+                    deflate_tol,
+                    "frozen_kernel",
+                    local_reort=local_reort,
                 )
         diag = {}
         alpha, x_next, beta, k = lanczos_step(
