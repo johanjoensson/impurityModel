@@ -168,5 +168,6 @@ What to expect on the first DMFT iteration after upgrading:
 * **Matsubara Σ** does not change: it was already exact to 1e-16 before the floor mattered.
 * Recurrences that used to stop as `plateau` or `exhausted` may now stop `converged`, or close as an
   exact invariant subspace on small supports, often after fewer blocks. Each block costs more
-  (about +40 % offline), so the time per recurrence may go either way.
+  (+13-16 % per block measured in production on LMO, 4.4 ms of ~28 ms), so the time per recurrence may go
+  either way.
 * A `gf_real_tol` loosened to work around the floor (e.g. `1e-4`) is no longer needed for that reason.

@@ -168,3 +168,13 @@ every cell.
   accurate on the real axis. It is no longer needed to avoid the runaway; keeping it is a plain accuracy/time
   trade. The criterion "on at 1e-6 costs no more than off at 1e-4" is therefore *not* met in restart wall.
 * |P| differs between 3 and 4 ranks (62,336 vs 62,201): the growth's rank-layout dependence, not this change.
+
+NiO paramagnetic, 5 bath states (`impmod_tests/NiO/impmod/5_BathStates_...`), 3 ranks, `LOCAL_REORT` off vs on,
+graded with `freeze_replay grade` (restarts run through the Cython array kernel: 12-16 `block_lanczos` calls):
+
+| matrix mode | wall off / on | restart blocks | max\|dΣ_mats\| | max\|dΣ_real\| | dΣ / causality headroom |
+|---|---|---|---|---|---|
+| auto (PT2 growth) | 5.20 / 5.29 s | 272-283 either way | 6e-13 | 5.7e-5 | 2.3e-3 |
+| retained (amplitude) | 6.90 / 7.21 s | 271-290 either way | 2e-14 | 9.1e-7 | 1.9e-5 |
+
+Units here are sub-second, so this checks the array path's correctness, not its per-block cost at scale.

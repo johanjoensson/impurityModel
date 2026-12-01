@@ -301,7 +301,7 @@ $16\,m\,p\,C$ bytes (complex128), which on production runs is the difference bet
 
 That cancellation needs the recurrence's *local* orthogonality, which the scalar recurrence keeps
 by itself and the block recurrence does not (§2.3, LOCAL). Since 2026-12 `none` therefore includes
-the local pass against the previous two blocks: still no Krylov store, about +40 % per block, and it
+the local pass against the previous two blocks: still no Krylov store, about +15 % per block (LMO, measured), and it
 removes a real-axis floor (~1e-6 of max|G| on LMO) that no amount of extra blocks reached.
 
 ### 3.3 Stopping: the mesh-aware convergence monitor
