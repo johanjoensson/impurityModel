@@ -145,6 +145,8 @@ class GrowthScorer:
         self.n_start = None
         #: Why the rule was dropped mid-growth (the accumulator did not fit the measured K), or ``None``.
         self.declined = None
+        #: The next decision scores whatever the cadence says (:meth:`force_due`; replicated).
+        self._forced = False
 
     def thin(self):
         """Keep every other mesh point (31 -> 16, the ends kept), before the accumulator exists: half its memory,
@@ -190,8 +192,21 @@ class GrowthScorer:
 
     def due(self):
         """Whether the decision now scores the frontier (replicated): an accumulator exists and the block is on the
-        cadence. A decision that is not due admits nothing."""
-        return self.acc is not None and self.blocks % self.every == 0
+        cadence (or :meth:`force_due` asked for it). A decision that is not due admits nothing."""
+        return self.acc is not None and (self._forced or self.blocks % self.every == 0)
+
+    def force_due(self):
+        """Make the next decision score off the cadence: the queued blocks are stepped into the accumulator first, so
+        it is as current as on a cadence block. For a step whose residual broke down on a support that is still
+        growing: the Krylov space closed on ``P``, not under ``H``, while rows waiting for the next scoring block may
+        carry weight. Replicated; returns whether a decision can score at all (an accumulator exists)."""
+        if self.acc is None:
+            return False
+        if self._queue:
+            self.acc.step_many(self._queue)
+            self._queue = []
+        self._forced = True
+        return True
 
     def gnorm(self):
         """``||G_P(z_k)||`` (Frobenius, ``(n_kept,)``): the seed block of ``(z - T)^-1`` from the recurrence so far."""
@@ -265,6 +280,7 @@ class GrowthScorer:
     def note_decision(self, n_admitted):
         """Book a scored decision (replicated counts; :attr:`frontier_mass` is the one :meth:`cutoff` booked)."""
         self.scored += 1
+        self._forced = False
         if n_admitted > 0:
             self.last_admission = self.blocks
             self.admitted += int(n_admitted)

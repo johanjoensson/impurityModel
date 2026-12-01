@@ -253,6 +253,22 @@ def test_the_default_cadence_scores_late_and_may_leave_rows_a_dense_closure_has(
     assert abs(g4 - _g1).max() / abs(_g1).max() < 5e-3
 
 
+@pytest.mark.parametrize("comm", [None, pytest.param(MPI.COMM_WORLD, marks=pytest.mark.mpi)], ids=["serial", "mpi"])
+def test_a_breakdown_off_the_scoring_cadence_is_scored_before_it_ends_the_growth(comm, monkeypatch):
+    """With local reorthogonalization the recurrence on the growing support detects that its Krylov space closed on
+    ``P`` -- here on 8 of the 18 determinants, on a block off the cadence of 4 that may admit nothing. The step is
+    redone with the decision scored, the rows it admits keep the recurrence going, and the growth reaches the closure
+    the every-block cadence reaches (without the redo: 8 rows, G 17 % off)."""
+    from impurityModel.ed import BlockLanczosCore
+
+    monkeypatch.setattr(BlockLanczosCore, "LOCAL_REORT", True)
+    g1, tight = _run(1e-12)
+    monkeypatch.setattr(gf_growth_score, "PT2_SCORE_EVERY", 4)
+    g4, info = _run(1e-12, comm=comm)
+    assert _keys(info, comm) == _keys(tight) and len(_keys(tight)) == CLOSURE
+    np.testing.assert_allclose(g4, g1, atol=1e-9)
+
+
 def test_a_finished_growth_releases_the_accumulator(monkeypatch):
     made = []
     real = GrowthScorer.__init__

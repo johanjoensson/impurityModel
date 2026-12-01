@@ -902,6 +902,7 @@ def block_lanczos_discovered(
     frozen_on_entry = bool(d.frozen)
 
     it = 0
+    retried = False  # this block's step was redone with a forced scoring decision (one retry per block)
     while it < max_blocks:
         n_curr = x.shape[1]
         if comm is not None:
@@ -960,6 +961,24 @@ def block_lanczos_discovered(
             alphas = np.concatenate((alphas, np.zeros_like(alphas)))
             betas = np.concatenate((betas, np.zeros_like(betas)))
         alphas[it, :n_curr, :n_curr] = alpha
+        if (
+            k == 0
+            and not retried
+            and not d.frozen
+            and support.scorer is not None
+            and not support.scorer.due()
+            and support.scorer.force_due()
+        ):
+            # The residual vanished on a support that is still growing, on a block off the scoring cadence: the space
+            # closed on P, not under H -- rows waiting for the next scoring block were not allowed in. Redo the step
+            # with the decision scored: what it admits makes the residual nonzero and the recurrence goes on; if it
+            # admits nothing the closure is real to tau. Unreorthogonalized runs used to drift past such a block on
+            # the noise of lost orthogonality; with local reorthogonalization they stop on it (an 18-determinant
+            # SIAM at cadence 4 ended on 8 of 18 rows, G 17 % off). Every condition is replicated.
+            retried = True
+            support.step_counts.pop()  # the discarded attempt's admission count; the redo books its own
+            continue
+        retried = False
         if k <= 0:
             status = "diverged" if k < 0 else "invariant_subspace"
             widths.append(n_curr)
