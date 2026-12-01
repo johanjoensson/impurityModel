@@ -211,32 +211,35 @@ options existed reads as off, so a replay of an old run reproduces it.
 
 ## The `exhausted` status
 
-A frozen, unreorthogonalized recurrence on a support `P` cannot reach a tolerance below its rounding floor
-(about `eps*|H|*k/eta^2`, growing with the block count `k`). It used to run until the divergence guard fired, at
-2.5-5x `|P|` vectors. All three recurrence sites (the Python loop of `block_lanczos_discovered`,
+A frozen recurrence without full reorthogonalization on a support `P` used to stall above the tolerance: the block
+recurrence lost *local* orthogonality and the continued fraction carried a floor (~1e-6 of max|G| on LMO). Local
+reorthogonalization (`BlockLanczosCore.LOCAL_REORT`, 2026-12) removes it; past `|P|` vectors the recurrence still only
+re-finds ghosts, which is what this stop is for. Before the stop it ran until the divergence guard fired, at 2.5-5x
+`|P|` vectors. All three recurrence sites (the Python loop of `block_lanczos_discovered`,
 `_continue_on_array_kernel`, `gf_solvers._array_block_lanczos`) now stop with status `"exhausted"` once
 `sum(widths) >= EXHAUSTED_VECTORS_OVER_P * |P|` (`gf_convergence.krylov_exhausted`, replicated on every rank).
-The status reaches `check_lanczos_convergence` as a WARN naming the rounding floor and the last relative change;
+The status reaches `check_lanczos_convergence` as a WARN naming the exhaustion and the last relative change;
 compare that with `gf_tol` / `gf_real_tol`. The array continuation budgets in vectors, not blocks.
 
 ## How every recurrence ends
 
-A unit must end by its own rules. The monitor is only one of them, and its tolerance can lie below an
-unreorthogonalized recurrence's rounding floor. On NiO 2p+3d with 0 bath states, the real-axis change sits at
+A unit must end by its own rules. The monitor is only one of them, and its tolerance can lie below what a recurrence
+without full reorthogonalization reaches (less often since local reorthogonalization: the measurement below predates
+it). On NiO 2p+3d with 0 bath states, the real-axis change sits at
 1e-8..1e-7 per check against 1e-9: `U` mixes about 1e-3 of 2p⁴3d¹⁰ into the ground state, and the support then
 holds two clusters 120 Ry apart. If no other stop can be reached, the unit runs forever.
 
 | status | where | what it means |
 |---|---|---|
 | `converged` | any | the monitor's tolerance held for two consecutive checks |
-| `plateau` | frozen, reort off | `G` stopped moving across two doublings of the block count (reported as `converged`) |
+| `plateau` | frozen, reort off | `G` stopped moving across two doublings of the block count (reported as `converged`); a backstop since local reorthogonalization |
 | `invariant_subspace` | any | the block deflated to nothing: the continued fraction is exact |
 | `quiet` | growth, PT2 rule | the rule admitted nothing for twice the block of its last admission (at least `PT2_QUIET_BLOCKS`) |
 | `closed` | growth, pruned, after growing | `H P` lies inside `P` (no row outside `P` on any rank): nothing can be admitted any more |
 | `stalled` | growth | nothing admitted for `EXHAUSTED_VECTORS_OVER_P * |P|` vectors (a deferred frontier that never crosses the cut) |
 | `frozen` | growth, pruned, after growing | the cap or the memory guard froze the support: leave for the restart, which replaces the frozen continuation |
 | `frozen_small` | growth | the support froze at most `GF_FULL_REORT_MAX` determinants: leave for the exact restart |
-| `exhausted` | frozen, reort off, also a refinement's scoring run | `|P|` vectors without another verdict: the run is on its rounding floor (a scoring run sets `ShiftedGalerkin.exhausted`; the refinement record lists it per pass) |
+| `exhausted` | frozen, reort off, also a refinement's scoring run | `|P|` vectors without another verdict: past that only ghosts follow (a scoring run sets `ShiftedGalerkin.exhausted`; the refinement record lists it per pass) |
 | `diverged` | any | the divergence guard truncated a corrupted tail |
 
 `closed`, `stalled`, `frozen` and `frozen_small` end the growth pass, and the driver restarts from the seeds on the final `P`.

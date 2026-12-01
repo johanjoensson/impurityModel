@@ -152,3 +152,21 @@ cap (`sector_solver.effective_ranking_cap`, `_cap_tail`, `_ranking_contenders`).
 - The contender set is frozen on pass-1 energies and closed under ties within both error bars, so degenerate
   partners are always re-solved together (SYM). It is the same set at every rank count.
 - `GS_RANKING_CAP=off` restores ranking at the full cap. Seed-spin-trap models (NiO d6) are covered by the tail.
+
+## Real-axis Σ moves at the 1e-6 level on the first run after the local-reorthogonalization upgrade
+
+Not a defect, but a visible change. Since 2026-12 every block-Lanczos recurrence without full
+reorthogonalization projects each new block against the previous two (`BlockLanczosCore.LOCAL_REORT`,
+`doc/lanczos_invariants.md`). Before that the *block* recurrence lost local orthogonality once global
+orthogonality was gone, and the real-axis continued fraction kept a floor of about 1e-6 of `max|G|`
+(LMO Mn7: flat from block ~300 to 12,469; ~1e-4 relative to the local `|G|` in gap regions).
+
+What to expect on the first DMFT iteration after upgrading:
+
+* **Real-axis Σ** may change at that level, mostly in gap regions where `|G|` is small. The new values are
+  the accurate ones (checked against GMRES-exact G to <= 3e-13).
+* **Matsubara Σ** does not change: it was already exact to 1e-16 before the floor mattered.
+* Recurrences that used to stop as `plateau` or `exhausted` may now stop `converged`, or close as an
+  exact invariant subspace on small supports, often after fewer blocks. Each block costs more
+  (about +40 % offline), so the time per recurrence may go either way.
+* A `gf_real_tol` loosened to work around the floor (e.g. `1e-4`) is no longer needed for that reason.

@@ -232,7 +232,16 @@ eigensolvers and the Green's-function recurrences):
   gated on the Ritz pair's own convergence weight.
 * **PERIODIC** — reorthogonalize on a fixed cadence; simple, no estimator to mistrust.
 * **NONE** — let orthogonality go. For *eigenvalues* this is dangerous (ghosts); for
-  *broadened resolvents* it is remarkably safe, as quantified below.
+  *broadened resolvents* it is remarkably safe, as quantified below -- for the *scalar*
+  recurrence, which keeps consecutive vectors orthogonal by itself (Paige).
+* **LOCAL** (2026-12; what "none" means now for every block recurrence) — project each new
+  block against the previous two. The *block* recurrence does not keep consecutive blocks
+  orthogonal: once global orthogonality is lost their overlap grows geometrically and the
+  continued fraction acquires a real-axis floor (~1e-6 of max|G| on LMO, flat over 12,000
+  blocks) that the pass removes at no memory cost (`doc/lanczos_invariants.md`).
+
+> Only FULL, LOCAL and NONE survive the 2026-10 core redesign; PARTIAL, SELECTIVE and PERIODIC
+> are kept above as the record of what was tried.
 
 ### 2.4 The thermal ensemble
 
@@ -289,6 +298,11 @@ $1.6\times10^{-10}$ while `partial` sits at $2.5\times10^{-8}$, at a quarter of 
 modes is concrete: retaining $m$ blocks of width $p$ over $C$ determinants costs
 $16\,m\,p\,C$ bytes (complex128), which on production runs is the difference between the
 1.4 GiB (`none`) and 2.0 GiB (`partial`) peaks measured on FCC Ni.
+
+That cancellation needs the recurrence's *local* orthogonality, which the scalar recurrence keeps
+by itself and the block recurrence does not (§2.3, LOCAL). Since 2026-12 `none` therefore includes
+the local pass against the previous two blocks: still no Krylov store, about +40 % per block, and it
+removes a real-axis floor (~1e-6 of max|G| on LMO) that no amount of extra blocks reached.
 
 ### 3.3 Stopping: the mesh-aware convergence monitor
 
@@ -429,7 +443,7 @@ frequency* — which is exactly the RIXS intermediate-state problem
 
 | situation | method | why |
 |---|---|---|
-| Matsubara-only self-energy, healthy basis | `lanczos`, `reort="none"` | one recurrence, no store, measured excellent |
+| Matsubara-only self-energy, healthy basis | `lanczos`, `reort="none"` (local pass included) | one recurrence, no store, measured excellent |
 | real-axis spectra, healthy basis | `lanczos`, `reort="none"` (or `partial` for belt-and-braces) | same; ghosts smeared by $\delta$ |
 | frequency-dependent right-hand side (RIXS $R_1$) | `block_bicgstab` directly | no shared Krylov space exists to exploit |
 
@@ -660,7 +674,7 @@ shrink it: the occupation restrictions (§1.4) and the determinant cap (§3.4).
 
 | knob | meaning | guidance |
 |---|---|---|
-| `reort` | ghost suppression vs Krylov store (§2.3, §3.2) | `none` for resolvents (default); `partial` when eigen-accuracy of the recurrence itself matters |
+| `reort` | ghost suppression vs Krylov store (§2.3, §3.2) | `none` (with the local pass, §2.3) for resolvents (default); `partial` when eigen-accuracy of the recurrence itself matters |
 | `truncation_threshold` | determinant cap = the memory budget (§3.4) | `None` → auto-size from RAM; watch `basis_cap` + `causality` diagnostics |
 | `dN` (+ `imp/val/con_change`) | charge-fluctuation window of the excited sector (§1.4) | physical prior; measured **ineffective on metals** (FCC Ni: no reduction, 12% slower) |
 | `slaterWeightMin` | amplitude cutoff on states/seeds | sets the accuracy floor $\sim$`slaterWeightMin`$^2$ of the CF monitor |

@@ -56,7 +56,9 @@ entry point: it picks the setup from the start block and runs the same `lanczos_
   fastest for small/dense sectors and for block size `p > 1`.
 
 Reorthogonalization is the boolean `reort`: `False` (Green's functions) or `True` (ground state, TRLM,
-`KrylovShiftedResolvent`). The partial/selective/periodic modes, IRLM, the scipy ARPACK
+`KrylovShiftedResolvent`). With `False` a step still projects against the previous two blocks
+(`BlockLanczosCore.LOCAL_REORT`, on by default): the block recurrence does not keep consecutive blocks orthogonal by
+itself (`doc/lanczos_invariants.md`). The partial/selective/periodic modes, IRLM, the scipy ARPACK
 fallback and the Chebyshev filter were deleted; `doc/lanczos_invariants.md` keeps the
 invariants that survive and marks the historical sections.
 

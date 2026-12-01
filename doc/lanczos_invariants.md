@@ -3,6 +3,9 @@
 > **Status (2026-10 core redesign):** IRLM, PARTIAL/SELECTIVE/PERIODIC reorthogonalization, the
 > PRO machinery, `ea16.py`, `_reort.pxi` and the separate array kernel were deleted; there is one
 > `lanczos_step` (`_lanczos_step.pxi`) and `reort` is a boolean (full reorthogonalization or none).
+> **2026-12:** "none" is no longer none: a step without full reort projects against the previous two blocks
+> (local reorthogonalization, `BlockLanczosCore.LOCAL_REORT`, on by default) -- see
+> [Local orthogonality of the block recurrence](#local-orthogonality-of-the-block-recurrence).
 > Remaining mentions of the deleted pieces are kept as a record of *why* the surviving code looks as it does.
 
 
@@ -280,6 +283,47 @@ warm-start protocol above needs to resume. `alphas`/`betas` are bit-identical to
 `store_krylov=True` run of the same problem; only the `O(N_det * p * k)` dead retention
 is dropped. On resume with `store_krylov=False`, `Q_init` is interpreted as that
 two-block tail, split by `block_widths_init[-1]`.
+
+## Local orthogonality of the block recurrence
+
+The scalar three-term recurrence keeps *consecutive* vectors orthogonal in floating point even after global
+orthogonality is gone (Paige); that is why an unreorthogonalized scalar Lanczos still gives an accurate continued
+fraction, with ghost copies of converged Ritz values but no floor. **The block recurrence has no such property.**
+Measured on LMO Mn7 solver-it-15 GF unit 1 (|P| 62,336, width 5, eta 0.01) against GMRES-exact `G`:
+
+| step | `‖X_jᴴ X_{j+1}‖` block, no pass | older blocks | `cond(β_j)` | scalar, `‖x_jᴴ x_{j+1}‖` |
+|---|---|---|---|---|
+| 50 | 1.7e-12 | 0.59 | 2 | 1.7e-14 |
+| 150 | 7.6e-8 | 0.15 | 1 | 5.1e-14 |
+| 250 | 0.24 | 0.49 | 2 | 8.0e-14 |
+| 300 | 0.78 | 0.96 | 4 | 7.5e-14 |
+
+Once global orthogonality is lost the local overlap grows ~1000x per 50 steps; `cond(β)` only grows afterwards (a
+consequence, not the cause). The continued fraction then carries a real-axis floor (~1e-6 of max|G| there, flat from
+block 300 to 12,469) that no number of blocks removes -- the "noise floor" the GF monitor used to stall on. Scalar
+runs per seed on the same matrix reach 1e-13; relaxed TSQR deflation (to 3e-1) and a Cullum-Willoughby ghost filter
+do not move it.
+
+**The invariant.** Every `lanczos_step` that does not fully reorthogonalize (`gf_recurrence.lanczos_step` and
+`_lanczos_step.pxi::lanczos_step`) projects its residual against `X_{i-1}` and `X_i` -- two classical Gram-Schmidt
+passes, before the locked projection and the TSQR, coefficients discarded (as full reort discards its own). Unit 1
+then reaches 8e-10 at block 569 and 3e-13 by ~1,200. Mechanics that matter:
+
+- One `Allreduce` per pass of the packed `(n_prev + p) x p` rank-local overlaps, unconditional on every rank; the
+  blocks are never stacked (no `(rows, n_prev + p)` copy; `x_prev` may have fewer rows than `w` on the discovered
+  path, rows admitted during the apply coming last).
+- `X_{i-1}` takes part when the step's **absolute** index is `> 0` (`x_prev is None` in the Python step): a fresh
+  start's `q_prev` is a zero placeholder, an array warm start's at step 0 a copy of `q_curr`, and a tail resume's
+  first step needs its genuine `q_prev`.
+- On a truncating `ManyBodyState` step the discarded coefficients are O(truncated mass), not O(eps) (the truncation
+  after the TSQR re-introduces overlap); discarding measured as good as folding them into `alpha`.
+- Rank-count invariance of the coefficients holds only until a block direction is nearly exhausted (a converged
+  isolated level): its successor is built from rounding the reduction order decides. `G` does not see it.
+- Cleaner breakdowns: a small frozen support now ends on its exact invariant subspace where it used to run to
+  `exhausted`, and a PT2 growth can break down on `P` off the scoring cadence -- that step is redone with the
+  decision scored (`GrowthScorer.force_due`), since the space closed on `P`, not under `H`.
+
+Plan and measurements: `doc/plans/local_reorthogonalization.md`.
 
 ## Thick-restart coefficients
 

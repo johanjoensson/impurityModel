@@ -1,6 +1,7 @@
 # Local reorthogonalization in every block-Lanczos recurrence without full reort
 
-Status: plan rev. 2, 2026-12-01 (rev. 1 reviewed in four lenses: code/MPI, numerics, architecture/tests,
+Status: implemented 2026-12-01 (0808c9e5, fef18f4a, 9a995390, 9754f0a0; default on). Open: the step-4
+diagnostic and the replay / NiO verification below. Plan rev. 2, 2026-12-01 (rev. 1 reviewed in four lenses: code/MPI, numerics, architecture/tests,
 physics/UX). User decisions: **on by default** wherever full reorthogonalization is not already on;
 bitwise reproducibility against earlier runs is not a concern; the per-step cost is accepted.
 

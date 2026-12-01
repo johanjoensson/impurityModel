@@ -156,7 +156,9 @@ class SolverOptions:
         The same tolerance on the real-frequency axis only; ``None`` (default):
         the ``gf_tol`` value. A looser real-axis tolerance shortens the recurrence without
         touching the Matsubara accuracy. In RSPt the real-axis self-energy still feeds the next
-        bath fit, so loosen it moderately (e.g. ``1e-6``) rather than drop it.
+        bath fit, so loosen it moderately (e.g. ``1e-5``) rather than drop it. Before 2026-12 the
+        block recurrence had a real-axis floor near ``1e-6`` of ``max|G|`` that a looser value
+        worked around; local reorthogonalization removed it, so the default is now reachable.
     gf_min_weight : float or None
         Drop thermal states whose normalised Boltzmann weight is below this from the Green's
         function, the self-energy and its moments (whole degenerate manifolds only; the ground
