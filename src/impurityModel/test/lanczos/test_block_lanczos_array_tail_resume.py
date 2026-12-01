@@ -137,12 +137,14 @@ def test_a_resumed_recurrence_on_ranks_one_of_which_is_empty(k):
 
 
 def test_a_resumed_recurrence_keeps_the_divergence_guards_scale():
-    """The guard is replayed over the coefficients handed in: a resumed step whose blocks are 1000x the scale
-    the earlier ones established is caught as a divergence, not taken as the first step of a new scale."""
+    """The guard is replayed over the coefficients handed in: a resumed step whose blocks are 1e4x the scale
+    the earlier ones established is caught as a divergence, not taken as the first step of a new scale. (1e4, not
+    the guard's own factor 1e3: at 1e3 only the old-scale ``q_prev`` part the three-term subtraction leaves behind
+    tripped it, which the local reorthogonalization removes.)"""
     h_local, psi0 = _pieces()
     alphas, betas, _, widths, _, tail = _run(h_local, None, 3, psi0=psi0)
     resumed = _run(
-        h_local * 1e3,
+        h_local * 1e4,
         None,
         STEPS - 3,
         psi0=None,

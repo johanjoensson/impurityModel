@@ -56,7 +56,7 @@ DEFAULT_EIGEN_TOL = 1e-8
 #: leaving a real-axis G floor of ~1e-6 that no number of blocks removed, while the same run with this pass
 #: reached 1e-13 (doc/plans/local_reorthogonalization.md). Read at call time by both step implementations
 #: (``_lanczos_step.pxi`` and ``gf_recurrence.lanczos_step``); their ``local_reort`` keyword overrides it.
-LOCAL_REORT = False
+LOCAL_REORT = True
 
 def divergence_guard(double beta_norm, double alpha_norm, bint first_step,
                      double t_norm_max, double h_norm_est):

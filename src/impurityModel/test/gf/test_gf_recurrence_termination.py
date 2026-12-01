@@ -172,7 +172,9 @@ def test_a_scoring_run_whose_residual_cannot_be_met_ends_exhausted(comm, monkeyp
     from impurityModel.test.gf import test_gf_swap_refinement as swap
 
     monkeypatch.setenv("APPLY_ROW_CHUNKS", "1")
-    set_gf_switches(monkeypatch, matrix_mode="discovered", full_reort_max=0)
+    # With the local pass this 10-determinant support ends on its exact invariant subspace after 5 blocks (measured);
+    # off, it emulates a production-sized support, which reaches |P| vectors first.
+    set_gf_switches(monkeypatch, matrix_mode="discovered", full_reort_max=0, local_reort=False)
     _never_converging(monkeypatch)
     calls = _spy_recurrences(monkeypatch)
     _g, info = swap._run(10, swap.RefineSpec(rounds=2, tol=1e-12, swap=0.4, stop_rtol=1e-300), comm=comm)

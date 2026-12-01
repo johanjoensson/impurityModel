@@ -400,7 +400,7 @@ def check_lanczos_convergence(
         tol: The relative-change tolerance the monitor was testing against
             (:func:`gf_convergence._gf_rel_tol`).
         status: The recurrence's exit status, when known. ``"exhausted"`` (the Krylov space used up
-            without reorthogonalization) is reported as the rounding floor it is; ``"plateau"`` (stopped
+            without full reorthogonalization: |P| vectors spent, past which only ghosts follow); ``"plateau"`` (stopped
             because ``G`` stopped moving while the change per block stayed above ``tol``) is a converged verdict.
 
     Returns:
@@ -414,15 +414,15 @@ def check_lanczos_convergence(
         threshold=float(tol) if tol is not None else float("nan"),
         message=(
             (
-                f"converged in {n_blocks} block(s) on a plateau: the change per block sits on a rounding floor "
-                "above the tolerance, but G has stopped moving on the evaluation meshes"
+                f"converged in {n_blocks} block(s) on a plateau: the change per block stalls above the tolerance, "
+                "but G has stopped moving on the evaluation meshes"
                 if status == "plateau"
                 else f"converged in {n_blocks} block(s)"
             )
             if converged
             else (
-                f"Krylov space exhausted after {n_blocks} block(s): the unreorthogonalized recurrence is on its "
-                "rounding floor"
+                f"Krylov space exhausted after {n_blocks} block(s): the recurrence has spent |P| vectors without "
+                "meeting the tolerance (past that, without full reorthogonalization, it only re-finds ghosts)"
                 if status == "exhausted"
                 else f"not converged after {n_blocks} block(s)"
             )
@@ -433,7 +433,7 @@ def check_lanczos_convergence(
             else (
                 "the recurrence stopped before the monitor's tolerance was met; the warning printed by the unit "
                 "names why. Compare the last relative change with gf_tol / gf_real_tol: a looser tolerance that "
-                "the rounding floor can reach ends the unit earlier"
+                "the recurrence can reach ends the unit earlier"
             )
         ),
         needs_more_iterations=not converged,

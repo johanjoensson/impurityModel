@@ -100,19 +100,22 @@ _GF_MONITOR_POINTS = 64
 
 #: A frozen, unreorthogonalized recurrence has nothing left to find once it has produced this many
 #: Krylov vectors per determinant of ``P``: in exact arithmetic ``|P|`` vectors span the space, and
-#: beyond that the loss of orthogonality only re-finds ghost copies of Ritz values it already has. A
-#: recurrence that cannot reach the monitor's tolerance (it sits on a rounding floor) used to run
-#: until the divergence guard fired, at 2.5-5x ``|P|`` vectors (LMO 1-bath Mn8, ``|P|`` ~ 30k).
+#: beyond that the loss of global orthogonality only re-finds ghost copies of Ritz values it already has. A
+#: recurrence that could not reach the monitor's tolerance used to run until the divergence guard fired, at 2.5-5x
+#: ``|P|`` vectors (LMO 1-bath Mn8, ``|P|`` ~ 30k; measured before local reorthogonalization,
+#: ``BlockLanczosCore.LOCAL_REORT``, which removes the floor that kept those runs from converging).
 EXHAUSTED_VECTORS_OVER_P = 1.0
 
 
 #: Plateau stop of a frozen, unreorthogonalized recurrence (see :func:`_make_gf_convergence_monitor`). Without
-#: reorthogonalization the relative change between consecutive blocks stalls on a floor set by the lost
-#: orthogonality (measured 5e-8 to 1e-6 on LMO Mn8's heaviest removal unit, 50-1000x above the 1e-9 tolerance, flat from block ~900 to
-#: the exhaustion at 17,523 blocks) and never trips the tolerance. The recurrence is then stopped once ``G`` on the
-#: caller's meshes has moved by less than :data:`_GF_PLATEAU_FACTOR` x tolerance over each of the last two
-#: doublings of the block count (checkpoints every :data:`_GF_PLATEAU_RATIO`), the first checkpoint being at :data:`_GF_PLATEAU_MIN_BLOCKS` blocks (or at the
-#: block count where the recurrence froze, when later). ``_GF_PLATEAU_FACTOR = 0`` switches the rule off.
+#: local reorthogonalization (``BlockLanczosCore.LOCAL_REORT``; measured to remove it on LMO Mn7 unit 1) the relative
+#: change between consecutive blocks stalled on a floor set by the lost local orthogonality of the block recurrence
+#: (5e-8 to 1e-6 on LMO Mn8's heaviest removal unit, 50-1000x above the 1e-9 tolerance, flat from block ~900 to the
+#: exhaustion at 17,523 blocks) and never tripped the tolerance; the rule stays as the backstop for a recurrence that
+#: still stalls. The recurrence is then stopped once ``G`` on the caller's meshes has moved by less than
+#: :data:`_GF_PLATEAU_FACTOR` x tolerance over each of the last two doublings of the block count (checkpoints every
+#: :data:`_GF_PLATEAU_RATIO`), the first checkpoint being at :data:`_GF_PLATEAU_MIN_BLOCKS` blocks (or at the block
+#: count where the recurrence froze, when later). ``_GF_PLATEAU_FACTOR = 0`` switches the rule off.
 _GF_PLATEAU_MIN_BLOCKS = 500
 #: Spacing of the checkpoints (the next one is at ``ratio`` x the block count of this one). The change that counts is
 #: still the one over a *doubling* (each checkpoint is compared with the latest one at or below half its block count,

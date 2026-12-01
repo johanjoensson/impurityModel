@@ -405,7 +405,9 @@ def test_kernel_stops_at_the_freeze_and_resumes_bit_identically(monkeypatch):
     from impurityModel.ed.BlockLanczosCore import block_lanczos
 
     monkeypatch.setenv("APPLY_ROW_CHUNKS", "1")
-    n_total = 8
+    # Below the block where the 12-row capped support closes (6 with the local pass: an exact invariant subspace,
+    # which the run without it never detected), so the uninterrupted run is a budget stop.
+    n_total = 5
     a_full, b_full, status_full, proxy_full, _ = _kernel_on_proxy(12, stop_on_freeze=False, max_iter=n_total)
     assert proxy_full.cap_hit and status_full == "max_iter" and len(a_full) == n_total
 

@@ -767,7 +767,8 @@ def _global_k_and_p(matrix, comm):
 
 def _arm_plateau(converged):
     """Let the convergence monitor ``converged`` stop on a plateau (:data:`gf_convergence._GF_PLATEAU_FACTOR`): only a
-    frozen, unreorthogonalized recurrence calls this, the one that can sit on a rounding floor. A stand-in monitor
+    frozen recurrence without full reorthogonalization calls this, the one that can stall above the tolerance. A
+    stand-in monitor
     without the hook is left alone."""
     arm = getattr(converged, "arm_plateau", None)
     if arm is not None:
@@ -825,7 +826,7 @@ def _continue_on_array_kernel(
             break
         if krylov_exhausted(sum(widths) - n_before, n_dim):
             # |P| vectors without the kernel finding an invariant subspace or the monitor's tolerance: at reort
-            # off the recurrence sits on its rounding floor and the space is used up. NOT "invariant_subspace":
+            # off the space is used up and only ghosts follow. NOT "invariant_subspace":
             # that would claim the continued fraction is exact, which an unreorthogonalized run cannot. ``widths``
             # and ``n_dim`` are replicated, so every rank reaches the same verdict.
             status = "exhausted"
@@ -859,8 +860,8 @@ def block_lanczos_discovered(
     Returns ``(alphas, betas, widths, status, q_last)``: the padded ``(m, n, n)`` coefficient arrays, the
     per-block widths, why it stopped (``"converged"``, ``"quiet"``, ``"closed"``, ``"stalled"``,
     ``"invariant_subspace"``, ``"diverged"``, ``"exhausted"`` or ``"max_iter"``; ``"exhausted"`` = a frozen reort-off
-    recurrence has used as many vectors as the support has determinants, so it sits on its rounding floor and cannot
-    reach the tolerance; ``"closed"`` = a pruned support that grew closed under ``H``, and ``"stalled"`` = a growing
+    recurrence has used as many vectors as the support has determinants without meeting the tolerance, and past that
+    only re-finds ghosts; ``"closed"`` = a pruned support that grew closed under ``H``, and ``"stalled"`` = a growing
     support admitted nothing for as many vectors as it has determinants, both leaving for the restart on the final
     ``P``) and this rank's rows of the last accepted block (P-slot order of the final matrix).
     **Collective.** ``converged`` is the GF convergence monitor, called every block on every rank.
@@ -912,7 +913,8 @@ def block_lanczos_discovered(
                 raise RuntimeError(f"block width disagrees across ranks at block {it}: [{-probe[1]}, {probe[0]}]")
         if small_exact and d.frozen and not reort and shifted is None and full_reort_fits(d.global_count):
             # Frozen and small: the exact recurrence (full reorthogonalization, from the seeds) is cheaper than an
-            # unreorthogonalized one that can only end on its rounding floor. Replicated (frozen, the count).
+            # unreorthogonalized one, which ends on an exact invariant subspace only by luck. Replicated (frozen, the
+            # count).
             status = "frozen_small"
             break
         if stop_at_freeze is not None and d.frozen and not frozen_on_entry and stop_at_freeze():
@@ -1074,7 +1076,8 @@ def block_lanczos_discovered(
         # guard (the shifted ``exhausted`` flag reports it).
         if d.frozen and not reort and krylov_exhausted(n_vectors - n_curr, d.global_count):
             # Frozen P, no reorthogonalization, |P| vectors spent and the monitor still not satisfied: the run is
-            # on its rounding floor. ``n_vectors`` and ``d.global_count`` are replicated (see _continue_on_array_kernel).
+            # past |P| vectors it only re-finds ghosts. ``n_vectors`` and ``d.global_count`` are replicated (see
+            # _continue_on_array_kernel).
             status = "exhausted"
             if shifted is not None:
                 shifted.exhausted = True

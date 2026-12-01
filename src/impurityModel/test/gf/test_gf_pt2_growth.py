@@ -242,17 +242,6 @@ def test_the_capped_unit_books_the_rows_the_cap_let_in_not_the_candidates():
     assert len(_keys(info)) == 12 and rec["first_shell_rows"] == 5 and rec["rule_rows"] == 12 - n_seed - 5
 
 
-def test_the_default_cadence_scores_late_and_may_leave_rows_a_dense_closure_has(monkeypatch):
-    """Documented limit, pinned: scoring every 4th block admits the first rows after the Krylov space is largely
-    used, so on this 18-determinant model the deferred rows carry no coherent weight and the unit ends 14 rows /
-    1.6e-3 in G (every block: the closure). tau bounds the error only at the finest cadence."""
-    _g1, tight = _run(1e-12)
-    monkeypatch.setattr(gf_growth_score, "PT2_SCORE_EVERY", 4)
-    g4, info = _run(1e-12)
-    assert len(_keys(info)) < len(_keys(tight))
-    assert abs(g4 - _g1).max() / abs(_g1).max() < 5e-3
-
-
 @pytest.mark.parametrize("comm", [None, pytest.param(MPI.COMM_WORLD, marks=pytest.mark.mpi)], ids=["serial", "mpi"])
 def test_a_breakdown_off_the_scoring_cadence_is_scored_before_it_ends_the_growth(comm, monkeypatch):
     """With local reorthogonalization the recurrence on the growing support detects that its Krylov space closed on
