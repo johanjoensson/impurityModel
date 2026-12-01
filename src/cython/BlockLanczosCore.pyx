@@ -49,6 +49,14 @@ BETA_BLOWUP_FACTOR = 1e3           # ||beta_i|| above this * max(||beta||, ||alp
 # Ritz residual at which a restart loop stops); single-sourced so every dispatcher's
 # `tol` default moves together.
 DEFAULT_EIGEN_TOL = 1e-8
+#: Whether a block-Lanczos step that does not fully reorthogonalize projects its residual against the previous
+#: two blocks (two classical Gram-Schmidt passes, coefficients discarded) before the TSQR. The scalar three-term
+#: recurrence keeps that *local* orthogonality in floating point by itself (Paige); the block one does not: on
+#: LMO GF unit 1 (width 5) the overlap of consecutive blocks grew from 1e-12 at block 50 to ~1 by block 300,
+#: leaving a real-axis G floor of ~1e-6 that no number of blocks removed, while the same run with this pass
+#: reached 1e-13 (doc/plans/local_reorthogonalization.md). Read at call time by both step implementations
+#: (``_lanczos_step.pxi`` and ``gf_recurrence.lanczos_step``); their ``local_reort`` keyword overrides it.
+LOCAL_REORT = False
 
 def divergence_guard(double beta_norm, double alpha_norm, bint first_step,
                      double t_norm_max, double h_norm_est):

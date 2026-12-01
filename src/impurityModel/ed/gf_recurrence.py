@@ -29,7 +29,7 @@ import numpy as np
 from mpi4py import MPI
 from scipy.linalg.blas import zgemm as _zgemm
 
-from impurityModel.ed import config, gf_growth_score
+from impurityModel.ed import BlockLanczosCore, config, gf_growth_score
 from impurityModel.ed.basis_transcription import comm_support_filter
 from impurityModel.ed.BlockLanczosCore import apply_and_redistribute, divergence_guard
 from impurityModel.ed.DistributedSparseMatrix import DistributedSparseMatrix, stage
@@ -329,7 +329,29 @@ def _subtract_product(w, x, coef):
         w[:r] = out.T
 
 
-def lanczos_step(apply, x, x_prev, beta_prev, *, comm=None, scale=0.0, deflate_tol=-1.0, store=None, diag=None):
+def _local_reort(w, x, x_prev, comm):
+    """Two classical Gram-Schmidt passes of ``w`` against the previous two blocks ``x_prev`` (``None`` on the first
+    step) and ``x``, in place; the coefficients are discarded, as full reorthogonalization discards its own.
+
+    The two rank-local overlaps share one buffer and one ``Allreduce`` per pass, unconditional on every rank (an empty
+    rank contributes zeros); nothing is stacked, so no ``(rows, n_prev + p)`` copy is made. ``x_prev`` may have fewer
+    rows than ``w`` (rows admitted during the apply come last and are zero in it). Whether ``x_prev`` takes part is
+    decided by ``x_prev is None``, which every rank shares (the first step of a run). See
+    :data:`~impurityModel.ed.BlockLanczosCore.LOCAL_REORT` for why the block recurrence needs it."""
+    blocks = [x] if x_prev is None else [x_prev, x]
+    offsets = np.cumsum([0] + [b.shape[1] for b in blocks])
+    for _ in range(2):
+        coef = np.empty((int(offsets[-1]), w.shape[1]), dtype=complex)
+        for b, lo, hi in zip(blocks, offsets[:-1], offsets[1:]):
+            coef[lo:hi] = _overlap(b, w)
+        _allreduce(comm, coef)
+        for b, lo, hi in zip(blocks, offsets[:-1], offsets[1:]):
+            _subtract_product(w, b, coef[lo:hi])
+
+
+def lanczos_step(
+    apply, x, x_prev, beta_prev, *, comm=None, scale=0.0, deflate_tol=-1.0, store=None, diag=None, local_reort=None
+):
     """One block-Lanczos step; collective when ``comm`` is given.
 
     ``apply(x)`` returns ``w = A x``; it may return **more rows** than ``x`` has (a matrix that admitted
@@ -341,7 +363,9 @@ def lanczos_step(apply, x, x_prev, beta_prev, *, comm=None, scale=0.0, deflate_t
     next block and ``beta`` the ``(k, p)`` factor with ``w - ... = x_next @ beta``; ``k`` is the retained
     rank (``0`` breakdown: the Krylov space is closed, ``-1`` a non-finite factor; ``x_next`` and ``beta``
     are then ``None``). ``store`` (a list of the earlier blocks, each with at most ``w``'s rows) switches on
-    full reorthogonalization: two classical Gram-Schmidt passes against every stored block. ``diag`` (a dict)
+    full reorthogonalization: two classical Gram-Schmidt passes against every stored block. Without it,
+    ``local_reort`` (``None``: :data:`~impurityModel.ed.BlockLanczosCore.LOCAL_REORT`) projects against ``x_prev`` and
+    ``x`` alone (:func:`_local_reort`); full reorthogonalization already includes them. ``diag`` (a dict)
     receives ``"dropped"``, the singular values TSQR deflated at this step (empty when none).
     """
     with stage("apply"):
@@ -359,6 +383,9 @@ def lanczos_step(apply, x, x_prev, beta_prev, *, comm=None, scale=0.0, deflate_t
                 rows = block.shape[0]
                 overlap = _allreduce(comm, np.ascontiguousarray(block.conj().T @ w[:rows]))
                 w[:rows] -= block @ overlap
+    elif BlockLanczosCore.LOCAL_REORT if local_reort is None else local_reort:
+        with stage("local_reort"):
+            _local_reort(w, x, x_prev, comm)
     with stage("tsqr"):
         x_next, beta, k, sv = tsqr(w, comm, max(float(scale), spectral_norm(alpha)), deflate_tol=deflate_tol)
     if diag is not None:
@@ -821,6 +848,7 @@ def block_lanczos_discovered(
     score_only=False,
     small_exact=False,
     stop_at_freeze=None,
+    local_reort=None,
 ):
     """Block Lanczos of ``H`` on the discovered-key matrix ``matrix`` from the orthonormal seed block ``q0``
     (``(n_p_local, n)``, rows in P-slot order), growing ``P`` through ``support``'s decisions.
@@ -846,6 +874,8 @@ def block_lanczos_discovered(
     ``"frozen"`` on the first block after the support froze (the cap or the memory guard), provided it returns true:
     the caller restarts from the seeds on the frozen ``P`` anyway, so the frozen continuation of the growth would be
     discarded. A run that starts frozen (a restart, a rerun) never stops this way. The caller **must** run that restart.
+    ``local_reort`` (``None``: :data:`~impurityModel.ed.BlockLanczosCore.LOCAL_REORT`) is forwarded to every step; it is
+    moot with ``reort``.
     """
     comm = matrix.comm
     admission = _Admission(support, slater_weight_min)
@@ -912,6 +942,7 @@ def block_lanczos_discovered(
             deflate_tol=deflate_tol,
             store=store,
             diag=diag,
+            local_reort=local_reort,
         )
         if it >= alphas.shape[0]:
             alphas = np.concatenate((alphas, np.zeros_like(alphas)))
