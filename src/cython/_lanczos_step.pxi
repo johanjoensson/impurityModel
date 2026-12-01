@@ -659,9 +659,9 @@ def _block_lanczos_mbs(
         ``converged_fn`` is called on **all ranks** with *replicated* data
         (``alphas``, ``betas`` are identical on every rank).  If the callable
         performs rank-dependent logic the caller is responsible for broadcasting
-        the result.  When ``reort`` is ``False`` no reorthogonalization of any
-        kind is performed; orthogonality degrades at the rate of floating-point
-        rounding errors.
+        the result.  When ``reort`` is ``False`` only the local pass runs
+        (``local_reort``, default ``BlockLanczosCore.LOCAL_REORT``: each new
+        block against the previous two); global orthogonality still degrades.
 
     Args:
         psi0: Initial block of ``p`` ``ManyBodyState`` objects (or an equivalent
@@ -679,7 +679,7 @@ def _block_lanczos_mbs(
         verbose: Print per-iteration diagnostics including ``|beta|`` norms and
             diagonal alpha values.  Default ``False``.
         reort: ``True`` projects each new block against the whole stored basis (two Gram-Schmidt
-            passes); ``False`` performs no reorthogonalization.  Default ``True``.
+            passes); ``False`` keeps only the local pass (``local_reort``).  Default ``True``.
         max_iter: Maximum number of Lanczos steps before returning.  Defaults to
             ``basis.size // p`` when ``basis.size`` is available, otherwise
             ``10 * p``.
