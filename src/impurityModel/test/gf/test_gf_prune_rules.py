@@ -1,5 +1,6 @@
 """The cut rule of importance-pruned growth on the discovered-key matrix (``eta``, the amplitude), the per-step
-admitted counts (``depth_histogram``) and the kept first shell (``shell_mask``). Exactness on what was kept is ``test_gf_lanczos_pruning``'s; this file pins the records.
+admitted counts (``depth_histogram``) and the kept first shell (``shell_mask``). Exactness on what was kept is
+``test_gf_lanczos_pruning``'s; this file pins the records.
 """
 
 import numpy as np

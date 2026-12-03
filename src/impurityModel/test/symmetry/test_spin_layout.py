@@ -228,7 +228,6 @@ def test_a_sector_with_unequal_chains_is_solved_exactly_under_the_sz_labels():
     from impurityModel.ed.eigensolvers import Lowest
     from impurityModel.ed.groundstate import solve_sector
     from impurityModel.ed.ManyBodyUtils import ManyBodyState, SlaterDeterminant, applyOp
-    from impurityModel.ed.sector_certify import certification_plan
     from impurityModel.ed.spin_pairs import spin_layout as resolve
     from impurityModel.test.symmetry import test_seed_sectors as small
 

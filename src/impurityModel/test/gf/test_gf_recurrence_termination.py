@@ -18,9 +18,9 @@ from impurityModel.ed import gf_convergence, gf_recurrence
 from impurityModel.ed.gf_solvers import block_Green_sparse
 from impurityModel.ed.greens_function import calc_G
 from impurityModel.test.gf.test_gf_truncation import (
+    _MODES,
     DELTA,
     OMEGA,
-    _MODES,
     _assert_php_oracle,
     _dense_reference_on,
     _excited_basis,
@@ -80,7 +80,7 @@ def test_a_closed_support_ends_without_the_monitor(mode, prune_tol, monkeypatch)
     """The fixture's 18 reachable determinants are a closed space: after the first steps nothing is left to admit."""
     set_gf_switches(monkeypatch, matrix_mode=mode)
     _never_converging(monkeypatch)
-    g, info = _run(prune_tol=prune_tol)
+    _g, info = _run(prune_tol=prune_tol)
     _assert_ended_by_a_rule(info)
     assert info["retained_size"] == 18
     assert info["proxy"].decisions.closed

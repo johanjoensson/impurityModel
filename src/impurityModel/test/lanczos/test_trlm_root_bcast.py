@@ -61,7 +61,7 @@ def test_a_broadcast_from_another_position_names_both(incoming, said):
 def test_a_damaged_array_is_told_apart_from_a_desynchronized_rank():
     site, key, sums, payload = _message("extract", (3,), (np.arange(3.0), np.eye(3, dtype=complex)))
     damaged = (payload[0], payload[1] + 1e-3)
-    with pytest.raises(CollectiveDesync, match="item 1 .* fails its checksum") as err:
+    with pytest.raises(CollectiveDesync, match=r"item 1 .* fails its checksum") as err:
         _root_bcast(_Comm((site, key, sums, damaged)), "extract", (3,), (None, None))
     assert "the ranks are in step" in str(err.value)
 

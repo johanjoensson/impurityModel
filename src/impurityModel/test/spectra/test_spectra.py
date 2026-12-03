@@ -222,9 +222,11 @@ def test_a_core_technique_without_a_core_shell_raises_before_computing_anything(
         gf_pt2_tol=None,
         layout=ShellLayout(valence_key=2, core_key=None, operators=LabelledOperators(OrderedDict([(2, 10)]))),
     )
-    with patch("impurityModel.ed.spectra_techniques.calc_spectra") as calc:
-        with pytest.raises(ValueError, match="core hole"):
-            run_techniques(target, [PESOptions(), XASOptions()])
+    with (
+        patch("impurityModel.ed.spectra_techniques.calc_spectra") as calc,
+        pytest.raises(ValueError, match="core hole"),
+    ):
+        run_techniques(target, [PESOptions(), XASOptions()])
     assert not calc.called, "PES must not run before the missing core shell is reported"
 
 

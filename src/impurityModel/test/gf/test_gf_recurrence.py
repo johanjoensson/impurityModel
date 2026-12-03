@@ -271,8 +271,8 @@ def test_a_recurrence_that_fills_the_space_is_exact_not_truncated():
 @pytest.mark.parametrize("comm", COMMS)
 def test_auto_prices_retained_and_the_freeze_falls_back_to_matrix_free_when_p_does_not_fit(comm, monkeypatch):
     """Auto never commits to ``none`` from the cap-priced estimate: a budget that rejects the matrix runs the
-    ``retained`` engine, which declines the ``P H P`` build at the freeze (re-priced on the real P) and runs matrix-free.
-    The coefficients are those of a forced ``none`` run, and the mode that ran is reported."""
+    ``retained`` engine, which declines the ``P H P`` build at the freeze (re-priced on the real P) and runs
+    matrix-free. The coefficients are those of a forced ``none`` run, and the mode that ran is reported."""
     from impurityModel.ed.gf_recurrence import _ApplyEngine
 
     monkeypatch.setattr(_ApplyEngine, "_fits_now", lambda self: False)
@@ -307,7 +307,7 @@ def test_a_frozen_unreorthogonalized_run_that_cannot_converge_ends_exhausted(com
         return (lambda *a, **k: False), [False], 1e-9, [None]
 
     monkeypatch.setattr(gf_recurrence, "_make_gf_convergence_monitor", never)
-    alphas, betas, r, info = run_chain(
+    _alphas, _betas, _r, info = run_chain(
         comm, kernel=functools.partial(_block_Green_discovered, matrix_mode=mode), cap=2500
     )
     assert info["cap_hit"], "premise: the support is frozen by the cap"
@@ -328,7 +328,7 @@ def test_a_plateau_verdict_reaches_info_status_in_every_matvec_mode(comm, mode, 
     from impurityModel.ed import gf_recurrence
 
     monkeypatch.setattr(gf_recurrence, "_make_gf_convergence_monitor", _plateau_monitor_factory)
-    alphas, betas, r, info = run_chain(
+    _alphas, _betas, _r, info = run_chain(
         comm, kernel=functools.partial(_block_Green_discovered, matrix_mode=mode), cap=2500
     )
     assert info["status"] == "plateau"

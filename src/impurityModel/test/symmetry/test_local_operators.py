@@ -191,7 +191,7 @@ def test_operators_of_the_wrong_size_are_refused(tmp_path):
     with pytest.raises(H0FormatError, match="orbitals"):
         read_h0_file(path)
     supplied = LocalOperators(sz=small.sz, s_plus=small.s_plus, source="rspt")
-    cands, rejected = _impurity_candidates({0: [list(range(6))]}, None, 1e-6, None, supplied)
+    _cands, rejected = _impurity_candidates({0: [list(range(6))]}, None, 1e-6, None, supplied)
     assert any("impurity has 6 orbitals" in r for r in rejected)
 
 

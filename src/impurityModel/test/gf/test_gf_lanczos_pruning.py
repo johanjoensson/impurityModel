@@ -83,7 +83,6 @@ def test_without_the_restart_the_recurrence_is_not_exact_which_is_why_it_exists(
     closure, yet G is off by ~1e-2: the error is in the recurrence, not in what was kept. The restart from the
     seeds on the final ``P`` is what makes it the resolvent of ``P H P``."""
     from impurityModel.ed import gf_recurrence
-
     from impurityModel.test.support.gf_switches import set_gf_switches
 
     monkeypatch.setattr(gf_recurrence, "_needs_restart", lambda support, n_seed: False)
@@ -255,7 +254,7 @@ def test_a_unit_with_peak_shifts_reports_G_at_them_and_one_without_reports_nothi
         basis = _seed_basis()
         full = _seeds()
         seeds = _redistribute_as_width1(basis, full, len(full))
-        alphas, betas, r = block_Green_sparse(
+        _alphas, _betas, _r = block_Green_sparse(
             _siam_6(), seeds, basis, DELTA, verbose=False, cap_info=info, prune_tol=0.05, refine=refine
         )
         if expect:
@@ -293,7 +292,6 @@ def test_a_freeze_stop_needs_the_restart_that_follows_it(monkeypatch):
     """Negative control: when no restart follows (``_needs_restart`` false), the growth must not stop at the freeze,
     since its own recurrence is then the answer."""
     from impurityModel.ed import gf_recurrence
-
     from impurityModel.test.support.gf_switches import set_gf_switches
 
     set_gf_switches(monkeypatch, full_reort_max=0)  # else "frozen_small" ends it first, and the control is vacuous

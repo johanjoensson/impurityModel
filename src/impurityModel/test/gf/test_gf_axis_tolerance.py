@@ -203,7 +203,7 @@ def _plateau_monitor(monkeypatch, arm):
     monkeypatch.setattr(gf_convergence, "_GF_PLATEAU_MIN_BLOCKS", 8)
     monkeypatch.setattr(gf_convergence, "_GF_CONSEC_CONVERGED", 10**6)  # the ordinary verdict must not end the run
     meshes = _gf_eval_meshes(_matsubara(32), None, side_i=0, delta=1.0, es=[0.0])  # smooth axis: settles early
-    mon, flag, tol, dg = _make_gf_convergence_monitor(1.0, 0.0, eval_meshes=meshes)
+    mon, flag, _tol, _dg = _make_gf_convergence_monitor(1.0, 0.0, eval_meshes=meshes)
     if arm:
         mon.arm_plateau()
     return mon, flag
@@ -225,7 +225,7 @@ def test_the_plateau_rule_is_off_at_factor_zero_and_never_fires_unarmed(monkeypa
     h, q0, _r = _model(n=800)
     mon, flag = _plateau_monitor(monkeypatch, arm=True)
     monkeypatch.setattr(gf_convergence, "_GF_PLATEAU_FACTOR", 0.0)
-    a, _b = _run(h, q0, mon)
+    _a, _b = _run(h, q0, mon)
     assert not mon.plateau_hit[0] and not flag[0]
 
 

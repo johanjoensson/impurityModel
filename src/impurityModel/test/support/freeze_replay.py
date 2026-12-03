@@ -200,7 +200,10 @@ def _solver_overrides(
     refine_tol,
     refine_swap,
 ):
-    """``SolverOptions`` fields a TOML replay overrides: :func:`real_workload.build_options`'s rule, on built options."""
+    """``SolverOptions`` fields a TOML replay overrides.
+
+    :func:`real_workload.build_options`'s rule, on built options.
+    """
     out = {}
     if prune_tol is not None:
         out["gf_prune_tol"] = prune_tol
