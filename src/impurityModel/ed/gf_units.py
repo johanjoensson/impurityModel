@@ -43,9 +43,6 @@ from impurityModel.ed.memory_estimate import (
 from impurityModel.ed.mpi_comm import gather_distributed_results
 from impurityModel.ed.work_queue import UnitQueue, queue_order
 
-comm = MPI.COMM_WORLD
-rank = comm.rank
-
 #: How Green's-function units are handed to the MPI colors. ``"queue"``: equal-width colors take the
 #: next unit, largest excited sector first, as they go idle (:mod:`impurityModel.ed.work_queue`), so a
 #: wrong cost prediction costs at most the tail. ``"static"``: packed up front by predicted cost, each

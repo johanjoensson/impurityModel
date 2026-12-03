@@ -3,6 +3,7 @@ from unittest.mock import MagicMock, mock_open, patch
 
 import numpy as np
 import pytest
+from mpi4py import MPI
 
 from impurityModel.ed import hamiltonian_io, spectra, spectra_techniques, transition_operators
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator
@@ -168,7 +169,7 @@ def test_run_techniques(
     mock_getNIXS.return_value = [{((0, "a"),): 1}]
 
     basis = MagicMock()
-    basis.comm.rank = spectra.rank
+    basis.comm.rank = MPI.COMM_WORLD.rank
     target = SpectraTarget(
         hOp=MagicMock(spec=ManyBodyOperator),
         psis=[MagicMock()],
@@ -196,7 +197,7 @@ def test_run_techniques(
     # so the assertions must be guarded or they fail on the non-root ranks.
     assert mock_calc_spectra.called
     assert mock_calc_spectra_tensor.called
-    if spectra.rank == 0:
+    if MPI.COMM_WORLD.rank == 0:
         written = set(datasets)
         assert {"PS/spectra", "XPS/spectra", "NIXS/spectra", "XAS/tensor"} <= written
         assert list(datasets) == ["PS/spectra", "XPS/spectra", "NIXS/spectra", "XAS/tensor"], "execution order"

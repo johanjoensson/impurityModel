@@ -70,9 +70,6 @@ from impurityModel.ed.options import DEFAULT_GF_PRUNE_TOL
 from impurityModel.ed.solver_trace import note as _trace_note
 from impurityModel.ed.symmetries import widen_weighted_restrictions
 
-comm = MPI.COMM_WORLD
-rank = comm.rank
-
 
 def build_full_greens_function(block_gf, block_structure: BlockStructure):
     """

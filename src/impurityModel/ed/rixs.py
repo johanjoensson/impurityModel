@@ -38,10 +38,6 @@ from impurityModel.ed.symmetries import (
     widen_weighted_restrictions,
 )
 
-comm = MPI.COMM_WORLD
-rank = comm.rank
-ranks = comm.size
-
 
 def _rixs_win_chunk(n_eigen: int, n_win: int, comm_size: int) -> int:
     r"""Number of contiguous incoming-photon frequencies stacked into one RIXS work unit.

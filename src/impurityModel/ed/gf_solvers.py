@@ -48,9 +48,6 @@ from impurityModel.ed.memory_estimate import resident_set_bytes
 from impurityModel.ed.mpi_comm import matvec_column_chunk_width
 from impurityModel.ed.TSQR import DEFLATE_TOL_SEEDS
 
-comm = MPI.COMM_WORLD
-rank = comm.rank
-
 
 def block_Green(
     hOp,

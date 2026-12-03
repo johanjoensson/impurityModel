@@ -42,11 +42,6 @@ from impurityModel.ed.transition_operators import (  # noqa: F401
     sph_harm,
 )
 
-# MPI variables
-comm = MPI.COMM_WORLD
-rank = comm.rank
-ranks = comm.size
-
 
 def _shell_orbitals(nBaths, l):
     """Sorted global spin-orbital indices of impurity shell ``l`` (spin-up then spin-down m's)."""
