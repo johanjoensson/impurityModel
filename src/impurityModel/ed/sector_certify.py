@@ -177,7 +177,7 @@ class CertificationPlan:
     layout: object = None
     #: ``{orbital: +-1}`` 2 S_z signs of the labels (``None`` when the labels carry no ``S_z``). Not derived
     #: from ``pairs``: a spin-polarised bath can be labelled without being paired.
-    sz_weights: dict = None
+    sz_weights: dict | None = None
 
 
 def _bits(dets, n_orb):

@@ -28,7 +28,7 @@ from impurityModel.ed.symmetries import weighted_parts
 #: What the unit that just finished on this rank's colour did, for the unit-timing table (``gf_units``), which
 #: gathers it with the unit's start and end times. A side channel because the kernels return only the results.
 #: Set on every rank of the colour, unconditionally (never behind ``verbose``).
-last_unit_passes = {}
+last_unit_passes: dict[str, object] = {}
 
 
 def _block_green_group(

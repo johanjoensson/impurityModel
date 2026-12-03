@@ -55,7 +55,7 @@ def _refine_spec(aim, mesh, rounds, swap, grow_tol=None):
     )
 
 
-_RECORDS = []
+_RECORDS: list[tuple] = []
 
 
 def _refined(aim, mesh, monkeypatch, eta, rounds, swap, scores=None, cap=10**5, comm=None, grow_tol=None):

@@ -248,7 +248,7 @@ def print_density_matrix_summary(m: np.ndarray, label: Optional[str] = None, off
     print(f"  off-diagonal entries with |value| > {offdiag_tol:g}: {n_big} of {iu.size}")
     order = np.argsort(np.abs(m[iu[big], ju[big]]), kind="stable")[::-1]
     # Symmetry copies carry one value: list it once with its multiplicity.
-    seen = {}
+    seen: dict[tuple[float, float], list[Any]] = {}
     for k in order:
         i, j = int(iu[big][k]), int(ju[big][k])
         val = m[i, j]
