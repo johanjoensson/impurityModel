@@ -6,7 +6,6 @@ Its own context (:class:`_OccupationContext`) is built on :mod:`~impurityModel.e
 from dataclasses import dataclass
 
 import numpy as np
-from mpi4py import MPI
 
 from impurityModel.ed import config, dc_record, solver_trace
 from impurityModel.ed.average import thermal_average_scale_indep
@@ -90,6 +89,8 @@ class _OccupationContext:
     #: The per-determinant PT2 floor of the same solves, from ``BasisOptions.de2_min`` (else
     #: :data:`groundstate.GS_DE2_MIN`) and nothing else, for the same parity reason.
     de2_min: float
+    #: The communicator every collective of the evaluation runs on (set by :func:`_prepare_occupation_context`).
+    comm: object
     #: ``mu -> bool``: did ``truncation_threshold`` bind the ground-state determination at that
     #: shift? Filled by :func:`_evaluate_occupation_and_energy_at_mu`, and **broadcast** there, so
     #: this holds a rank-replicated fact rather than one rank's view of its own solver -- the same
@@ -137,7 +138,7 @@ class _OccupationContext:
             self.plan_store = SectorPlanStore()
 
 
-def _prepare_occupation_context(model, basis, solver, comm=None, verbosity=0, cap_ledger=None):
+def _prepare_occupation_context(model, basis, solver, *, comm, verbosity=0, cap_ledger=None):
     """Build the :class:`_OccupationContext` for a fixed-occupation evaluation.
 
     Verbatim extraction of the setup :func:`fixed_occupation_dc` used to build inline: the same
@@ -145,6 +146,9 @@ def _prepare_occupation_context(model, basis, solver, comm=None, verbosity=0, ca
     derivation :func:`groundstate.calc_gs` uses, so a fixed-mu diagnostic built on this context
     measures on exactly the variational space the production search would have used at that
     ``mu`` -- not an approximation of it.
+
+    **Collective on** ``comm`` (required), as :func:`dc_sector_context._prepare_sector_context`: every
+    evaluation against the returned context runs its collectives on ``ctx.comm``.
     """
     h0_op = model.h0
     u = model.u4
@@ -170,18 +174,13 @@ def _prepare_occupation_context(model, basis, solver, comm=None, verbosity=0, ca
         N0,
         rot_to_spherical=model.rot_to_spherical,
         verbosity=verbosity,
-        rank=comm.rank if comm is not None else 0,
-        comm=comm if comm is not None else MPI.COMM_WORLD,
+        rank=comm.rank,
+        comm=comm,
         shell_ls=model.shell_ls,
         interaction_merges_blocks=basis.interaction_merges_blocks,
         bath_split=model.bath_states,
     )
-    _check_active_shells(
-        sb,
-        comm.rank if comm is not None else MPI.COMM_WORLD.rank,
-        verbosity,
-        comm if comm is not None else MPI.COMM_WORLD,
-    )
+    _check_active_shells(sb, comm.rank, verbosity, comm)
     impurity_orbitals = sb.impurity_orbitals
     bath_states = sb.bath_states
     shift_input, shift_solver, active_indices = _active_shift(model, sb, n_imp)
@@ -201,19 +200,19 @@ def _prepare_occupation_context(model, basis, solver, comm=None, verbosity=0, ca
     # As `_prepare_sector_context`: provenance decides whether the cap may be recalibrated.
     # Recalibration (the cap ladder) is only for a cap the caller left to memory; `unlimited` and
     # a set number are instructions. Broadcast, though derived from a replicated input.
-    cap_from_memory = MPI.COMM_WORLD.bcast(CapPolicy.coerce(truncation_threshold).source == "auto", root=0)
+    cap_from_memory = comm.bcast(CapPolicy.coerce(truncation_threshold).source == "auto", root=0)
     # The one resolver every driver uses: the same ground-state-only sizing, safety and
     # GS_NUM_WANTED as calc_selfenergy, so the dc is found at the determinant budget the
     # self-energy then solves with; it prints the `determinant cap:` line and starts a new
-    # calculation's memory-warning count. Collective on COMM_WORLD, unconditional.
+    # calculation's memory-warning count. Collective on ``comm``, unconditional.
     policy, _ = resolve_cap_policy(
         truncation_threshold,
         model.n_spin_orbitals,
-        comm=MPI.COMM_WORLD,
+        comm=comm,
         verbose=verbose,
         label="fixed-occupation dc",
         log="derived",
-        connectivity=solver_basis_connectivity(sb, MPI.COMM_WORLD),
+        connectivity=solver_basis_connectivity(sb, comm),
         ledger=cap_ledger,
     )
     truncation_threshold = policy.gs
@@ -262,6 +261,7 @@ def _prepare_occupation_context(model, basis, solver, comm=None, verbosity=0, ca
         n0=n0,
         e_pt2_tol=_resolve_dc_e_pt2_tol(None, basis.e_pt2_tol),
         de2_min=_resolve_dc_de2_min(None, basis.de2_min),
+        comm=comm,
         mixed_valence=mixed_valence,
     )
 
@@ -296,10 +296,7 @@ def _evaluate_occupation_and_energy_at_mu(ctx, mu, verbose, rank):
     -- the integer charge state the search settled on, which need not equal ``round(n)`` when the
     thermal average mixes competing sectors near a crossing).
 
-    .. note::
-       The observable's own collectives run on ``MPI.COMM_WORLD``, matching
-       :func:`fixed_occupation_dc`'s pre-existing behaviour (not the caller's ``comm`` -- a latent,
-       out-of-scope concern recorded in the campaign plan, not introduced here).
+    Collective on ``ctx.comm``.
     """
     from impurityModel.ed.gs_ensemble import solve_charge_sector_ensemble
 
@@ -320,7 +317,7 @@ def _evaluate_occupation_and_energy_at_mu(ctx, mu, verbose, rank):
             mixed_valence=ctx.mixed_valence,
             visitor=_OccupationVisitor(ctx),
             slaterWeightMin=ctx.slaterWeightMin,
-            comm=MPI.COMM_WORLD,
+            comm=ctx.comm,
             verbose=verbose,
             weighted_restrictions=ctx.weighted_restrictions,
             **_ctx_spec(ctx).solve_kwargs(),
@@ -340,7 +337,7 @@ def _evaluate_occupation_and_energy_at_mu(ctx, mu, verbose, rank):
         ctx.ensemble_variance_at[mu] = (float(c @ (n2_s - n_s**2)), float(c @ (n_s - n_avg) ** 2))
     # Broadcast before it is stored: the verdicts are rank-local solver state, and the cap strategy branches on
     # them to decide whether to run a second, collective evaluation.
-    ctx.cap_bound_at[mu] = MPI.COMM_WORLD.bcast(bool(bound.any()), root=0)
+    ctx.cap_bound_at[mu] = ctx.comm.bcast(bool(bound.any()), root=0)
     ctx.members_at[mu] = len(result.members)
     if result.n_imp_interval is not None:
         ctx.interval_at[mu] = (float(result.n_imp_interval[0]), float(result.n_imp_interval[1]))
@@ -348,7 +345,7 @@ def _evaluate_occupation_and_energy_at_mu(ctx, mu, verbose, rank):
         ctx.refused_at[mu] = result.refused_reason
     else:
         ctx.refused_at.pop(mu, None)
-    ctx.memory_bound_at[mu] = MPI.COMM_WORLD.bcast(bool(memory.any()), root=0)
+    ctx.memory_bound_at[mu] = ctx.comm.bcast(bool(memory.any()), root=0)
     # The sector of the point is the member that realised the lowest energy (review H-MV6): the result's first.
     return n_avg, float(min(result.realised)), result.members[0].total
 
@@ -370,7 +367,7 @@ def _member_flip_collapse(ctx, bracket):
     return all(ctx.members_at[mu] >= 2 and mu not in ctx.refused_at for mu in ends)
 
 
-def occupation_and_energy_at_mu(model, basis, solver, mu, *, comm=None, verbosity=0):
+def occupation_and_energy_at_mu(model, basis, solver, mu, *, comm, verbosity=0):
     """Evaluate the true occupation observable at **one fixed** ``mu`` -- no search.
 
     This is the per-``mu`` core of :func:`fixed_occupation_dc`, exposed standalone for B2's
@@ -386,6 +383,9 @@ def occupation_and_energy_at_mu(model, basis, solver, mu, *, comm=None, verbosit
     ----------
     mu : float
         The fixed trial shift; ``H(mu) = H(0) - mu * N_imp``.
+    comm : MPI.Comm
+        The communicator every collective runs on (required: ``None`` would mean a serial solve on
+        every rank one layer down). Collective on ``comm``.
 
     Returns
     -------
@@ -393,12 +393,10 @@ def occupation_and_energy_at_mu(model, basis, solver, mu, *, comm=None, verbosit
         Achieved thermal impurity occupation, the lowest eigenvalue, and the walk's winning
         sector total at this ``mu`` (see :func:`_evaluate_occupation_and_energy_at_mu`).
     """
-    config.assert_uniform(MPI.COMM_WORLD)  # collective: a rank-divergent env knob is an error, not a deadlock
+    config.assert_uniform(comm)  # collective: a rank-divergent env knob is an error, not a deadlock
     # The search does not shift a bath-less shell: it takes FLL at the nominal occupations (rank-local).
-    model = with_bathless_shells_at_nominal_fll(
-        model, basis.nominal_occ, rank=comm.rank if comm is not None else MPI.COMM_WORLD.rank
-    )
-    rank = comm.rank if comm is not None else MPI.COMM_WORLD.rank
+    model = with_bathless_shells_at_nominal_fll(model, basis.nominal_occ, rank=comm.rank)
+    rank = comm.rank
     verbose = verbosity > 0
     ctx = _prepare_occupation_context(model, basis, solver, comm=comm, verbosity=verbosity)
     return _evaluate_occupation_and_energy_at_mu(ctx, mu, verbose, rank)
@@ -410,7 +408,7 @@ def fixed_occupation_dc(
     solver,
     *,
     occupation=None,
-    comm=None,
+    comm,
     verbosity=0,
     occ_tol=1e-2,
     initial_step=0.25,
@@ -508,17 +506,13 @@ def fixed_occupation_dc(
         on a charge-sector plateau the observable steps across rather than crosses (B3: this is a
         modelling verdict -- "no solution here" -- not a tolerable miss to approximate silently).
     """
-    config.assert_uniform(MPI.COMM_WORLD)  # collective: a rank-divergent env knob is an error, not a deadlock
+    config.assert_uniform(comm)  # collective: a rank-divergent env knob is an error, not a deadlock
     # The search does not shift a bath-less shell: it takes FLL at the nominal occupations (rank-local).
-    model = with_bathless_shells_at_nominal_fll(
-        model, basis.nominal_occ, rank=comm.rank if comm is not None else MPI.COMM_WORLD.rank
-    )
-    with dc_record.recording(
-        "occupation", rank=comm.rank if comm is not None else MPI.COMM_WORLD.rank, report=report
-    ) as dc_rec:
+    model = with_bathless_shells_at_nominal_fll(model, basis.nominal_occ, rank=comm.rank)
+    with dc_record.recording("occupation", rank=comm.rank, report=report) as dc_rec:
         n_imp = len(model.impurity_indices)
         dc_guess = extract_tensors(model.dc or {}, n_orb=n_imp, two_body=False)[0]
-        rank = comm.rank if comm is not None else MPI.COMM_WORLD.rank
+        rank = comm.rank
         verbose = verbosity > 0
 
         ctx = _prepare_occupation_context(model, basis, solver, comm=comm, verbosity=verbosity, cap_ledger=cap_ledger)
@@ -601,7 +595,7 @@ def fixed_occupation_dc(
         dc_rec["n_ref"] = ctx.n0
         dc_rec["de2_min"] = ctx.de2_min
         dc_rec["e_pt2_tol"] = ctx.e_pt2_tol
-        with _dc_search_trace("fixed-occupation", MPI.COMM_WORLD, rank, width_tol=occ_width_tol, report=search_report):
+        with _dc_search_trace("fixed-occupation", comm, rank, width_tol=occ_width_tol, report=search_report):
             # Same calibration as the gap criterion, against this criterion's own tolerance. Only
             # when the cap defaulted -- an explicit truncation_threshold is the caller's
             # instruction. Measured on nio_5peeled, this criterion's answer was identical to six
@@ -663,10 +657,9 @@ def fixed_occupation_dc(
                     slope_sign=1,
                     report=search_report,
                     verbose=verbose,
-                    # The observable's own collectives run on COMM_WORLD (the basis builds below
-                    # hardcode it), not on the caller's `comm`, so the residual must be broadcast
-                    # there too or the branch decisions can diverge between ranks.
-                    comm=MPI.COMM_WORLD,
+                    # The same communicator the observable's collectives run on, so the residual is
+                    # broadcast where the branch decisions are taken.
+                    comm=comm,
                 )
 
             try:

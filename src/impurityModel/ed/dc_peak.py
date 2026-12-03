@@ -3,8 +3,6 @@
 Shared setup and conventions are in :mod:`~impurityModel.ed.dc_sector_context`.
 """
 
-from mpi4py import MPI
-
 from impurityModel.ed import config, dc_record, solver_trace
 from impurityModel.ed.dc_reference import (
     _warn_if_not_fermi_referenced,
@@ -30,7 +28,7 @@ def fixed_peak_dc(
     solver,
     *,
     peak_position,
-    comm=None,
+    comm,
     verbosity=0,
     allow_charge_state_change=False,
     return_sector=False,
@@ -90,7 +88,7 @@ def fixed_peak_dc(
         electron on/off the impurity *as a whole*, so no group is singled out), mixed valence,
         spin-flip determinants,
         temperature and the determinant budget. ``truncation_threshold=None`` (the default)
-        derives the cap from available per-rank memory (collective on ``MPI.COMM_WORLD``,
+        derives the cap from available per-rank memory (collective on ``comm``,
         :func:`impurityModel.ed.memory_estimate.resolve_cap_policy`) at the same safety
         fraction ``calc_gs`` uses -- the three sector solves are sequential, so the live peak is
         the centre walk's own retained sector, which is the peak ``calc_gs`` has too; ``numpy.inf``
@@ -100,8 +98,11 @@ def fixed_peak_dc(
     peak_position : float
         Requested peak position; the sign selects addition/removal, see above.
         The magnitude is kept above ``4 * tau`` (thermal broadening).
-    comm : MPI.Comm or None
-        MPI communicator (used for rank-0 logging; the basis build uses ``MPI.COMM_WORLD``).
+    comm : MPI.Comm
+        The communicator every collective of the search runs on: the memory probe, the sector solves
+        and the broadcasts that keep the branch decisions rank-identical. Required: ``None`` means a
+        serial solve on every rank one layer down. A sub-communicator works, but its memory probe sees
+        only that communicator's ranks per node.
     verbosity : int
         Verbosity level.
     allow_charge_state_change : bool
@@ -144,14 +145,10 @@ def fixed_peak_dc(
         ``allow_charge_state_change`` is ``False`` -- a different failure mode (the target *was*
         reached, on the wrong sector), raised directly here rather than by the shared search.
     """
-    config.assert_uniform(MPI.COMM_WORLD)  # collective: a rank-divergent env knob is an error, not a deadlock
+    config.assert_uniform(comm)  # collective: a rank-divergent env knob is an error, not a deadlock
     # The search does not shift a bath-less shell: it takes FLL at the nominal occupations (rank-local).
-    model = with_bathless_shells_at_nominal_fll(
-        model, basis.nominal_occ, rank=comm.rank if comm is not None else MPI.COMM_WORLD.rank
-    )
-    with dc_record.recording(
-        "peak", rank=comm.rank if comm is not None else MPI.COMM_WORLD.rank, report=report
-    ) as dc_rec:
+    model = with_bathless_shells_at_nominal_fll(model, basis.nominal_occ, rank=comm.rank)
+    with dc_record.recording("peak", rank=comm.rank, report=report) as dc_rec:
         ctx = _prepare_sector_context(
             model,
             basis,
@@ -234,7 +231,7 @@ def fixed_peak_dc(
         dc_rec.certification = ctx.plan_store
         dc_rec["target"] = peak_position
         dc_rec["tol"] = tol
-        with _dc_search_trace("fixed-peak", MPI.COMM_WORLD, rank, width_tol=tol, report=search_report):
+        with _dc_search_trace("fixed-peak", comm, rank, width_tol=tol, report=search_report):
             mu = _solve_dc_shift(
                 peak_observable,
                 peak_position,
@@ -260,10 +257,9 @@ def fixed_peak_dc(
                 slope=-1.0,
                 report=search_report,
                 verbose=verbose,
-                # The observable's own collectives run on COMM_WORLD (the basis builds below
-                # hardcode it), not on the caller's `comm`, so the residual must be broadcast
-                # there too or the branch decisions can diverge between ranks.
-                comm=MPI.COMM_WORLD,
+                # The communicator the observable's collectives run on, so the residual is
+                # broadcast where the branch decisions are taken.
+                comm=comm,
             )
 
         # mu is always a point _solve_dc_shift actually evaluated (the mu=0 fast path, a direct scan

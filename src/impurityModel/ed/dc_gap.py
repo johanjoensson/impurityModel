@@ -3,8 +3,6 @@
 Shared setup and conventions are in :mod:`~impurityModel.ed.dc_sector_context`.
 """
 
-from mpi4py import MPI
-
 from impurityModel.ed import config, dc_record, solver_trace
 from impurityModel.ed.dc_reference import (
     _warn_if_not_fermi_referenced,
@@ -269,7 +267,7 @@ def fixed_gap_dc(
     solver,
     *,
     offset=0.0,
-    comm=None,
+    comm,
     verbosity=0,
     allow_charge_state_change=False,
     return_sector=False,
@@ -468,14 +466,10 @@ def fixed_gap_dc(
         If the converged ``mu`` centres the gap on a non-nominal charge state and
         ``allow_charge_state_change`` is ``False``.
     """
-    config.assert_uniform(MPI.COMM_WORLD)  # collective: a rank-divergent env knob is an error, not a deadlock
+    config.assert_uniform(comm)  # collective: a rank-divergent env knob is an error, not a deadlock
     # The search does not shift a bath-less shell: it takes FLL at the nominal occupations (rank-local).
-    model = with_bathless_shells_at_nominal_fll(
-        model, basis.nominal_occ, rank=comm.rank if comm is not None else MPI.COMM_WORLD.rank
-    )
-    with dc_record.recording(
-        "gap", rank=comm.rank if comm is not None else MPI.COMM_WORLD.rank, report=report
-    ) as dc_rec:
+    model = with_bathless_shells_at_nominal_fll(model, basis.nominal_occ, rank=comm.rank)
+    with dc_record.recording("gap", rank=comm.rank, report=report) as dc_rec:
         ctx = _prepare_sector_context(
             model,
             basis,
@@ -569,7 +563,7 @@ def fixed_gap_dc(
         search_report = dc_rec.search = {}
         dc_rec.certification = ctx.plan_store
         dc_rec["target"] = offset
-        with _dc_search_trace("fixed-gap", MPI.COMM_WORLD, rank, width_tol=mu_tol, report=search_report):
+        with _dc_search_trace("fixed-gap", comm, rank, width_tol=mu_tol, report=search_report):
             # Inside the trace block, not before it. The tolerance-sizing evaluation costs three
             # full sector solves, and `_report_dc_trace`'s cross-rank witness -- which allreduces
             # the `sector_solve` count precisely to catch ranks walking different collective paths
@@ -653,9 +647,9 @@ def fixed_gap_dc(
                     slope=-1.0,
                     report=search_report,
                     verbose=verbose,
-                    # The observable's collectives run on COMM_WORLD (the basis builds hardcode
-                    # it), not on the caller's `comm`, so the residual must be broadcast there too.
-                    comm=MPI.COMM_WORLD,
+                    # The communicator the observable's collectives run on, so the residual is
+                    # broadcast where the branch decisions are taken.
+                    comm=comm,
                 )
             finally:
                 # In a `finally`, and inside the trace, for two separate reasons.

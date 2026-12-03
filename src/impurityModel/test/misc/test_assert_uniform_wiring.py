@@ -30,11 +30,10 @@ ENTRIES = [
     (susceptibility.calc_susceptibility_workflow, "comm"),
     (rixs.calc_map, "basis.comm"),
     (rixs.calc_tensor_map, "basis.comm"),
-    # their collectives hard-code COMM_WORLD whatever `comm` says
-    (dc_peak.fixed_peak_dc, "MPI.COMM_WORLD"),
-    (dc_gap.fixed_gap_dc, "MPI.COMM_WORLD"),
-    (dc_occupation.occupation_and_energy_at_mu, "MPI.COMM_WORLD"),
-    (dc_occupation.fixed_occupation_dc, "MPI.COMM_WORLD"),
+    (dc_peak.fixed_peak_dc, "comm"),
+    (dc_gap.fixed_gap_dc, "comm"),
+    (dc_occupation.occupation_and_energy_at_mu, "comm"),
+    (dc_occupation.fixed_occupation_dc, "comm"),
 ]
 
 
@@ -81,3 +80,22 @@ def test_solve_ground_state_takes_its_rank_from_the_communicator():
     import inspect
 
     assert "rank" not in inspect.signature(groundstate.solve_ground_state).parameters
+
+
+@pytest.mark.parametrize(
+    "func",
+    [
+        dc_peak.fixed_peak_dc,
+        dc_gap.fixed_gap_dc,
+        dc_occupation.occupation_and_energy_at_mu,
+        dc_occupation.fixed_occupation_dc,
+    ],
+    ids=lambda f: f.__name__,
+)
+def test_dc_searches_require_a_communicator(func):
+    """One layer down ``comm=None`` means a serial solve, so a DC search with a ``None`` default would
+    silently run a replicated serial search on every rank. ``comm`` has no default: forgetting it is a
+    ``TypeError``, not a quiet change of semantics."""
+    param = inspect.signature(func).parameters["comm"]
+    assert param.default is inspect.Parameter.empty
+    assert param.kind is inspect.Parameter.KEYWORD_ONLY

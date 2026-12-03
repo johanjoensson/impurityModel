@@ -594,7 +594,7 @@ def test_a_refused_ensemble_at_a_trial_shift_is_a_flagged_point_under_auto(monke
         return real(member, truncation, convergence, comm)
 
     monkeypatch.setattr(gs_ensemble, "member_refusal", held)
-    ctx = dc_occupation._prepare_occupation_context(kwargs["model"], basis, kwargs["solver"])
+    ctx = dc_occupation._prepare_occupation_context(kwargs["model"], basis, kwargs["solver"], comm=kwargs["comm"])
     mus = [0.0, 1.5, 1.75]  # 1.5 and 1.75 sit on the crossing (n = 1.25 -> 1.98): two members
     free = [dc_occupation._evaluate_occupation_and_energy_at_mu(ctx, mu, False, 0)[0] for mu in mus]
     assert ctx.refused_at == {} and not any(ctx.cap_bound_at.values())
@@ -640,7 +640,7 @@ def test_the_ensemble_occupation_is_monotone_in_mu_across_the_sector_crossing_on
     """n(mu) = sum_s c_s n_s must rise smoothly through the crossing -- at every rank count (an empty rank included)."""
     kwargs, _ = common_kwargs(v=0.3, tau=5e-2, dc_scale=0.5)
     ctx = dc_occupation._prepare_occupation_context(
-        kwargs["model"], dataclasses.replace(kwargs["basis"], mixed_valence="on"), kwargs["solver"]
+        kwargs["model"], dataclasses.replace(kwargs["basis"], mixed_valence="on"), kwargs["solver"], comm=kwargs["comm"]
     )
     tau = kwargs["basis"].tau
     mus = [1.3 + k * tau / 5 for k in range(round(0.5 / (tau / 5)) + 1)]
@@ -655,7 +655,7 @@ def test_a_one_member_ensemble_measures_exactly_what_the_single_sector_observabl
     got = {}
     for mode in (False, True):
         basis = dataclasses.replace(kwargs["basis"], mixed_valence=mode)
-        got[mode] = occupation_and_energy_at_mu(kwargs["model"], basis, kwargs["solver"], 0.0)
+        got[mode] = occupation_and_energy_at_mu(kwargs["model"], basis, kwargs["solver"], 0.0, comm=kwargs["comm"])
     assert got[True] == got[False], got
 
 
@@ -2205,7 +2205,9 @@ def test_a_sector_solve_with_a_bath_less_group_is_the_unfrozen_sector():
         rot_to_spherical=np.eye(6, dtype=complex),
         bath_valence_conduction=(list(range(6, 10)), []),
     )
-    ctx = dc_sector_context._prepare_sector_context(model, kwargs["basis"], kwargs["solver"], memory_label="test")
+    ctx = dc_sector_context._prepare_sector_context(
+        model, kwargs["basis"], kwargs["solver"], comm=kwargs["comm"], memory_label="test"
+    )
     sb_baths = {
         i: sum(len(b) for b in ctx.bath_states[0][i]) + sum(len(b) for b in ctx.bath_states[1][i]) for i in ctx.N0
     }
@@ -2507,7 +2509,7 @@ def test_the_occupation_context_records_a_cap_verdict_per_mu():
     from impurityModel.ed.dc_occupation import _evaluate_occupation_and_energy_at_mu, _prepare_occupation_context
 
     kwargs, _ = common_kwargs(v=0.3, tau=1e-2)
-    ctx = _prepare_occupation_context(kwargs["model"], kwargs["basis"], kwargs["solver"])
+    ctx = _prepare_occupation_context(kwargs["model"], kwargs["basis"], kwargs["solver"], comm=kwargs["comm"])
     assert ctx.cap_bound_at == {}, "a fresh context has measured nothing and must claim nothing"
 
     for mu in (0.0, 0.1):
@@ -2706,10 +2708,12 @@ def test_the_energy_difference_criteria_carry_e_pt2_tol_to_their_sector_solves(c
     assert "e_pt2_tol" in inspect.signature(getattr(module, criterion)).parameters
     kwargs, _ = common_kwargs(v=0.3, tau=1e-2)
     basis = dataclasses.replace(kwargs["basis"], e_pt2_tol=1e-6)
-    ctx = dc_sector_context._prepare_sector_context(kwargs["model"], basis, kwargs["solver"], memory_label="test")
+    ctx = dc_sector_context._prepare_sector_context(
+        kwargs["model"], basis, kwargs["solver"], comm=kwargs["comm"], memory_label="test"
+    )
     assert ctx.e_pt2_tol == 1e-6
     ctx = dc_sector_context._prepare_sector_context(
-        kwargs["model"], basis, kwargs["solver"], memory_label="test", e_pt2_tol=1e-5
+        kwargs["model"], basis, kwargs["solver"], comm=kwargs["comm"], memory_label="test", e_pt2_tol=1e-5
     )
     assert ctx.e_pt2_tol == 1e-5
     assert "_ctx_spec(self)" in inspect.getsource(dc_sector_context._SectorContext.sector_solve)
@@ -2727,10 +2731,12 @@ def test_the_occupation_criterion_takes_the_solver_tolerance_and_no_override():
 
     assert "e_pt2_tol" not in inspect.signature(dc_occupation.fixed_occupation_dc).parameters
     kwargs, _ = common_kwargs(v=0.3, tau=1e-2)
-    ctx = dc_occupation._prepare_occupation_context(kwargs["model"], kwargs["basis"], kwargs["solver"])
+    ctx = dc_occupation._prepare_occupation_context(
+        kwargs["model"], kwargs["basis"], kwargs["solver"], comm=kwargs["comm"]
+    )
     assert ctx.e_pt2_tol == GS_E_PT2_TOL
     basis = dataclasses.replace(kwargs["basis"], e_pt2_tol=1e-6, de2_min=1e-9)
-    ctx = dc_occupation._prepare_occupation_context(kwargs["model"], basis, kwargs["solver"])
+    ctx = dc_occupation._prepare_occupation_context(kwargs["model"], basis, kwargs["solver"], comm=kwargs["comm"])
     assert ctx.e_pt2_tol == 1e-6
     assert ctx.de2_min == 1e-9
     src = inspect.getsource(dc_occupation._evaluate_occupation_and_energy_at_mu)
@@ -2850,7 +2856,7 @@ def test_a_dc_trial_does_not_print_the_neighbour_gap_note(monkeypatch, capsys):
         "member_refusal",
         lambda member, *_: f"the N_imp = {member.total} member's thermal solve is held by the measured-memory guard",
     )
-    ctx = dc_occupation._prepare_occupation_context(kwargs["model"], basis, kwargs["solver"])
+    ctx = dc_occupation._prepare_occupation_context(kwargs["model"], basis, kwargs["solver"], comm=kwargs["comm"])
     capsys.readouterr()
     dc_occupation._evaluate_occupation_and_energy_at_mu(ctx, 1.5, False, 0)
     assert "a neighbouring sector lies within the thermal window" not in capsys.readouterr().out

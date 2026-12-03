@@ -82,7 +82,6 @@ from dataclasses import dataclass
 from typing import Optional
 
 import numpy as np
-from mpi4py import MPI
 
 from impurityModel.ed import config
 from impurityModel.ed.average import energy_cut
@@ -398,7 +397,7 @@ def _calibrate_cap(ctx, evaluate_at_guess, clear_caches, tol, dc_rec, *, verbose
         bound_probe=lambda: _any_cap_bound(ctx),
         verbose=verbose,
         rank=rank,
-        comm=MPI.COMM_WORLD,
+        comm=ctx.comm,
     )
     ctx.truncation_threshold = cap
     if ctx.cap_ledger is not None:
@@ -528,6 +527,9 @@ class _SectorContext:
     bandwidth: float
     rank: int
     verbose: bool
+    #: The communicator every collective of the search runs on: the sector solves, the broadcasts that
+    #: make their results replicated, and the cap ladder. Set once by :func:`_prepare_sector_context`.
+    comm: object
     #: The cap the memory budget would have allowed, and whether that is where
     #: :attr:`truncation_threshold` came from. Only a memory-derived cap is a candidate for
     #: recalibration (:func:`dc_search.resolve_cap_at_max`, wired into
@@ -620,7 +622,7 @@ class _SectorContext:
             self.bath_states,
             self.N0,
             slaterWeightMin=self.slater_weight_min,
-            comm=MPI.COMM_WORLD,
+            comm=self.comm,
             verbose=self.verbose,
             weighted_restrictions=self.weighted_restrictions,
             **_ctx_spec(self).solve_kwargs(
@@ -645,7 +647,7 @@ class _SectorContext:
         # is currently rank-identical by inheritance -- find_ground_state_sector broadcasts every
         # energy its sector election compares -- but nothing here enforces that, and an asymmetric
         # raise strands the ranks that did not raise.
-        n_center = MPI.COMM_WORLD.bcast(sum(search.occupation.values()), root=0)
+        n_center = self.comm.bcast(sum(search.occupation.values()), root=0)
         self.n_center_at[mu] = n_center
         return n_center
 
@@ -696,7 +698,7 @@ class _SectorContext:
             self.bath_states,
             occ_trial,
             manifold=Lowest(),
-            comm=MPI.COMM_WORLD,
+            comm=self.comm,
             verbose=self.verbose,
             slaterWeightMin=self.slater_weight_min,
             weighted_restrictions=self.weighted_restrictions,
@@ -728,7 +730,7 @@ class _SectorContext:
         # appears from -n 3 up) would silently declare every sector unusable and let the DC
         # search proceed on a wrong answer. `.width` is the manifold size and is rank-invariant.
         n_kept = psis.width if isinstance(psis, ManyBodyState) else len(psis)
-        usable = MPI.COMM_WORLD.bcast(bool(n_kept) and bool(np.all(np.isfinite(es))), root=0)
+        usable = self.comm.bcast(bool(n_kept) and bool(np.all(np.isfinite(es))), root=0)
         if not usable:
             self.sector_at[(mu, n_trial)] = None
             return None
@@ -755,7 +757,7 @@ class _SectorContext:
             residual_pt2=_float_or_none((getattr(sector_solver, "convergence_report", None) or {}).get("residual_pt2")),
             certified=_bool_or_none((getattr(sector_solver, "convergence_report", None) or {}).get("converged")),
         )
-        solution = MPI.COMM_WORLD.bcast(solution, root=0)
+        solution = self.comm.bcast(solution, root=0)
         self.sector_at[(mu, n_trial)] = solution
         return solution
 
@@ -873,7 +875,7 @@ def _prepare_sector_context(
     basis,
     solver,
     *,
-    comm=None,
+    comm,
     verbosity=0,
     memory_label,
     de2_min=None,
@@ -884,10 +886,14 @@ def _prepare_sector_context(
 
     Verbatim extraction of the preamble :func:`fixed_peak_dc` used to open with, so that
     :func:`fixed_gap_dc` cannot acquire a second, subtly different copy of it.
+
+    **Collective on** ``comm`` (required): the memory probe, the cap resolution and every later sector
+    solve of the returned context run on it. A sub-communicator works, but the memory probe then sees
+    only that communicator's ranks on each node (as :mod:`gf_units` notes for a GF colour).
     """
     n_imp = len(model.impurity_indices)
     dc_guess = extract_tensors(model.dc or {}, n_orb=n_imp, two_body=False)[0]
-    rank = comm.rank if comm is not None else MPI.COMM_WORLD.rank
+    rank = comm.rank
     verbose = verbosity > 0
 
     # Peak/gap measure the winning sector alone under every mode (auto, on and off): the switch is resolved here,
@@ -906,12 +912,12 @@ def _prepare_sector_context(
         rot_to_spherical=model.rot_to_spherical,
         verbosity=verbosity,
         rank=rank,
-        comm=comm if comm is not None else MPI.COMM_WORLD,
+        comm=comm,
         shell_ls=model.shell_ls,
         interaction_merges_blocks=basis.interaction_merges_blocks,
         bath_split=model.bath_states,
     )
-    _check_active_shells(sb, rank, verbosity, comm if comm is not None else MPI.COMM_WORLD)
+    _check_active_shells(sb, rank, verbosity, comm)
     impurity_orbitals = sb.impurity_orbitals
     bath_states = sb.bath_states
     shift_input, shift_solver, active_indices = _active_shift(model, sb, dc_guess.shape[0])
@@ -933,19 +939,19 @@ def _prepare_sector_context(
     # for a reason. One bool against a CIPSI expansion is a cheap place to honour it.
     # Recalibration (the cap ladder) is only for a cap the caller left to memory; `unlimited` and
     # a set number are instructions. Broadcast, though derived from a replicated input.
-    cap_from_memory = MPI.COMM_WORLD.bcast(CapPolicy.coerce(truncation_threshold).source == "auto", root=0)
+    cap_from_memory = comm.bcast(CapPolicy.coerce(truncation_threshold).source == "auto", root=0)
     # The one resolver every driver uses: the same ground-state-only sizing, safety and
     # GS_NUM_WANTED as calc_selfenergy, so the dc is found at the determinant budget the
     # self-energy then solves with; it prints the `determinant cap:` line and starts a new
-    # calculation's memory-warning count. Collective on COMM_WORLD, unconditional.
+    # calculation's memory-warning count. Collective on ``comm``, unconditional.
     policy, _ = resolve_cap_policy(
         truncation_threshold,
         model.n_spin_orbitals,
-        comm=MPI.COMM_WORLD,
+        comm=comm,
         verbose=verbose,
         label=memory_label,
         log="derived",
-        connectivity=solver_basis_connectivity(sb, MPI.COMM_WORLD),
+        connectivity=solver_basis_connectivity(sb, comm),
         ledger=cap_ledger,
     )
     truncation_threshold = policy.gs
@@ -991,6 +997,7 @@ def _prepare_sector_context(
         bandwidth=max(float(np.ptp(np.linalg.eigvalsh(h1_for_scale))), 1.0),
         rank=rank,
         verbose=verbose,
+        comm=comm,
         de2_min=_resolve_dc_de2_min(de2_min, basis.de2_min),
         e_pt2_tol=_resolve_dc_e_pt2_tol(e_pt2_tol, basis.e_pt2_tol),
     )
