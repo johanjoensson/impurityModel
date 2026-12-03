@@ -77,9 +77,10 @@ def _off_shell(dc):
 
 @pytest.mark.parametrize("scheme", [fll_dc, amf_dc])
 def test_decoupled_shells_give_block_copies_of_the_single_shell_scheme(scheme):
-    dc = scheme(_model(_u4(0.0, 0.0)), n=[6.0, 8.0], rank=MPI.COMM_WORLD.rank)
-    np.testing.assert_allclose(dc[np.ix_(P, P)], scheme(_single_shell(1, SLATER_P), n=6.0, rank=MPI.COMM_WORLD.rank), atol=1e-12)
-    np.testing.assert_allclose(dc[np.ix_(D, D)], scheme(_single_shell(2, SLATER_D), n=8.0, rank=MPI.COMM_WORLD.rank), atol=1e-12)
+    rank = MPI.COMM_WORLD.rank
+    dc = scheme(_model(_u4(0.0, 0.0)), n=[6.0, 8.0], rank=rank)
+    np.testing.assert_allclose(dc[np.ix_(P, P)], scheme(_single_shell(1, SLATER_P), n=6.0, rank=rank), atol=1e-12)
+    np.testing.assert_allclose(dc[np.ix_(D, D)], scheme(_single_shell(2, SLATER_D), n=8.0, rank=rank), atol=1e-12)
     assert np.all(_off_shell(dc) == 0)
 
 
