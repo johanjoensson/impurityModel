@@ -101,6 +101,12 @@ import Python modules at runtime.
 
 ## MPI rules (violations have caused real deadlocks)
 
+- No `MPI.COMM_WORLD` below an entry point. Only the roots choose a communicator: the CLIs in
+  `scripts/`, `memory_estimate._main`, impmod_interface's entry and the tests. Everything else
+  takes `comm` as an argument (or reads `basis.comm`) and runs every collective on it.
+  `comm=None` means serial, never "world", so a function whose collectives need a communicator
+  takes `comm` with no default. `test/gf/test_dc_comm_is_honoured.py` shows how to test this:
+  swap `MPI.COMM_WORLD` for a sentinel that raises on any use.
 - Never gate an MPI collective on rank-local state (e.g. a `verbose` flag that is 0 on
   non-master ranks). If needed, broadcast the decision first.
 - No full state-vector gathers. Determinants are hash-distributed (`routing_hash() % size`; `IMPURITYMODEL_ROUTING_HASH=nibble|orbital`, process-wide and uniform across ranks — `nibble` is skewed 2.6x at 240 ranks on LMO-shaped bases, `orbital` is balanced),

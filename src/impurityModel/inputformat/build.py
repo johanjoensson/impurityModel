@@ -858,9 +858,9 @@ def apply_double_counting(resolved, model, basis, solver, notes, comm, verbosity
     any other calculation.
 
     The searching schemes cost one full collective ground-state solve per trial shift -- a
-    dozen or more -- and their collectives run on ``MPI.COMM_WORLD`` regardless of the ``comm``
-    passed to them. So this is entered unconditionally on every rank: never behind a
-    rank-local test, and any decision about the outcome comes from a broadcast value.
+    dozen or more -- and every one of their collectives runs on ``comm``. So this is entered
+    unconditionally on every rank of ``comm``: never behind a rank-local test, and any decision
+    about the outcome comes from a broadcast value.
     """
     from dataclasses import replace
 
