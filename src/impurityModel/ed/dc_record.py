@@ -29,7 +29,6 @@ import time
 from contextlib import contextmanager
 
 import numpy as np
-from mpi4py import MPI
 
 RECORD_HEADER = "=== impurityModel double-counting ==="
 RECORD_FOOTER = "====================================="
@@ -406,14 +405,12 @@ def format_record(record):
     return lines
 
 
-def emit(record, rank=None):
+def emit(record, *, rank):
     """Print the record on rank 0. Pure output -- no collective, nothing to gate.
 
-    ``rank`` defaults to ``MPI.COMM_WORLD``'s. A criterion running on a sub-communicator passes its
-    own, so the record follows the same rank convention as the warnings around it.
+    ``rank`` is the caller's rank on the communicator the criterion runs on, so the record follows the
+    same rank convention as the warnings around it.
     """
-    if rank is None:
-        rank = MPI.COMM_WORLD.rank
     if rank != 0:
         return
     print("\n".join(format_record(record)), flush=True)
@@ -436,7 +433,7 @@ class Record(dict):
 
 
 @contextmanager
-def recording(criterion, rank=None, report=None):
+def recording(criterion, *, rank, report=None):
     """Collect a double-counting record and emit it, whatever happens to the calculation.
 
     Yields the (mutable) :class:`Record`; ``criterion``, ``walltime``, and everything in

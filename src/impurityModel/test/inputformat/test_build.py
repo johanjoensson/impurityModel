@@ -10,6 +10,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from mpi4py import MPI
 
 from impurityModel.ed.spectroscopy import build_spectra_model
 from impurityModel.inputformat.build import NO_ZEEMAN, build
@@ -423,9 +424,9 @@ def test_each_static_dc_scheme_attaches_its_own_matrix(tmp_path):
     assert bare.dc is None
     tau = load_input(_dc_input(tmp_path, "")).tables["temperature"]["tau"]
     expected = {
-        "fll": dc_static.fll_dc(bare, tau=tau, u=5.0, j=0.5),
-        "amf": dc_static.amf_dc(bare, tau=tau),
-        "sigma_inf": dc_static.sigma_inf_dc(bare, tau=tau),
+        "fll": dc_static.fll_dc(bare, tau=tau, u=5.0, j=0.5, rank=MPI.COMM_WORLD.rank),
+        "amf": dc_static.amf_dc(bare, tau=tau, rank=MPI.COMM_WORLD.rank),
+        "sigma_inf": dc_static.sigma_inf_dc(bare, tau=tau, rank=MPI.COMM_WORLD.rank),
     }
     tables = {"fll": "[double_counting.fll]\nu = 5.0\nj = 0.5\n", "amf": "[double_counting.amf]\n"}
     tables["sigma_inf"] = "[double_counting.sigma_inf]\n"

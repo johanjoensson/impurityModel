@@ -868,6 +868,9 @@ def apply_double_counting(resolved, model, basis, solver, notes, comm, verbosity
     from impurityModel.ed.dc_search import DoubleCountingUnreachable
     from impurityModel.ed.lie_algebra import tensors_to_operator
 
+    # `build` takes comm=None for a run without MPI: the static schemes then print as rank 0, and a search
+    # runs serially on this process (COMM_SELF is what "no communicator" means one layer down).
+    rank = 0 if comm is None else comm.rank
     scheme = resolved.dc_scheme
     if scheme in ("none", "mlft"):
         return model
@@ -877,14 +880,14 @@ def apply_double_counting(resolved, model, basis, solver, notes, comm, verbosity
 
     if scheme in ("fll", "amf", "nominal", "sigma_inf"):
         if scheme == "fll":
-            matrix = dc_static.fll_dc(model, tau=tau, u=table["u"], j=table["j"])
+            matrix = dc_static.fll_dc(model, rank=rank, tau=tau, u=table["u"], j=table["j"])
         elif scheme == "amf":
-            matrix = dc_static.amf_dc(model, tau=tau)
+            matrix = dc_static.amf_dc(model, rank=rank, tau=tau)
         elif scheme == "sigma_inf":
-            matrix = dc_static.sigma_inf_dc(model, tau=tau)
+            matrix = dc_static.sigma_inf_dc(model, rank=rank, tau=tau)
         else:
             nominal = sum(shell["nominal_occupation"] for shell in resolved.shells if shell["role"] == "valence")
-            matrix = dc_static.nominal_dc(model, nominal, u=table["u"], j=table["j"])
+            matrix = dc_static.nominal_dc(model, nominal, rank=rank, u=table["u"], j=table["j"])
         notes.append(f"Double counting from the {scheme} scheme (no ground-state solve).")
         return replace(model, dc=tensors_to_operator(np.asarray(matrix, dtype=complex)).to_dict())
 
@@ -915,8 +918,11 @@ def apply_double_counting(resolved, model, basis, solver, notes, comm, verbosity
 
     guess = table["guess"]
     seeded = model if guess == 0.0 else replace(model, dc=_uniform_dc(model, guess))
+    from mpi4py import MPI
+
+    search_comm = MPI.COMM_SELF if comm is None else comm
     try:
-        matrix = search(seeded, basis, solver, comm=comm, verbosity=verbosity, **target)
+        matrix = search(seeded, basis, solver, comm=search_comm, verbosity=verbosity, **target)
     except DoubleCountingUnreachable:
         if table["on_unreachable"] != "keep_guess":
             raise

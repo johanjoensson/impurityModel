@@ -52,7 +52,6 @@ collective, identical on every rank.
 """
 
 import numpy as np
-from mpi4py import MPI
 
 from impurityModel.ed.lie_algebra import extract_tensors
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator
@@ -134,7 +133,7 @@ _SATURATION_ADVICE = {
 }
 
 
-def _warn_if_reference_saturated(n0, total_impurity_orbitals, advice, occ_tol=1e-2, rank=None):
+def _warn_if_reference_saturated(n0, total_impurity_orbitals, advice, occ_tol=1e-2, *, rank):
     """Warn when the DFT reference filling has pinned at the full or empty shell.
 
     Saturation is a threshold phenomenon of coarse bath discretizations, not a smooth error:
@@ -147,8 +146,6 @@ def _warn_if_reference_saturated(n0, total_impurity_orbitals, advice, occ_tol=1e
 
     Printing only (no collective), so gating on rank 0 is safe.
     """
-    if rank is None:
-        rank = MPI.COMM_WORLD.rank
     saturated = n0 >= total_impurity_orbitals - occ_tol or n0 <= occ_tol
     if rank != 0 or not saturated:
         return saturated
@@ -172,7 +169,7 @@ def _warn_if_reference_saturated(n0, total_impurity_orbitals, advice, occ_tol=1e
 _NOMINAL_GAP_ELECTRONS = 1.0
 
 
-def _warn_if_reference_far_from_nominal(n0, nominal_total, advice, rank=None):
+def _warn_if_reference_far_from_nominal(n0, nominal_total, advice, *, rank):
     """Warn when the DFT reference names a different charge state than the nominal occupation.
 
     The complement of :func:`_warn_if_reference_saturated`, which fires only at exactly 0 or a
@@ -185,8 +182,6 @@ def _warn_if_reference_far_from_nominal(n0, nominal_total, advice, rank=None):
 
     Printing only (no collective), so gating on rank 0 is safe.
     """
-    if rank is None:
-        rank = MPI.COMM_WORLD.rank
     if rank != 0 or abs(n0 - nominal_total) <= _NOMINAL_GAP_ELECTRONS:
         return False
     print(
@@ -199,7 +194,7 @@ def _warn_if_reference_far_from_nominal(n0, nominal_total, advice, rank=None):
     return True
 
 
-def _warn_if_not_fermi_referenced(h0_op, n_spin_orbitals, rank=None):
+def _warn_if_not_fermi_referenced(h0_op, n_spin_orbitals, *, rank):
     """Verify the E_F = 0 convention that every sector comparison silently depends on.
 
     ``h0`` is *asserted* to be Fermi-referenced throughout this package -- the reference filling
@@ -217,8 +212,6 @@ def _warn_if_not_fermi_referenced(h0_op, n_spin_orbitals, rank=None):
 
     Printing only (no collective), so gating on rank 0 is safe.
     """
-    if rank is None:
-        rank = MPI.COMM_WORLD.rank
     h = extract_tensors(ManyBodyOperator(h0_op), n_orb=n_spin_orbitals, two_body=False)[0]
     energies = np.linalg.eigvalsh(h)
     if rank != 0 or (energies.min() < 0.0 < energies.max()):
@@ -236,11 +229,10 @@ def _warn_if_not_fermi_referenced(h0_op, n_spin_orbitals, rank=None):
     return True
 
 
-def _reference_impurity_occupation(model, tau, *, warn=True):
-    """The DFT impurity occupation the static schemes default to, saturation-checked."""
+def _reference_impurity_occupation(model, tau, *, rank):
+    """The DFT impurity occupation the static schemes default to, saturation-checked (warning on ``rank`` 0)."""
     n = _noninteracting_impurity_occupation(model.h0, model.impurity_indices, model.n_spin_orbitals, tau)
-    if warn:
-        _warn_if_reference_saturated(n, len(model.impurity_indices), _SATURATION_ADVICE["static"])
+    _warn_if_reference_saturated(n, len(model.impurity_indices), _SATURATION_ADVICE["static"], rank=rank)
     return n
 
 
@@ -257,7 +249,7 @@ def discretized_impurity_occupation(model, tau):
     shell's filling. The RSPt interface sets ``shell_ls`` for a cluster of several shells, so there
     the two differ whenever a shell has no bath.
     """
-    return _reference_impurity_occupation(model, tau, warn=False)
+    return _noninteracting_impurity_occupation(model.h0, model.impurity_indices, model.n_spin_orbitals, tau)
 
 
 def _continuum_fermi_filling(h_dft, delta_w, w, eim, tau):
@@ -361,7 +353,7 @@ def continuum_dn0_dtau(h_dft, delta_w, w, eim, tau, *, richardson=True):
     return (n_2tau - n_tau) / tau
 
 
-def report_continuum_reference(h_dft, hyb, hyb_fit, w, eim, tau, n0_disc, *, rank=None):
+def report_continuum_reference(h_dft, hyb, hyb_fit, w, eim, tau, n0_disc, *, rank):
     """Print and return the B1 two-way DFT-reference diagnostic: continuum vs discretized ``n0``.
 
     Computes the continuum occupation twice, from the same ``h_dft``/mesh/``eim``/quadrature but
@@ -384,8 +376,6 @@ def report_continuum_reference(h_dft, hyb, hyb_fit, w, eim, tau, n0_disc, *, ran
     This is a **diagnostic only**: it does not change what :func:`dc_occupation.fixed_occupation_dc`
     pins to. Printing only (no collective), so gating on rank 0 is safe.
     """
-    if rank is None:
-        rank = MPI.COMM_WORLD.rank
     if rank != 0:
         return None
     cont_true = continuum_impurity_occupation(h_dft, hyb, w, eim, tau)

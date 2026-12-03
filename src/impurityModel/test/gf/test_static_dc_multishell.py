@@ -77,15 +77,15 @@ def _off_shell(dc):
 
 @pytest.mark.parametrize("scheme", [fll_dc, amf_dc])
 def test_decoupled_shells_give_block_copies_of_the_single_shell_scheme(scheme):
-    dc = scheme(_model(_u4(0.0, 0.0)), n=[6.0, 8.0])
-    np.testing.assert_allclose(dc[np.ix_(P, P)], scheme(_single_shell(1, SLATER_P), n=6.0), atol=1e-12)
-    np.testing.assert_allclose(dc[np.ix_(D, D)], scheme(_single_shell(2, SLATER_D), n=8.0), atol=1e-12)
+    dc = scheme(_model(_u4(0.0, 0.0)), n=[6.0, 8.0], rank=MPI.COMM_WORLD.rank)
+    np.testing.assert_allclose(dc[np.ix_(P, P)], scheme(_single_shell(1, SLATER_P), n=6.0, rank=MPI.COMM_WORLD.rank), atol=1e-12)
+    np.testing.assert_allclose(dc[np.ix_(D, D)], scheme(_single_shell(2, SLATER_D), n=8.0, rank=MPI.COMM_WORLD.rank), atol=1e-12)
     assert np.all(_off_shell(dc) == 0)
 
 
 def test_each_shell_feels_the_hartree_and_exchange_of_the_other():
-    decoupled = fll_dc(_model(_u4(0.0, 0.0)), n=[6.0, 8.0])
-    coupled = fll_dc(_model(_u4()), n=[6.0, 8.0])
+    decoupled = fll_dc(_model(_u4(0.0, 0.0)), n=[6.0, 8.0], rank=MPI.COMM_WORLD.rank)
+    coupled = fll_dc(_model(_u4()), n=[6.0, 8.0], rank=MPI.COMM_WORLD.rank)
     shift = coupled - decoupled
     np.testing.assert_allclose(shift[np.ix_(P, P)], 8 * (UPD - JPD / 2) * np.eye(6), atol=1e-12)
     np.testing.assert_allclose(shift[np.ix_(D, D)], 6 * (UPD - JPD / 2) * np.eye(10), atol=1e-12)
@@ -97,25 +97,31 @@ def test_fll_and_amf_share_the_inter_shell_part():
     n = [6.0, 8.0]
     coupled, decoupled = _model(_u4()), _model(_u4(0.0, 0.0))
     np.testing.assert_allclose(
-        fll_dc(coupled, n=n) - fll_dc(decoupled, n=n), amf_dc(coupled, n=n) - amf_dc(decoupled, n=n), atol=1e-12
+        fll_dc(coupled, n=n, rank=MPI.COMM_WORLD.rank) - fll_dc(decoupled, n=n, rank=MPI.COMM_WORLD.rank),
+        amf_dc(coupled, n=n, rank=MPI.COMM_WORLD.rank) - amf_dc(decoupled, n=n, rank=MPI.COMM_WORLD.rank),
+        atol=1e-12,
     )
-    np.testing.assert_allclose(fll_dc(decoupled, n=n)[0, 0], 4.0 * 5.5 - 0.25 * 5.0)
-    np.testing.assert_allclose(amf_dc(decoupled, n=n)[0, 0], 4.0 * 5.0 - 0.5 * 2.0)
+    np.testing.assert_allclose(fll_dc(decoupled, n=n, rank=MPI.COMM_WORLD.rank)[0, 0], 4.0 * 5.5 - 0.25 * 5.0)
+    np.testing.assert_allclose(amf_dc(decoupled, n=n, rank=MPI.COMM_WORLD.rank)[0, 0], 4.0 * 5.0 - 0.5 * 2.0)
 
 
 def test_nominal_is_fll_at_the_per_shell_nominal_occupations():
     model = _model(_u4())
-    np.testing.assert_allclose(nominal_dc(model, {0: 6, 1: 8}), fll_dc(model, n=[6.0, 8.0]), atol=1e-12)
+    np.testing.assert_allclose(
+        nominal_dc(model, {0: 6, 1: 8}, rank=MPI.COMM_WORLD.rank),
+        fll_dc(model, n=[6.0, 8.0], rank=MPI.COMM_WORLD.rank),
+        atol=1e-12,
+    )
 
 
 @pytest.mark.parametrize(
     "call",
     [
-        lambda m: fll_dc(m, n=14.0),
-        lambda m: amf_dc(m, n=14.0),
-        lambda m: nominal_dc(m, 14),
-        lambda m: fll_dc(m, n=[6.0, 8.0], u=3.0, j=0.5),
-        lambda m: fll_dc(m, n={0: 6.0}),
+        lambda m: fll_dc(m, n=14.0, rank=MPI.COMM_WORLD.rank),
+        lambda m: amf_dc(m, n=14.0, rank=MPI.COMM_WORLD.rank),
+        lambda m: nominal_dc(m, 14, rank=MPI.COMM_WORLD.rank),
+        lambda m: fll_dc(m, n=[6.0, 8.0], u=3.0, j=0.5, rank=MPI.COMM_WORLD.rank),
+        lambda m: fll_dc(m, n={0: 6.0}, rank=MPI.COMM_WORLD.rank),
     ],
 )
 def test_one_number_for_several_shells_is_refused(call):
@@ -125,7 +131,7 @@ def test_one_number_for_several_shells_is_refused(call):
 
 def test_explicit_per_shell_u_and_j_need_no_u4_for_the_intra_shell_part():
     model = _model(None)
-    dc = fll_dc(model, n=[6.0, 8.0], u=[4.0, 6.0], j=[0.5, 0.9])
+    dc = fll_dc(model, n=[6.0, 8.0], u=[4.0, 6.0], j=[0.5, 0.9], rank=MPI.COMM_WORLD.rank)
     np.testing.assert_allclose(dc[np.ix_(P, P)], (4.0 * 5.5 - 0.25 * 5.0) * np.eye(6))
     np.testing.assert_allclose(dc[np.ix_(D, D)], (6.0 * 7.5 - 0.45 * 7.0) * np.eye(10))
 
@@ -171,9 +177,9 @@ def test_a_bathless_shell_takes_fll_at_the_nominal_occupations_and_the_rest_keep
     guess = 0.3 * np.eye(16, dtype=complex)
     guess[0, 6] = guess[6, 0] = 0.1
     model = _model(_u4(), dc=guess)
-    out = with_bathless_shells_at_nominal_fll(model, {0: 6, 1: 2})
+    out = with_bathless_shells_at_nominal_fll(model, {0: 6, 1: 2}, rank=MPI.COMM_WORLD.rank)
     dc = extract_tensors(out.dc, n_orb=16, two_body=False)[0]
-    want_p = fll_dc(model, n=[6.0, 2.0])[np.ix_(P, P)]
+    want_p = fll_dc(model, n=[6.0, 2.0], rank=MPI.COMM_WORLD.rank)[np.ix_(P, P)]
     np.testing.assert_allclose(dc[np.ix_(P, P)], want_p, atol=1e-12)
     np.testing.assert_allclose(dc[np.ix_(D, D)], guess[np.ix_(D, D)])
     assert np.all(_off_shell(dc) == 0)
@@ -181,10 +187,10 @@ def test_a_bathless_shell_takes_fll_at_the_nominal_occupations_and_the_rest_keep
 
 def test_the_fallback_leaves_a_model_alone_when_every_shell_or_no_shell_has_a_bath():
     single = _single_shell(2, SLATER_D)
-    assert with_bathless_shells_at_nominal_fll(single, {0: 8}) is single
+    assert with_bathless_shells_at_nominal_fll(single, {0: 8}, rank=MPI.COMM_WORLD.rank) is single
     no_bath = _model(_u4(), bath_on_d=False)  # every bath orbital falls back to the first impurity orbital (p)
     assert shells_with_bath(no_bath) == [True, False]
-    out = with_bathless_shells_at_nominal_fll(no_bath, {0: 6, 1: 2})
+    out = with_bathless_shells_at_nominal_fll(no_bath, {0: 6, 1: 2}, rank=MPI.COMM_WORLD.rank)
     assert out is not no_bath  # the d shell has no bath: it gets FLL
 
 
@@ -197,12 +203,14 @@ def test_the_sector_search_shifts_the_guess_on_the_bath_shell_and_holds_fll_on_t
         slater_weight_min=np.sqrt(np.finfo(float).eps),
         truncation_threshold=int(1e8),
     )
-    fallback = with_bathless_shells_at_nominal_fll(model, basis.nominal_occ)
+    fallback = with_bathless_shells_at_nominal_fll(model, basis.nominal_occ, rank=MPI.COMM_WORLD.rank)
     ctx = dc_sector_context._prepare_sector_context(
         fallback, basis, SolverOptions(dense_cutoff=1000), comm=MPI.COMM_WORLD, memory_label="test"
     )
     dc = ctx.dc(0.7)
-    np.testing.assert_allclose(dc[np.ix_(P, P)], fll_dc(model, n=[6.0, 2.0])[np.ix_(P, P)], atol=1e-12)
+    np.testing.assert_allclose(
+        dc[np.ix_(P, P)], fll_dc(model, n=[6.0, 2.0], rank=MPI.COMM_WORLD.rank)[np.ix_(P, P)], atol=1e-12
+    )
     np.testing.assert_allclose(dc[np.ix_(D, D)], 0.7 * np.eye(10), atol=1e-12)
 
 
@@ -223,7 +231,7 @@ def test_the_fallback_needs_no_u_and_j_of_a_shell_with_a_bath():
     )
     assert shells_with_bath(model) == [False, True]
     with pytest.raises(ValueError, match="spin-collinear"):
-        fll_dc(model, n=[6.0, 2.0])
-    out = with_bathless_shells_at_nominal_fll(model, {0: 6, 1: 2})
+        fll_dc(model, n=[6.0, 2.0], rank=MPI.COMM_WORLD.rank)
+    out = with_bathless_shells_at_nominal_fll(model, {0: 6, 1: 2}, rank=MPI.COMM_WORLD.rank)
     dc = extract_tensors(out.dc, n_orb=10, two_body=False)[0]
     np.testing.assert_allclose(dc[np.ix_(P, P)], (4.0 * 5.5 - 0.25 * 5.0) * np.eye(6), atol=1e-12)

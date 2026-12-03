@@ -197,7 +197,7 @@ def _shell_uj(model, u4_dense, rows, wanted=None):
     return out
 
 
-def _shell_reference_occupations(model, tau, rows, warn=True):
+def _shell_reference_occupations(model, tau, rows, *, rank):
     """Per shell, its DFT reference occupation: the trace of its block of the Fermi-filled ``h0``.
 
     The saturation warning is per shell and only for a shell with a bath: a deep, bath-less core is meant
@@ -205,10 +205,9 @@ def _shell_reference_occupations(model, tau, rows, warn=True):
     """
     rho = _noninteracting_impurity_rho(model.h0, model.impurity_indices, model.n_spin_orbitals, tau)
     occupations = [float(np.real(np.trace(rho[np.ix_(r, r)]))) for r in rows]
-    if warn:
-        for n_a, r, has_bath in zip(occupations, rows, shells_with_bath(model)):
-            if has_bath:
-                _warn_if_reference_saturated(n_a, len(r), _SATURATION_ADVICE["static"])
+    for n_a, r, has_bath in zip(occupations, rows, shells_with_bath(model)):
+        if has_bath:
+            _warn_if_reference_saturated(n_a, len(r), _SATURATION_ADVICE["static"], rank=rank)
     return occupations
 
 
@@ -256,7 +255,7 @@ def _shell_levels(dc, rows):
     return [float(np.real(np.trace(dc[np.ix_(r, r)]))) / len(r) for r in rows]
 
 
-def _fll_multishell_matrix(model, *, n, u, j, tau=None):
+def _fll_multishell_matrix(model, *, n, u, j, rank, tau=None):
     r"""Per-shell FLL on a multi-shell model. Returns ``(dc, occupations, uj, rows)``.
 
     .. math::
@@ -278,7 +277,7 @@ def _fll_multishell_matrix(model, *, n, u, j, tau=None):
     needs_u4 = any(v is None for v in u_list + j_list)
     u4_dense = _model_u4_dense(model) if (needs_u4 or model.u4 is not None) else None
     if any(v is None for v in n_list):
-        reference = _shell_reference_occupations(model, tau, rows)
+        reference = _shell_reference_occupations(model, tau, rows, rank=rank)
         n_list = [ref if v is None else v for v, ref in zip(n_list, reference)]
     if needs_u4:
         derived = _shell_uj(
@@ -296,8 +295,8 @@ def _fll_multishell_matrix(model, *, n, u, j, tau=None):
     return dc, n_list, list(zip(u_list, j_list)), rows
 
 
-def _fll_multishell(model, record, *, n, u, j, tau=None):
-    dc, occupations, uj, rows = _fll_multishell_matrix(model, n=n, u=u, j=j, tau=tau)
+def _fll_multishell(model, record, *, n, u, j, rank, tau=None):
+    dc, occupations, uj, rows = _fll_multishell_matrix(model, n=n, u=u, j=j, rank=rank, tau=tau)
     record.update(status="closed_form", n_ref=float(sum(occupations)))
     record["shells"] = _shell_summary(model, occupations, uj, _shell_levels(dc, rows))
     record["dc_trace"], record["dc_level"] = dc_record.dc_levels(dc)
@@ -313,7 +312,7 @@ def _nominal_per_shell(model, nominal_occupation):
     return values
 
 
-def with_bathless_shells_at_nominal_fll(model, nominal_occ, *, rank=0):
+def with_bathless_shells_at_nominal_fll(model, nominal_occ, *, rank):
     r"""``model`` with the double counting of every bath-less shell set to FLL at the nominal occupations.
 
     The ED criteria shift only the shells a bath hops to (``dc_guess + mu P``): a deep shell's occupation is
@@ -338,7 +337,7 @@ def with_bathless_shells_at_nominal_fll(model, nominal_occ, *, rank=0):
     # bath is discarded (placeholder 0), and its basis need not be spin-collinear.
     placeholder = [0.0 if has else None for has in has_bath]
     fll, _, _, rows = _fll_multishell_matrix(
-        model, n=_nominal_per_shell(model, nominal_occ), u=placeholder, j=placeholder
+        model, n=_nominal_per_shell(model, nominal_occ), u=placeholder, j=placeholder, rank=rank
     )
     n_imp = len(model.impurity_indices)
     dc = np.array(extract_tensors(model.dc or {}, n_orb=n_imp, two_body=False)[0], dtype=complex)
@@ -358,7 +357,7 @@ def with_bathless_shells_at_nominal_fll(model, nominal_occ, *, rank=0):
     return dataclasses.replace(model, dc=tensors_to_operator(dc).to_dict())
 
 
-def fll_dc(model, *, tau=0.002, n=None, u=None, j=None):
+def fll_dc(model, *, rank, tau=0.002, n=None, u=None, j=None):
     r"""Fully Localized Limit double counting, ``dc = [U(N - 1/2) - (J/2)(N - 1)] I``.
 
     ``U``, ``J`` default to :func:`_model_uj`'s spherical average (needs ``model.u4``); either
@@ -383,6 +382,9 @@ def fll_dc(model, *, tau=0.002, n=None, u=None, j=None):
     Parameters
     ----------
     model : ImpurityModel
+    rank : int
+        This process's rank on the caller's communicator. The record and any reference warning print
+        on rank 0 only; the value itself is identical on every rank.
     tau : float, optional
         Fundamental temperature for the DFT occupation (ignored if ``n`` is given).
     n : float, optional
@@ -399,13 +401,13 @@ def fll_dc(model, *, tau=0.002, n=None, u=None, j=None):
     -------
     numpy.ndarray, shape (n_imp, n_imp)
     """
-    with dc_record.recording("fll") as record:
+    with dc_record.recording("fll", rank=rank) as record:
         if _is_multishell(model):
-            return _fll_multishell(model, record, tau=tau, n=n, u=u, j=j)
-        return _fll(model, record, tau=tau, n=n, u=u, j=j)
+            return _fll_multishell(model, record, tau=tau, n=n, u=u, j=j, rank=rank)
+        return _fll(model, record, tau=tau, n=n, u=u, j=j, rank=rank)
 
 
-def _fll(model, record, *, n, u, j, tau=None):
+def _fll(model, record, *, n, u, j, rank, tau=None):
     """:func:`fll_dc`'s formula, with the record it fills handed in.
 
     Split out so :func:`nominal_dc` -- which *is* FLL, evaluated at the nominal occupation -- can
@@ -419,7 +421,7 @@ def _fll(model, record, *, n, u, j, tau=None):
         j = j_auto if j is None else j
     identity = np.identity(n_imp, dtype=complex)
     if n is None:
-        n = _reference_impurity_occupation(model, tau)
+        n = _reference_impurity_occupation(model, tau, rank=rank)
     dc = (u * (n - 0.5) - 0.5 * j * (n - 1.0)) * identity
     record.update(status="closed_form", n_ref=n, u=u, j=j)
     record["dc_trace"], record["dc_level"] = dc_record.dc_levels(dc)
@@ -427,7 +429,7 @@ def _fll(model, record, *, n, u, j, tau=None):
     return dc
 
 
-def amf_dc(model, *, tau=0.002, n=None):
+def amf_dc(model, *, rank, tau=0.002, n=None):
     r"""Around Mean Field double counting, ``dc = Σ_static(u4, (N / n_imp) I)``.
 
     The static Hartree-Fock self-energy (:func:`impurityModel.ed.sigma.get_Sigma_static`)
@@ -441,6 +443,9 @@ def amf_dc(model, *, tau=0.002, n=None):
     Parameters
     ----------
     model : ImpurityModel
+    rank : int
+        This process's rank on the caller's communicator. The record and any reference warning print
+        on rank 0 only; the value itself is identical on every rank.
     tau : float, optional
         Fundamental temperature for the DFT occupation (ignored if ``n`` is given).
     n : float, optional
@@ -452,13 +457,13 @@ def amf_dc(model, *, tau=0.002, n=None):
     -------
     numpy.ndarray, shape (n_imp, n_imp)
     """
-    with dc_record.recording("amf") as record:
+    with dc_record.recording("amf", rank=rank) as record:
         n_imp = len(model.impurity_indices)
         if _is_multishell(model):
             rows = _shell_rows(model)
             occupations = _per_shell(n, len(rows), "n")
             if any(v is None for v in occupations):
-                reference = _shell_reference_occupations(model, tau, rows)
+                reference = _shell_reference_occupations(model, tau, rows, rank=rank)
                 occupations = [ref if v is None else v for v, ref in zip(occupations, reference)]
             rho = _uniform_shell_density(rows, occupations, n_imp)
             dc = _shell_block_diagonal(get_Sigma_static(_model_u4_dense(model), rho), rows)
@@ -470,7 +475,7 @@ def amf_dc(model, *, tau=0.002, n=None):
         u4_dense = _model_u4_dense(model)
         identity = np.identity(n_imp, dtype=complex)
         if n is None:
-            n = _reference_impurity_occupation(model, tau)
+            n = _reference_impurity_occupation(model, tau, rank=rank)
         dc = get_Sigma_static(u4_dense, (n / n_imp) * identity)
         record.update(status="closed_form", n_ref=n)
         record["dc_trace"], record["dc_level"] = dc_record.dc_levels(dc)
@@ -478,7 +483,7 @@ def amf_dc(model, *, tau=0.002, n=None):
         return dc
 
 
-def nominal_dc(model, nominal_occupation, *, u=None, j=None):
+def nominal_dc(model, nominal_occupation, *, rank, u=None, j=None):
     r"""FLL evaluated at the **nominal** (integer) impurity occupation, not the DFT reference.
 
     :func:`fll_dc`, :func:`amf_dc` and :func:`sigma_inf_dc` all default to the DFT reference
@@ -495,6 +500,9 @@ def nominal_dc(model, nominal_occupation, *, u=None, j=None):
     Parameters
     ----------
     model : ImpurityModel
+    rank : int
+        This process's rank on the caller's communicator. The record and any reference warning print
+        on rank 0 only; the value itself is identical on every rank.
     nominal_occupation : float or dict
         The nominal impurity occupation. A dict (``BasisOptions.nominal_occ``) is summed on one shell;
         on several shells it gives each shell's nominal occupation and must be keyed by shell index.
@@ -508,19 +516,19 @@ def nominal_dc(model, nominal_occupation, *, u=None, j=None):
     -------
     numpy.ndarray, shape (n_imp, n_imp)
     """
-    with dc_record.recording("nominal") as record:
+    with dc_record.recording("nominal", rank=rank) as record:
         # Same key, different provenance: `n_ref` here is the integer charge state the model was
         # set up for, not a filling read off the bath fit. The two are not comparable across
         # records -- that is the whole reason this scheme exists -- so the record says which it is.
         record["n_ref_kind"] = "nominal integer occupation"
         if _is_multishell(model):
-            return _fll_multishell(model, record, n=_nominal_per_shell(model, nominal_occupation), u=u, j=j)
+            return _fll_multishell(model, record, n=_nominal_per_shell(model, nominal_occupation), u=u, j=j, rank=rank)
         if isinstance(nominal_occupation, dict):
             nominal_occupation = sum(nominal_occupation.values())
-        return _fll(model, record, n=float(nominal_occupation), u=u, j=j)
+        return _fll(model, record, n=float(nominal_occupation), u=u, j=j, rank=rank)
 
 
-def sigma_inf_dc(model, *, tau=0.002, rho=None):
+def sigma_inf_dc(model, *, rank, tau=0.002, rho=None):
     r"""Static Hartree-Fock double counting at the DFT density matrix,
     ``dc = Σ_static(u4, rho_imp)`` -- K. Held's :math:`\Sigma(\infty)` *evaluated on the
     uncorrelated* :math:`\rho`.
@@ -545,6 +553,9 @@ def sigma_inf_dc(model, *, tau=0.002, rho=None):
     Parameters
     ----------
     model : ImpurityModel
+    rank : int
+        This process's rank on the caller's communicator. The record and any reference warning print
+        on rank 0 only; the value itself is identical on every rank.
     tau : float, optional
         Fundamental temperature for the DFT density matrix (ignored if ``rho`` is given).
     rho : numpy.ndarray, shape (n_imp, n_imp), optional
@@ -554,12 +565,12 @@ def sigma_inf_dc(model, *, tau=0.002, rho=None):
     -------
     numpy.ndarray, shape (n_imp, n_imp)
     """
-    with dc_record.recording("sigma_inf") as record:
+    with dc_record.recording("sigma_inf", rank=rank) as record:
         u4_dense = _model_u4_dense(model)
         if rho is None:
             rho = _noninteracting_impurity_rho(model.h0, model.impurity_indices, model.n_spin_orbitals, tau)
             _warn_if_reference_saturated(
-                float(np.real(np.trace(rho))), len(model.impurity_indices), _SATURATION_ADVICE["static"]
+                float(np.real(np.trace(rho))), len(model.impurity_indices), _SATURATION_ADVICE["static"], rank=rank
             )
         rho = np.asarray(rho, dtype=complex)
         dc = get_Sigma_static(u4_dense, rho)

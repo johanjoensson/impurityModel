@@ -52,10 +52,10 @@ CRITERIA = [
     ("occupation", lambda: fixed_occupation_dc(occupation=1.0, **common_kwargs(v=0.3, tau=1e-2)[0])),
     ("peak", lambda: fixed_peak_dc(peak_position=1.2, **common_kwargs(v=0.4, tau=1e-3)[0])),
     ("gap", lambda: fixed_gap_dc(**common_kwargs(v=0.01, tau=1e-3)[0])),
-    ("fll", lambda: fll_dc(build_dimer_model(v=0.01), tau=1e-3)),
-    ("amf", lambda: amf_dc(build_dimer_model(v=0.01), tau=1e-3)),
-    ("sigma_inf", lambda: sigma_inf_dc(build_dimer_model(v=0.01), tau=1e-3)),
-    ("nominal", lambda: nominal_dc(build_dimer_model(v=0.01), 2)),
+    ("fll", lambda: fll_dc(build_dimer_model(v=0.01), tau=1e-3, rank=MPI.COMM_WORLD.rank)),
+    ("amf", lambda: amf_dc(build_dimer_model(v=0.01), tau=1e-3, rank=MPI.COMM_WORLD.rank)),
+    ("sigma_inf", lambda: sigma_inf_dc(build_dimer_model(v=0.01), tau=1e-3, rank=MPI.COMM_WORLD.rank)),
+    ("nominal", lambda: nominal_dc(build_dimer_model(v=0.01), 2, rank=MPI.COMM_WORLD.rank)),
 ]
 
 
@@ -178,12 +178,12 @@ def test_a_broken_record_cannot_mask_the_exception_it_is_documenting(capsys, mon
 
     monkeypatch.setattr(dc_record, "emit", exploding_emit)
 
-    with pytest.raises(ValueError, match="the real failure"), dc_record.recording("gap"):
+    with pytest.raises(ValueError, match="the real failure"), dc_record.recording("gap", rank=MPI.COMM_WORLD.rank):
         raise ValueError("the real failure")
     assert "could not format the double-counting record" in capsys.readouterr().out
 
     # And on the success path a broken record must not turn a good answer into an exception.
-    with dc_record.recording("fll") as record:
+    with dc_record.recording("fll", rank=MPI.COMM_WORLD.rank) as record:
         record["dc_level"] = 1.0
     assert "could not format the double-counting record" in capsys.readouterr().out
 
@@ -216,7 +216,7 @@ def test_dc_level_is_the_per_orbital_potential_not_the_trace(captured):
     # One impurity level deep below E_F and one well above it, so the density matrix is diag(0, 1)
     # rather than the identity every uniform-fill fixture produces (test_static_dc.py:93).
     model = build_split_dimer_model(v=0.001, eps1=-1.0, eps2=5.0, eps_b=-100.0)
-    dc = sigma_inf_dc(model, tau=1e-4)
+    dc = sigma_inf_dc(model, tau=1e-4, rank=MPI.COMM_WORLD.rank)
     record = captured[0]
     assert not np.allclose(dc[0, 0], dc[1, 1])
     assert record["dc_trace"] == pytest.approx(np.real(np.trace(dc)))

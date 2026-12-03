@@ -83,28 +83,28 @@ def build_split_dimer_model(v, eps1, eps2, eps_b):
 
 def test_fll_dc_dimer_matches_analytic_uniform_shift():
     model = build_dimer_model(v=0.01)
-    dc = fll_dc(model, tau=1e-3)
+    dc = fll_dc(model, tau=1e-3, rank=MPI.COMM_WORLD.rank)
     assert np.allclose(dc, 4.5 * np.eye(2), atol=1e-4)
 
 
 def test_amf_dc_dimer_matches_analytic_uniform_shift():
     model = build_dimer_model(v=0.01)
-    dc = amf_dc(model, tau=1e-3)
+    dc = amf_dc(model, tau=1e-3, rank=MPI.COMM_WORLD.rank)
     assert np.allclose(dc, 3.0 * np.eye(2), atol=1e-4)
 
 
 def test_sigma_inf_dc_dimer_agrees_with_amf_when_occupation_is_uniform():
     model = build_dimer_model(v=0.01)
-    dc = sigma_inf_dc(model, tau=1e-3)
+    dc = sigma_inf_dc(model, tau=1e-3, rank=MPI.COMM_WORLD.rank)
     assert np.allclose(dc, 3.0 * np.eye(2), atol=1e-4)
 
 
 def test_split_dimer_distinguishes_held_from_uniform_schemes():
     model = build_split_dimer_model(v=0.001, eps1=-1.0, eps2=5.0, eps_b=-100.0)
 
-    fll = fll_dc(model, tau=1e-4)
-    amf = amf_dc(model, tau=1e-4)
-    held = sigma_inf_dc(model, tau=1e-4)
+    fll = fll_dc(model, tau=1e-4, rank=MPI.COMM_WORLD.rank)
+    amf = amf_dc(model, tau=1e-4, rank=MPI.COMM_WORLD.rank)
+    held = sigma_inf_dc(model, tau=1e-4, rank=MPI.COMM_WORLD.rank)
 
     assert np.allclose(fll, 1.5 * np.eye(2), atol=1e-3)
     assert np.allclose(amf, 1.5 * np.eye(2), atol=1e-3)
@@ -127,20 +127,20 @@ def test_fll_dc_explicit_n_u_j_needs_no_u4():
     model_no_u4 = ImpurityModel.from_solver_matrix(
         h0, 2, dc=None, u4=None, rot_to_spherical=np.eye(2, dtype=complex), bath_valence_conduction=([2, 3], [])
     )
-    dc = fll_dc(model_no_u4, n=2.0, u=U, j=0.0)
+    dc = fll_dc(model_no_u4, n=2.0, u=U, j=0.0, rank=MPI.COMM_WORLD.rank)
     assert np.allclose(dc, 4.5 * np.eye(2))
 
 
 def test_sigma_inf_dc_explicit_rho_matches_amf_explicit_n():
     model = build_dimer_model(v=0.01)
-    held = sigma_inf_dc(model, rho=np.eye(2, dtype=complex))
-    amf = amf_dc(model, n=2.0)
+    held = sigma_inf_dc(model, rho=np.eye(2, dtype=complex), rank=MPI.COMM_WORLD.rank)
+    amf = amf_dc(model, n=2.0, rank=MPI.COMM_WORLD.rank)
     assert np.allclose(held, amf)
 
 
 def test_amf_dc_explicit_n_matches_uniform_trial():
     model = build_dimer_model(v=0.01)
-    dc = amf_dc(model, n=2.0)
+    dc = amf_dc(model, n=2.0, rank=MPI.COMM_WORLD.rank)
     assert np.allclose(dc, 3.0 * np.eye(2))
 
 
@@ -152,10 +152,17 @@ def test_static_schemes_ignore_model_dc():
     # fixture exactly.
     model = build_dimer_model(v=0.01)
     model_shifted = build_dimer_model(v=0.01, dc=-3.0 * np.eye(2, dtype=complex))
-    assert np.allclose(fll_dc(model_shifted, tau=1e-3), fll_dc(model, tau=1e-3))
-    assert np.allclose(amf_dc(model_shifted, tau=1e-3), amf_dc(model, tau=1e-3))
-    assert np.allclose(sigma_inf_dc(model_shifted, tau=1e-3), sigma_inf_dc(model, tau=1e-3))
-    assert np.allclose(fll_dc(model_shifted, tau=1e-3), 4.5 * np.eye(2), atol=1e-4)
+    assert np.allclose(
+        fll_dc(model_shifted, tau=1e-3, rank=MPI.COMM_WORLD.rank), fll_dc(model, tau=1e-3, rank=MPI.COMM_WORLD.rank)
+    )
+    assert np.allclose(
+        amf_dc(model_shifted, tau=1e-3, rank=MPI.COMM_WORLD.rank), amf_dc(model, tau=1e-3, rank=MPI.COMM_WORLD.rank)
+    )
+    assert np.allclose(
+        sigma_inf_dc(model_shifted, tau=1e-3, rank=MPI.COMM_WORLD.rank),
+        sigma_inf_dc(model, tau=1e-3, rank=MPI.COMM_WORLD.rank),
+    )
+    assert np.allclose(fll_dc(model_shifted, tau=1e-3, rank=MPI.COMM_WORLD.rank), 4.5 * np.eye(2), atol=1e-4)
 
 
 def test_fll_dc_raises_without_u4_when_uj_not_overridden():
@@ -166,7 +173,7 @@ def test_fll_dc_raises_without_u4_when_uj_not_overridden():
         h0, 1, dc=None, u4=None, rot_to_spherical=np.eye(1, dtype=complex), bath_valence_conduction=([1], [])
     )
     with pytest.raises(ValueError, match="u4"):
-        fll_dc(model, n=1.0)
+        fll_dc(model, n=1.0, rank=MPI.COMM_WORLD.rank)
 
 
 def test_amf_dc_raises_without_u4():
@@ -177,7 +184,7 @@ def test_amf_dc_raises_without_u4():
         h0, 1, dc=None, u4=None, rot_to_spherical=np.eye(1, dtype=complex), bath_valence_conduction=([1], [])
     )
     with pytest.raises(ValueError, match="u4"):
-        amf_dc(model, n=1.0)
+        amf_dc(model, n=1.0, rank=MPI.COMM_WORLD.rank)
 
 
 def _half_filled_model(v=0.1):
@@ -207,7 +214,7 @@ def test_static_dc_warns_when_the_reference_filling_saturates(scheme, capsys):
     Mott-insulating to nearly metallic -- and it was wrong silently: the warning lived inside
     fixed_occupation_dc and the static formulas never saw it.
     """
-    scheme(build_dimer_model(v=0.1), tau=1e-3)
+    scheme(build_dimer_model(v=0.1), tau=1e-3, rank=MPI.COMM_WORLD.rank)
     out = capsys.readouterr().out
     if MPI.COMM_WORLD.rank != 0:
         # The warning is deliberately rank-0-only, so a redundant non-root run of this unmarked
@@ -222,14 +229,14 @@ def test_static_dc_warns_when_the_reference_filling_saturates(scheme, capsys):
 
 @pytest.mark.parametrize("scheme", _SCHEMES)
 def test_static_dc_is_quiet_on_an_unsaturated_reference(scheme, capsys):
-    scheme(_half_filled_model(), tau=1e-3)
+    scheme(_half_filled_model(), tau=1e-3, rank=MPI.COMM_WORLD.rank)
     assert "saturated" not in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("scheme, kwargs", _SCHEMES_WITH_FILLING)
 def test_static_dc_does_not_warn_when_the_caller_supplies_the_filling(scheme, kwargs, capsys):
     """A caller that passed its own occupation has already made the choice the warning is about."""
-    scheme(build_dimer_model(v=0.1), tau=1e-3, **kwargs)
+    scheme(build_dimer_model(v=0.1), tau=1e-3, rank=MPI.COMM_WORLD.rank, **kwargs)
     assert "saturated" not in capsys.readouterr().out
 
 
@@ -240,8 +247,8 @@ def test_nominal_dc_matches_fll_at_the_nominal_occupation():
     """nominal_dc is exactly fll_dc evaluated at the given nominal occupation, not the DFT
     reference -- verified against the dimer's known analytic FLL formula, U(N - 1/2)."""
     model = build_dimer_model(v=0.01)
-    dc = nominal_dc(model, 2.0)
-    assert np.allclose(dc, fll_dc(model, n=2.0), atol=1e-12)
+    dc = nominal_dc(model, 2.0, rank=MPI.COMM_WORLD.rank)
+    assert np.allclose(dc, fll_dc(model, n=2.0, rank=MPI.COMM_WORLD.rank), atol=1e-12)
     assert np.allclose(dc, 4.5 * np.eye(2), atol=1e-4)
 
 
@@ -249,15 +256,15 @@ def test_nominal_dc_ignores_the_saturated_reference():
     """The whole point: nominal_dc needs no reference filling at all, so a saturated (or
     otherwise unreliable) DFT reference cannot perturb it -- unlike fll_dc's own default."""
     model = build_dimer_model(v=0.1)  # the fixture whose raw-h0 reference saturates at N=2
-    dc_at_one = nominal_dc(model, 1.0)
-    dc_at_two = nominal_dc(model, 2.0)
+    dc_at_one = nominal_dc(model, 1.0, rank=MPI.COMM_WORLD.rank)
+    dc_at_two = nominal_dc(model, 2.0, rank=MPI.COMM_WORLD.rank)
     assert not np.allclose(dc_at_one, dc_at_two)
-    assert np.allclose(dc_at_one, fll_dc(model, n=1.0), atol=1e-12)
+    assert np.allclose(dc_at_one, fll_dc(model, n=1.0, rank=MPI.COMM_WORLD.rank), atol=1e-12)
 
 
 def test_nominal_dc_never_warns_about_saturation(capsys):
     scheme_model = build_dimer_model(v=0.1)
-    nominal_dc(scheme_model, 2.0)
+    nominal_dc(scheme_model, 2.0, rank=MPI.COMM_WORLD.rank)
     assert "saturated" not in capsys.readouterr().out
 
 
@@ -274,7 +281,7 @@ def test_nominal_dc_accepts_explicit_u_j_without_u4():
     model_no_u4 = ImpurityModel.from_solver_matrix(
         h0, 2, dc=None, u4=None, rot_to_spherical=np.eye(2, dtype=complex), bath_valence_conduction=([2, 3], [])
     )
-    dc = nominal_dc(model_no_u4, 2.0, u=U, j=0.0)
+    dc = nominal_dc(model_no_u4, 2.0, u=U, j=0.0, rank=MPI.COMM_WORLD.rank)
     assert np.allclose(dc, 4.5 * np.eye(2))
 
 
@@ -294,5 +301,5 @@ def _two_shell_model():
 def test_sigma_inf_dc_is_the_multishell_scheme_and_returns_the_full_matrix():
     rho = np.zeros((16, 16), dtype=complex)
     rho[np.arange(6), np.arange(6)] = 1.0
-    dc = sigma_inf_dc(_two_shell_model(), rho=rho)
+    dc = sigma_inf_dc(_two_shell_model(), rho=rho, rank=MPI.COMM_WORLD.rank)
     assert dc.shape == (16, 16)
