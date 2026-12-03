@@ -22,11 +22,6 @@ from impurityModel.ed.ManyBodyUtils import (
     unpack_determinants_cy,
 )
 
-# MPI variables
-comm = MPI.COMM_WORLD
-rank = comm.rank
-ranks = comm.size
-
 # Cache of distributed-graph communicators for graph_alltoall_block. Building a dist_graph
 # is a collective with real setup cost, so we keep one per *topology* rather than one per
 # parent communicator.
@@ -120,7 +115,7 @@ def forget_comm(comm):
         graph.Free()
 
 
-def dict_chunks_from_one_MPI_rank(data, chunk_maxsize=1 * 10**6, root=0):
+def dict_chunks_from_one_MPI_rank(data, comm, chunk_maxsize=1 * 10**6, root=0):
     """
     Divide up data in chunks for one MPI rank.
 
@@ -133,10 +128,13 @@ def dict_chunks_from_one_MPI_rank(data, chunk_maxsize=1 * 10**6, root=0):
     Parameters
     ----------
     data : dict
+    comm : MPI.Comm
+        Communicator ``root`` belongs to. **Collective on** ``comm`` (the chunk count is broadcast).
     chunk_maxsize : int
     root : int
 
     """
+    rank = comm.rank
     if rank == root:
         it = iter(data)
         n_chunks = math.ceil(len(data) / chunk_maxsize)
@@ -150,7 +148,7 @@ def dict_chunks_from_one_MPI_rank(data, chunk_maxsize=1 * 10**6, root=0):
             yield None
 
 
-def allgather_dict(data, total, chunk_maxsize=1 * 10**6):
+def allgather_dict(data, total, comm, chunk_maxsize=1 * 10**6):
     """
     Distribute data from all ranks to all ranks into variable total.
 
@@ -168,12 +166,16 @@ def allgather_dict(data, total, chunk_maxsize=1 * 10**6):
         Neither does it exist in the variable total.
     total : dict
         Will be updated with data from all MPI ranks.
+    comm : MPI.Comm
+        Communicator to gather over. **Collective on** ``comm``.
     chunk_maxsize : int
         The maximum number of dictionary elements to send at once.
 
     """
     # Measure time for constructing H in matrix form
     t0 = time.perf_counter()
+    rank = comm.rank
+    ranks = comm.size
     # Number of elements for each rank.
     n_ps_new = np.zeros(ranks, dtype=np.int64)
     comm.Allgather(np.array([len(data)], dtype=np.int64), n_ps_new)
@@ -191,7 +193,7 @@ def allgather_dict(data, total, chunk_maxsize=1 * 10**6):
         # Therefore we send the data in chunks.
         for r in range(ranks):
             # Data in rank r is broadcasted in chunks to all the other ranks.
-            for chunk in dict_chunks_from_one_MPI_rank(data, chunk_maxsize, r):
+            for chunk in dict_chunks_from_one_MPI_rank(data, comm, chunk_maxsize, r):
                 total.update(comm.bcast(chunk, root=r))
     if rank == 0:
         print("time(Allgather H_dict) = {:.5f} seconds.".format(time.perf_counter() - t0))

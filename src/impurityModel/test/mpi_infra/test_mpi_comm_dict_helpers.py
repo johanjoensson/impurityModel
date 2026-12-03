@@ -11,7 +11,7 @@ from impurityModel.ed.mpi_comm import (
 
 def test_dict_chunks_from_one_MPI_rank():
     data = {1: "a", 2: "b", 3: "c"}
-    chunks = list(dict_chunks_from_one_MPI_rank(data, chunk_maxsize=2, root=0))
+    chunks = list(dict_chunks_from_one_MPI_rank(data, MPI.COMM_WORLD, chunk_maxsize=2, root=0))
     if MPI.COMM_WORLD.rank == 0:
         assert len(chunks) == 2
         assert chunks[0] == {1: "a", 2: "b"}
@@ -24,7 +24,7 @@ def test_dict_chunks_from_one_MPI_rank():
 def test_dict_chunks_from_one_MPI_rank_mpi():
     comm = MPI.COMM_WORLD
     data = {1: "a", 2: "b", 3: "c"} if comm.rank == 0 else {}
-    chunks = list(dict_chunks_from_one_MPI_rank(data, chunk_maxsize=2, root=0))
+    chunks = list(dict_chunks_from_one_MPI_rank(data, MPI.COMM_WORLD, chunk_maxsize=2, root=0))
     if comm.rank == 0:
         assert len(chunks) == 2
         assert chunks[0] == {1: "a", 2: "b"}
@@ -38,7 +38,7 @@ def test_allgather_dict():
         return
     total = {}
     data = {1: "a"}
-    allgather_dict(data, total, chunk_maxsize=10)
+    allgather_dict(data, total, MPI.COMM_WORLD, chunk_maxsize=10)
     assert total == {1: "a"}
 
 
@@ -48,7 +48,7 @@ def test_allgather_dict_mpi():
     total = {}
     data = {comm.rank: comm.rank * 10}
     # Test small chunk size to trigger chunking logic
-    allgather_dict(data, total, chunk_maxsize=1)
+    allgather_dict(data, total, MPI.COMM_WORLD, chunk_maxsize=1)
     assert len(total) == comm.size
     for i in range(comm.size):
         assert total[i] == i * 10
