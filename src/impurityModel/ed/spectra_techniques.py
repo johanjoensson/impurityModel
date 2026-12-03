@@ -91,8 +91,8 @@ class LabelledOperators:
             raise ValueError("explicit dipole matrices need a block model; see LabelledOperators.dipole")
         return daggered_dipole_operators(self.nBaths, vectors, core, valence)
 
-    def nixs(self, qs, l_final, l_initial, r_final, r_initial, radial_mesh):
-        return nixs_operators(self.nBaths, qs, l_final, l_initial, r_final, r_initial, radial_mesh)
+    def nixs(self, qs, l_final, l_initial, r_final, r_initial, radial_mesh, *, verbose=False):
+        return nixs_operators(self.nBaths, qs, l_final, l_initial, r_final, r_initial, radial_mesh, verbose=verbose)
 
     def projector_operators(self, projectors):
         """The projector dicts, as operators on this model's index layout."""
@@ -445,7 +445,7 @@ def nixs_spectrum(target: SpectraTarget, options: NIXSOptions):
     if root:
         print("Create NIXS spectra...", flush=True)
     # Transition operator: exp(iq*r)
-    tOps = ops.nixs(options.resolved_qs, li, lj, R_final, R_initial, radial_mesh)
+    tOps = ops.nixs(options.resolved_qs, li, lj, R_final, R_initial, radial_mesh, verbose=root)
     # Green's function
     gs = calc_spectra(
         target.hOp,

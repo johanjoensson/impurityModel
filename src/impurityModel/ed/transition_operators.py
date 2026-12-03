@@ -15,14 +15,10 @@ from math import sqrt
 
 import numpy as np
 import scipy.integrate as si
-from mpi4py import MPI
 from scipy.special import sph_harm_y, spherical_jn
 
 from impurityModel.ed.atomic_physics import gauntC
 from impurityModel.ed.operator_algebra import c2i, daggerOp
-
-comm = MPI.COMM_WORLD
-rank = comm.rank
 
 
 def sph_harm(m, n, theta, phi):
@@ -137,7 +133,7 @@ def dipole_operator(nBaths, n, l_core, l_valence):
     return tOp
 
 
-def nixs_operators(nBaths, qs, li, lj, Ri, Rj, r, kmin=1):
+def nixs_operators(nBaths, qs, li, lj, Ri, Rj, r, kmin=1, *, verbose=False):
     r"""
     Return non-resonant inelastic x-ray scattering transition operators.
 
@@ -174,22 +170,24 @@ def nixs_operators(nBaths, qs, li, lj, Ri, Rj, r, kmin=1):
         By default kmin = 1, which means that the monopole contribution
         is not included.
         To include also the monopole scattering, set kmin = 0.
+    verbose : bool
+        Print progress. The caller picks the printing rank (pass ``comm.rank == 0``).
 
     """
-    if rank == 0:
+    if verbose:
         if kmin == 0:
             print("Monopole contribution included in the expansion")
         elif kmin > 0:
             print("Monopole contribution not included in the expansion")
     tOps = []
     for q in qs:
-        if rank == 0:
+        if verbose:
             print("q =", q)
-        tOps.append(nixs_operator(nBaths, q, li, lj, Ri, Rj, r, kmin))
+        tOps.append(nixs_operator(nBaths, q, li, lj, Ri, Rj, r, kmin, verbose=verbose))
     return tOps
 
 
-def nixs_operator(nBaths, q, li, lj, Ri, Rj, r, kmin=1):
+def nixs_operator(nBaths, q, li, lj, Ri, Rj, r, kmin=1, *, verbose=False):
     r"""
     Return non-resonant inelastic x-ray scattering transition
     operator :math:`\hat{T}`.
@@ -228,6 +226,8 @@ def nixs_operator(nBaths, q, li, lj, Ri, Rj, r, kmin=1):
         By default kmin = 1, which means that the monopole contribution
         is not included.
         To include also the monopole scattering, set kmin = 0.
+    verbose : bool
+        Print progress. The caller picks the printing rank (pass ``comm.rank == 0``).
 
     """
     # Convert scattering list to numpy array
@@ -248,7 +248,7 @@ def nixs_operator(nBaths, q, li, lj, Ri, Rj, r, kmin=1):
     for k in range(kmin, abs(li + lj) + 1):
         if (li + lj + k) % 2 == 0:
             Rintegral = si.simpson(np.conj(Ri) * spherical_jn(k, qNorm * r) * Rj * r**2, r)
-            if rank == 0:
+            if verbose:
                 print("Rintegral(k=", k, ") =", Rintegral)
             for mi in range(-li, li + 1):
                 for mj in range(-lj, lj + 1):
