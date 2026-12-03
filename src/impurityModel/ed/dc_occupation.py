@@ -164,8 +164,8 @@ def _prepare_occupation_context(model, basis, solver, *, comm, verbosity=0, cap_
     # Derive the same solver-basis layout calc_selfenergy uses (the DC search must measure its
     # observable on the same sector/basis the downstream selfenergy solve will use, or "fixed"
     # does not mean what it says). The mu shift is a uniform impurity shift (-mu * P, the projector onto the
-    # hybridising shells; the identity on a single shell),
-    # which commutes with the impurity block, so the layout derived once here at the guess dc is valid for every trial mu.
+    # hybridising shells; the identity on a single shell), which commutes with the impurity block, so the layout
+    # derived once here at the guess dc is valid for every trial mu.
     sb = prepare_solver_basis(
         h0_op,
         model.dc,

@@ -415,7 +415,10 @@ def _operators_inconsistency(impurity_orbitals, operators):
     """
     n = sum(len(block) for blocks in impurity_orbitals.values() for block in blocks)
     if operators.s_plus.shape != (n, n):
-        return f"the supplied S_+ is {operators.s_plus.shape[0]}x{operators.s_plus.shape[1]} but the impurity has {n} orbitals"
+        return (
+            f"the supplied S_+ is {operators.s_plus.shape[0]}x{operators.s_plus.shape[1]} "
+            f"but the impurity has {n} orbitals"
+        )
     if operators.sz is not None:
         if operators.sz.shape != (n, n):
             return (
@@ -423,7 +426,10 @@ def _operators_inconsistency(impurity_orbitals, operators):
             )
         sp, sz = operators.s_plus, operators.sz
         if np.abs(sz @ sp - sp @ sz - sp).max() > 1e-6:
-            return "the supplied S_z and S_+ do not satisfy [S_z, S_+] = S_+ (S_+ transposed, or a different spin convention)"
+            return (
+                "the supplied S_z and S_+ do not satisfy [S_z, S_+] = S_+ "
+                "(S_+ transposed, or a different spin convention)"
+            )
     return None
 
 

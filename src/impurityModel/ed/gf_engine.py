@@ -164,7 +164,8 @@ def _block_green_group(
             "csr_seconds": float(cap_info.get("csr_seconds", 0.0)),
             # Blocks and seconds of the first run and of the restart on the final P (gf_recurrence).
             "passes": cap_info.get("passes"),
-            # |K| / |P| of a discovered-matrix unit (nan elsewhere): what ``matrix_need_bytes`` prices at K_OVER_P_ESTIMATE.
+            # |K| / |P| of a discovered-matrix unit (nan elsewhere): what ``matrix_need_bytes`` prices
+            # at K_OVER_P_ESTIMATE.
             "k_over_p": cap_info.get("k_over_p", float("nan")),
             "engine": cap_info.get("engine"),
         }

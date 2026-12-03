@@ -596,9 +596,9 @@ def block_Green_sparse(
 def solve_shifted_block(A_op, x0, rhs, basis, slaterWeightMin, atol, rtol=0.0, max_iter=None, info=None):
     r"""Restart-while-progressing BiCGSTAB, escalated to ``block_gmres`` on stagnation.
 
-    Shared by the per-frequency resolvent solves (the RIXS R1 fallback in ``rixs._rixs_map_flat``): runs up to ``1 + _GF_BICGSTAB_RESTARTS``
-    :func:`~impurityModel.ed.BiCGSTAB.block_bicgstab` attempts, restarting with the current iterate as
-    long as each attempt still makes at least ``_GF_BICGSTAB_RESTART_PROGRESS`` progress over the
+    Shared by the per-frequency resolvent solves (the RIXS R1 fallback in ``rixs._rixs_map_flat``): runs up to
+    ``1 + _GF_BICGSTAB_RESTARTS`` :func:`~impurityModel.ed.BiCGSTAB.block_bicgstab` attempts, restarting with the
+    current iterate as long as each attempt still makes at least ``_GF_BICGSTAB_RESTART_PROGRESS`` progress over the
     previous residual (each restart re-deflates ``Y - A x0`` and picks a fresh shadow residual,
     which is what cures near-pole stagnation -- a plain re-solve from the same iterate would not).
     If still unconverged after the restarts, escalates to :func:`~impurityModel.ed.GMRES.block_gmres`,

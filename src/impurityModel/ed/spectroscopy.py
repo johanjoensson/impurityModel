@@ -71,8 +71,8 @@ def build_spectra_model(
     """Assemble the full interacting spectra model from a non-interacting ``h0`` file.
 
     Thin wrapper over :func:`model.load_model`'s multi-shell path
-    (:meth:`ImpurityModel.from_shells`), kept so callers and tests do not need to build ``OrderedDict``s themselves. ``h0_filename`` accepts either a
-    labelled ``.pickle``/``.json``/``.dat`` file or a self-describing flat ``.h0`` (see
+    (:meth:`ImpurityModel.from_shells`), kept so callers and tests do not need to build ``OrderedDict``s themselves.
+    ``h0_filename`` accepts either a labelled ``.pickle``/``.json``/``.dat`` file or a self-describing flat ``.h0`` (see
     :func:`hamiltonian_io.read_h0_operator`).
 
     Unlike the self-energy path (``h0`` + separate ``u4``), the spectra driver works with the

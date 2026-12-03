@@ -34,11 +34,11 @@ from impurityModel.ed.memory_estimate import (
     available_bytes_per_rank,
     estimate_gf_peak_bytes,
     format_bytes,
-    resident_set_bytes,
-    shared_memory_accounting,
     max_unit_dets_within_budget,
     ranks_per_node,
     release_freed_heap,
+    resident_set_bytes,
+    shared_memory_accounting,
 )
 from impurityModel.ed.mpi_comm import gather_distributed_results
 from impurityModel.ed.work_queue import UnitQueue, queue_order

@@ -7,6 +7,8 @@ compatibility). Depends only on :mod:`gf_primitives` (the continued-fraction eva
 :mod:`gf_shift_recycling`.
 """
 
+import itertools
+
 import numpy as np
 
 from impurityModel.ed.gf_primitives import _block_cf_inverse, _IncrementalBlockCF, _trim_blocks
@@ -162,7 +164,8 @@ def _gf_signed_axes(matsubara_mesh, omega_mesh, side_i, delta):
     part). The sign multiplies the mesh *and* the broadening so ``Im(z)`` keeps the sign of the
     unit's signed delta. Adding an eigenstate energy ``e`` to any returned axis gives exactly the
     ``omegaP`` frame :func:`calc_G` evaluates in -- the single source of that frame, shared by
-    the convergence monitor (:func:`_gf_eval_meshes`, subsampled) and the refinement scoring (full axes). Empty list when no mesh was requested.
+    the convergence monitor (:func:`_gf_eval_meshes`, subsampled) and the refinement scoring (full axes). Empty list
+    when no mesh was requested.
     """
     sign = 1.0 if side_i == 0 else -1.0
     axes = []
@@ -413,7 +416,7 @@ def _make_gf_convergence_monitor(delta, slaterWeightMin, eval_meshes=None):
         if len(chain) < 3:
             return False
         limit = min(_GF_PLATEAU_FACTOR * delta_min, _GF_PLATEAU_MAX_CHANGE)
-        for (_, g_new), (_, g_old) in zip(chain[:-1], chain[1:]):
+        for (_, g_new), (_, g_old) in itertools.pairwise(chain):
             for g0, g1, scale in zip(g_old, g_new, axis_scales):
                 change = np.max(np.abs(g1 - g0)) / max(np.max(np.abs(g1)), np.finfo(float).tiny)
                 if not change * scale < limit:
@@ -468,10 +471,7 @@ def _greens_function_change(alphas, betas, block_widths, delta, omegaP=None, cac
             state = cache[0] = _IncrementalBlockCF(omegaP)
         G_new = state.advance(alphas, betas, block_widths)
         cache[1] = state.consumed
-        if len(alphas) < 2:
-            dG = G_new
-        else:
-            dG = state.dG
+        dG = G_new if len(alphas) < 2 else state.dG
         # Wrong-sign spectral weight is read off the inverse of the running G, which is G^{-1}_0.
         gs_new = np.linalg.inv(G_new)
         if np.any(np.diagonal(gs_new.imag, axis1=1, axis2=2) * np.sign(delta) < 0):

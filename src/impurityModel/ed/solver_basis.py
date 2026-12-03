@@ -237,8 +237,8 @@ def prepare_solver_basis(
     ``bath_split`` is the caller's ``(valence, conduction)`` bath classification, in either shape
     ``ImpurityModel.bath_states`` takes (a dict of flat index lists, or of lists of index lists). When given
     it is used as is -- the caller classified on the levels it fitted. ``None`` derives the split from
-    the occupations of the filled bath block (:func:`classify_bath_occupation`). A split that does not cover the non-impurity orbitals exactly once
-    raises ``ValueError``.
+    the occupations of the filled bath block (:func:`classify_bath_occupation`). A split that does not cover the
+    non-impurity orbitals exactly once raises ``ValueError``.
     """
     # construct local, interacting, hamiltonian (in the caller's input/correlated basis B)
     h_input = assemble_interacting_operator(h0, dc, u)

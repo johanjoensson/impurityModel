@@ -18,7 +18,7 @@ from typing import Optional, Tuple
 
 import numpy as np
 
-__all__ = ["LocalOperators", "SiteFrame", "single_particle_lsj_matrices", "shell_operator_matrices", "site_frames"]
+__all__ = ["LocalOperators", "SiteFrame", "shell_operator_matrices", "single_particle_lsj_matrices", "site_frames"]
 
 _SOURCES = ("rspt", "file", "spherical", "index")
 _FRAMES = ("global", "local")
@@ -126,8 +126,8 @@ class LocalOperators:
                 raise ValueError(f"dipole must have shape (3, {n}, {n}), got {d.shape}")
             object.__setattr__(self, "dipole", d)
         ops = []
-        for u, anti in self.symmetry_ops:
-            u = np.asarray(u, dtype=complex)
+        for u_in, anti in self.symmetry_ops:
+            u = np.asarray(u_in, dtype=complex)
             if u.ndim != 2 or u.shape[0] != u.shape[1] or (n is not None and u.shape[0] != n):
                 raise ValueError(f"symmetry operation has shape {u.shape}, expected ({n}, {n})")
             ops.append((u, bool(anti)))
@@ -156,7 +156,7 @@ class LocalOperators:
         shells = shell_operator_matrices(rot, shell_ls)
         n = rot.shape[0]
         total = [sum((s[k] for s in shells), np.zeros((n, n), dtype=complex)) for k in range(6)]
-        lz, lp, lm, sz, sp, sm = total
+        lz, lp, _lm, sz, sp, _sm = total
         ops = cls(sz=sz, s_plus=sp, lz=lz, l_plus=lp, source="spherical", frame="local")
         if site_rotation is None:
             return ops
@@ -291,7 +291,10 @@ class SiteFrame:
         if self.is_identity:
             return f"local frame = global frame (residual {self.residual:.1e})"
         ax = ", ".join(f"{x:+.4f}" for x in self.axis)
-        return f"rotated by {np.degrees(self.angle):.3f} deg about ({ax}) relative to the global frame (residual {self.residual:.1e})"
+        return (
+            f"rotated by {np.degrees(self.angle):.3f} deg about ({ax}) relative to the global frame "
+            f"(residual {self.residual:.1e})"
+        )
 
 
 def _nearest_rotation(m):
@@ -388,4 +391,4 @@ def operators_from_header(block):
     return LocalOperators(source=block.get("source", "file"), frame=block.get("frame", "local"), **kwargs)
 
 
-__all__ += ["operators_to_header", "operators_from_header"]
+__all__ += ["operators_from_header", "operators_to_header"]

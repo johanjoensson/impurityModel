@@ -128,7 +128,8 @@ class BasisOptions:
 
 #: The Green's-function support options a run uses when the options leave them unset (always):
 #: importance-pruned growth at this tolerance and this many swap-refinement rounds (a unit the cap does not bind is
-#: not refined). ``0`` switches either off. An unset option is an absent archive attribute and reads back as unset, so a replay uses these defaults.
+#: not refined). ``0`` switches either off. An unset option is an absent archive attribute and reads back as
+#: unset, so a replay uses these defaults.
 DEFAULT_GF_PRUNE_TOL = 1e-3
 DEFAULT_GF_REFINE_ROUNDS = 3
 #: The second-order growth rule's tolerance when the options leave both growth rules unset: the default growth rule
@@ -703,8 +704,8 @@ _CLI = {
         "--gf-refine-rounds",
         "Swap refinement of a unit the determinant cap froze: up to this many rounds of swapping the least "
         "important retained determinants for the most important discovered ones at the same cap (default: 3; 0 "
-        "is off; an archive that did not set it replays with the default). Needs the discovered matrix; costs minutes per "
-        "capped unit.",
+        "is off; an archive that did not set it replays with the default). Needs the discovered matrix; costs "
+        "minutes per capped unit.",
     ),
     "gf_refine_tol": (
         "--gf-refine-tol",

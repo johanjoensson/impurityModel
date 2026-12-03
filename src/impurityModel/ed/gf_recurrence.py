@@ -211,10 +211,11 @@ def choose_matrix_mode(
     refinement) and the discovered-key matrix fits ``MATRIX_MEMORY_SAFETY`` of the rank's share on every
     rank, else ``"retained"``: never ``"none"`` from this estimate, which prices at the cap -- the freeze re-prices the
     ``P H P`` matrix against the real ``P`` (``_ApplyEngine._fits_now``) and falls back to matrix-free there. No memory
-    budget (the guard is off) always fits. ``P`` is priced at ``min(cap, GROWTH_PRICE_FACTOR * |starting basis|)`` determinants spread over the
-    ranks (the starting basis when the cap is unbounded), ``K`` at :data:`K_OVER_P_ESTIMATE` times that. ``report`` (a dict)
-    receives the numbers the decision used. ``refine_shifts`` (the number of scoring shifts a refinement will
-    accumulate, conjugates included) adds the accumulator's ``2 * shifts * |P_local| * width`` complex entries, times
+    budget (the guard is off) always fits. ``P`` is priced at ``min(cap, GROWTH_PRICE_FACTOR * |starting basis|)``
+    determinants spread over the ranks (the starting basis when the cap is unbounded), ``K`` at
+    :data:`K_OVER_P_ESTIMATE` times that. ``report`` (a dict) receives the numbers the decision used. ``refine_shifts``
+    (the number of scoring shifts a refinement will accumulate, conjugates included) adds the accumulator's
+    ``2 * shifts * |P_local| * width`` complex entries, times
     :data:`REFINE_SKEW` for the routing hash's imbalance, to the price of the discovered mode: a unit whose matrix
     fits but matrix plus accumulator does not runs the retained mode, without a refinement. ``pt2`` (the second-order
     growth rule asked for; replicated): a matrix that does not fit at that price is priced again at the starting basis
@@ -709,8 +710,8 @@ def _pt2_accumulator_fits(support, matrix, width):
     :meth:`GrowthScorer.thin`) or ``"decline"`` (the amplitude rule takes over). **Collective** whenever a budget is
     set; replicated verdict, and the bytes are the worst rank's. Called once, at the scorer's first fold, where the
     first shell is in and ``matrix.n_k_local`` is real: the accumulator holds ``(|K|, n_z, p)`` and ``(|K|, n_z, w)``
-    arrays of ``PT2_ACC_DTYPE`` (``width`` is ``p + w``; ``REFINE_SKEW`` is the buffers' own geometric over-allocation). It grows
-    with ``K`` after this, which the measured guard (``SupportDecisions.over_memory_budget``) holds.
+    arrays of ``PT2_ACC_DTYPE`` (``width`` is ``p + w``; ``REFINE_SKEW`` is the buffers' own geometric over-allocation).
+    It grows with ``K`` after this, which the measured guard (``SupportDecisions.over_memory_budget``) holds.
 
     The rule gives way in this order, so it runs whenever it can: the whole mesh inside ``MATRIX_MEMORY_SAFETY`` of the
     guard's budget (room left for the growth), else the halved mesh inside it, else the halved mesh inside the whole
@@ -1255,14 +1256,14 @@ def block_Green_discovered(
     cut and its first-shell cut. ``refine`` (a :class:`~impurityModel.ed.gf_refinement.RefineSpec` with ``rounds > 0``)
     swaps the least important retained determinants of a unit the cap froze for the most important discovered ones
     (``"discovered"`` mode only; the record lands in ``cap_info["refine"]``). The determinant cap is
-    ``basis.truncation_threshold``; ``prune_tol > 0`` turns on importance pruning; ``pt2_tol`` (``None``: off) is the second-order rule that
-    replaces it (``doc/plans/pt2_growth_rule.md``).
-    A frontier row is admitted when one block's amplitude squared clears ``eta^2``.
+    ``basis.truncation_threshold``; ``prune_tol > 0`` turns on importance pruning; ``pt2_tol`` (``None``: off) is the
+    second-order rule that replaces it (``doc/plans/pt2_growth_rule.md``). A frontier row is admitted when one block's
+    amplitude squared clears ``eta^2``.
     """
     pt2_tol = 0.0 if pt2_tol is None else float(pt2_tol)
-    if pt2_tol > 0.0:  # arguments only: replicated, and refused before any collective
-        if prune_tol is not None and float(prune_tol) > 0.0:
-            raise ValueError(f"pt2_tol replaces the amplitude rule prune_tol; got both ({pt2_tol!r}, {prune_tol!r})")
+    # Arguments only: replicated, and refused before any collective.
+    if pt2_tol > 0.0 and prune_tol is not None and float(prune_tol) > 0.0:
+        raise ValueError(f"pt2_tol replaces the amplitude rule prune_tol; got both ({pt2_tol!r}, {prune_tol!r})")
     comm = basis.comm
     rank = comm.rank if comm is not None else 0
     n = len(psi_arr)

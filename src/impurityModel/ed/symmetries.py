@@ -964,9 +964,9 @@ def impurity_block_structure(
     orbitals that the one-body + hybridization symmetry keeps separate.
 
     In a symmetry-adapted single-particle basis (impurity one-body block diagonalised, as
-    the caller supplies it or :func:`impurity_symmetry_rotation` constructs it) ``M`` is diagonal and this yields the maximally-split
-    structure — for a cubic d-shell, ten ``1x1`` blocks with the ``eg`` and ``t2g`` orbitals
-    detected as *identical* (one inequivalent Green's function per irrep and spin).
+    the caller supplies it or :func:`impurity_symmetry_rotation` constructs it) ``M`` is diagonal and this yields the
+    maximally-split structure — for a cubic d-shell, ten ``1x1`` blocks with the ``eg`` and ``t2g`` orbitals detected as
+    *identical* (one inequivalent Green's function per irrep and spin).
 
     Blocks are returned in the **local** impurity index convention (``0 .. n_imp-1`` over the
     sorted ``impurity_orbitals``), matching what
