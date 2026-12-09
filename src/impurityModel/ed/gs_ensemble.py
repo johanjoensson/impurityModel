@@ -32,7 +32,7 @@ from impurityModel.ed.sector_ensemble import (
     weight_interval,
     winner_plan,
 )
-from impurityModel.ed.sector_solver import SectorPlanStore
+from impurityModel.ed.sector_solver import GsHandoff, SectorPlanStore
 from impurityModel.ed.truncation_flags import is_cap_bound
 
 
@@ -276,6 +276,8 @@ def solve_charge_sector_ensemble(
         pinned_box[0] = pinned_of(solved[0].trial_N0) if solved else pinned_box[0]
         return plan_ensemble(solved, tau, attainable=attainable).needs
 
+    # The walk's window certificates, for the members' thermal solves (B2); dropped when the members are done.
+    handoff = GsHandoff(energy_cut(tau))
     search = find_ground_state_sector(
         h_op,
         impurity_orbitals,
@@ -297,6 +299,7 @@ def solve_charge_sector_ensemble(
         spin_layout=spin_layout,
         more_totals=needs_of if mixed_valence else None,
         prune_window=energy_cut(tau) if config.GS_SECTOR_PRUNE.get() else None,
+        handoff=handoff,
     )
     winner_total = sum(search.occupation.values())
     pinned_box[0] = pinned_of(search.occupation)
@@ -336,6 +339,7 @@ def solve_charge_sector_ensemble(
         plan_store=plan_store,
         shift=shift,
         spin_layout=spin_layout,
+        handoff=handoff,
     )
     members = plan.members
     refused_reason = plan.refused_reason
@@ -387,6 +391,7 @@ def solve_charge_sector_ensemble(
         del state, es
         if bad is not None:
             break  # the winner, kept alone
+    handoff.clear()
     # The realised energies and partition functions are the eigensolver's, rank-local: a near tie must not order
     # (or weight) the members differently on different ranks. One broadcast, unconditional on every rank.
     if comm is not None:

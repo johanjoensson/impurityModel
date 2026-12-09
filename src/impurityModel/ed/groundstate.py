@@ -30,7 +30,7 @@ from impurityModel.ed.memory_estimate import (
 from impurityModel.ed.mpi_root import on_root
 from impurityModel.ed.orbits import build_orbits
 from impurityModel.ed.sector_certify import WINDOW_OVERTAKE_WARN, certification_plan, describe_plan, window_overtake
-from impurityModel.ed.sector_solver import SectorPlanStore, solve_certified
+from impurityModel.ed.sector_solver import GsHandoff, SectorPlanStore, solve_certified
 from impurityModel.ed.seed_sectors import _images as seed_images
 from impurityModel.ed.seed_sectors import gather_seed
 from impurityModel.ed.symmetries import PARITY_TERM_TOL
@@ -321,6 +321,7 @@ def solve_sector(
     shift=0.0,
     spin_layout=None,
     prune_above=None,
+    handoff=None,
 ):
     """One charge sector, solved for the requested ``manifold``: :class:`SectorSolve`.
 
@@ -354,6 +355,10 @@ def solve_sector(
         so far plus its thermal window, replicated). A sector whose every class bound lies above it stops after
         pass 1, its solver's ``convergence_report`` says ``pruned``, and it is not recorded in ``plan_store``:
         its verdicts are pass-1 bounds, not a certification another shift may skip classes on.
+    handoff : GsHandoff or None
+        One ground-state call's certificates (:class:`~impurityModel.ed.sector_solver.GsHandoff`). A certified
+        ``Lowest`` solve certifies for ``handoff.window`` and files its certificate there; a certified ``Within``
+        solve of the same sector, shift and operator takes it and skips the class expansions.
     """
     config.assert_uniform(comm)  # public entry (review H-GS3)
     # One call is one *sector solve* -- the unit the occupation walk and the double-counting search
@@ -473,8 +478,20 @@ def solve_sector(
                 if verbose and (comm is None or comm.rank == 0):
                     print(f"  sector {store_key[0]}: {describe_plan(certification)}", flush=True)
                 orbits = _orbits_for(h_op, basis, manifold, spin_layout)
+                # The handoff (B2): the walk certifies for the thermal window and files the certificate; the thermal
+                # solve of the same sector, shift and operator takes it instead of certifying again. `take` is
+                # collective and reached on every rank (`handoff` and `manifold` are replicated).
+                lowest = isinstance(manifold, Lowest)
+                certificate = None
+                if handoff is not None and not lowest:
+                    certificate = handoff.take(store_key, shift, h_op, window, comm)
+                    if certificate is not None:
+                        only = None
+                        solver_trace.note("certificate_reused", n0=store_key[0])
+                walk_window = handoff.window if handoff is not None and lowest and only is None else None
+                held = None
                 with solver_trace.timed("certify"):
-                    es, psis, sector_basis, sector_solver, verdicts = solve_certified(
+                    out = solve_certified(
                         h_op,
                         basis,
                         certification,
@@ -487,13 +504,19 @@ def solve_sector(
                         only=only,
                         occupation_orbitals=None if store is None else store.active_orbitals,
                         prune_above=prune_above,
+                        certify_window=walk_window,
+                        certificate=certificate,
                     )
+                    if walk_window is not None:
+                        *out, held = out
+                    es, psis, sector_basis, sector_solver, verdicts = out
                     if only is not None and store.violated(store_key, shift, verdicts):
                         # Some class came out above its certified tangent: the classes this shift
                         # skipped cannot be trusted either. Certify the sector afresh.
                         solver_trace.note("certify_tangent_violation", n0=store_key[0])
                         store.recertified.add(store_key)
-                        es, psis, sector_basis, sector_solver, verdicts = solve_certified(
+                        walk_window = handoff.window if handoff is not None and lowest else None
+                        out = solve_certified(
                             h_op,
                             basis,
                             certification,
@@ -505,11 +528,17 @@ def solve_sector(
                             verbose=verbose,
                             occupation_orbitals=store.active_orbitals,
                             prune_above=prune_above,
+                            certify_window=walk_window,
                         )
+                        if walk_window is not None:
+                            *out, held = out
+                        es, psis, sector_basis, sector_solver, verdicts = out
                         # The fresh certification replaces the stale record and is a full one.
                         only = None
                         replace_record = True
                 pruned = bool((sector_solver.convergence_report or {}).get("pruned"))
+                if held is not None and not pruned:
+                    handoff.put(store_key, shift, h_op, held)
                 if store is not None and not pruned:
                     store.record(store_key, certification, shift, verdicts, replace=replace_record)
                 if only is None and not pruned:
@@ -609,6 +638,7 @@ def calc_energy(
     shift=0.0,
     spin_layout=None,
     prune_above=None,
+    handoff=None,
 ):
     """The ground-state energy of one charge sector: a :class:`SectorEnergy`.
 
@@ -646,6 +676,7 @@ def calc_energy(
         shift=shift,
         spin_layout=spin_layout,
         prune_above=prune_above,
+        handoff=handoff,
     )
     convergence = getattr(solver, "convergence_report", None) or {}
     residual = convergence.get("residual_pt2")
@@ -910,6 +941,7 @@ def find_ground_state_sector(
     spin_layout=None,
     more_totals=None,
     prune_window=None,
+    handoff=None,
 ):
     """
     Find the charge sector with the lowest energy, compare N0 - 1, N0 and N0 + 1: :class:`SectorSearch`.
@@ -953,6 +985,10 @@ def find_ground_state_sector(
     bound of any of them is above that line pass 2 is skipped. Such a sector can neither win nor enter the window,
     and its record says ``pruned``. ``None`` solves every trial sector in full (the double-counting search, which
     compares sector energies at many shifts, and ``GS_SECTOR_PRUNE=off``).
+
+    handoff (default None): a :class:`~impurityModel.ed.sector_solver.GsHandoff`. Every certified trial sector is
+    then certified for ``handoff.window`` and its certificate filed there; when the walk ends, only the sectors
+    whose optimistic energy lies inside that window of the lowest keep theirs, for the thermal solves to take.
 
     truncation_threshold (default None): global cap on the number of Slater determinants in
     the basis; when the basis would grow past it, only the currently most important
@@ -1079,6 +1115,7 @@ def find_ground_state_sector(
                 shift=shift,
                 spin_layout=spin_layout,
                 prune_above=prune_above,
+                handoff=handoff,
             )
         e_trial = solved_sector.energy
         energy_cache[key] = SectorRecord(
@@ -1336,6 +1373,12 @@ def find_ground_state_sector(
                 trial[movable[0]] += t - sum(trial.values())
                 get_energy(canonical_split(trial, sizes, frozen_occupations))
             solved = tuple(energy_cache.values())
+    if handoff is not None:
+        # Only a sector that can be a member keeps its certificate (the records and the window are replicated).
+        e_low = min(r.energy for r in solved)
+        handoff.keep_only(
+            {k for k, r in energy_cache.items() if r.energy - (r.residual_pt2 or 0.0) - e_low < handoff.window}
+        )
     # Decided on rank 0 and broadcast: every input is replicated, but the verdict steers a print, and two ranks
     # disagreeing on it would be a bug that only shows as a missing line.
     diagnostics = sector_diagnostics(solved, winner.total)
@@ -1442,11 +1485,13 @@ def solve_member(
     shift,
     spin_layout,
     warn_neighbours,
+    handoff=None,
 ):
     """The thermal manifold of the sector ``search.occupation`` (the second step of :func:`solve_ground_state`).
 
     Shared by the single-sector path and by every member of a charge-sector ensemble, which passes the walk's
-    ``search`` with ``occupation`` (and ``truncation_report``) replaced by the member's.
+    ``search`` with ``occupation`` (and ``truncation_report``) replaced by the member's. ``handoff`` holds the walk's
+    window certificates (:class:`~impurityModel.ed.sector_solver.GsHandoff`): the member's is taken, not redone.
     """
     es, psis, basis, solver = solve_sector(
         h_op,
@@ -1469,6 +1514,7 @@ def solve_member(
         plan_store=plan_store,
         shift=shift,
         spin_layout=spin_layout,
+        handoff=handoff,
     )
     # The sector this search settled on. It cannot be recovered from the basis: the CIPSI expansion
     # widened the impurity occupation window (build_excited_restrictions is called with
@@ -1626,6 +1672,7 @@ def solve_ground_state(
     _warn_frozen_leak(h_op, impurity_orbitals, frozen_occupations, comm)
     if plan_store is None:
         plan_store = SectorPlanStore()
+    handoff = GsHandoff(energy_cut(tau))
     search = find_ground_state_sector(
         h_op,
         impurity_orbitals,
@@ -1646,8 +1693,9 @@ def solve_ground_state(
         shift=shift,
         spin_layout=spin_layout,
         prune_window=energy_cut(tau) if config.GS_SECTOR_PRUNE.get() else None,
+        handoff=handoff,
     )
-    return solve_member(
+    ground_state = solve_member(
         search,
         h_op,
         impurity_orbitals,
@@ -1666,7 +1714,10 @@ def solve_ground_state(
         shift=shift,
         spin_layout=spin_layout,
         warn_neighbours=warn_neighbours,
+        handoff=handoff,
     )
+    handoff.clear()  # per call: nothing certified here outlives it
+    return ground_state
 
 
 def sector_bounds(impurity_orbitals, frozen_occupations):

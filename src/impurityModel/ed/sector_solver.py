@@ -710,6 +710,8 @@ def solve_certified(
     orbits=None,
     occupation_orbitals=None,
     prune_above=None,
+    certify_window=None,
+    certificate=None,
 ):
     """A certified sector solve for ``manifold``: ``(es, psis, basis, solver, verdicts)``.
 
@@ -724,6 +726,12 @@ def solve_certified(
     expanded for the window. Collective.
 
     ``prune_above`` is :func:`certify_sector`'s, for ``Lowest`` only (a ``Within`` solve is never pruned).
+
+    ``certify_window`` (``Lowest`` only, a window width): certify the classes as a ``Within`` solve of that window
+    would -- every class inside it continued, its keys and weights kept -- and return a sixth element, the
+    :class:`WindowCertificate` a later ``Within`` solve of the same sector, shift and window starts from (``None``
+    for a pruned sector). ``certificate`` (``Within`` only): that certificate; the class expansions are not run
+    again, only the thermal union and its window solve.
     """
     comm = basis.comm
     verbose_memory = bool(verbose) and (comm is None or comm.rank == 0)
@@ -738,29 +746,38 @@ def solve_certified(
                 dense_cutoff=dense_cutoff,
                 slater_weight_min=slater_weight_min,
                 verbose=verbose,
+                within=None if certify_window is None else float(certify_window),
                 only=only,
                 occupation_orbitals=occupation_orbitals,
                 ranking_cap=ranking_cap,
                 prune_above=prune_above,
             )
             phase.dets = result[2].size
-        return result
-    with measured_phase("class expansions", comm, verbose=verbose_memory) as phase:
-        es, psis, winner_basis, _solver, verdicts, kept = certify_sector(
-            h_op,
-            basis,
-            plan,
-            expand_kwargs=expand_kwargs,
-            dense_cutoff=dense_cutoff,
-            slater_weight_min=slater_weight_min,
-            verbose=verbose,
-            within=float(manifold.max_energy),
-            only=only,
-            occupation_orbitals=occupation_orbitals,
-            ranking_cap=ranking_cap,
-        )
-        phase.dets = winner_basis.size
-    del es, _solver, winner_basis
+        if certify_window is None:
+            return result
+        es, psis, winner_basis, solver, verdicts, kept = result
+        held = None if kept is None else WindowCertificate(psis, verdicts, kept, float(certify_window))
+        return es, psis, winner_basis, solver, verdicts, held
+    if certificate is not None:
+        # The walk certified this sector for this very window (:class:`GsHandoff`): its classes are not run again.
+        psis, verdicts, kept = certificate.psis, certificate.verdicts, certificate.kept
+    else:
+        with measured_phase("class expansions", comm, verbose=verbose_memory) as phase:
+            es, psis, winner_basis, _solver, verdicts, kept = certify_sector(
+                h_op,
+                basis,
+                plan,
+                expand_kwargs=expand_kwargs,
+                dense_cutoff=dense_cutoff,
+                slater_weight_min=slater_weight_min,
+                verbose=verbose,
+                within=float(manifold.max_energy),
+                only=only,
+                occupation_orbitals=occupation_orbitals,
+                ranking_cap=ranking_cap,
+            )
+            phase.dets = winner_basis.size
+        del es, _solver, winner_basis
     # The largest seed 2 S_z bounds 2 S_max: the partners' rows stop there.
     max_two_sz = max(abs(label[0] or 0) for label in plan.labels.values())
     n_orb = basis.num_spin_orbitals
@@ -889,6 +906,64 @@ def solve_certified(
             flush=True,
         )
     return es, psis, merged, solver, verdicts
+
+
+@dataclass
+class WindowCertificate:
+    """A sector's class certification for a thermal window, as :func:`solve_certified`'s ``Within`` solve uses it.
+
+    ``psis`` is the winning class's lowest state (this rank's rows), ``verdicts`` every class's verdict, ``kept`` the
+    :class:`~impurityModel.ed.sector_certify.KeptClasses` inside ``window``. Consumed once: the window solve clears
+    ``kept``.
+    """
+
+    psis: object
+    verdicts: list
+    kept: object
+    window: float
+
+
+class GsHandoff:
+    """The walk's window certificates, held for the thermal solves of one ground-state call and then dropped.
+
+    The occupation walk certifies each sector with the thermal window (``window``) instead of for its lowest state
+    alone, so the in-window classes keep their pass-2 keys; the thermal solve of the winner (or of each ensemble
+    member) starts from them instead of certifying the sector a second time (UO2: 208 s). A certificate is filed
+    under ``(sector key, shift)`` and handed out only to a solve of the same operator object, shift and window,
+    agreed on every rank. It never outlives the call that made it: the next DMFT iteration, double-counting shift or
+    Sigma evaluation certifies afresh (no warm start across calls).
+    """
+
+    def __init__(self, window):
+        self.window = float(window)
+        self._held = {}
+
+    def put(self, store_key, shift, h_op, certificate):
+        self._held[(store_key, float(shift))] = (h_op, certificate)
+
+    def take(self, store_key, shift, h_op, window, comm):
+        """The certificate of ``store_key`` at ``shift`` for this operator and window, removed; else ``None``.
+
+        Collective on ``comm``: every rank must agree that it holds a matching one, or none is used.
+        """
+        held = self._held.pop((store_key, float(shift)), None)
+        match = held is not None and held[0] is h_op and abs(held[1].window - float(window)) <= 1e-12 * max(1.0, window)
+        if comm is not None:
+            from mpi4py import MPI
+
+            match = comm.allreduce(match, op=MPI.LAND)
+        return held[1] if match else None
+
+    def keep_only(self, sector_keys):
+        """Drop every certificate whose sector (``store_key[0]``) is not in ``sector_keys``."""
+        for key in [k for k in self._held if k[0][0] not in sector_keys]:
+            del self._held[key]
+
+    def clear(self):
+        self._held.clear()
+
+    def __len__(self):
+        return len(self._held)
 
 
 #: Added to the measured spread of the classes' ``<N_imp>`` when bounding how far two class energies

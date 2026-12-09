@@ -607,8 +607,8 @@ def test_a_solve_above_its_certified_tangent_is_a_violation():
 
 
 def test_the_ground_state_certifies_its_winning_sector_once(monkeypatch):
-    """``solve_ground_state``'s walk and thermal solve share one store: the thermal solve expands only
-    the classes inside its window, not every class of the sector a second time."""
+    """``solve_ground_state``'s walk and thermal solve share one store and one handoff: the thermal solve does not
+    expand every class of the sector a second time."""
     from impurityModel.ed import sector_certify, sector_solver
     from impurityModel.ed.groundstate import solve_ground_state
 
@@ -630,7 +630,9 @@ def test_the_ground_state_certifies_its_winning_sector_once(monkeypatch):
         return np.sort(np.real(gs.es)), calls["n"]
 
     es_shared, n_shared = run()
+    # Fresh: no store record and no walk certificate (:class:`sector_solver.GsHandoff`) to start from.
     monkeypatch.setattr(sector_solver.SectorPlanStore, "jobs_at", lambda self, key, mu, window=0.0: None)
+    monkeypatch.setattr(sector_solver.GsHandoff, "take", lambda self, *a, **k: None)
     es_fresh, n_fresh = run()
     assert n_shared < n_fresh
     np.testing.assert_allclose(es_shared, es_fresh, atol=1e-10)

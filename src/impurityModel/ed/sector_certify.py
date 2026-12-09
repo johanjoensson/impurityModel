@@ -623,8 +623,8 @@ def certify_sector(
     Only their keys are held between the passes, and only the best solve so far is kept alive.
 
     ``within`` (an energy window) also returns, as a sixth element, the determinant keys of every
-    class inside the window above the winner -- the winner's first. ``only`` (job indices)
-    restricts the expansions to those jobs (:meth:`SectorPlanStore.jobs_at`).
+    class inside the window above the winner -- the winner's first (``None`` for a pruned sector).
+    ``only`` (job indices) restricts the expansions to those jobs (:meth:`SectorPlanStore.jobs_at`).
 
     ``ranking_cap`` (:func:`effective_ranking_cap`) ends a pass-1 expansion when its basis reaches that size,
     bounded by :func:`_cap_tail`. The contenders for pass 2 among those classes are fixed once, on the pass-1
@@ -633,7 +633,7 @@ def certify_sector(
     cut a class on a margin that one member's head start made. Pass 2 runs at the basis's full cap, from the
     pass-1 keys, and its solve replaces the pass-1 one of the same job even when it is not lower.
 
-    ``prune_above`` (an energy, replicated; only without ``within``) is where the sector stops mattering: the
+    ``prune_above`` (an energy, replicated) is where the sector stops mattering: the
     occupation walk's lowest energy so far plus its thermal window. When every class's lower bound after pass 1
     (:func:`sector_lower_bound`) lies above it, pass 2 is skipped -- the sector can neither win nor enter the
     window -- and the winner's solver reports ``pruned`` with ``residual_pt2`` the distance from its energy down
@@ -714,7 +714,7 @@ def certify_sector(
             run(k, ranking=True)
     # Pruned: no class can bring the sector to `prune_above`, so none is continued.
     pruned_at = None
-    if prune_above is not None and within is None and verdict_of:
+    if prune_above is not None and verdict_of:
         lowest_bound = sector_lower_bound(verdict_of.values())
         if lowest_bound > prune_above:
             pruned_at = lowest_bound
@@ -773,7 +773,10 @@ def certify_sector(
                 flush=True,
             )
     kept = None
-    if within is not None:
+    if within is not None and pruned_at is not None:
+        keys.clear()
+        weights.clear()
+    elif within is not None:
         floor = e_min()
         inside = _classes_in_window(verdict_of, keys, floor, within)
         winner = best[1]
