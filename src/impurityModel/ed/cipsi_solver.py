@@ -802,7 +802,8 @@ class CIPSISolver:
         ``(admitted_mask, stats)`` with the ``last_selection``-shaped stats dict.
 
         ``stats["residual_pt2"]`` is the importance of every candidate *not* admitted, for any
-        reason; see :meth:`expand`'s ``e_pt2_tol``.
+        reason; see :meth:`expand`'s ``e_pt2_tol``. ``stats["scored_pt2"]`` is that of every candidate,
+        admitted or not. ``discarded_de2_mass`` is part of ``residual_pt2``, never in addition to it.
 
         ``stats["subthreshold_de2_mass"]`` is the PT2 importance of candidates that never
         passed ``mask`` (typically ``scores >= de2_min``) at all -- unconditional, unlike
@@ -836,6 +837,10 @@ class CIPSISolver:
             # is the whole Epstein-Nesbet PT2 correction of the reference states -- the estimate of
             # how far their energies are from converged.
             "residual_pt2": self._allreduce_sum(float(scores[~mask].sum())),
+            # Every candidate's importance, admitted or not: the Epstein-Nesbet PT2 correction of the reference
+            # states this round scored, i.e. how far their energies are from converged before this round's
+            # admissions. What `sector_certify._cap_tail` bounds a class stopped at the ranking cap by.
+            "scored_pt2": self._allreduce_sum(float(scores.sum())),
         }
         return mask, stats
 

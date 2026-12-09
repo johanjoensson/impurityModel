@@ -56,8 +56,8 @@ RANK_PATIENCE = 3
 RANK_DROP_TOL = 1e-3
 
 
-#: The remaining drop of a ranked class is bounded by a geometric tail of its largest recent drop,
-#: at the largest recent drop ratio but at least this one (a slower decay than any measured).
+#: The remaining drop of a ranked class is bounded by a geometric tail of its recent drops, at the largest recent
+#: drop ratio but at least this one (a slower decay than any measured).
 RANK_RATIO_CAP = 0.9
 
 
@@ -65,10 +65,14 @@ RANK_RATIO_CAP = 0.9
 RANK_FLOOR = 1e-3
 
 
-#: A class pass 1 stops at the ranking cap has not settled: what it may still fall by is this multiple of its
-#: PT2 estimate (residual plus the mass the cap left out), at least :data:`RANK_FLOOR`, at least the geometric
-#: tail of its last drops, or -- when its trajectory is not monotone or too short to extrapolate -- as much as
-#: it has already fallen. A calibrated margin, not a bound.
+#: A class pass 1 stops at the ranking cap has not settled: what it may still fall by is this multiple of the larger
+#: of its Epstein-Nesbet PT2 (``scored_pt2`` of its last selection round) and the geometric tail of its *last* drop,
+#: at least :data:`RANK_FLOOR` -- or, when its trajectory is not monotone or too short to extrapolate, as much as it
+#: has already fallen. A calibrated margin, not a bound: on the 170 capped classes of the 2026-12 replays (UO2, SMO2,
+#: alpha-Ce, FCC Ni; ``debug/gs_uo2_2026-12/findings.md``) the PT2 alone undershot the true remaining drop in 35, by
+#: up to 100x, and the geometric tail alone by 3-5x; their maximum at this multiple cut no class that the full
+#: solve put within 10 mRy of its sector's lowest. The tail of the *largest* recent drop -- the first, before the
+#: decay -- overshot by up to 1e4 (2.5 Ry on UO2), so nothing was ever cut.
 RANK_KAPPA = 2.0
 
 
@@ -76,9 +80,15 @@ effective_ranking_cap = config.effective_ranking_cap
 
 
 def _cap_tail(energies, selection):
-    """How far a class stopped at the ranking cap may still fall (:data:`RANK_KAPPA`; see there)."""
+    """How far a class stopped at the ranking cap may still fall (:data:`RANK_KAPPA`; see there).
+
+    ``energies`` is the class's variational energy after each cycle; ``selection`` its solver's
+    ``last_selection`` (the round that grew the basis to the cap), or ``None``.
+    """
     selection = selection or {}
-    pt2 = abs(float(selection.get("residual_pt2") or 0.0)) + abs(float(selection.get("discarded_de2_mass") or 0.0))
+    # The whole PT2 of the scored references; `discarded_de2_mass` is part of `residual_pt2`, and both are part of
+    # this. Older stats (no `scored_pt2`) fall back to the residual alone.
+    pt2 = abs(float(selection.get("scored_pt2", selection.get("residual_pt2")) or 0.0))
     tail = max(RANK_KAPPA * pt2, RANK_FLOOR)
     drops = [energies[i] - energies[i + 1] for i in range(len(energies) - 1)]
     recent = drops[len(drops) - RANK_PATIENCE :]
@@ -86,7 +96,7 @@ def _cap_tail(energies, selection):
         ratios = [recent[i] / recent[i - 1] for i in range(1, len(recent)) if recent[i - 1] > 1e-12]
         if not any(r > 1.0 for r in ratios):
             rho = min(max([RANK_RATIO_CAP] + ratios), 1.0 - 1e-6)
-            return max(tail, RANK_KAPPA * max(recent) * rho / (1.0 - rho))
+            return max(tail, RANK_KAPPA * recent[len(recent) - 1] * rho / (1.0 - rho))
     # Not monotone, or too short to extrapolate: it may fall as far again as it already has.
     return max(tail, float(energies[0] - energies[len(energies) - 1]) if energies else 0.0)
 
@@ -159,6 +169,9 @@ class ClassVerdict:
     #: not continue it: ``energy`` is an upper bound at that size, ``lower`` what it may still fall to. ``None``
     #: for a class that converged, settled, or was continued at the full cap.
     ranking_cap: int | None = None
+    #: Where ``energy``'s error bar comes from: ``"converged"`` (the expansion's own residual PT2), ``"settled"``
+    #: (:func:`_ranking_remaining`), ``"ranking cap"`` (:func:`_cap_tail`) or ``"leaked"`` (its state left its class).
+    bound_source: str = "converged"
 
 
 @dataclass(frozen=True)
@@ -552,6 +565,7 @@ def _expand_job(
         energy - tail if ranked else float("nan"),
         levels,
         int(ranking_cap) if ranked and at_cap[0] else None,
+        "leaked" if leaked else ("ranking cap" if ranked and at_cap[0] else ("settled" if ranked else "converged")),
     )
     if comm is not None:
         fields = comm.bcast(fields, root=0)
@@ -661,9 +675,15 @@ def certify_sector(
             cls = "" if job.seed_class is None else f" class {job.seed_class}"
             note = " (leaked)" if verdict.stopped_early else (" (ranked)" if verdict.ranked else "")
             bound = ", memory-bound" if verdict.memory_bound else (", cap-bound" if verdict.cap_bound else "")
+            # A ranked class's error bar is a margin on what it may still fall by, not its PT2: say which.
+            error = (
+                f"bound {verdict.energy - verdict.lower:.1e} ({verdict.bound_source})"
+                if verdict.ranked
+                else f"PT2 {verdict.residual_pt2:.1e}"
+            )
             print(
                 f"  [pass {1 if ranking else 2}] {label}{cls}: E = {verdict.energy:.8f} ({verdict.n_dets:,} "
-                f"determinants{bound}, PT2 {verdict.residual_pt2:.1e}, {timings[k][-1]:.0f} s){note}",
+                f"determinants{bound}, {error}, {timings[k][len(timings[k]) - 1]:.0f} s){note}",
                 flush=True,
             )
         # A pass-2 solve of the job whose pass-1 solve is `best` replaces it: the continued basis is the one at

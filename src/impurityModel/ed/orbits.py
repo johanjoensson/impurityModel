@@ -298,6 +298,7 @@ class Orbits:
             "discarded_de2_mass": max(candidate_mass - admitted_mass, 0.0) if max_new is not None else 0.0,
             "subthreshold_de2_mass": _allreduce(comm, float(scores[~preselect].sum())),
             "residual_pt2": max(everything - admitted_mass, 0.0),
+            "scored_pt2": everything,
         }
         return new_keys, stats
 

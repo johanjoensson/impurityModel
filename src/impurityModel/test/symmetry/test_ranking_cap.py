@@ -44,10 +44,10 @@ def test_the_ranking_cap_follows_the_cap_in_force(monkeypatch, setting, cap, exp
 
 def test_a_class_stopped_at_the_cap_gets_a_margin_from_its_pt2_its_floor_and_its_trajectory():
     settled = [-1.0, -1.01, -1.015, -1.0175, -1.01875]  # drops 1e-2, 5e-3, 2.5e-3, 1.25e-3: ratio 0.5
-    tail = _cap_tail(settled, {"residual_pt2": 4e-2, "discarded_de2_mass": 1e-2})
-    assert tail == pytest.approx(2.0 * 5e-2)  # kappa * (residual + discarded) beats the extrapolation
-    assert _cap_tail(settled, {"residual_pt2": 0.0}) == pytest.approx(
-        max(RANK_FLOOR, 2.0 * 5e-3 * 0.9 / 0.1)  # the geometric tail of the largest recent drop
+    tail = _cap_tail(settled, {"scored_pt2": 5e-2, "residual_pt2": 4e-2, "discarded_de2_mass": 1e-2})
+    assert tail == pytest.approx(2.0 * 5e-2)  # kappa * the round's whole PT2 beats the extrapolation
+    assert _cap_tail(settled, {"scored_pt2": 0.0}) == pytest.approx(
+        max(RANK_FLOOR, 2.0 * 1.25e-3 * 0.9 / 0.1)  # the geometric tail of the last drop
     )
     # Not monotone: it may fall as far again as it already has.
     bouncing = [-1.0, -1.2, -1.1, -1.3, -1.25]
@@ -55,6 +55,24 @@ def test_a_class_stopped_at_the_cap_gets_a_margin_from_its_pt2_its_floor_and_its
     # Too short to extrapolate: the same rule.
     assert _cap_tail([-1.0, -1.4], None) == pytest.approx(0.4)
     assert _cap_tail([], None) == RANK_FLOOR
+
+
+def test_the_discarded_mass_is_not_counted_on_top_of_the_residual_it_is_part_of():
+    flat = [-1.0, -1.0, -1.0, -1.0]
+    # Stats without `scored_pt2` (older solvers): the residual alone, never residual + discarded.
+    assert _cap_tail(flat, {"residual_pt2": 4e-2, "discarded_de2_mass": 3e-2}) == pytest.approx(2.0 * 4e-2)
+    assert _cap_tail(flat, {"scored_pt2": 6e-2, "residual_pt2": 4e-2, "discarded_de2_mass": 3e-2}) == pytest.approx(
+        2.0 * 6e-2
+    )
+
+
+def test_a_decayed_trajectory_is_extrapolated_from_its_last_drop_and_not_its_first():
+    """UO2, 2026-12: drops 0.137, 4e-3, 3e-4 at the ranking cap gave a 2.47 Ry margin -- the first drop times 9 times
+    kappa -- on a class whose remaining drop was 2e-4. Nothing was ever cut."""
+    energies = [-12.0, -12.137, -12.141, -12.1413]
+    tail = _cap_tail(energies, {"scored_pt2": 1.3e-3})
+    assert tail == pytest.approx(max(2.0 * 1.3e-3, 2.0 * 3e-4 * 0.9 / 0.1, RANK_FLOOR))
+    assert tail < 1e-2
 
 
 def _capped(job, energy, tail, ranking_cap=100):
@@ -254,3 +272,16 @@ def test_the_cap_line_names_the_ranking_cap(monkeypatch):
     assert "first ranked at 125,000" in describe_gs_cap(NS(source="auto", gs=1_000_000))
     monkeypatch.setenv("GS_RANKING_CAP", "off")
     assert "ranked" not in describe_gs_cap(NS(source="auto", gs=1_000_000))
+
+
+def test_a_selection_round_reports_its_whole_pt2_with_the_residual_and_the_discarded_mass_inside_it():
+    solver = SimpleNamespace(basis=SimpleNamespace(is_distributed=False, comm=None))
+    solver._allreduce_sum = lambda value: value
+    solver._top_k_mask = lambda scores, keys, k: CIPSISolver._top_k_mask(solver, scores, keys, k)
+    scores = np.array([5e-2, 3e-2, 1e-2, 4e-3, 1e-7])
+    keys = [bytes([k]) for k in range(len(scores))]
+    mask = scores >= 1e-6
+    _admitted, stats = CIPSISolver._admit_top(solver, scores, mask, 2, keys)
+    assert stats["scored_pt2"] == pytest.approx(scores.sum())
+    assert stats["residual_pt2"] == pytest.approx(1e-2 + 4e-3 + 1e-7)
+    assert stats["discarded_de2_mass"] == pytest.approx(1e-2 + 4e-3)  # part of the residual, not on top of it

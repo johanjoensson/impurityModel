@@ -326,3 +326,17 @@ def test_an_orbit_larger_than_the_budget_is_skipped_and_a_cut_never_comes_back_e
     taken = _select_by_budget(scores, sizes, np.ones(3, dtype=bool), 8, None)
     assert taken.tolist() == [False, True, True]  # the big orbit never fits; it must not stop the ones behind it
     assert _select_by_budget(np.array([2.0, 2.0]), np.array([5, 5]), np.ones(2, dtype=bool), 6, None).any()
+
+
+@pytest.mark.mpi
+@pytest.mark.parametrize("max_new", [None, 8])
+def test_an_orbit_selection_reports_the_whole_scored_pt2_and_the_residual_inside_it(max_new):
+    comm = MPI.COMM_WORLD
+    basis = _basis(comm)
+    orbits = _orbits4()
+    mine = _two_electron_dets()[comm.rank :: comm.size]
+    scores = 1.0 / (1.0 + (orbits.pattern(mine) == 2).sum(axis=1))
+    _new, stats = orbits.select_new(basis, _keys_of(mine, 1), scores, np.ones(len(mine), dtype=bool), max_new)
+    every = _two_electron_dets()
+    assert stats["scored_pt2"] == pytest.approx(float((1.0 / (1.0 + (orbits.pattern(every) == 2).sum(axis=1))).sum()))
+    assert stats["discarded_de2_mass"] <= stats["residual_pt2"] + 1e-12 <= stats["scored_pt2"] + 2e-12
