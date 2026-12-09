@@ -204,9 +204,11 @@ class CapRefiner:
     list of determinants), since it is retained across every later cycle alongside the live basis.
     """
 
-    def __init__(self, e_tol, max_cycles):
+    def __init__(self, e_tol, max_cycles, patience=2):
         self.e_tol = e_tol
         self.max_cycles = max_cycles
+        #: Non-improving cycles in a row that end the refinement.
+        self.patience = int(patience)
         self.best_e0 = None
         self._keys = None
         self._psis = None
@@ -217,7 +219,8 @@ class CapRefiner:
         self._no_improve = 0
 
     def observe(self, basis: Basis, e0, psi_refs, e_ref, cycles, cap_bound=False):
-        """Record this cycle's lowest energy; True when refinement should stop (no gain twice, or out of cycles)."""
+        """Record this cycle's lowest energy; True when refinement should stop (``patience`` cycles in a row without a
+        gain above ``e_tol``, or out of cycles)."""
         improved = self.best_e0 is None or e0 < self.best_e0 - self.e_tol
         self._snapshot_this_cycle = False
         if self.best_e0 is None or e0 < self.best_e0:
@@ -229,7 +232,7 @@ class CapRefiner:
             self._keys, self._psis, self._e_ref = keys, psi_refs, e_ref
             self._cap_bound = bool(cap_bound)
         self._no_improve = 0 if improved else self._no_improve + 1
-        return self._no_improve >= 2 or cycles >= self.max_cycles
+        return self._no_improve >= self.patience or cycles >= self.max_cycles
 
     def note_selection_on_snapshot(self, cap_bound):
         """Fold in what the selection of this cycle found *on the basis just snapshotted*.

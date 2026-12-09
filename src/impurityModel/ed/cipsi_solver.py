@@ -1012,8 +1012,13 @@ class CIPSISolver:
         least important determinants (by eigenvector amplitude, collective top-K),
         admits the best de2-ranked candidates into the freed room, and
         re-diagonalizes; cycles stop when the ground-state energy changes by less
-        than ``cap_e_tol`` or after ``max_cap_cycles`` cycles. ``truncation_report``
-        records whether (and how) the cap bound the expansion.
+        than ``cap_e_tol`` twice in a row, or after ``max_cap_cycles`` cycles. With
+        ``e_pt2_tol`` above ``cap_e_tol`` a cycle must gain ``e_pt2_tol`` to count, and
+        the first that does not ends it: refinement finer than the accuracy asked for
+        only churns (UO2, 2026-12: every capped class spent two 20 s cycles at a constant
+        229k determinants moving by under 1e-7). The best basis is kept and restored
+        either way. ``truncation_report`` records whether (and how) the cap bound the
+        expansion.
 
         ``memory_budget_bytes``, optional
             Per-rank byte budget (e.g. ``memory_estimate.available_bytes_per_rank(comm) *
@@ -1081,7 +1086,9 @@ class CIPSISolver:
         # Matrix snapshots are kept only while this call runs (see `_build_h_matrix`).
         self._snapshot_budget = memory_budget_bytes
         self._h_matrix = None
-        refiner = CapRefiner(cap_e_tol, max_cap_cycles)
+        # A cycle at the cap must gain the accuracy asked for to count as progress; below it, one is enough to stop.
+        settle_tol = max(float(cap_e_tol), float(e_pt2_tol or 0.0))
+        refiner = CapRefiner(settle_tol, max_cap_cycles, patience=1 if settle_tol > float(cap_e_tol) else 2)
         measuring = memory_budget_bytes is not None
         cap_cycles = 0
         e0 = np.inf

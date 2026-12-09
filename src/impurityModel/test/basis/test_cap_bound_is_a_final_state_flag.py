@@ -5,6 +5,8 @@ the kept basis re-admitted, the discarded PT2 mass is zero) must not read as ``[
 a cap that dropped weight or candidate mass must.
 """
 
+from types import SimpleNamespace
+
 import pytest
 from mpi4py import MPI
 
@@ -110,3 +112,37 @@ def test_refiner_stopped_records_who_ended_the_expansion(comm):
     assert solver.refiner_stopped is True, "cap 6 binds for several cycles: the refiner ends it"
     flags = comm.allgather(solver.refiner_stopped)
     assert len(set(flags)) == 1
+
+
+def test_one_capped_cycle_below_the_asked_accuracy_ends_the_refinement():
+    """UO2, 2026-12: at a constant 229k determinants two more cycles moved the energy by under 1e-7, 20 s each."""
+    from impurityModel.ed.cipsi_budget import CapRefiner
+
+    basis = SimpleNamespace(local_basis=[], n_bytes=1)
+    churn = [-12.10540, -12.105399911, -12.105400005, -12.105400010]  # at the cap: +8.9e-8, then -9e-8 steps
+    fine = CapRefiner(e_tol=1e-8, max_cycles=10)
+    settled = CapRefiner(e_tol=1e-5, max_cycles=10, patience=1)
+    stops_fine = [fine.observe(basis, e, None, None, k + 1) for k, e in enumerate(churn)]
+    stops_settled = [settled.observe(basis, e, None, None, k + 1) for k, e in enumerate(churn)]
+    assert stops_settled.index(True) == 1  # the first cycle that gained less than e_pt2_tol
+    assert stops_fine.index(True) == 2
+
+
+@pytest.mark.parametrize("comm", COMMS)
+def test_the_refiner_settles_at_e_pt2_tol_when_it_is_the_larger(comm, monkeypatch):
+    from impurityModel.ed import cipsi_solver
+    from impurityModel.ed.cipsi_budget import CapRefiner
+
+    seen = []
+
+    class Recording(CapRefiner):
+        def __init__(self, e_tol, max_cycles, patience=2):
+            seen.append((e_tol, patience))
+            super().__init__(e_tol, max_cycles, patience)
+
+    monkeypatch.setattr(cipsi_solver, "CapRefiner", Recording)
+    for e_pt2_tol, expected in ((None, (1e-8, 2)), (1e-12, (1e-8, 2)), (1e-5, (1e-5, 1))):
+        solver = _make_solver(comm, truncation_threshold=6)
+        solver.basis.verbose = False
+        solver.expand(_hamiltonian(), Within.thermal(solver.basis.tau), de2_min=GS_DE2_MIN, e_pt2_tol=e_pt2_tol)
+        assert seen.pop() == expected
