@@ -709,6 +709,7 @@ def solve_certified(
     only=None,
     orbits=None,
     occupation_orbitals=None,
+    prune_above=None,
 ):
     """A certified sector solve for ``manifold``: ``(es, psis, basis, solver, verdicts)``.
 
@@ -721,6 +722,8 @@ def solve_certified(
     expansion, so the cap has to bound it too. A class at the winning energy that does not fit is cut
     to the room left (its nearest partner rows first), any other stops the union. The union is then
     expanded for the window. Collective.
+
+    ``prune_above`` is :func:`certify_sector`'s, for ``Lowest`` only (a ``Within`` solve is never pruned).
     """
     comm = basis.comm
     verbose_memory = bool(verbose) and (comm is None or comm.rank == 0)
@@ -738,6 +741,7 @@ def solve_certified(
                 only=only,
                 occupation_orbitals=occupation_orbitals,
                 ranking_cap=ranking_cap,
+                prune_above=prune_above,
             )
             phase.dets = result[2].size
         return result

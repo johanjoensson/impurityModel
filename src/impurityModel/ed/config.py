@@ -341,6 +341,18 @@ GS_CERTIFY_MAX_SEED = Knob(
     seed is solved by a single expansion, uncertified.""",
 )
 
+GS_SECTOR_PRUNE = Knob(
+    name="GS_SECTOR_PRUNE",
+    kind="bool",
+    default=True,
+    group="groundstate",
+    doc="""Stop the occupation walk's solve of a charge sector after the ranking pass when no symmetry class of it
+    can come within the thermal window (``energy_cut(tau)``) of the lowest energy found so far: the lowest bound
+    of its classes is above that line. Such a sector can neither win nor be a mixed-valence member; the walk table
+    marks it ``pruned``. On UO2 this skips the full solves of N=1 and N=3 (127 and 76 mRy above, bounds within
+    20 mRy of their pass-1 energies). ``0`` solves every trial sector in full.""",
+)
+
 GS_RANKING_CAP = Knob(
     name="GS_RANKING_CAP",
     kind="str",
@@ -587,6 +599,7 @@ KNOBS: dict[str, Knob] = _register(
     GS_MAX_BLOCK_WIDTH,
     GS_CERTIFY_MAX_SEED,
     GS_RANKING_CAP,
+    GS_SECTOR_PRUNE,
     GS_CERTIFY_WINDOW,
     GS_CERTIFY_WINDOW_FACTOR,
     GS_SELECTION_CHUNK,

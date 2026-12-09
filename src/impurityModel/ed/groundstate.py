@@ -4,6 +4,7 @@ from typing import NamedTuple
 import numpy as np
 
 from impurityModel.ed import config, memory_estimate, solver_trace
+from impurityModel.ed.average import energy_cut
 from impurityModel.ed.basis_generation import SeedWindow
 from impurityModel.ed.basis_restrictions import (
     build_excited_restrictions,
@@ -319,6 +320,7 @@ def solve_sector(
     plan_store=None,
     shift=0.0,
     spin_layout=None,
+    prune_above=None,
 ):
     """One charge sector, solved for the requested ``manifold``: :class:`SectorSolve`.
 
@@ -347,6 +349,11 @@ def solve_sector(
         a sector is then certified once, and at other shifts only the classes that can still be
         lowest are expanded (:class:`~impurityModel.ed.sector_solver.SectorPlanStore`). A record is
         reused only at the seed size, accuracy and cap it was made with.
+    prune_above : float or None
+        For a certified ``Lowest`` solve: the energy above which the sector no longer matters (the walk's lowest
+        so far plus its thermal window, replicated). A sector whose every class bound lies above it stops after
+        pass 1, its solver's ``convergence_report`` says ``pruned``, and it is not recorded in ``plan_store``:
+        its verdicts are pass-1 bounds, not a certification another shift may skip classes on.
     """
     config.assert_uniform(comm)  # public entry (review H-GS3)
     # One call is one *sector solve* -- the unit the occupation walk and the double-counting search
@@ -479,6 +486,7 @@ def solve_sector(
                         verbose=verbose,
                         only=only,
                         occupation_orbitals=None if store is None else store.active_orbitals,
+                        prune_above=prune_above,
                     )
                     if only is not None and store.violated(store_key, shift, verdicts):
                         # Some class came out above its certified tangent: the classes this shift
@@ -496,13 +504,15 @@ def solve_sector(
                             slater_weight_min=slaterWeightMin,
                             verbose=verbose,
                             occupation_orbitals=store.active_orbitals,
+                            prune_above=prune_above,
                         )
                         # The fresh certification replaces the stale record and is a full one.
                         only = None
                         replace_record = True
-                if store is not None:
+                pruned = bool((sector_solver.convergence_report or {}).get("pruned"))
+                if store is not None and not pruned:
                     store.record(store_key, certification, shift, verdicts, replace=replace_record)
-                if only is None:
+                if only is None and not pruned:
                     # A full certification: say whether the seed window had room to spare.
                     overtake = window_overtake(certification, verdicts)
                     if overtake is not None and store is not None:
@@ -566,7 +576,9 @@ class SectorEnergy(NamedTuple):
     when unknown. ``cap_bound`` says the cap or the memory guard held the final basis
     (:func:`~impurityModel.ed.truncation_flags.is_cap_bound` of ``truncation_report``), which is also what a
     source that has no report to give (the double-counting search's cached solves) can still tell.
-    All five are rank-replicated.
+    ``pruned`` says the solve stopped after pass 1 because no class could reach the walk's window
+    (:func:`solve_sector`'s ``prune_above``): ``energy`` is then an upper bound and ``energy - residual_pt2`` the
+    lowest the sector may reach. All six are rank-replicated.
     """
 
     energy: float
@@ -574,6 +586,7 @@ class SectorEnergy(NamedTuple):
     residual_pt2: float | None = None
     certified: bool | None = None
     cap_bound: bool = False
+    pruned: bool = False
 
 
 def calc_energy(
@@ -595,6 +608,7 @@ def calc_energy(
     plan_store=None,
     shift=0.0,
     spin_layout=None,
+    prune_above=None,
 ):
     """The ground-state energy of one charge sector: a :class:`SectorEnergy`.
 
@@ -631,6 +645,7 @@ def calc_energy(
         plan_store=plan_store,
         shift=shift,
         spin_layout=spin_layout,
+        prune_above=prune_above,
     )
     convergence = getattr(solver, "convergence_report", None) or {}
     residual = convergence.get("residual_pt2")
@@ -639,11 +654,14 @@ def calc_energy(
         float(np.min(es)),
         None if residual is None else float(residual),
         None if certified is None else bool(certified),
+        bool(convergence.get("pruned")),
     )
-    # One broadcast carries all three: the residual and the verdict are replicated by construction (allreduced
-    # selection statistics), but the energy is replicated only to roundoff, and the pair is read together.
-    e0, residual, certified = detail if comm is None else comm.bcast(detail, root=0)
-    return SectorEnergy(e0, solver.truncation_report, residual, certified, is_cap_bound(solver.truncation_report))
+    # One broadcast carries all four: the residual and the verdict are replicated by construction (allreduced
+    # selection statistics), but the energy is replicated only to roundoff, and they are read together.
+    e0, residual, certified, pruned = detail if comm is None else comm.bcast(detail, root=0)
+    return SectorEnergy(
+        e0, solver.truncation_report, residual, certified, is_cap_bound(solver.truncation_report), pruned
+    )
 
 
 def hartree_fock_seed_occupation(
@@ -717,6 +735,8 @@ class SectorRecord(NamedTuple):
     certified: bool | None
     cap_bound: bool
     truncation_report: dict | None
+    #: Stopped after pass 1, out of the walk's window (:class:`SectorEnergy`): ``energy`` is an upper bound.
+    pruned: bool = False
 
     @property
     def total(self):
@@ -889,6 +909,7 @@ def find_ground_state_sector(
     shift=0.0,
     spin_layout=None,
     more_totals=None,
+    prune_window=None,
 ):
     """
     Find the charge sector with the lowest energy, compare N0 - 1, N0 and N0 + 1: :class:`SectorSearch`.
@@ -925,6 +946,13 @@ def find_ground_state_sector(
         line print at ``V_SUMMARY``, the per-trial basis-generation windows at ``V_DETAIL``.
         A plain ``bool`` degrades gracefully: ``True`` behaves like ``V_SUMMARY`` (int
         subclass of bool in Python), ``False`` like the terse default.
+
+    prune_window (default None): an energy window (the thermal window, ``energy_cut(tau)``). A trial sector is
+    then solved only until it is clear it lies above the lowest energy found so far plus this window
+    (:func:`solve_sector`'s ``prune_above``): pass 1 of its certification ranks every class, and when the lowest
+    bound of any of them is above that line pass 2 is skipped. Such a sector can neither win nor enter the window,
+    and its record says ``pruned``. ``None`` solves every trial sector in full (the double-counting search, which
+    compares sector energies at many shifts, and ``GS_SECTOR_PRUNE=off``).
 
     truncation_threshold (default None): global cap on the number of Slater determinants in
     the basis; when the basis would grow past it, only the currently most important
@@ -1027,6 +1055,9 @@ def find_ground_state_sector(
         if sector_energy is not None:
             solved_sector = sector_energy(trial_N0)
         else:
+            # Replicated: every cached energy was broadcast.
+            floor = min((r.energy for r in energy_cache.values()), default=np.inf)
+            prune_above = None if prune_window is None or not np.isfinite(floor) else floor + float(prune_window)
             solved_sector = calc_energy(
                 h_op,
                 impurity_orbitals,
@@ -1047,6 +1078,7 @@ def find_ground_state_sector(
                 plan_store=plan_store,
                 shift=shift,
                 spin_layout=spin_layout,
+                prune_above=prune_above,
             )
         e_trial = solved_sector.energy
         energy_cache[key] = SectorRecord(
@@ -1056,6 +1088,7 @@ def find_ground_state_sector(
             solved_sector.certified,
             solved_sector.cap_bound,
             solved_sector.truncation_report,
+            bool(getattr(solved_sector, "pruned", False)),
         )
         if best_cached_key is None or e_trial < energy_cache[best_cached_key].energy:
             best_cached_key = key
@@ -1093,6 +1126,10 @@ def find_ground_state_sector(
             print("Impurity occupation search:")
             print(header)
         reported_sectors.add(key)
+        record = energy_cache.get(key)
+        if record is not None and record.pruned:
+            bound = record.energy - (record.residual_pt2 or 0.0)
+            note = (note + "  " if note else "") + f"pruned: lowest bound {bound:.6f}, not solved past ranking"
         row = f"  {sum(trial.values()):>5d}" + "".join(f"  {trial[i]:>7d}" for i in frozen_keys)
         row += f"  {energy:>14.6f}" if np.isfinite(energy) else f"  {'out of range':>14}"
         print(f"{row}  {note}".rstrip(), flush=True)
@@ -1608,6 +1645,7 @@ def solve_ground_state(
         plan_store=plan_store,
         shift=shift,
         spin_layout=spin_layout,
+        prune_window=energy_cut(tau) if config.GS_SECTOR_PRUNE.get() else None,
     )
     return solve_member(
         search,

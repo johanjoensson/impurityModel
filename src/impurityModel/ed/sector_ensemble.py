@@ -162,6 +162,11 @@ def plan_ensemble(
     records = sorted(solved, key=lambda r: (r.energy, r.total))
     e_min = float(records[0].energy)
     admitted = [r for r in records if r.energy - (r.residual_pt2 or 0.0) - e_min < cut]
+    # A pruned sector's bound was above the walk's lowest energy plus this window when it was solved, and the
+    # lowest energy only falls: admitting one means the walk and the plan disagree on the window.
+    wrongly = [r.total for r in admitted if getattr(r, "pruned", False)]
+    if wrongly:
+        raise RuntimeError(f"plan_ensemble: pruned sector(s) {wrongly} inside the thermal window {cut:.3e}")
     totals = {r.total for r in solved}
     needs = []
     lo, hi = min(r.total for r in admitted), max(r.total for r in admitted)

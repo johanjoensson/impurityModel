@@ -14,6 +14,7 @@ from typing import NamedTuple
 import numpy as np
 
 from impurityModel.ed import config
+from impurityModel.ed.average import energy_cut
 from impurityModel.ed.groundstate import (
     GS_DE2_MIN,
     GS_E_PT2_TOL,
@@ -295,6 +296,7 @@ def solve_charge_sector_ensemble(
         shift=shift,
         spin_layout=spin_layout,
         more_totals=needs_of if mixed_valence else None,
+        prune_window=energy_cut(tau) if config.GS_SECTOR_PRUNE.get() else None,
     )
     winner_total = sum(search.occupation.values())
     pinned_box[0] = pinned_of(search.occupation)

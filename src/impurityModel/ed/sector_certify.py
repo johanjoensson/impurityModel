@@ -172,6 +172,9 @@ class ClassVerdict:
     #: Where ``energy``'s error bar comes from: ``"converged"`` (the expansion's own residual PT2), ``"settled"``
     #: (:func:`_ranking_remaining`), ``"ranking cap"`` (:func:`_cap_tail`) or ``"leaked"`` (its state left its class).
     bound_source: str = "converged"
+    #: For a class stopped at the ranking cap: the Epstein-Nesbet PT2 of the round that grew it to the cap
+    #: (``scored_pt2``), which :func:`sector_lower_bound` bounds the sector by. ``nan`` otherwise.
+    cap_pt2: float = float("nan")
 
 
 @dataclass(frozen=True)
@@ -494,6 +497,7 @@ def _expand_job(
     energies = []
     remaining = [None]
     weight = [1.0]
+    cap_pt2 = [float("nan")]
 
     def hook(sv, e_ref, psi_refs):
         e0 = float(np.min(e_ref))
@@ -511,6 +515,8 @@ def _expand_job(
                 # The cap first binds: rank on what the basis gives (the last selection round is a standard
                 # PT2 estimate of it), continue only if it can still win.
                 remaining[0] = _cap_tail(energies, sv.last_selection)
+                selection = sv.last_selection or {}
+                cap_pt2[0] = abs(float(selection.get("scored_pt2", selection.get("residual_pt2")) or 0.0))
                 at_cap[0] = True
                 stop = True
         return stop
@@ -566,6 +572,7 @@ def _expand_job(
         levels,
         int(ranking_cap) if ranked and at_cap[0] else None,
         "leaked" if leaked else ("ranking cap" if ranked and at_cap[0] else ("settled" if ranked else "converged")),
+        cap_pt2[0] if ranked and at_cap[0] else float("nan"),
     )
     if comm is not None:
         fields = comm.bcast(fields, root=0)
@@ -601,6 +608,7 @@ def certify_sector(
     only=None,
     occupation_orbitals=None,
     ranking_cap=None,
+    prune_above=None,
 ):
     """Expand every job of ``plan`` from ``basis`` (the seed) and return the lowest.
 
@@ -624,6 +632,14 @@ def certify_sector(
     continued together or not at all -- because the lowest energy falls during pass 2 and would otherwise
     cut a class on a margin that one member's head start made. Pass 2 runs at the basis's full cap, from the
     pass-1 keys, and its solve replaces the pass-1 one of the same job even when it is not lower.
+
+    ``prune_above`` (an energy, replicated; only without ``within``) is where the sector stops mattering: the
+    occupation walk's lowest energy so far plus its thermal window. When every class's lower bound after pass 1
+    (:func:`sector_lower_bound`) lies above it, pass 2 is skipped -- the sector can neither win nor enter the
+    window -- and the winner's solver reports ``pruned`` with ``residual_pt2`` the distance from its energy down
+    to that bound, so ``energy - residual_pt2`` is the bound. The bound is per sector, never per class: on the
+    2026-12 replays a class's PT2 undershot its own remaining drop by up to 100x, while the sector's lowest class
+    bound held in every sector (``debug/gs_uo2_2026-12/findings.md``, S0.2).
     """
     comm = basis.comm if basis.is_distributed else None
     rank = comm.rank if comm is not None else 0
@@ -696,9 +712,22 @@ def certify_sector(
     for k in range(len(plan.jobs)):
         if plan.jobs[k].image_of is None and (wanted is None or k in wanted):
             run(k, ranking=True)
+    # Pruned: no class can bring the sector to `prune_above`, so none is continued.
+    pruned_at = None
+    if prune_above is not None and within is None and verdict_of:
+        lowest_bound = sector_lower_bound(verdict_of.values())
+        if lowest_bound > prune_above:
+            pruned_at = lowest_bound
+            if verbose and rank == 0:
+                print(
+                    f"  pass 2 skipped: the sector's lowest bound {lowest_bound:.8f} is "
+                    f"{1e3 * (lowest_bound - prune_above):.3f} mRy above the walk's lowest energy plus its window",
+                    flush=True,
+                )
     # Pass 2, most promising first. The lowest energy only falls, so re-test before each.
     candidates = sorted(
-        (k for k, v in verdict_of.items() if v.ranked and not v.stopped_early), key=lambda k: verdict_of[k].lower
+        (k for k, v in verdict_of.items() if v.ranked and not v.stopped_early and pruned_at is None),
+        key=lambda k: verdict_of[k].lower,
     )
     frozen.update(_ranking_contenders(verdict_of, candidates, reach))
     for q in [q for q in keys if verdict_of[q].ranking_cap is not None and q not in frozen]:
@@ -790,6 +819,11 @@ def certify_sector(
         keys.clear()
         weights.clear()
     _energy, _k, es, psis, class_basis, solver = best
+    if pruned_at is not None:
+        # The sector's error bar reaches down to its bound: `energy - residual_pt2` is what it may still fall to.
+        solver.convergence_report = dict(
+            solver.convergence_report or {}, residual_pt2=float(_energy - pruned_at), converged=False, pruned=True
+        )
     # The winner carries the full cap whatever pass solved it: later users of its basis (the thermal window,
     # the sector's state) grow it under the cap the caller asked for.
     class_basis.truncation_threshold = basis.truncation_threshold
@@ -897,6 +931,25 @@ def _image_keys(keys, sp, n_orb, n_bytes):
     packed = np.packbits(sp.map_bits(_bits(dets, n_orb)), axis=1)
     packed = np.pad(packed, ((0, 0), (0, n_bytes - packed.shape[1])))
     return ManyBodyState.from_keys([SlaterDeterminant.from_bytes(bytes(row)) for row in packed])
+
+
+def sector_lower_bound(verdicts):
+    """The lowest energy any class of a sector may still reach, by the sector-level rule (replicated with the verdicts).
+
+    A class stopped at the ranking cap contributes ``energy - max(RANK_KAPPA * cap_pt2, RANK_FLOOR)`` less its
+    error bar; any other its :func:`_bound` less :func:`_bound_error` (a converged class: its energy less its error
+    bar). Not the class's own :func:`_cap_tail`: its trajectory term exists to keep a *class* from being cut, and on
+    UO2, where pass 1 reaches the cap in three or four cycles that each grow the basis 6-10x, it extrapolated
+    0.09-0.37 Ry and pruned no sector 76-127 mRy out. The PT2 rule held as a *sector* bound in all 19 sectors of
+    the 2026-12 replays, by 1e-5 to 0.2 Ry, at ``RANK_KAPPA`` (``debug/gs_uo2_2026-12/findings.md``, S0.2).
+    """
+
+    def bound(v):
+        if v.ranking_cap is not None and np.isfinite(v.cap_pt2):
+            return v.energy - max(RANK_KAPPA * v.cap_pt2, RANK_FLOOR) - _bound_error(v)
+        return _bound(v) - _bound_error(v)
+
+    return min((bound(v) for v in verdicts), default=float("inf"))
 
 
 def _bound(verdict):
