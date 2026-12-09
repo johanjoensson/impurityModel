@@ -55,8 +55,11 @@ _EIGENSTATE_PAD = 10
 _SNAPSHOT_BUDGET_FRACTION = 0.1
 
 #: Bytes per stored image entry of a ``keep_frontier`` matrix as priced before it is built: the 24 B element plus
-#: the share of the key store its frontier rows add.
-_FRONTIER_BYTES_PER_ENTRY = 30
+#: the share of the key store its frontier rows add. Measured 40.7 on UO2 (2026-12, 78k local determinants);
+#: at the old 30 a matrix near the cap passed this price, was built (9.5 s, a 7 kB/determinant transient) and
+#: failed the keep test on its real size -- every capped cycle. Each solver also raises its own price to what its
+#: last build measured (:meth:`CIPSISolver._frontier_matrix_fits`).
+_FRONTIER_BYTES_PER_ENTRY = 42
 
 #: Generic start columns per eigensolve (``R``); raised to ``max_multiplicity + 1`` after a solve that found more.
 _MIN_RANDOM_COLUMNS = 4
@@ -489,6 +492,10 @@ class CIPSISolver:
         #: ``(key, matrix)``: the last Hamiltonian matrix and what it was built on, kept during
         #: :meth:`expand` only; see :data:`_SNAPSHOT_BUDGET_FRACTION`.
         self._h_matrix = None
+        #: Bytes per image entry a ``keep_frontier`` matrix is priced at (:data:`_FRONTIER_BYTES_PER_ENTRY`, raised to
+        #: what this solver's builds measured), and the mean image size of the last price check (this rank's).
+        self._frontier_price = float(_FRONTIER_BYTES_PER_ENTRY)
+        self._frontier_fanout = 0.0
         self._snapshot_budget = False
 
     def _allreduce_sum(self, value):
@@ -1471,7 +1478,8 @@ class CIPSISolver:
             op = ManyBodyOperator(H) if isinstance(H, dict) else H
             sizes = [len(image) for image in iter_local_operator_images(self.basis, op, 0.0, indices=picked)]
             fanout = float(np.mean(sizes)) if sizes else 0.0
-            fits = len(local) * fanout * _FRONTIER_BYTES_PER_ENTRY <= _SNAPSHOT_BUDGET_FRACTION * self._snapshot_budget
+            self._frontier_fanout = fanout
+            fits = len(local) * fanout * self._frontier_price <= _SNAPSHOT_BUDGET_FRACTION * self._snapshot_budget
         if self.basis.is_distributed:
             fits = self.basis.comm.allreduce(fits, op=MPI.LAND)
         return bool(fits)
@@ -1500,9 +1508,16 @@ class CIPSISolver:
                 op = ManyBodyOperator(H) if isinstance(H, dict) else H
                 comm = self.basis.comm if self.basis.is_distributed else None
                 H_mat = DistributedSparseMatrix(op, (self.basis.n_bytes + 7) // 8, comm, keep_frontier=True)
+            fresh = H_mat is not None and not reuse
             del held
             if H_mat is not None:
                 H_mat.set_p_keys(list(self.basis.local_basis))
+                n_local = len(self.basis.local_basis)
+                if fresh and n_local and self._frontier_fanout > 0:
+                    # What the price check should have charged: the next check of this solver uses it. Rank-local,
+                    # like the check itself, whose verdict is reduced.
+                    measured = H_mat.nbytes / (n_local * self._frontier_fanout)
+                    self._frontier_price = max(self._frontier_price, float(measured))
                 keep = (
                     self._snapshot_budget is None or H_mat.nbytes <= _SNAPSHOT_BUDGET_FRACTION * self._snapshot_budget
                 )
