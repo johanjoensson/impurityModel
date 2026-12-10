@@ -28,6 +28,7 @@ from impurityModel.ed.gf_refinement import (
     g0_check_shifts,
     g0_zero_shifts,
 )
+from impurityModel.ed.gf_units import GfRunState, gf_run_scope, gf_run_state
 from impurityModel.ed.greens_function import (
     build_full_greens_function,
     get_Greens_function,
@@ -516,16 +517,17 @@ def _holds_the_global_ground(first, es, e_ref):
     return bool(first or float(np.min(np.real(np.asarray(es)))) < e_ref)
 
 
-def _inherit_gf_caps(basis, shared):
-    """Give ``basis`` the auto GF caps the dominant member pinned, except those below its own support.
+def _inherit_gf_caps(basis_size, shared):
+    """The auto GF caps a member inherits from the first member's (``shared``), except those below its own support.
 
     A calculation has one cap, so a later member normally runs at the pinned number. A pinned cap smaller than the
-    member's own ground-state basis would freeze its units at their seeds (the floor in
-    ``gf_units._colors_affording``), so such a pin is left out and that kernel is sized afresh for the member.
+    member's own ground-state basis (``basis_size`` determinants) would freeze its units at their seeds (the floor
+    in ``gf_units._colors_affording``), so such a pin is left out and that kernel is sized afresh for the member.
+    ``shared`` ``None`` (no member has pinned yet) inherits nothing.
     """
-    if shared is None or getattr(basis, "_auto_gf_caps", None) is not None:
-        return
-    basis._auto_gf_caps = {key: pin for key, pin in shared.items() if pin[0] >= int(basis.size)}
+    if shared is None:
+        return {}
+    return {key: pin for key, pin in shared.items() if pin[0] >= int(basis_size)}
 
 
 def calc_selfenergy(
@@ -697,9 +699,6 @@ def calc_selfenergy(
             )
             return None
         first = running["z"] == 0.0
-        # The auto GF cap is sized once, by the dominant member's first stage, and every later member runs at the
-        # same cap: a calculation has one cap, not one per member (the pins live on the basis object).
-        _inherit_gf_caps(ground_state_basis, running["gf_caps"])
         restrictions = ground_state_basis.restrictions
         if restrictions is not None:
             report("Restrictions on ground-state occupation:", level=V_DETAIL)
@@ -773,7 +772,7 @@ def calc_selfenergy(
         gs_matsubara, gs_realaxis, gf_report = solve_gf(inequivalent_blocks, gf_refine)
 
         if running["gf_caps"] is None:
-            running["gf_caps"] = getattr(ground_state_basis, "_auto_gf_caps", None)
+            running["gf_caps"] = gf_run_state(ground_state_basis).pins or None
         _report_phase_time(report, "Green's function", t_phase)
         # get_Greens_function resolved the estimator's operator families; the impurity Green's
         # function is the leading block of each (the whole of it for the Dyson estimator).
@@ -846,15 +845,20 @@ def calc_selfenergy(
     # dominant charge sector's states, and ``member_gf`` runs once per member inside it.
     class _GreensFunctionVisitor:
         def visit(self, member, state):
-            return member_gf(
-                state.states,
-                state.es,
-                state.basis,
-                state.truncation,
-                state.convergence,
-                label=f"[N_total = {member.total}] ",
-                member_weight=member.walk_weight,
-            )
+            # The auto GF cap is sized once, by the first member's first stage, and every later member runs at the
+            # same cap: a calculation has one cap, not one per member. The member's GF state lives in its own run
+            # scope, so the ground-state basis keeps none of it.
+            pins = _inherit_gf_caps(state.basis.size, running["gf_caps"])
+            with gf_run_scope(state.basis, GfRunState(pins=pins)):
+                return member_gf(
+                    state.states,
+                    state.es,
+                    state.basis,
+                    state.truncation,
+                    state.convergence,
+                    label=f"[N_total = {member.total}] ",
+                    member_weight=member.walk_weight,
+                )
 
     t_phase = time.perf_counter()
     _psis, _es, _basis, thermal_rho, gs_info = calc_gs(

@@ -90,8 +90,24 @@ def test_run_units_distributed_measures_it_once_for_an_auto_cap(monkeypatch):
     psi = ManyBodyState({basis.local_basis[0]: 1.0})
     for _ in range(2):
         gf_units.run_units_distributed(basis, [[psi]], np.ones(1), lambda b, u, s: u, hOp=_operator())
-    assert basis.gf_row_fanout == 11.0
+    assert gf_units.gf_run_state(basis).row_fanout == 11.0
     assert calls == [1], "measured once per calculation, then reused like the pinned cap"
+
+
+def test_a_run_scope_keeps_the_measurement_and_the_basis_keeps_nothing(monkeypatch):
+    """A consumer of a held ground state measures in its own scope; the next consumer starts afresh."""
+    calls = []
+    monkeypatch.setattr(gf_units, "_is_auto_gf", lambda basis: True)
+    monkeypatch.setattr(gf_units, "measure_gf_row_fanout", lambda basis, hOp: calls.append(1) or 11.0)
+    basis = _basis(_all_dets(), None)
+    psi = ManyBodyState({basis.local_basis[0]: 1.0})
+    for _ in range(2):
+        with gf_units.gf_run_scope(basis) as state:
+            gf_units.run_units_distributed(basis, [[psi]], np.ones(1), lambda b, u, s: u, hOp=_operator())
+            gf_units.run_units_distributed(basis, [[psi]], np.ones(1), lambda b, u, s: u, hOp=_operator())
+        assert state.row_fanout == 11.0
+        assert "_gf_run_state" not in basis.__dict__
+    assert calls == [1, 1], "once per scope"
 
 
 def _recording_measurement(monkeypatch):

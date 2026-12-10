@@ -52,6 +52,7 @@ import numpy as np
 from impurityModel.ed import config, spectra
 from impurityModel.ed.average import ThermalEnsemble
 from impurityModel.ed.degeneracy import MANIFOLD_TOL
+from impurityModel.ed.gf_units import gf_run_scope
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, inner
 from impurityModel.ed.mpi_root import on_every_rank
 from impurityModel.ed.observables import make_impurity_casimir_operators, make_spin_operators
@@ -294,18 +295,21 @@ def calc_susceptibility(
 
     # chi(z) = G_+(z) + G_-(-z): the resonant branch on (w, delta) and the anti-resonant
     # branch on (-w, -delta) — the PES/IPS mesh-negation pattern of the spectra techniques.
-    res_plus = spectra.calc_spectra(
-        hOp, tops_plus, w=w, delta=delta, extra_meshes=extra_plus, seed_transform=make_transform("+"), **common
-    )
-    res_minus = spectra.calc_spectra(
-        hOp,
-        tops_minus,
-        w=-np.asarray(w),
-        delta=-delta,
-        extra_meshes=extra_minus,
-        seed_transform=make_transform("-"),
-        **common,
-    )
+    # Both branches in one GF scope: the second runs at the cap the first pinned, and the ground-state basis keeps
+    # neither (a held ground state may feed another consumer after this one).
+    with gf_run_scope(basis):
+        res_plus = spectra.calc_spectra(
+            hOp, tops_plus, w=w, delta=delta, extra_meshes=extra_plus, seed_transform=make_transform("+"), **common
+        )
+        res_minus = spectra.calc_spectra(
+            hOp,
+            tops_minus,
+            w=-np.asarray(w),
+            delta=-delta,
+            extra_meshes=extra_minus,
+            seed_transform=make_transform("-"),
+            **common,
+        )
     if extra_plus is None:
         res_plus, res_minus = [res_plus], [res_minus]
 

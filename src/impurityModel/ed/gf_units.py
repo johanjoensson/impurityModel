@@ -9,8 +9,9 @@ color-split communicator with per-unit basis rebuild + seed redistribution
 :mod:`impurityModel.ed.greens_function`.
 """
 
+import contextlib
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, Optional
 
 import numpy as np
@@ -94,6 +95,51 @@ def _describe_gf_cap(basis, cap, layout):
     return f"determinant cap: GF {size} per unit ({how}); {layout}"
 
 
+@dataclass
+class GfRunState:
+    """What one consumer of a ground state learns about its Green's-function path, kept for that consumer alone.
+
+    ``pins`` are the auto GF caps, one per kernel (:func:`_pinned_auto_gf_cap`); ``row_fanout`` the matvec's
+    measured row fan-out on the ground-state basis (:func:`measure_gf_row_fanout`), ``None`` until measured.
+    Replicated: both come from collective, rank-invariant sizing.
+
+    A consumer installs one on the ground-state basis for its scope (:func:`gf_run_scope`), so a held ground
+    state carries nothing of one consumer's GF into the next. Without a scope, the first GF stage on a basis
+    attaches one to it for the basis's life (what spectra and RIXS stages called directly rely on).
+    """
+
+    pins: dict = field(default_factory=dict)
+    row_fanout: Optional[float] = None
+
+
+def gf_run_state(basis) -> GfRunState:
+    """The :class:`GfRunState` of ``basis``'s current GF scope (attached for the basis's life if none is open)."""
+    state = basis.__dict__.get("_gf_run_state")
+    if state is None:
+        state = GfRunState()
+        basis._gf_run_state = state
+    return state
+
+
+@contextlib.contextmanager
+def gf_run_scope(basis, state=None):
+    """Install ``state`` (a fresh :class:`GfRunState` when ``None``) on ``basis`` for the ``with`` block.
+
+    Rank-local, no collective; every rank opens and closes it at the same point of the program. On exit the
+    basis gets back what it had before (normally nothing). Yields the state, which outlives the scope.
+    """
+    state = GfRunState() if state is None else state
+    previous = basis.__dict__.get("_gf_run_state")
+    basis._gf_run_state = state
+    try:
+        yield state
+    finally:
+        if previous is None:
+            del basis._gf_run_state
+        else:
+            basis._gf_run_state = previous
+
+
 def _colors_affording(basis, unit_weights, width, reort, floor=None, equal_widths=False):
     """How many colors a GF stage may run so that every unit can afford ``floor`` determinants.
 
@@ -115,7 +161,7 @@ def _colors_affording(basis, unit_weights, width, reort, floor=None, equal_width
     replicates the ground-state basis into each color), so the floor is a target, not a guarantee.
     """
     if floor is None:
-        pinned = getattr(basis, "_auto_gf_caps", {}).get(_pin_key(reort))
+        pinned = gf_run_state(basis).pins.get(_pin_key(reort))
         floor = pinned[0] if pinned is not None else int(basis.size)
     candidates = min(basis.comm.size, len(unit_weights))
     if candidates <= 1:
@@ -201,7 +247,7 @@ def measure_gf_row_fanout(basis, hOp):
 def _row_fanout(basis):
     """The measured row fan-out on ``basis`` (:func:`measure_gf_row_fanout`), or ``None`` to use the
     SrMnO3-measured default."""
-    return getattr(basis, "gf_row_fanout", None)
+    return gf_run_state(basis).row_fanout
 
 
 def _is_auto_gf(basis):
@@ -221,16 +267,13 @@ def _pinned_auto_gf_cap(basis, rank_counts, width, reort, resident_bytes):
     A spectra or RIXS calculation runs several GF stages on one ground-state basis (IPS, PS, XAS,
     each adaptive incoming-energy round), and the resident set grows between them as caches are
     kept -- sizing each stage afresh would run parts of one spectrum at different caps. So the
-    first stage of each kernel (reort on or off) pins its number on the ground-state basis (which
-    lives exactly as long as the calculation), and later stages of that kernel reuse it. A later
+    first stage of each kernel (reort on or off) pins its number in the basis's :class:`GfRunState` (one per
+    consumer of the ground state, see :func:`gf_run_scope`), and later stages of that kernel reuse it. A later
     stage with wider units may not afford the pinned number even on one color spanning every
     rank; it is clamped to what that affords rather than trusted to a guard it may not have.
     Replicated: the sizing is collective and identical on every rank.
     """
-    pins = getattr(basis, "_auto_gf_caps", None)
-    if pins is None:
-        pins = {}
-        basis._auto_gf_caps = pins
+    pins = gf_run_state(basis).pins
     key = _pin_key(reort)
     if key not in pins:
         pins[key] = (_auto_gf_cap(basis, rank_counts, width, reort, resident_bytes), resident_bytes)
@@ -619,9 +662,9 @@ def _run_units_distributed(basis, unit_seeds, unit_weights, kernel, verbose, red
     n_units = len(unit_seeds)
     if hOp is not None and _is_auto_gf(basis) and _row_fanout(basis) is None:
         # The auto cap is sized below from the sparse path's per-determinant cost, whose largest
-        # workload-dependent term is the matvec's fan-out: measured once per calculation, here,
-        # on the ground-state basis (which lives as long as the calculation, like the pinned cap).
-        basis.gf_row_fanout = measure_gf_row_fanout(basis, hOp)
+        # workload-dependent term is the matvec's fan-out: measured once per GF scope, here, on the
+        # ground-state basis, and kept in the scope's run state like the pinned cap.
+        gf_run_state(basis).row_fanout = measure_gf_row_fanout(basis, hOp)
     if basis.comm is None or basis.comm.size <= 1:
         # The kernels clone `basis`, so the GF cap has to be on it for the duration; restored in
         # the `finally`, so the caller's (ground-state) cap survives this call on every path.

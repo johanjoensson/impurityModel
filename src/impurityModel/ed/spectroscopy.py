@@ -19,6 +19,7 @@ import numpy as np
 
 from impurityModel.ed import config
 from impurityModel.ed.block_structure import BlockStructure
+from impurityModel.ed.gf_units import gf_run_scope
 from impurityModel.ed.groundstate import GS_DE2_MIN, GS_E_PT2_TOL
 from impurityModel.ed.gs_calc import GroundStateSpec, calc_gs
 from impurityModel.ed.gs_report import ReportFiles
@@ -529,7 +530,10 @@ def calc_spectroscopy(
             gf_pt2_tol=(SolverOptions() if solver is None else solver).resolved_gf_pt2_tol,
             layout=layout,
         )
-        return run_techniques(target, requests)
+        # One GF scope over the member's PES/XAS/RIXS stages: they share its pinned caps, and the ground-state
+        # basis keeps none of them.
+        with gf_run_scope(member_basis):
+            return run_techniques(target, requests)
 
     class _SpectraVisitor:
         def visit(self, _member, state):
