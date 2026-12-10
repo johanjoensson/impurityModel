@@ -454,6 +454,12 @@ GS_MEMORY_BUDGET_SAFETY = Knob(
     `memory_estimate.DEFAULT_MEMORY_SAFETY`; `0` disables the guard and restores the pre-2026-09
     behaviour, in which an uncapped expansion grows until the kernel OOM-kills the rank.
 
+    Unset, the **ground state's** guard is instead the backstop of the memory sample its auto cap was
+    sized against: `resident + (1 + safety)/2 * available` (`memory_estimate.MemoryBudget`), above the
+    growth the cap model allows (`safety * available` on top of `resident`). The share below sits under
+    that growth whenever anything is resident, so it tripped on every basis the model sized as fitting
+    and cut UO2's auto cap from 258k to 170k (2026-12). Set, the knob gives the share below, as documented.
+
     The share is `memory_estimate.absolute_rss_budget` = `safety * (available + resident)`, not
     `safety * available_bytes_per_rank`. `available` is `MemAvailable / ranks_on_node`, i.e.
     memory that is *free* and already net of what this process holds, so a fraction of it is an

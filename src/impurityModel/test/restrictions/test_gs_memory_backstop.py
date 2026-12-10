@@ -7,6 +7,8 @@ degenerate members ended at unequal sizes. The guard is now the sample's backsto
 available``: above every basis the cap model sized as fitting.
 """
 
+from types import SimpleNamespace
+
 import pytest
 
 from impurityModel.ed import groundstate
@@ -14,6 +16,11 @@ from impurityModel.ed import memory_estimate as me
 
 GIB = 2**30
 N_SPIN_ORBITALS = 44  # UO2: 14 f + 30 bath
+
+
+@pytest.fixture(autouse=True)
+def _no_inherited_knob(monkeypatch):
+    monkeypatch.delenv("GS_MEMORY_BUDGET_SAFETY", raising=False)
 
 
 def _forbid(monkeypatch, *names):
@@ -60,18 +67,21 @@ def test_a_zero_safety_still_disables_the_guard(monkeypatch):
     assert groundstate.expand_memory_budget(None, me.CapPolicy(gs=1000, budget=budget)) is None
 
 
-def test_a_knob_below_the_caps_safety_cannot_pull_the_guard_under_the_cap(monkeypatch):
+def test_an_unset_knob_keeps_the_backstop_at_the_caps_own_safety(monkeypatch):
+    monkeypatch.delenv("GS_MEMORY_BUDGET_SAFETY", raising=False)
     budget = me.MemoryBudget(available=2.0 * GIB, resident=1.0 * GIB, safety=0.8)
-    monkeypatch.setenv("GS_MEMORY_BUDGET_SAFETY", "0.2")
     assert groundstate.expand_memory_budget(None, me.CapPolicy(gs=1000, budget=budget)) == int(budget.backstop())
 
 
-def test_the_knob_moves_the_backstop(monkeypatch):
-    budget = me.MemoryBudget(available=2.0 * GIB, resident=1.0 * GIB)
-    monkeypatch.setenv("GS_MEMORY_BUDGET_SAFETY", "0.8")
-    assert groundstate.expand_memory_budget(None, me.CapPolicy(gs=1000, budget=budget)) == int(
-        1.0 * GIB + 0.9 * 2.0 * GIB
-    )
+def test_a_set_knob_gives_its_documented_share_from_the_same_sample(monkeypatch):
+    """Set, the knob is the guard a user (or the DC tests, at 1e-9) asked for: ``knob * (available + resident)``."""
+    budget = me.MemoryBudget(available=2.0 * GIB, resident=1.0 * GIB, safety=0.8)
+    _forbid(monkeypatch, "available_bytes_per_rank", "resident_bytes_per_rank")
+    for knob in ("0.2", "1e-9", "0.9"):
+        monkeypatch.setenv("GS_MEMORY_BUDGET_SAFETY", knob)
+        assert groundstate.expand_memory_budget(None, me.CapPolicy(gs=1000, budget=budget)) == int(
+            me.absolute_rss_budget(float(knob), budget.available, budget.resident)
+        )
 
 
 def test_the_cap_is_sized_from_the_sample_it_carries(monkeypatch):
@@ -89,3 +99,11 @@ def test_the_cap_is_sized_from_the_sample_it_carries(monkeypatch):
     # Passed down resolved, it keeps its sample.
     again, _ = me.resolve_cap_policy(policy, N_SPIN_ORBITALS, log="never")
     assert sampled == [1] and again.budget is policy.budget and again == policy
+
+
+def test_a_double_counting_context_carries_its_sample_into_every_sector_solve():
+    from impurityModel.ed.dc_sector_context import _ctx_cap_policy
+
+    budget = me.MemoryBudget(available=2.0 * GIB, resident=1.0 * GIB)
+    ctx = SimpleNamespace(truncation_threshold=5000, cap_from_memory=True, memory_budget=budget)
+    assert _ctx_cap_policy(ctx).budget is budget

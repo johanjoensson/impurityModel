@@ -164,7 +164,14 @@ def plan_ensemble(
     admitted = [r for r in records if r.energy - (r.residual_pt2 or 0.0) - e_min < cut]
     # A pruned sector's bound was above the walk's lowest energy plus this window when it was solved, and the
     # lowest energy only falls: admitting one means the walk and the plan disagree on the window.
-    wrongly = [r.total for r in admitted if getattr(r, "pruned", False)]
+    # The pruned record's residual is ``E - bound``, so ``E - residual`` re-derives the bound only to roundoff: a
+    # bound at the edge is not a disagreement.
+    edge = 1e-9 * max(1.0, abs(e_min), cut)
+    wrongly = [
+        r.total
+        for r in admitted
+        if getattr(r, "pruned", False) and r.energy - (r.residual_pt2 or 0.0) - e_min < cut - edge
+    ]
     if wrongly:
         raise RuntimeError(f"plan_ensemble: pruned sector(s) {wrongly} inside the thermal window {cut:.3e}")
     totals = {r.total for r in solved}

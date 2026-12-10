@@ -104,6 +104,9 @@ class _OccupationContext:
     mixed_valence: bool = False
     #: ``mu -> (intra, inter)``: the variance of the impurity occupation inside the members and between them.
     ensemble_variance_at: dict | None = None
+    #: The memory sample the cap was resolved against: every sector solve's policy carries it
+    #: (``dc_sector_context._ctx_cap_policy``), so the RSS guard is the self-energy's backstop.
+    memory_budget: object = None
     #: ``mu -> reason``: trial points whose ensemble was refused (replicated). Such a point carries the winning
     #: sector alone and is flagged through ``cap_bound_at``; it is reported once per search, not per trial.
     refused_at: dict | None = None
@@ -243,6 +246,7 @@ def _prepare_occupation_context(model, basis, solver, *, comm, verbosity=0, cap_
         truncation_threshold=truncation_threshold,
         memory_cap=memory_cap,
         cap_from_memory=cap_from_memory,
+        memory_budget=policy.budget,
         cap_ledger=cap_ledger,
         spin_layout=sb.spin_layout,
         plan_store=SectorPlanStore(active_orbitals=sb.active_impurity_indices),

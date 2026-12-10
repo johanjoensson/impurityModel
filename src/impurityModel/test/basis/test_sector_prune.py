@@ -128,6 +128,18 @@ def test_the_ensemble_plan_refuses_a_pruned_sector_inside_its_window():
     assert [m.total for m in plan_ensemble([winner, far], tau=0.01).members] == [2]
 
 
+def test_a_pruned_bound_on_the_window_edge_is_roundoff_not_a_disagreement():
+    """``E - (E - bound)`` re-derives the bound only to roundoff; one ulp inside the line must not kill the run."""
+    from impurityModel.ed.average import energy_cut
+
+    winner = SectorRecord({0: 2}, -1.0, 0.0, True, False, None)
+    bound = -1.0 + float(energy_cut(0.01))
+    energy = bound + 0.37
+    residual = energy - np.nextafter(bound, -np.inf)
+    edge = SectorRecord({0: 3}, energy, residual, False, False, None, pruned=True)
+    plan_ensemble([winner, edge], tau=0.01)
+
+
 def test_the_sector_bound_of_a_capped_class_is_its_pt2_not_its_trajectory_tail():
     """UO2 N=1, 2026-12: pass 1 reached the cap in four cycles, the last drops did not decay, and the class tail
     was 0.37 Ry -- the sector, 127 mRy above the winner, was never pruned. Its PT2 at the cap was 1.1e-2."""
