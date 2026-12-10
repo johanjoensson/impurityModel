@@ -526,9 +526,9 @@ def test_a_sector_solve_measures_its_budget_and_guards_with_the_node_share(monke
     seen = []
     real_budget = groundstate.expand_memory_budget
 
-    def recording_budget(c):
+    def recording_budget(c, policy=None):
         seen.append(me._SHARED_MEMORY_RANKS[0])
-        return real_budget(c)
+        return real_budget(c, policy)
 
     monkeypatch.setattr(groundstate, "expand_memory_budget", recording_budget)
     groundstate.solve_sector(

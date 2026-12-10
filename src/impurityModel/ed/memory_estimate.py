@@ -43,7 +43,7 @@ buffers) are absorbed by ``DEFAULT_MEMORY_SAFETY``.
 import math
 import os
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import pairwise
 from math import ceil, exp, log, log2
 
@@ -216,6 +216,48 @@ DEFAULT_MEMORY_SAFETY = 0.5
 SECTOR_CERTIFY = True
 
 
+def backstop_fraction(safety):
+    """The share of the free memory the RSS backstop allows: halfway between the cap model's ``safety`` and all of it.
+
+    The cap is sized so that the model's predicted growth fits ``safety * available``. The backstop has to sit above
+    that, or the guard trips on a basis the model sized as fitting (UO2, 2026-12: the guard's old
+    ``safety * (available + resident)`` gave half the model's growth room and cut the cap from 258k to 170k), and
+    below all of ``available``, which is the kernel's limit. Halfway leaves the model a 1/safety - 1 (100% at the
+    default) under-prediction margin before the backstop fires, and the rest of the free memory still unused.
+    """
+    return 0.5 * (1.0 + float(safety))
+
+
+@dataclass(frozen=True)
+class MemoryBudget:
+    """One collective memory sample, taken when a calculation's cap is resolved: per rank, in bytes.
+
+    ``available`` is the free memory (MIN over ranks), ``resident`` this process's resident set (MAX over ranks, with
+    shared memory charged per node as the guard does). ``growth`` is what the cap model sizes the ground state to;
+    ``backstop(safety)`` is the absolute RSS ceiling of the ground state's guard, an emergency stop above it.
+    Replicated.
+    """
+
+    available: float
+    resident: float
+    safety: float = DEFAULT_MEMORY_SAFETY
+
+    @property
+    def growth(self):
+        return self.safety * self.available
+
+    def backstop(self, safety=None):
+        return self.resident + backstop_fraction(self.safety if safety is None else safety) * self.available
+
+
+def sample_memory_budget(comm, safety=DEFAULT_MEMORY_SAFETY):
+    """A :class:`MemoryBudget` of this moment. Collective on ``comm``: every rank, unconditionally."""
+    with shared_memory_accounting(ranks_per_node(comm)):
+        available = available_bytes_per_rank(comm)
+        resident = resident_bytes_per_rank(comm)
+    return MemoryBudget(float(available), float(resident), float(safety))
+
+
 @dataclass(frozen=True)
 class CapPolicy:
     """The determinant caps of one calculation, and whether memory may lower them.
@@ -235,11 +277,16 @@ class CapPolicy:
     from_memory : bool
         ``False`` only for a finite cap the user set. Everything else -- auto, and
         ``unlimited`` -- lets the memory guards hold a basis below its cap.
+    budget : MemoryBudget or None
+        The memory sample the cap was resolved against (:func:`resolve_cap_policy`), which the
+        ground state's RSS guard reads its backstop from (``groundstate.expand_memory_budget``), so the
+        cap and the guard price one and the same memory. ``None`` until resolved. Not compared.
     """
 
     gs: object = None
     gf: object = None
     from_memory: bool = True
+    budget: object = field(default=None, compare=False)
 
     @classmethod
     def coerce(cls, value):
@@ -1287,8 +1334,12 @@ def suggest_gs_truncation_threshold(
     nnz_per_state=None,
     safety=DEFAULT_MEMORY_SAFETY,
     connectivity=None,
+    available=None,
 ):
     """Largest ground-state cap whose predicted peak (:func:`estimate_gs_peak_bytes`) fits in RAM.
+
+    ``available`` (bytes per rank, replicated) is a sample already taken (:class:`MemoryBudget`); ``None`` samples
+    one here.
 
     .. warning:: **Collective on** ``comm`` (calls :func:`available_bytes_per_rank`).
 
@@ -1312,7 +1363,7 @@ def suggest_gs_truncation_threshold(
     nnz_per_state, selection_fanout, window_states = _connectivity_inputs(
         _connectivity_or_unmeasured(connectivity), nnz_per_state
     )
-    budget = safety * available_bytes_per_rank(comm)
+    budget = safety * (available_bytes_per_rank(comm) if available is None else float(available))
     ranks = comm.size if comm is not None else 1
     return _largest_fitting(
         lambda n: (
@@ -1434,6 +1485,12 @@ def resolve_cap_policy(
     if comm is not None:
         unresolved, from_memory = comm.bcast((unresolved, from_memory), root=0)
     gs = policy.gs
+    # One memory sample for the cap and the ground state's RSS guard (D1): the guard's backstop is priced from the
+    # memory the cap was sized against, not re-sampled per sector. A policy that already carries one keeps it.
+    sampled = policy.budget is not None
+    if comm is not None:
+        sampled = comm.bcast(sampled, root=0)
+    budget_sample = policy.budget if sampled else sample_memory_budget(comm, safety)
     if callable(connectivity) and (unresolved or log == "always"):
         # Lazily, and after the broadcast above: only a cap that is sized or reported needs the model's
         # numbers, and the measurement is collective, so every rank reaches it together.
@@ -1442,7 +1499,9 @@ def resolve_cap_policy(
         connectivity = None
     held_by_ceiling = None
     if unresolved:
-        gs = suggest_gs_truncation_threshold(n_spin_orbitals, comm=comm, safety=safety, connectivity=connectivity)
+        gs = suggest_gs_truncation_threshold(
+            n_spin_orbitals, comm=comm, safety=safety, connectivity=connectivity, available=budget_sample.available
+        )
         if ledger is not None:
             ceiling = ledger.ceiling if comm is None else comm.bcast(ledger.ceiling, root=0)
             if ceiling is not None:
@@ -1463,7 +1522,7 @@ def resolve_cap_policy(
         )
     # An auto policy leaves the GF cap unset: the Green's-function stage sizes it from its own
     # path's memory at GF entry (gf_units), independently of the ground state's.
-    resolved = CapPolicy(gs=gs, gf=policy.gf, from_memory=from_memory)
+    resolved = CapPolicy(gs=gs, gf=policy.gf, from_memory=from_memory, budget=budget_sample)
     if log != "never" and (comm is None or comm.rank == 0):
         # Whatever the verbosity: the one line that says which cap governs and who set it.
         prefix = f"{label}: " if label else ""

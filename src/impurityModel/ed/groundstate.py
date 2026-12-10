@@ -93,7 +93,7 @@ def sector_key(trial_N0, frozen_occupations=None):
     return total, pinned
 
 
-def expand_memory_budget(comm):
+def expand_memory_budget(comm, policy=None):
     """Per-rank RSS trip-wire for :meth:`CIPSISolver.expand`, or ``None`` when disabled.
 
     .. warning:: **Collective on** ``comm`` -- :func:`memory_estimate.available_bytes_per_rank`
@@ -122,6 +122,13 @@ def expand_memory_budget(comm):
 
     Shared by both call sites on purpose: the budget is a policy, and two copies of a policy
     expressed as arithmetic is how they drift.
+
+    **With a resolved** ``policy`` (a :class:`CapPolicy` carrying the :class:`~memory_estimate.MemoryBudget` its cap
+    was sized against, replicated), the budget is that sample's backstop instead: ``resident + (1 + safety)/2 *
+    available``, no new sample. The ``safety * (available + resident)`` ceiling above sits *below* the peak the cap
+    model allows (``resident + safety * available``) whenever anything is resident, so the guard tripped on every
+    basis the model sized as fitting and rewrote the auto cap (UO2: 258k -> 170k, members at unequal sizes). The
+    backstop is above it: an emergency stop, not the sizing. Not collective on that path (beyond the broadcast).
     """
     safety = config.GS_MEMORY_BUDGET_SAFETY.get()
     if safety is None:
@@ -134,6 +141,10 @@ def expand_memory_budget(comm):
         safety = comm.bcast(safety, root=0)
     if safety <= 0.0:
         return None
+    budget = getattr(policy, "budget", None)
+    if budget is not None:
+        # Never below the safety the cap was sized at: the backstop has to clear the model's own growth.
+        return int(budget.backstop(max(float(safety), float(budget.safety))))
     # Both collectives, both unconditional and in a fixed order on every rank -- including the
     # resident one, which runs even when the knob below is about to discard its result. An env
     # var is not guaranteed uniform across ranks, and a collective skipped on some of them is
@@ -403,7 +414,7 @@ def solve_sector(
             # Measured-RSS guards (see `expand_memory_budget`). They may hold the basis below
             # a cap derived from memory, or below no cap at all; a cap the user set is final,
             # so for it they only warn. A run that stays under budget is unaffected either way.
-            memory_budget_bytes=expand_memory_budget(comm),
+            memory_budget_bytes=expand_memory_budget(comm, CapPolicy.coerce(truncation_threshold)),
             memory_policy=_memory_policy(truncation_threshold),
         )
         if memory_estimate.SECTOR_CERTIFY:

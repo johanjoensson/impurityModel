@@ -25,7 +25,8 @@ def _no_inherited_knob(monkeypatch):
 
 
 def test_the_default_budget_is_the_shared_safety_fraction_of_the_ranks_whole_share(monkeypatch):
-    """`safety * (available + resident)`, not `safety * available`. See `absolute_rss_budget`:
+    """Without a resolved policy (no memory sample to price from): `safety * (available + resident)`, not
+    `safety * available`. See `absolute_rss_budget`:
     `available` is *free* memory, so the fraction of it alone is an increment allowance, and both
     guards it feeds measure absolute RSS."""
     available, resident = _crashed_run_numbers(monkeypatch)
@@ -70,7 +71,9 @@ def test_the_expand_call_site_passes_the_budget():
     assert calls, "no expand call site found"
     unwired = [c for c in calls if "**expand_kwargs" not in c]
     assert not unwired, f"expand call sites without the budgeted kwargs: {unwired}"
-    n_wired = src.count("memory_budget_bytes=expand_memory_budget(comm)")
+    # ...with the resolved policy, whose memory sample the guard's backstop is priced from
+    # (test_gs_memory_backstop.py): without it the guard falls back to re-sampling.
+    n_wired = src.count("memory_budget_bytes=expand_memory_budget(comm, CapPolicy.coerce(truncation_threshold))")
     assert n_wired == 1, f"{n_wired} places build the expansion budget; one is expected"
     # ...and it says whether the cap may be tightened: a cap the user set is final, so its guard
     # only warns. Omitting the argument would silently default to "tighten" on that path.
