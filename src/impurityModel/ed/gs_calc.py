@@ -138,8 +138,10 @@ class _MeasureVisitor:
     states is alive while the driver runs, and none is kept after it returns unless there is no driver
     (``states`` is then the caller's return value).
 
-    ``visit`` returns ``(measurement, truncation, convergence, driver_result, states)``; only the first visited
-    member keeps its basis (it carries the report), ``states`` is ``None`` when a driver consumed them.
+    ``visit`` returns ``(measurement, truncation, convergence, driver_result, states, basis)``; only the first
+    visited member's measurement keeps its basis (it carries the report). ``states`` and ``basis`` are ``None`` when
+    a driver consumed them; without a driver ``basis`` is the member's own, so the caller can hand back a member's
+    states together with the basis they were redistributed onto.
     """
 
     def __init__(self, report_args, driver_visitor=None):
@@ -207,7 +209,7 @@ class _MeasureVisitor:
                 )
             states = None
         self.current = None
-        return measurement, state.truncation, state.convergence, driven, states
+        return measurement, state.truncation, state.convergence, driven, states, (basis if states is not None else None)
 
 
 def _replay_driver_output(captured, with_headers):
@@ -513,7 +515,9 @@ def calc_gs(
         return None, np.asarray(es)[dominant], basis, thermal_rho, gs_info
     # No driver: the dominant member's states, as the single-sector contract hands them on, in ascending energy
     # (the union's order restricted to the member; one member keeps its own order).
-    states = kept[0][4]
+    # Its basis goes with them: the report's lead is the first-*visited* member, which is another member whenever the
+    # thermal solves rank the sectors differently from the walk.
+    states, basis = kept[0][4], kept[0][5]
     if len(kept) > 1:
         states = [states[k] for k in np.argsort(measurements[0].es_ref, kind="stable")]
     return states, np.asarray(es)[dominant], basis, thermal_rho, gs_info

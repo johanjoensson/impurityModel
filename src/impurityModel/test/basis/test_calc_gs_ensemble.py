@@ -301,6 +301,35 @@ def test_the_dominant_member_is_the_realised_lowest_whatever_the_plans_order(com
     assert min(es) == min(ens["es"])
 
 
+@pytest.mark.mpi
+@pytest.mark.parametrize("comm", COMMS)
+def test_without_a_driver_the_dominant_states_come_back_on_their_own_basis(comm, tmp_path, monkeypatch):
+    """C1: with the plan reversed the realised dominant member is visited second. calc_gs without a driver must hand
+    back that member's basis with its states, not the first-visited member's (which leads the report)."""
+    import dataclasses
+
+    from impurityModel.ed import gs_ensemble
+
+    real = gs_ensemble.plan_ensemble
+
+    def reversed_plan(solved, tau, **kw):
+        plan = real(solved, tau, **kw)
+        return plan if plan.needs else dataclasses.replace(plan, members=plan.members[::-1])
+
+    monkeypatch.setattr(gs_ensemble, "plan_ensemble", reversed_plan)
+    h_op, setup, bs, rot, _, _ = _setup(3, comm, "on")
+    psis, _, basis, _, info = calc_gs(
+        h_op, setup, bs, rot, 0, slaterWeightMin=1e-12, report_files=ReportFiles(json=str(tmp_path / "gs3.json")),
+    )  # fmt: skip
+    members = info["ensemble"]["members"]
+    assert len(members) >= 2
+    dominant = members[0]["total"]
+    # The returned basis is the dominant member's sector, and holds every determinant of the returned states.
+    assert sum(basis.ground_state_occupation.values()) == dominant
+    keys = set(basis.local_basis)
+    assert all(det in keys for psi in psis for det in psi.keys())
+
+
 def _failing_member(monkeypatch, total):
     """The thermal check refuses the member with ``total`` electrons (as rank 0 would broadcast it)."""
     from impurityModel.ed import gs_ensemble
