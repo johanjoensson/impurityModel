@@ -17,6 +17,9 @@ to `ground_state-<label>.txt` and the machine-readable record to
 alias for a JSON-only `ReportFiles`. The `[run] verbosity` key of the input file is
 honoured, with `-v` on the command line as an override. Convergence warnings print on
 stdout (so they reach the file a driver redirects) as well as on stderr.
+The report and its files are complete when the ground-state stage ends, before any Green's
+function, spectrum or susceptibility starts, so a later failure (an OOM kill included)
+leaves them in place.
 This page walks through the full report in print order and explains, for each number,
 what it is, where it comes from in the code, and what it can be used for.
 
@@ -36,7 +39,7 @@ lies. The report is assembled on rank 0 only; other ranks hold an empty model.
 
 Degenerate states are reported per manifold and, when the spin layout verifies
 $[H,S_z]=0$, in a basis that diagonalises $S_z$ (and $S^2$, $L^2$) inside each manifold, so
-a member row is one state. These rotated states are what `calc_gs` returns to the drivers
+a member row is one state. These rotated states are what the ground-state stage hands to the second stage
 (`gs_report._SHARPEN_MANIFOLDS = False` restores the raw solver vectors).
 
 ## The thermal ground state
