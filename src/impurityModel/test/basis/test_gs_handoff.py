@@ -106,7 +106,7 @@ def test_the_window_solve_skips_the_class_expansions_with_a_certificate(monkeypa
         comm = None
         truncation_threshold = np.inf
         num_spin_orbitals = 6
-        local_basis = []
+        local_basis = ()
 
         def clone(self, **_):
             return self
@@ -121,3 +121,37 @@ def test_the_window_solve_skips_the_class_expansions_with_a_certificate(monkeypa
             None, _Basis(), plan, Within(1.0), expand_kwargs={}, dense_cutoff=1, slater_weight_min=0,
             certificate=cert,
         )  # fmt: skip
+
+
+@pytest.mark.mpi
+@pytest.mark.parametrize("comm", COMMS)
+def test_every_mixed_valence_member_takes_the_walks_certificate(comm, monkeypatch):
+    """Each member of a charge-sector ensemble is solved from the certificate the walk filed for its sector."""
+    from impurityModel.ed import gs_ensemble
+    from impurityModel.test.support.gs_oracle import pinned_model
+
+    h_op, imp, bath, N0, *_ = pinned_model(20261016, 10)  # three members: N_imp = 0, 1, 2
+
+    class Keep:
+        def visit(self, member, state):
+            return member.total, np.sort(np.real(state.es))
+
+    def run():
+        with solver_trace.tracing() as trace:
+            result = gs_ensemble.solve_charge_sector_ensemble(
+                h_op, imp, bath, N0, mixed_valence=True, visitor=Keep(), slaterWeightMin=1e-12,
+                truncation_threshold=np.inf, verbose=False, comm=comm, tau=0.15,
+            )  # fmt: skip
+        return result.visited, trace
+
+    visited, trace = run()
+    assert [t for t, _ in visited] == [0, 1, 2]
+    assert trace.count("certificate_reused") == len(visited)
+    with monkeypatch.context() as m:
+        _without_handoff(m)
+        fresh_visited, fresh = run()
+    assert fresh.count("certificate_reused") == 0
+    assert fresh.count("class_expand") > trace.count("class_expand")
+    for (total, es), (fresh_total, fresh_es) in zip(visited, fresh_visited):
+        assert total == fresh_total
+        np.testing.assert_allclose(es, fresh_es, atol=1e-10)
