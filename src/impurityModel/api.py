@@ -8,7 +8,8 @@ The supported surface is deliberately small: build the impurity problem
 (:class:`ImpurityModel` plus the option groups :class:`Meshes`,
 :class:`BasisOptions`, :class:`SolverOptions`), convert a one-particle
 Hamiltonian matrix to the operator format (:func:`matrixToIOp`), solve for
-the self-energy (:func:`calc_selfenergy`), determine the double counting
+the self-energy (:func:`calc_selfenergy`), measure what a basis costs the ground
+state (:func:`probe_basis_cost`), determine the double counting
 (:func:`fixed_peak_dc`, :func:`fixed_gap_dc`, :func:`fixed_occupation_dc`,
 :func:`fll_dc`, :func:`amf_dc`, :func:`sigma_inf_dc`, :func:`nominal_dc` --
 the first three raising :class:`DoubleCountingUnreachable` when the
@@ -26,6 +27,7 @@ still be described by one file instead of a shell's worth of exported variables.
 """
 
 from impurityModel.ed.archive import load_selfenergy_archive, write_selfenergy_group
+from impurityModel.ed.basis_cost import BasisCost, probe_basis_cost
 from impurityModel.ed.dc_record import dc_levels, dc_spread
 from impurityModel.ed.dc_record import emit as emit_dc_record
 from impurityModel.ed.greens_function import save_Greens_function
@@ -82,7 +84,7 @@ from impurityModel.inputformat.reader import (
 
 #: Bumped when this surface changes incompatibly; a wrapper checks it once at import and
 #: tells the user to rebuild, instead of probing for individual attributes.
-API_VERSION = 1
+API_VERSION = 2
 
 try:
     from importlib.metadata import PackageNotFoundError, version
@@ -96,6 +98,7 @@ except ImportError:  # pragma: no cover
 
 __all__ = [
     "API_VERSION",
+    "BasisCost",
     "BasisOptions",
     "CapLedger",
     "DoubleCountingUnreachable",
@@ -140,6 +143,7 @@ __all__ = [
     "options_to_attrs",
     "parse_option_tokens",
     "parse_truncation_threshold",
+    "probe_basis_cost",
     "report_continuum_reference",
     "save_Greens_function",
     "save_spectra",

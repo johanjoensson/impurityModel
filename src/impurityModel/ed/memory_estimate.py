@@ -1400,6 +1400,31 @@ def note_memory_warning(kind="memory"):
     return _MEMORY_WARNINGS[kind] == 1
 
 
+#: Depth of :func:`quiet_memory_warnings` blocks; inside one, :func:`emit_memory_warning` neither prints nor counts.
+_QUIET_DEPTH = [0]
+
+
+@contextmanager
+def quiet_memory_warnings():
+    """Silence :func:`emit_memory_warning` (and the CIPSI not-converged warning) for a measurement that hits its caps
+    on purpose.
+
+    A probe (:func:`impurityModel.ed.basis_cost.probe_basis_cost`) runs the ground-state expansion under a small
+    cap by design; its cap warnings would read as the calculation's own and would use up the once-per-calculation
+    message the real solve must still print.  Enter it on every rank alike.
+    """
+    _QUIET_DEPTH[0] += 1
+    try:
+        yield
+    finally:
+        _QUIET_DEPTH[0] -= 1
+
+
+def memory_warnings_quiet():
+    """Whether a :func:`quiet_memory_warnings` block is active (a probe's cap-bound solve says nothing)."""
+    return _QUIET_DEPTH[0] > 0
+
+
 def reset_memory_warnings():
     """Start a new calculation's counts; returns how many messages the previous one recorded."""
     previous = sum(_MEMORY_WARNINGS.values())
@@ -1416,6 +1441,8 @@ def emit_memory_warning(message, *, root, kind, force=False):
     """
     import sys
 
+    if _QUIET_DEPTH[0]:
+        return False
     first = note_memory_warning(kind)
     if root and (first or force):
         tail = "" if force else " (Printed once per calculation.)"

@@ -32,6 +32,7 @@ from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState
 from impurityModel.ed.memory_estimate import (
     emit_memory_warning,
     format_bytes,
+    memory_warnings_quiet,
     peak_resident_set_bytes,
     peak_rss_bytes,
     reset_peak_rss,
@@ -1444,7 +1445,7 @@ class CIPSISolver:
             "limited_by": limited_by,
         }
         rank = self.basis.comm.rank if self.basis.is_distributed else 0
-        if converged is False and rank == 0 and not quiet:
+        if converged is False and rank == 0 and not quiet and not memory_warnings_quiet():
             reason = {
                 "memory": "the memory guard held the basis",
                 "cap": "the truncation_threshold cap held the basis",
