@@ -141,9 +141,9 @@ def test_release_drops_the_member_and_a_later_read_says_who_released_it(comm, tm
     gc.collect()
     assert basis_ref() is None and member._states is None  # ManyBodyState takes no weakref; the basis does
     with pytest.raises(ReleasedMemberError, match="released by the test"):
-        member.states
+        _ = member.states
     with pytest.raises(ReleasedMemberError):
-        member.basis
+        _ = member.basis
     # The other members are untouched, and the replicated data stays.
     assert all(not m.released for m in result.members[:-1])
     assert result.thermal_rho is not None and result.summary()["members"][-1]["n_imp"] == member.total

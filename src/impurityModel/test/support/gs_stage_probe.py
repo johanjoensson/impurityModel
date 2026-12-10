@@ -195,7 +195,9 @@ def main(argv=None):
     undo = install_probes(record, comm)
     t0 = time.perf_counter()
     try:
-        results = calc_selfenergy(model, meshes, basis, solver, comm=comm, verbosity=args.verbosity, cluster_label=label)
+        results = calc_selfenergy(
+            model, meshes, basis, solver, comm=comm, verbosity=args.verbosity, cluster_label=label
+        )
     finally:
         undo()
         if tee is not None:
@@ -210,7 +212,9 @@ def main(argv=None):
         record["gs_energies"] = _jsonable(results.get("gs_energies"))
         stem, _ = os.path.splitext(args.json)
         os.makedirs(os.path.dirname(os.path.abspath(args.json)), exist_ok=True)
-        arrays = {k: np.asarray(results[k]) for k in ("sigma", "sigma_real", "sigma_static") if results.get(k) is not None}
+        arrays = {
+            k: np.asarray(results[k]) for k in ("sigma", "sigma_real", "sigma_static") if results.get(k) is not None
+        }
         np.savez(stem + ".npz", **arrays)
         record["arrays"] = stem + ".npz"
         with open(args.json, "w") as f:
