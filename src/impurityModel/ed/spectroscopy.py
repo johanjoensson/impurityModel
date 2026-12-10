@@ -32,11 +32,13 @@ from impurityModel.ed.gs_stage import (
 )
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator
 from impurityModel.ed.model import load_model
-from impurityModel.ed.observables import shell_column_slices, shell_index_of_orbitals
-from impurityModel.ed.options import SolverOptions
 
 # Local stuff
+from impurityModel.ed.mpi_root import raise_together
+from impurityModel.ed.observables import shell_column_slices, shell_index_of_orbitals
+from impurityModel.ed.options import SolverOptions
 from impurityModel.ed.sector_ensemble import resolve_mixed_valence
+from impurityModel.ed.sigma import UnphysicalGreensFunctionError
 from impurityModel.ed.solver_basis import _flatten_bath_split, assemble_interacting_operator
 from impurityModel.ed.spectra_techniques import (
     IndexedOperators,
@@ -655,9 +657,7 @@ def spectroscopy_from_ground_state(sgs, *, verbosity=V_RESULT, release=False):
             except Exception as exc:
                 failure = f"merging the sector-ensemble spectra failed: {exc!r}"
 
-    from impurityModel.ed.selfenergy import _raise_together
-
-    _raise_together(comm, failure)
+    raise_together(comm, failure, UnphysicalGreensFunctionError)
     if comm is not None:
         comm.Barrier()
     report("\nDone.", level=V_RESULT)

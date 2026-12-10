@@ -39,7 +39,7 @@ from impurityModel.ed.gs_problem import solve_valence_ground_state
 from impurityModel.ed.memory_estimate import (
     log_peak_vs_predicted,
 )
-from impurityModel.ed.mpi_root import on_every_rank
+from impurityModel.ed.mpi_root import on_every_rank, raise_together
 from impurityModel.ed.sigma import (  # noqa: F401
     UnphysicalGreensFunctionError,
     _format_causality_report,
@@ -86,10 +86,7 @@ def _raise_together(comm, message):
         The failure message on rank 0; ``None`` on the other ranks and when the check passed.
         Only rank 0's value is used.
     """
-    if comm is not None:
-        message = comm.bcast(message, root=0)
-    if message is not None:
-        raise UnphysicalGreensFunctionError(message)
+    raise_together(comm, message, UnphysicalGreensFunctionError)
 
 
 def _check_gf_physical(comm, gss, label):

@@ -46,3 +46,16 @@ def on_every_rank(comm, compute):
     elif error is not None:
         raise error
     return result
+
+
+def raise_together(comm, message, error=RuntimeError):
+    """Turn rank 0's verdict into a raise on every rank (collective: a broadcast of ``message`` from rank 0).
+
+    ``message`` is the failure on rank 0 (``None`` there when the check passed, and ignored elsewhere); every
+    rank raises ``error(message)`` at the same point, so none is left waiting in the next collective. Call it
+    unconditionally on every rank.
+    """
+    if comm is not None:
+        message = comm.bcast(message, root=0)
+    if message is not None:
+        raise error(message)

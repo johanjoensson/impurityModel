@@ -14,6 +14,7 @@ layer; :mod:`spectra` re-exports the two public drivers so the spectra technique
 ``spectra.getRIXSmap_*`` callers reach them unchanged.
 """
 
+import sys
 from math import ceil
 
 import numpy as np
@@ -260,12 +261,14 @@ def _report_rixs_solver_stats(stats, comm, verbose):
             flush=True,
         )
     elif n_unconverged > 0:
-        print(
+        warning = (
             f"WARNING: RIXS solver: {n_unconverged} of {r1_total + r2_total} solves did not "
             f"reach the convergence tolerance (worst d_g {worst_d_g:.2e}); rerun with -v for "
-            "the per-tier breakdown.",
-            flush=True,
+            "the per-tier breakdown."
         )
+        # stderr too: under the RSPt interface rank 0's stdout goes to a per-cluster file nobody reads when a job dies.
+        print(warning, flush=True)
+        print(warning, file=sys.__stderr__ or sys.stderr, flush=True)
 
 
 class _R1SolverChain:
