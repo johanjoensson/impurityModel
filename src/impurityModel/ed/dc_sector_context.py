@@ -98,7 +98,7 @@ from impurityModel.ed.memory_estimate import CapPolicy, resolve_cap_policy
 from impurityModel.ed.observables import shell_index_of_orbitals
 from impurityModel.ed.sector_ensemble import resolve_mixed_valence
 from impurityModel.ed.sector_solver import SectorPlanStore
-from impurityModel.ed.solver_basis import _per_group_occupation, prepare_solver_basis
+from impurityModel.ed.solver_basis import _per_group_occupation, solver_basis_for
 from impurityModel.ed.truncation_flags import cap_ever_hit
 from impurityModel.ed.utils import matrix_print
 
@@ -906,20 +906,7 @@ def _prepare_sector_context(
     # Derive the same solver-basis layout calc_selfenergy uses. Both pass model.bath_states, so the
     # fit valence/conduction split decides here and there (root cause 3 of the original DC<->GS
     # mismatch was the self-energy path re-deriving it from the sign of the bath on-site energy).
-    sb = prepare_solver_basis(
-        model.h0,
-        model.dc,
-        model.u4,
-        model.impurity_orbitals,
-        basis.nominal_occ,
-        rot_to_spherical=model.rot_to_spherical,
-        verbosity=verbosity,
-        rank=rank,
-        comm=comm,
-        shell_ls=model.shell_ls,
-        interaction_merges_blocks=basis.interaction_merges_blocks,
-        bath_split=model.bath_states,
-    )
+    sb = solver_basis_for(model, basis, comm=comm, verbosity=verbosity)
     _check_active_shells(sb, rank, verbosity, comm)
     impurity_orbitals = sb.impurity_orbitals
     bath_states = sb.bath_states

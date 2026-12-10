@@ -627,14 +627,8 @@ def _run_stage(
     )
 
 
-def solve_ground_state_stage(problem: GroundStateProblem, *, verbose, report_files=None) -> GroundStateResult:
-    """Solve the ground state of ``problem`` to completion: the first of the two stages of a calculation.
-
-    Collective on ``problem.comm``. Prints the ground-state report (and writes ``report_files``) before it
-    returns; nothing of the stage (the walk's handoff certificates, the search, the report's measurement tapes)
-    outlives it except what the :class:`GroundStateResult` holds.
-    """
-    config.assert_uniform(problem.comm)
+def basis_setup_of(problem: GroundStateProblem) -> dict:
+    """``problem``'s orbital layout as :func:`~impurityModel.ed.gs_calc.calc_gs`'s ``basis_setup`` dict."""
     layout = problem.layout
     basis_setup = {
         "impurity_orbitals": layout.impurity_orbitals,
@@ -646,9 +640,21 @@ def solve_ground_state_stage(problem: GroundStateProblem, *, verbose, report_fil
         basis_setup["spin_layout"] = layout.spin_layout
     if layout.frozen_occupations is not None:
         basis_setup["frozen_occupations"] = layout.frozen_occupations
+    return basis_setup
+
+
+def solve_ground_state_stage(problem: GroundStateProblem, *, verbose, report_files=None) -> GroundStateResult:
+    """Solve the ground state of ``problem`` to completion: the first of the two stages of a calculation.
+
+    Collective on ``problem.comm``. Prints the ground-state report (and writes ``report_files``) before it
+    returns; nothing of the stage (the walk's handoff certificates, the search, the report's measurement tapes)
+    outlives it except what the :class:`GroundStateResult` holds.
+    """
+    config.assert_uniform(problem.comm)
+    layout = problem.layout
     result = _run_stage(
         problem.h,
-        basis_setup,
+        basis_setup_of(problem),
         layout.block_structure,
         layout.rot_to_spherical,
         verbose,

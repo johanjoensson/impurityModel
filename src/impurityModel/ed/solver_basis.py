@@ -403,6 +403,32 @@ def prepare_solver_basis(
     )
 
 
+def solver_basis_for(model, basis, *, comm, verbosity, operators=None):
+    """:func:`prepare_solver_basis` for a model and its basis options: the one call every valence-problem driver makes.
+
+    ``model`` is anything with ``h0``, ``dc``, ``u4``, ``impurity_orbitals``, ``rot_to_spherical``, ``shell_ls``
+    and ``bath_states`` (an :class:`~impurityModel.ed.model.ImpurityModel`); ``basis`` anything with
+    ``nominal_occ`` and ``interaction_merges_blocks`` (a ``BasisOptions``). The self-energy, the susceptibility
+    and the double-counting criteria all derive their solver basis through it, so they solve the same layout.
+    ``operators`` (the model's local operators, for the spin ladder) is passed by the caller that uses it.
+    """
+    return prepare_solver_basis(
+        model.h0,
+        model.dc,
+        model.u4,
+        model.impurity_orbitals,
+        basis.nominal_occ,
+        rot_to_spherical=model.rot_to_spherical,
+        verbosity=verbosity,
+        rank=comm.rank if comm is not None else 0,
+        comm=comm,
+        shell_ls=model.shell_ls,
+        interaction_merges_blocks=basis.interaction_merges_blocks,
+        bath_split=model.bath_states,
+        operators=operators,
+    )
+
+
 def _one_body_commutant_generators(h_op, impurity_orbitals, bath_states):
     """The continuous commutant of the *one-body* block, propagated along the bath chain.
 

@@ -34,10 +34,11 @@ from impurityModel.ed.greens_function import (
     get_greens_function_moments,
     save_Greens_function,
 )
-from impurityModel.ed.groundstate import GS_DE2_MIN, GS_E_PT2_TOL
-from impurityModel.ed.gs_calc import GroundStateSpec, calc_gs
+from impurityModel.ed.gs_calc import calc_gs
 from impurityModel.ed.gs_connectivity import solver_basis_connectivity
+from impurityModel.ed.gs_problem import build_valence_problem
 from impurityModel.ed.gs_report import ReportFiles
+from impurityModel.ed.gs_stage import basis_setup_of
 from impurityModel.ed.memory_estimate import (
     log_peak_vs_predicted,
     resolve_cap_policy,
@@ -59,6 +60,7 @@ from impurityModel.ed.sigma_estimators import make_estimator
 from impurityModel.ed.solver_basis import (  # noqa: F401
     _per_group_occupation,
     prepare_solver_basis,
+    solver_basis_for,
 )
 from impurityModel.ed.utils import V_DETAIL, V_RESULT, V_SUMMARY, Reporter
 
@@ -567,23 +569,16 @@ def calc_selfenergy(
     """
     config.assert_uniform(comm)  # collective: a rank-divergent env knob is an error, not a deadlock
     # Unpack the grouped parameters into the local names used throughout the body.
-    h0 = model.h0
-    dc = model.dc
-    u4 = model.u4
-    impurity_orbitals = model.impurity_orbitals
     rot_to_spherical = model.rot_to_spherical
     iw = meshes.iw
     w = meshes.w
     delta = meshes.delta
-    nominal_occ = basis.nominal_occ
     mixed_valence, mv_note = resolve_mixed_valence(basis.mixed_valence, driver_default="on")
     tau = basis.tau
-    chain_restrict = basis.chain_restrict
     occ_cutoff = basis.occ_cutoff
     truncation_threshold = basis.truncation_threshold
     slaterWeightMin = basis.slater_weight_min
     dN = basis.dN
-    dense_cutoff = solver.dense_cutoff
     sparse_green = solver.sparse_green
     gf_prune_tol = solver.resolved_gf_prune_tol
     gf_first_shell_tol = solver.gf_first_shell_tol
@@ -606,28 +601,11 @@ def calc_selfenergy(
     if mv_note is not None:
         report(mv_note, level=V_RESULT)
 
-    sb = prepare_solver_basis(
-        h0,
-        dc,
-        u4,
-        impurity_orbitals,
-        nominal_occ,
-        rot_to_spherical=rot_to_spherical,
-        verbosity=verbosity,
-        rank=rank,
-        comm=comm,
-        shell_ls=model.shell_ls,
-        interaction_merges_blocks=basis.interaction_merges_blocks,
-        bath_split=model.bath_states,
-        operators=model.operators,
-    )
+    sb = solver_basis_for(model, basis, comm=comm, verbosity=verbosity, operators=model.operators)
     h = sb.h
     h0_solve = sb.h0_solve
     n_spin_orbitals = sb.n_spin_orbitals
     block_structure = sb.block_structure
-    impurity_orbitals = sb.impurity_orbitals
-    bath_states = sb.bath_states
-    nominal_occ = sb.nominal_occ
     total_impurity_orbitals = sb.total_impurity_orbitals
     sum_bath_states = sb.sum_bath_states
     # Resolve the basis cap: None means "as many determinants as fit in RAM". Collective on comm
@@ -646,32 +624,8 @@ def calc_selfenergy(
         connectivity=solver_basis_connectivity(sb, comm),
         ledger=cap_ledger,
     )
-    # What decides which state is found, explicit (A1): this driver's values.
-    gs_spec = GroundStateSpec(
-        tau=tau,
-        chain_restrict=chain_restrict,
-        dense_cutoff=dense_cutoff,
-        truncation_threshold=cap_policy,
-        # The ground state is not budgeted: solve_member appends the excitation bounds it observes, and the GF
-        # excited bases inherit them (widened) via greens_function._build_excited_restrictions.
-        cost_budget=basis.cost_budget,
-        restriction_slater_weight_min=slaterWeightMin,
-        # The residual PT2 energy the ground-state refinement converges to, and its optional
-        # per-determinant floor.
-        e_pt2_tol=GS_E_PT2_TOL if basis.e_pt2_tol is None else basis.e_pt2_tol,
-        de2_min=GS_DE2_MIN if basis.de2_min is None else basis.de2_min,
-        mixed_valence=mixed_valence,
-    )
-    basis_information = {
-        "impurity_orbitals": impurity_orbitals,
-        "bath_states": bath_states,
-        "N0": nominal_occ,
-        "comm": comm,
-        "spin_layout": sb.spin_layout,
-    }
-    if sb.seed_window is not None:
-        # A bath-less shell beside a correlated one: its seed is a window, not the whole shell (review J1).
-        basis_information["frozen_occupations"] = sb.seed_window
+    # What decides which state is found, explicit (A1): the run's values, built as every valence driver builds them.
+    gs_problem = build_valence_problem(sb, basis, solver, cap_policy=cap_policy, mixed_valence=mixed_valence, comm=comm)
     if gf_refine is not None:
         tables, check_tables = _refine_tables(
             sb,
@@ -905,13 +859,13 @@ def calc_selfenergy(
     t_phase = time.perf_counter()
     _psis, _es, _basis, thermal_rho, gs_info = calc_gs(
         h,
-        basis_information,
+        basis_setup_of(gs_problem),
         block_structure,
         rot_to_spherical,
         verbosity,
         slaterWeightMin=slaterWeightMin,
         shell_ls=sb.shell_ls,
-        spec=gs_spec,
+        spec=gs_problem.spec,
         visitor=_GreensFunctionVisitor(),
         report_files=ReportFiles.for_label(cluster_label, report_dir),
     )

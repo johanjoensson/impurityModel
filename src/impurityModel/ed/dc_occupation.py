@@ -43,7 +43,7 @@ from impurityModel.ed.lie_algebra import extract_tensors, tensors_to_operator
 from impurityModel.ed.memory_estimate import CapPolicy, resolve_cap_policy
 from impurityModel.ed.sector_ensemble import resolve_mixed_valence
 from impurityModel.ed.sector_solver import SectorPlanStore
-from impurityModel.ed.solver_basis import prepare_solver_basis
+from impurityModel.ed.solver_basis import solver_basis_for
 from impurityModel.ed.truncation_flags import cap_ever_hit
 
 
@@ -154,7 +154,6 @@ def _prepare_occupation_context(model, basis, solver, *, comm, verbosity=0, cap_
     evaluation against the returned context runs its collectives on ``ctx.comm``.
     """
     h0_op = model.h0
-    u = model.u4
     n_imp = len(model.impurity_indices)
     N0 = basis.nominal_occ
     mixed_valence, _mv_note = resolve_mixed_valence(basis.mixed_valence, driver_default="on")
@@ -169,20 +168,7 @@ def _prepare_occupation_context(model, basis, solver, *, comm, verbosity=0, cap_
     # does not mean what it says). The mu shift is a uniform impurity shift (-mu * P, the projector onto the
     # hybridising shells; the identity on a single shell), which commutes with the impurity block, so the layout
     # derived once here at the guess dc is valid for every trial mu.
-    sb = prepare_solver_basis(
-        h0_op,
-        model.dc,
-        u,
-        model.impurity_orbitals,
-        N0,
-        rot_to_spherical=model.rot_to_spherical,
-        verbosity=verbosity,
-        rank=comm.rank,
-        comm=comm,
-        shell_ls=model.shell_ls,
-        interaction_merges_blocks=basis.interaction_merges_blocks,
-        bath_split=model.bath_states,
-    )
+    sb = solver_basis_for(model, basis, comm=comm, verbosity=verbosity)
     _check_active_shells(sb, comm.rank, verbosity, comm)
     impurity_orbitals = sb.impurity_orbitals
     bath_states = sb.bath_states

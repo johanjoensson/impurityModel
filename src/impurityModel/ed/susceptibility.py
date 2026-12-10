@@ -514,43 +514,24 @@ def calc_susceptibility_workflow(
     mixed_valence, _mv_note = resolve_mixed_valence(basis.mixed_valence, driver_default="on")
     # Imported here (not at module top) to keep the module importable without pulling in
     # the whole self-energy stack when only the calc_susceptibility driver is used.
-    from impurityModel.ed.groundstate import GS_DE2_MIN, GS_E_PT2_TOL
-    from impurityModel.ed.gs_calc import GroundStateSpec, calc_gs
+    from impurityModel.ed.gs_calc import calc_gs
     from impurityModel.ed.gs_connectivity import solver_basis_connectivity
+    from impurityModel.ed.gs_problem import build_valence_problem
     from impurityModel.ed.gs_report import ReportFiles
+    from impurityModel.ed.gs_stage import basis_setup_of
     from impurityModel.ed.memory_estimate import resolve_cap_policy
-    from impurityModel.ed.solver_basis import prepare_solver_basis
+    from impurityModel.ed.solver_basis import solver_basis_for
 
     # Unpack the grouped parameters into the local names used throughout the body.
-    h0 = model.h0
-    dc = model.dc
-    u4 = model.u4
-    impurity_orbitals = model.impurity_orbitals
-    rot_to_spherical = model.rot_to_spherical
-    nominal_occ = basis.nominal_occ
     tau = basis.tau
     occ_cutoff = basis.occ_cutoff
     slaterWeightMin = basis.slater_weight_min
     truncation_threshold = basis.truncation_threshold
     w = meshes.w
     delta = meshes.delta
-    dense_cutoff = solver.dense_cutoff
 
     rank = comm.rank if comm is not None else 0
-    sb = prepare_solver_basis(
-        h0,
-        dc,
-        u4,
-        impurity_orbitals,
-        nominal_occ,
-        rot_to_spherical=rot_to_spherical,
-        verbosity=verbosity,
-        rank=rank,
-        comm=comm,
-        shell_ls=model.shell_ls,
-        interaction_merges_blocks=basis.interaction_merges_blocks,
-        bath_split=model.bath_states,
-    )
+    sb = solver_basis_for(model, basis, comm=comm, verbosity=verbosity)
     # Sized on the ground-state path alone, like every driver (see selfenergy.py).
     cap_policy, _ = resolve_cap_policy(
         truncation_threshold,
@@ -560,30 +541,10 @@ def calc_susceptibility_workflow(
         log="derived",
         connectivity=solver_basis_connectivity(sb, comm),
     )
-    # What decides which state is found, explicit (A1): the self-energy's values (P3). chi used to hard-code
-    # chain_restrict=False and take no weighted restrictions or tolerances, so it solved a different variational
-    # space from the sigma it is compared with.
-    gs_spec = GroundStateSpec(
-        tau=tau,
-        chain_restrict=basis.chain_restrict,
-        dense_cutoff=dense_cutoff,
-        truncation_threshold=cap_policy,
-        cost_budget=basis.cost_budget,
-        restriction_slater_weight_min=slaterWeightMin,
-        e_pt2_tol=GS_E_PT2_TOL if basis.e_pt2_tol is None else basis.e_pt2_tol,
-        de2_min=GS_DE2_MIN if basis.de2_min is None else basis.de2_min,
-        mixed_valence=mixed_valence,
-    )
-    basis_information = {
-        "impurity_orbitals": sb.impurity_orbitals,
-        "bath_states": sb.bath_states,
-        "N0": sb.nominal_occ,
-        "comm": comm,
-        "spin_layout": sb.spin_layout,
-    }
-    if sb.seed_window is not None:
-        # A bath-less shell beside a correlated one: its seed is a window, as in calc_selfenergy (review MS1).
-        basis_information["frozen_occupations"] = sb.seed_window
+    # What decides which state is found, explicit (A1): the self-energy's values (P3), from the one builder. chi used
+    # to hard-code chain_restrict=False and take no weighted restrictions or tolerances, so it solved a different
+    # variational space from the sigma it is compared with.
+    gs_problem = build_valence_problem(sb, basis, solver, cap_policy=cap_policy, mixed_valence=mixed_valence, comm=comm)
     matsubara_mesh = bosonic_matsubara_mesh(tau, n_matsubara) if n_matsubara > 0 else None
 
     def chi_of(psis, es, ground_state_basis):
@@ -611,13 +572,13 @@ def calc_susceptibility_workflow(
 
     _psis, _es, _basis, _thermal_rho, gs_info = calc_gs(
         sb.h,
-        basis_information,
+        basis_setup_of(gs_problem),
         sb.block_structure,
         sb.rot_to_spherical,
         verbosity,
         slaterWeightMin=slaterWeightMin,
         shell_ls=sb.shell_ls,
-        spec=gs_spec,
+        spec=gs_problem.spec,
         visitor=_SusceptibilityVisitor(),
         report_files=ReportFiles.for_label(
             cluster_label, (os.path.dirname(output_filename) if output_filename else None) or None
