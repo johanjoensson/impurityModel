@@ -8,7 +8,10 @@ The supported surface is deliberately small: build the impurity problem
 (:class:`ImpurityModel` plus the option groups :class:`Meshes`,
 :class:`BasisOptions`, :class:`SolverOptions`), convert a one-particle
 Hamiltonian matrix to the operator format (:func:`matrixToIOp`), solve for
-the self-energy (:func:`calc_selfenergy`), measure what a basis costs the ground
+the self-energy (:func:`calc_selfenergy`, or in two stages: the ground state with
+:func:`solve_valence_ground_state`, then :func:`selfenergy_from_ground_state` on it; the
+spectra likewise with :func:`solve_spectroscopy_ground_state` and
+:func:`spectroscopy_from_ground_state`), measure what a basis costs the ground
 state (:func:`probe_basis_cost`), determine the double counting
 (:func:`fixed_peak_dc`, :func:`fixed_gap_dc`, :func:`fixed_occupation_dc`,
 :func:`fll_dc`, :func:`amf_dc`, :func:`sigma_inf_dc`, :func:`nominal_dc` --
@@ -31,6 +34,8 @@ from impurityModel.ed.basis_cost import BasisCost, probe_basis_cost
 from impurityModel.ed.dc_record import dc_levels, dc_spread
 from impurityModel.ed.dc_record import emit as emit_dc_record
 from impurityModel.ed.greens_function import save_Greens_function
+from impurityModel.ed.gs_problem import solve_valence_ground_state
+from impurityModel.ed.gs_stage import GroundStateResult, ReleasedMemberError
 from impurityModel.ed.local_operators import LocalOperators, SiteFrame, site_frames
 from impurityModel.ed.memory_estimate import CapLedger, parse_truncation_threshold
 from impurityModel.ed.model import (
@@ -45,6 +50,7 @@ from impurityModel.ed.model import (
     XPSOptions,
     atomic_u4,
 )
+from impurityModel.ed.observables import shell_index_of_orbitals
 from impurityModel.ed.operator_algebra import matrixToIOp
 from impurityModel.ed.options import (
     describe_options,
@@ -63,6 +69,7 @@ from impurityModel.ed.selfenergy import (
     fll_dc,
     nominal_dc,
     report_continuum_reference,
+    selfenergy_from_ground_state,
     sigma_inf_dc,
 )
 from impurityModel.ed.spectroscopy import (
@@ -73,8 +80,10 @@ from impurityModel.ed.spectroscopy import (
     calc_xas,
     calc_xps,
     save_spectra,
+    solve_spectroscopy_ground_state,
+    spectroscopy_from_ground_state,
 )
-from impurityModel.ed.susceptibility import calc_susceptibility_workflow
+from impurityModel.ed.susceptibility import calc_susceptibility_workflow, susceptibility_from_ground_state
 from impurityModel.inputformat.build import load_spectroscopy_requests
 from impurityModel.inputformat.reader import (
     apply_environment,
@@ -102,12 +111,14 @@ __all__ = [
     "BasisOptions",
     "CapLedger",
     "DoubleCountingUnreachable",
+    "GroundStateResult",
     "ImpurityModel",
     "LocalOperators",
     "Meshes",
     "NIXSOptions",
     "PESOptions",
     "RIXSOptions",
+    "ReleasedMemberError",
     "SiteFrame",
     "SolverOptions",
     "XASOptions",
@@ -147,7 +158,13 @@ __all__ = [
     "report_continuum_reference",
     "save_Greens_function",
     "save_spectra",
+    "selfenergy_from_ground_state",
+    "shell_index_of_orbitals",
     "sigma_inf_dc",
     "site_frames",
+    "solve_spectroscopy_ground_state",
+    "solve_valence_ground_state",
+    "spectroscopy_from_ground_state",
+    "susceptibility_from_ground_state",
     "write_selfenergy_group",
 ]
