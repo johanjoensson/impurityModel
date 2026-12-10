@@ -439,10 +439,10 @@ def test_chi_solves_the_ground_state_under_the_basis_options_like_sigma(monkeypa
     """P3 A/B: chi's ground state is decided by the same ``BasisOptions`` values as the self-energy's (it hard-coded
     chain_restrict=False and ignored the budgets and tolerances). The recorded baseline is the pre-unification Curie
     coefficient of this fixture, where no truncation binds, so the two must agree to 1e-8; and the spec the driver
-    hands ``calc_gs`` carries the options."""
+    hands the ground-state stage carries the options."""
     import dataclasses
 
-    from impurityModel.ed import gs_calc
+    from impurityModel.ed import gs_problem
     from impurityModel.ed.model import Meshes
 
     from .test_selfenergy_end_to_end import _basis_and_solver, _siam_model
@@ -450,13 +450,13 @@ def test_chi_solves_the_ground_state_under_the_basis_options_like_sigma(monkeypa
     basis, solver = _basis_and_solver()
     basis = dataclasses.replace(basis, chain_restrict=True, e_pt2_tol=1e-7, de2_min=1e-10)
     seen = {}
-    real_calc_gs = gs_calc.calc_gs
+    real_stage = gs_problem.solve_ground_state_stage
 
-    def spy(*args, **kwargs):
-        seen["spec"] = kwargs["spec"]
-        return real_calc_gs(*args, **kwargs)
+    def spy(problem, **kwargs):
+        seen["spec"] = problem.spec
+        return real_stage(problem, **kwargs)
 
-    monkeypatch.setattr(gs_calc, "calc_gs", spy)
+    monkeypatch.setattr(gs_problem, "solve_ground_state_stage", spy)
     meshes = Meshes(iw=None, w=np.linspace(-3.0, 3.0, 13), delta=0.1)
     result = susceptibility.calc_susceptibility_workflow(
         _siam_model(), meshes, basis, solver, comm=MPI.COMM_WORLD, n_matsubara=0

@@ -99,3 +99,22 @@ def test_the_ground_state_report_is_out_before_the_green_function_starts(tmp_pat
     if comm.rank == 0:
         assert seen["report"], "the report file is written before the first Green's function"
         assert "N_imp" in seen["stdout"], "the printed report precedes the Green's function"
+
+
+@pytest.mark.mpi
+def test_a_susceptibility_between_two_self_energies_on_one_ground_state_changes_neither():
+    """Sigma -> chi -> Sigma on one held ground state: chi's Green's functions (their caps, the masks they leave on
+    H) must not reach the second self-energy."""
+    from impurityModel.ed import susceptibility
+    from impurityModel.ed.model import Meshes
+
+    comm = MPI.COMM_WORLD
+    _basis, solver = _options()
+    gs = _ground_state(comm)
+    first = selfenergy.selfenergy_from_ground_state(gs, _meshes(), solver)
+    chi = susceptibility.susceptibility_from_ground_state(
+        gs, Meshes(iw=None, w=np.linspace(-3.0, 3.0, 7), delta=0.1), n_matsubara=0
+    )
+    assert (chi is not None) == (comm.rank == 0)
+    second = selfenergy.selfenergy_from_ground_state(gs, _meshes(), solver)
+    _same(first, second)

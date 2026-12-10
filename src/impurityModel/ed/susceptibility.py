@@ -485,8 +485,9 @@ def calc_susceptibility_workflow(
 ):
     """Solve the ground states, compute the dynamical susceptibilities, and save/print them.
 
-    Mirrors ``calc_selfenergy``'s grouped signature and ground-state stage (solver-basis
-    preparation + ``calc_gs``), then runs :func:`calc_susceptibility` and, on rank 0, writes
+    Mirrors ``calc_selfenergy``'s grouped signature and its two stages
+    (:func:`~impurityModel.ed.gs_problem.solve_valence_ground_state`, then
+    :func:`susceptibility_from_ground_state`, which runs :func:`calc_susceptibility` per member), and on rank 0 writes
     ``output_filename`` and prints the summary. Returns the result dict (rank 0) /
     ``None`` (other ranks).
 
@@ -515,90 +516,74 @@ def calc_susceptibility_workflow(
     """
     config.assert_uniform(comm)  # collective: a rank-divergent env knob is an error, not a deadlock
     # Resolved before any collective (a malformed value raises on every rank); the default is on.
-    mixed_valence, _mv_note = resolve_mixed_valence(basis.mixed_valence, driver_default="on")
+    resolve_mixed_valence(basis.mixed_valence, driver_default="on")
     # Imported here (not at module top) to keep the module importable without pulling in
     # the whole self-energy stack when only the calc_susceptibility driver is used.
-    from impurityModel.ed.gs_calc import calc_gs
-    from impurityModel.ed.gs_connectivity import solver_basis_connectivity
-    from impurityModel.ed.gs_problem import build_valence_problem
-    from impurityModel.ed.gs_report import ReportFiles
-    from impurityModel.ed.gs_stage import basis_setup_of
-    from impurityModel.ed.memory_estimate import resolve_cap_policy
-    from impurityModel.ed.solver_basis import solver_basis_for
-
-    # Unpack the grouped parameters into the local names used throughout the body.
-    tau = basis.tau
-    occ_cutoff = basis.occ_cutoff
-    slaterWeightMin = basis.slater_weight_min
-    truncation_threshold = basis.truncation_threshold
-    w = meshes.w
-    delta = meshes.delta
+    from impurityModel.ed.gs_problem import solve_valence_ground_state
 
     rank = comm.rank if comm is not None else 0
-    sb = solver_basis_for(model, basis, comm=comm, verbosity=verbosity)
-    # Sized on the ground-state path alone, like every driver (see selfenergy.py).
-    cap_policy, _ = resolve_cap_policy(
-        truncation_threshold,
-        sb.n_spin_orbitals,
+    # The self-energy's ground state (P3: the same spec and the same builder) with chi's cap logging.
+    gs = solve_valence_ground_state(
+        model,
+        basis,
+        solver,
         comm=comm,
-        verbose=verbosity > 0,
+        verbosity=verbosity,
+        cluster_label=cluster_label,
+        report_dir=(os.path.dirname(output_filename) if output_filename else None) or None,
         log="derived",
-        connectivity=solver_basis_connectivity(sb, comm),
+        cap_label="",
     )
-    # What decides which state is found, explicit (A1): the self-energy's values (P3), from the one builder. chi used
-    # to hard-code chain_restrict=False and take no weighted restrictions or tolerances, so it solved a different
-    # variational space from the sigma it is compared with.
-    gs_problem = build_valence_problem(sb, basis, solver, cap_policy=cap_policy, mixed_valence=mixed_valence, comm=comm)
-    matsubara_mesh = bosonic_matsubara_mesh(tau, n_matsubara) if n_matsubara > 0 else None
-
-    def chi_of(psis, es, ground_state_basis):
-        return calc_susceptibility(
-            sb.h,
-            psis,
-            es,
-            tau,
-            ground_state_basis,
-            w,
-            delta,
-            matsubara_mesh=matsubara_mesh,
-            rot_to_spherical=sb.rot_to_spherical,
-            occ_cutoff=occ_cutoff,
-            slaterWeightMin=slaterWeightMin,
-            verbose=verbosity >= 1,
-            spin_layout=sb.spin_layout,
-            shell_ls=sb.shell_ls,
-        )
-
-    class _SusceptibilityVisitor:
-        def visit(self, _member, state):
-            # Collective, run while the member's basis is alive and after its solver is released.
-            return chi_of(state.states, state.es, state.basis)
-
-    _psis, _es, _basis, _thermal_rho, gs_info = calc_gs(
-        sb.h,
-        basis_setup_of(gs_problem),
-        sb.block_structure,
-        sb.rot_to_spherical,
-        verbosity,
-        slaterWeightMin=slaterWeightMin,
-        shell_ls=sb.shell_ls,
-        spec=gs_problem.spec,
-        visitor=_SusceptibilityVisitor(),
-        report_files=ReportFiles.for_label(
-            cluster_label, (os.path.dirname(output_filename) if output_filename else None) or None
-        ),
-    )
-    ensemble = gs_info["ensemble"]
-    if len(gs_info["member_results"]) == 1:  # one member: its response is the result
-        result = gs_info["member_results"][0]
-    else:
-        result = on_every_rank(
-            comm,
-            lambda: merge_susceptibility_results(gs_info["member_results"], [m["weight"] for m in ensemble["members"]]),
-        )
+    result = susceptibility_from_ground_state(gs, meshes, verbosity=verbosity, n_matsubara=n_matsubara, release=True)
     if rank == 0 and result is not None:
         print_susceptibility_summary(result)
         if output_filename is not None:
             save_susceptibility(result, output_filename)
             print(f"\nSusceptibilities written to {output_filename} (cluster '{cluster_label}').")
     return result
+
+
+def susceptibility_from_ground_state(gs, meshes, *, verbosity=0, n_matsubara=64, release=False):
+    """The dynamical susceptibilities of a finished valence ground state: the second stage of the workflow.
+
+    Collective on ``gs.problem.comm``. ``gs`` is
+    :func:`~impurityModel.ed.gs_problem.solve_valence_ground_state`'s result (the temperature, amplitude floor,
+    solver basis and Hamiltonian are read from it); ``meshes`` supplies ``w`` and ``delta``. Runs
+    :func:`calc_susceptibility` on every member and merges the members by their ensemble weights. Returns the
+    result dict on rank 0, ``None`` elsewhere. ``release=True`` drops each member once its response is done.
+    """
+    problem = gs.problem
+    ctx = problem.context
+    comm = problem.comm
+    config.assert_uniform(comm)  # collective: a rank-divergent env knob is an error, not a deadlock
+    sb = ctx.sb
+    tau = problem.spec.tau
+    matsubara_mesh = bosonic_matsubara_mesh(tau, n_matsubara) if n_matsubara > 0 else None
+    h = problem.h
+    # Masks are sticky on the operator: start from none, whatever an earlier stage left on it.
+    h.set_restrictions(None)
+    h.set_weighted_restrictions(None)
+    member_results = [None] * len(gs.members)
+    for member in sorted(gs.members, key=lambda m: m.visit_index):
+        member_results[member.realised_index] = calc_susceptibility(
+            h,
+            member.states,
+            member.es,
+            tau,
+            member.basis,
+            meshes.w,
+            meshes.delta,
+            matsubara_mesh=matsubara_mesh,
+            rot_to_spherical=sb.rot_to_spherical,
+            occ_cutoff=ctx.basis_options.occ_cutoff,
+            slaterWeightMin=problem.slater_weight_min,
+            verbose=verbosity >= 1,
+            spin_layout=sb.spin_layout,
+            shell_ls=sb.shell_ls,
+        )
+        if release:
+            gs.release(member, by="susceptibility_from_ground_state")
+    if len(member_results) == 1:  # one member: its response is the result
+        return member_results[0]
+    weights = [m["weight"] for m in gs.ensemble["members"]]
+    return on_every_rank(comm, lambda: merge_susceptibility_results(member_results, weights))

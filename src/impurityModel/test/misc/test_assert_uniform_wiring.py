@@ -33,6 +33,7 @@ ENTRIES = [
     (spectroscopy.calc_spectroscopy, "comm"),
     (susceptibility.calc_susceptibility, "basis.comm"),
     (susceptibility.calc_susceptibility_workflow, "comm"),
+    (susceptibility.susceptibility_from_ground_state, "comm"),
     (rixs.calc_map, "basis.comm"),
     (rixs.calc_tensor_map, "basis.comm"),
     (dc_peak.fixed_peak_dc, "comm"),
