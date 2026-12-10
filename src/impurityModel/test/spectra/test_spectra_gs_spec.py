@@ -6,9 +6,9 @@ from impurityModel.ed import spectroscopy
 
 
 def _spec_source():
-    src = inspect.getsource(spectroscopy.calc_spectroscopy)
+    src = inspect.getsource(spectroscopy.solve_spectroscopy_ground_state)
     start = src.index("gs_spec = GroundStateSpec(")
-    return src[start : src.index(")\n    basis_setup", start)]
+    return src[start : src.index(")\n    problem = GroundStateProblem(", start)]
 
 
 def test_the_spectra_ground_state_spec_takes_the_solver_and_basis_values():

@@ -129,8 +129,7 @@ def calc_gs(
     )
     gs_info = result.gs_info
     dominant_member = result.members[0]
-    dominant = [k for k, total in enumerate(gs_info["ensemble"]["state_sector"]) if total == dominant_member.total]
-    es = np.asarray(result.union_es)[dominant]
+    es = result.dominant_es()
     if visitor is not None:
         # The driver consumed every member's states; none is held for the return.
         return None, es, result.report_basis, result.thermal_rho, gs_info

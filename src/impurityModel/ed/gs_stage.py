@@ -399,6 +399,12 @@ class GroundStateResult:
         """The realised-lowest member."""
         return self.members[0]
 
+    def dominant_es(self):
+        """The dominant member's energies as the union orders them (ascending; rank 0's): ``calc_gs``'s ``es``."""
+        total = self.members[0].total
+        sector = self.gs_info["ensemble"]["state_sector"]
+        return np.asarray(self.union_es)[[k for k, t in enumerate(sector) if t == total]]
+
     def release(self, member, by="the caller"):
         """Drop ``member``'s states and basis (rank-local, no collective, idempotent).
 

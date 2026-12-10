@@ -31,6 +31,8 @@ ENTRIES = [
     (gs_problem.solve_valence_ground_state, "comm"),
     (selfenergy.selfenergy_from_ground_state, "comm"),
     (spectroscopy.calc_spectroscopy, "comm"),
+    (spectroscopy.solve_spectroscopy_ground_state, "comm"),
+    (spectroscopy.spectroscopy_from_ground_state, "comm"),
     (susceptibility.calc_susceptibility, "basis.comm"),
     (susceptibility.calc_susceptibility_workflow, "comm"),
     (susceptibility.susceptibility_from_ground_state, "comm"),

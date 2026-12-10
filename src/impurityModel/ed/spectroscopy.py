@@ -13,6 +13,7 @@ The techniques themselves are in :mod:`impurityModel.ed.spectra_techniques`.
 
 import os
 from collections import OrderedDict
+from dataclasses import dataclass
 
 import h5py
 import numpy as np
@@ -21,8 +22,14 @@ from impurityModel.ed import config
 from impurityModel.ed.block_structure import BlockStructure
 from impurityModel.ed.gf_units import gf_run_scope
 from impurityModel.ed.groundstate import GS_DE2_MIN, GS_E_PT2_TOL
-from impurityModel.ed.gs_calc import GroundStateSpec, calc_gs
 from impurityModel.ed.gs_report import ReportFiles
+from impurityModel.ed.gs_stage import (
+    GroundStateProblem,
+    GroundStateResult,
+    GroundStateSpec,
+    OrbitalLayout,
+    solve_ground_state_stage,
+)
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator
 from impurityModel.ed.model import load_model
 from impurityModel.ed.observables import shell_column_slices, shell_index_of_orbitals
@@ -416,6 +423,22 @@ def _report_dipole_frame(model, operators, valence, core, report):
     )
 
 
+@dataclass(eq=False)
+class SpectroscopyGroundState:
+    """A finished spectroscopy ground state and what its spectra need: :func:`solve_spectroscopy_ground_state`.
+
+    ``gs`` is the :class:`~impurityModel.ed.gs_stage.GroundStateResult`; ``requests`` the spectra it was built for
+    (they fixed its block structure and core shell); ``shells`` the :class:`ShellLayout`; ``basis_options`` and
+    ``solver`` the run's options.
+    """
+
+    gs: GroundStateResult
+    requests: tuple
+    shells: ShellLayout
+    basis_options: object
+    solver: object = None
+
+
 def calc_spectroscopy(
     model,
     requests,
@@ -458,6 +481,40 @@ def calc_spectroscopy(
         On rank 0: ``{"E", "datasets", "meshes", "ensemble", "gs_info"}`` where ``datasets`` maps dataset
         name (``PS/spectra``, ``XAS/tensor``, ...) to array and ``meshes`` maps technique name to its
         meshes. ``None`` on the other ranks. Write it with :func:`save_spectra`.
+    """
+    config.assert_uniform(comm)  # collective: a rank-divergent env knob is an error, not a deadlock
+    sgs = solve_spectroscopy_ground_state(
+        model,
+        requests,
+        basis,
+        solver,
+        comm=comm,
+        verbosity=verbosity,
+        cluster_label=cluster_label,
+        report_dir=report_dir,
+        auto_block_structure=auto_block_structure,
+    )
+    return spectroscopy_from_ground_state(sgs, verbosity=verbosity, release=True)
+
+
+def solve_spectroscopy_ground_state(
+    model,
+    requests,
+    basis,
+    solver=None,
+    *,
+    comm,
+    verbosity=V_RESULT,
+    cluster_label="cluster",
+    report_dir=None,
+    auto_block_structure=True,
+):
+    """The first stage of :func:`calc_spectroscopy`: the ground state the requested spectra are calculated on.
+
+    Collective on ``comm``. ``requests`` decide the block structure and the core shell, so they are fixed here and
+    carried to :func:`spectroscopy_from_ground_state`. Prints the ground-state report and writes
+    ``ground_state-<label>.{txt,json}`` (into ``report_dir``) before it returns. The arguments are
+    :func:`calc_spectroscopy`'s.
     """
     config.assert_uniform(comm)  # collective: a rank-divergent env knob is an error, not a deadlock
     # Replicated input: a malformed value raises on every rank before any collective.  The default is on.
@@ -503,18 +560,57 @@ def calc_spectroscopy(
         restriction_slater_weight_min=basis.slater_weight_min,
         mixed_valence=mixed_valence,
     )
-    basis_setup = {
-        "impurity_orbital": impurity_orbitals,
-        "bath_states": (valence_baths, conduction_baths),
-        "nominal_impurity_occ": basis.nominal_occ,
-        # Pin the core shell at generation time so it cannot drain into the valence shell (a
-        # 2p^4 d^10 configuration otherwise wins by ~23 eV and zeroes every core-level
-        # spectrum -- see doc/basis_and_restrictions.md). Keyed on the shell the model says is
-        # the core one, not on "the shell with no bath": those agreed only while both were the
-        # same inference, and a core shell that does carry bath states would be left unpinned.
-        "frozen_occupations": set() if l_core is None else {l_core},
-        "comm": comm,
-    }
+    problem = GroundStateProblem(
+        h=hOp,
+        layout=OrbitalLayout(
+            impurity_orbitals=impurity_orbitals,
+            bath_states=(valence_baths, conduction_baths),
+            N0=basis.nominal_occ,
+            block_structure=block_structure,
+            rot_to_spherical=rot_to_spherical,
+            # Pin the core shell at generation time so it cannot drain into the valence shell (a
+            # 2p^4 d^10 configuration otherwise wins by ~23 eV and zeroes every core-level
+            # spectrum -- see doc/basis_and_restrictions.md). Keyed on the shell the model says is
+            # the core one, not on "the shell with no bath": those agreed only while both were the
+            # same inference, and a core shell that does carry bath states would be left unpinned.
+            frozen_occupations=set() if l_core is None else {l_core},
+            # shell_ls and spin_layout None: the stage resolves the spin layout from the full operator.
+        ),
+        spec=gs_spec,
+        slater_weight_min=0,  # the solve's amplitude floor (restrictions use basis.slater_weight_min, above)
+        comm=comm,
+    )
+    gs = solve_ground_state_stage(
+        problem, verbose=verbosity, report_files=ReportFiles.for_label(cluster_label, report_dir)
+    )
+    return SpectroscopyGroundState(gs=gs, requests=tuple(requests), shells=layout, basis_options=basis, solver=solver)
+
+
+def spectroscopy_from_ground_state(sgs, *, verbosity=V_RESULT, release=False):
+    """The requested spectra of a finished ground state: the second stage of :func:`calc_spectroscopy`.
+
+    Collective on ``sgs.gs.problem.comm``. ``sgs`` is :func:`solve_spectroscopy_ground_state`'s result; the
+    spectra it was built for run on every member (in the walk's order) and are merged by the members' weights.
+    ``release=True`` drops each member once its spectra are done. Returns :func:`calc_spectroscopy`'s result.
+    """
+    gs = sgs.gs
+    problem = gs.problem
+    comm = problem.comm
+    config.assert_uniform(comm)  # collective: a rank-divergent env knob is an error, not a deadlock
+    rank = comm.rank if comm is not None else 0
+    report = Reporter(verbosity, rank)
+    requests = list(sgs.requests)
+    basis = sgs.basis_options
+    solver = sgs.solver
+    hOp = problem.h
+    tau = problem.spec.tau
+    layout = sgs.shells
+    gs_info = gs.gs_info
+    ensemble = gs_info["ensemble"]
+    es = gs.dominant_es()
+    # Masks are sticky on the operator: start from none, whatever an earlier stage left on it.
+    hOp.set_restrictions(None)
+    hOp.set_weighted_restrictions(None)
 
     def spectra_of(member_es, member_psis, member_basis):
         """One member's spectra; the one-sector run and every ensemble member share it."""
@@ -535,35 +631,23 @@ def calc_spectroscopy(
         with gf_run_scope(member_basis):
             return run_techniques(target, requests)
 
-    class _SpectraVisitor:
-        def visit(self, _member, state):
-            # Collective, run while the member's basis is alive and after its solver is released.
-            return spectra_of(state.es, state.states, state.basis)
-
-    _psis, es, _basis, _rho, gs_info = calc_gs(
-        hOp,
-        basis_setup,
-        block_structure,
-        rot_to_spherical,
-        verbosity,
-        spec=gs_spec,
-        visitor=_SpectraVisitor(),
-        report_files=ReportFiles.for_label(cluster_label, report_dir),
-    )
-    ensemble = gs_info["ensemble"]
-
     report.banner("Spectra", level=V_RESULT)
     report(f"Considering {len(es)} eigenstate(s) for the spectra.", level=V_RESULT)
     report("Calculating spectra ...", level=V_RESULT, flush=True)
+    member_results = [None] * len(gs.members)
+    for member in sorted(gs.members, key=lambda m: m.visit_index):
+        member_results[member.realised_index] = spectra_of(member.es, member.states, member.basis)
+        if release:
+            gs.release(member, by="spectroscopy_from_ground_state")
     failure = None  # a rank-0 verdict: raising on rank 0 alone would leave the others in the Barrier below
-    if len(gs_info["member_results"]) == 1:  # one member: its spectra are the file
-        datasets = gs_info["member_results"][0]
+    if len(member_results) == 1:  # one member: its spectra are the file
+        datasets = member_results[0]
     else:
         datasets = {}
         if rank == 0:
             try:
                 weights = [m["weight"] for m in ensemble["members"]]
-                datasets = merge_spectra_datasets(gs_info["member_results"], weights)
+                datasets = merge_spectra_datasets(member_results, weights)
                 if len(weights) > 1:  # one member: the file is the one-sector file, bit for bit
                     datasets["ensemble/weights"] = np.asarray(weights)
                     datasets["ensemble/e0"] = np.asarray([m["e0"] for m in ensemble["members"]])
