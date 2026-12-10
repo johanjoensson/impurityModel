@@ -557,7 +557,7 @@ def test_a_failing_second_solve_prints_the_first_members_reports(comm, tmp_path,
 @pytest.mark.parametrize("comm", COMMS)
 def test_driver_text_survives_a_failing_report(comm, tmp_path, capfd, monkeypatch):
     """A failure after every member is done (in the report) must not lose what the drivers printed."""
-    from impurityModel.ed import gs_calc
+    from impurityModel.ed import gs_stage
 
     class Driver:
         def visit(self, member, state):
@@ -567,7 +567,7 @@ def test_driver_text_survives_a_failing_report(comm, tmp_path, capfd, monkeypatc
     def broken(*args, **kwargs):
         raise _Boom("report broke")
 
-    monkeypatch.setattr(gs_calc, "finalize_members", broken)
+    monkeypatch.setattr(gs_stage, "finalize_members", broken)
     h_op, setup, bs, rot, _, _ = _setup(3, comm, "on")
     with pytest.raises(_Boom):
         calc_gs(

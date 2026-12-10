@@ -12,6 +12,7 @@ from impurityModel.ed import (
     dc_peak,
     groundstate,
     gs_ensemble,
+    gs_stage,
     rixs,
     selfenergy,
     spectroscopy,
@@ -22,6 +23,7 @@ from impurityModel.ed import (
 ENTRIES = [
     (groundstate.solve_ground_state, "comm"),
     (gs_ensemble.solve_charge_sector_ensemble, "comm"),
+    (gs_stage.solve_ground_state_stage, "problem.comm"),
     (groundstate.find_ground_state_sector, "comm"),
     (groundstate.solve_sector, "comm"),
     (selfenergy.calc_selfenergy, "comm"),

@@ -3,7 +3,7 @@ import pytest
 from mpi4py import MPI
 
 import impurityModel.ed.product_state_representation as psr
-from impurityModel.ed import groundstate, gs_calc
+from impurityModel.ed import groundstate, gs_calc, gs_stage
 from impurityModel.ed.block_structure import BlockStructure
 from impurityModel.ed.cipsi_solver import CIPSISolver
 from impurityModel.ed.density_matrices import build_density_matrices
@@ -426,7 +426,7 @@ def _capture_solve_kwargs(monkeypatch, **call):
         seen.update(kwargs)
         raise _Captured
 
-    monkeypatch.setattr(gs_calc, "solve_charge_sector_ensemble", fake)
+    monkeypatch.setattr(gs_stage, "solve_charge_sector_ensemble", fake)
     with pytest.raises(_Captured):
         gs_calc.calc_gs(None, call.pop("basis_setup"), None, None, 0, **call)
     return seen
