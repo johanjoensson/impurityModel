@@ -217,7 +217,13 @@ def measure_gf_row_fanout(basis, hOp):
     own local block -- at 128 ranks that is ~2k determinants, whose images barely overlap, and
     would read ~2x high. Collective on ``basis.comm``; the result is
     broadcast, so it is replicated.
+
+    ``hOp`` is applied under ``basis``'s own occupation windows, set here: masks are sticky on the operator and
+    cannot be read back, so without the explicit set the measurement would take whatever window the last solve
+    or GF unit left on it, and a ground state consumed twice would be priced at two different fan-outs.
     """
+    hOp.set_restrictions(basis.restrictions)
+    hOp.set_weighted_restrictions(getattr(basis, "weighted_restrictions", None))
     comm = basis.comm
     n_local = len(basis.local_basis)
     n_total = comm.allreduce(n_local, op=MPI.SUM) if comm is not None else n_local

@@ -45,6 +45,19 @@ def test_the_measured_fanout_is_the_whole_block_one_and_the_same_on_every_rank()
     assert len(set(comm.allgather(got))) == 1
 
 
+def test_a_window_left_on_the_operator_does_not_change_the_measurement():
+    """Masks are sticky: a window the last solve or GF unit left on ``hOp`` must not price the next consumer."""
+    dets = _all_dets()
+    op = _operator()
+    clean = gf_units.measure_gf_row_fanout(_basis(dets, None), op)
+    stale = {frozenset(range(4)): (2, 2)}
+    op.set_restrictions(stale)
+    narrowed = len(op.apply_block(ManyBodyState(dict.fromkeys(dets, 1.0)), 0.0)) / len(dets)
+    assert narrowed < clean, "premise: the stale window does narrow the image"
+    op.set_restrictions(stale)
+    assert gf_units.measure_gf_row_fanout(_basis(dets, None), op) == clean
+
+
 @pytest.mark.mpi
 def test_the_sample_is_bounded(monkeypatch):
     comm = MPI.COMM_WORLD
@@ -53,6 +66,9 @@ def test_the_sample_is_bounded(monkeypatch):
     op = _operator()
 
     class _Counting:
+        set_restrictions = op.set_restrictions
+        set_weighted_restrictions = op.set_weighted_restrictions
+
         def apply_block(self, block, cutoff):
             applied.append(len(block))
             return op.apply_block(block, cutoff)
@@ -71,6 +87,9 @@ def test_the_image_is_bounded_by_thinning_the_sample(monkeypatch):
     op = _operator()
 
     class _Counting:
+        set_restrictions = op.set_restrictions
+        set_weighted_restrictions = op.set_weighted_restrictions
+
         def apply_block(self, block, cutoff):
             out = op.apply_block(block, cutoff)
             applied.append((len(block), len(out)))
