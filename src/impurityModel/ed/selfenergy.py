@@ -35,17 +35,11 @@ from impurityModel.ed.greens_function import (
     get_greens_function_moments,
     save_Greens_function,
 )
-from impurityModel.ed.gs_calc import calc_gs
-from impurityModel.ed.gs_connectivity import solver_basis_connectivity
-from impurityModel.ed.gs_problem import build_valence_problem
-from impurityModel.ed.gs_report import ReportFiles
-from impurityModel.ed.gs_stage import basis_setup_of
+from impurityModel.ed.gs_problem import solve_valence_ground_state
 from impurityModel.ed.memory_estimate import (
     log_peak_vs_predicted,
-    resolve_cap_policy,
 )
 from impurityModel.ed.mpi_root import on_every_rank
-from impurityModel.ed.sector_ensemble import resolve_mixed_valence
 from impurityModel.ed.sigma import (  # noqa: F401
     UnphysicalGreensFunctionError,
     _format_causality_report,
@@ -570,16 +564,47 @@ def calc_selfenergy(
         Dictionary containing self-energy, Green's function, thermal density matrix, and ground state info.
     """
     config.assert_uniform(comm)  # collective: a rank-divergent env knob is an error, not a deadlock
-    # Unpack the grouped parameters into the local names used throughout the body.
-    rot_to_spherical = model.rot_to_spherical
+    gs = solve_valence_ground_state(
+        model,
+        basis,
+        solver,
+        comm=comm,
+        verbosity=verbosity,
+        cluster_label=cluster_label,
+        cap_ledger=cap_ledger,
+        report_dir=report_dir,
+        operators=model.operators,
+    )
+    return selfenergy_from_ground_state(gs, meshes, solver, verbosity=verbosity, release=True)
+
+
+def selfenergy_from_ground_state(gs, meshes, solver, *, verbosity=0, release=False):
+    """The self-energy of a finished valence ground state: the second stage of :func:`calc_selfenergy`.
+
+    Collective on ``gs.problem.comm``. ``gs`` is :func:`~impurityModel.ed.gs_problem.solve_valence_ground_state`'s
+    result; everything bound to the ground state (``tau``, the amplitude floor, the solver basis, the Hamiltonian)
+    is read from it, and ``meshes``/``solver`` supply the Green's-function side. Each member's Green's function and
+    moments run in the walk's order (the first member sizes the auto GF cap the others inherit).
+
+    ``release=True`` drops each member's states and basis (:meth:`GroundStateResult.release`) as soon as its
+    Green's function, retry and moments are done, so at most one member's GF runs beside the others' held states.
+    With ``release=False`` (the default) every member stays held for another consumer, at that memory cost.
+
+    Returns the dict :func:`calc_selfenergy` returns.
+    """
+    problem = gs.problem
+    ctx = problem.context
+    comm = problem.comm
+    config.assert_uniform(comm)  # collective: a rank-divergent env knob is an error, not a deadlock
+    sb = ctx.sb
+    basis = ctx.basis_options
+    cluster_label = ctx.cluster_label
     iw = meshes.iw
     w = meshes.w
     delta = meshes.delta
-    mixed_valence, mv_note = resolve_mixed_valence(basis.mixed_valence, driver_default="on")
-    tau = basis.tau
+    tau = problem.spec.tau
     occ_cutoff = basis.occ_cutoff
-    truncation_threshold = basis.truncation_threshold
-    slaterWeightMin = basis.slater_weight_min
+    slaterWeightMin = problem.slater_weight_min
     dN = basis.dN
     sparse_green = solver.sparse_green
     gf_prune_tol = solver.resolved_gf_prune_tol
@@ -600,34 +625,16 @@ def calc_selfenergy(
     # MPI variables
     rank = comm.rank if comm is not None else 0
     report = Reporter(verbosity, rank)
-    if mv_note is not None:
-        report(mv_note, level=V_RESULT)
 
-    sb = solver_basis_for(model, basis, comm=comm, verbosity=verbosity, operators=model.operators)
-    h = sb.h
+    h = problem.h
+    # Masks are sticky on the operator and cannot be read back: start from none, whatever the ground-state solve
+    # or an earlier consumer of this ground state left on it (every GF stage below sets its own).
+    h.set_restrictions(None)
+    h.set_weighted_restrictions(None)
     h0_solve = sb.h0_solve
-    n_spin_orbitals = sb.n_spin_orbitals
     block_structure = sb.block_structure
     total_impurity_orbitals = sb.total_impurity_orbitals
     sum_bath_states = sb.sum_bath_states
-    # Resolve the basis cap: None means "as many determinants as fit in RAM". Collective on comm
-    # (provenance broadcast + memory probe), so unconditional on every rank; only the printing is
-    # verbosity-gated. An auto cap is sized on the ground-state path alone, exactly as the
-    # double-counting search sizes it, so the dc a search found and the ground state solved here
-    # at that dc use the same determinant budget; the GF units size themselves at GF entry. The
-    # policy, not a bare number, travels down so the solves know whether memory may hold the
-    # basis below this cap.
-    cap_policy, memory_budget = resolve_cap_policy(
-        truncation_threshold,
-        n_spin_orbitals,
-        comm=comm,
-        verbose=verbosity > 0,
-        label=cluster_label,
-        connectivity=solver_basis_connectivity(sb, comm),
-        ledger=cap_ledger,
-    )
-    # What decides which state is found, explicit (A1): the run's values, built as every valence driver builds them.
-    gs_problem = build_valence_problem(sb, basis, solver, cap_policy=cap_policy, mixed_valence=mixed_valence, comm=comm)
     if gf_refine is not None:
         tables, check_tables = _refine_tables(
             sb,
@@ -839,43 +846,30 @@ def calc_selfenergy(
             "kept_share": kept_share,
         }
 
-    # The thermal ground state and the interacting Green's function. The ground-state solve returns
-    # every eigenstate inside the thermal window, certified complete (or says it could not), so the
-    # ensemble is never re-requested with a larger count. Under mixed_valence auto/on it returns the
-    # dominant charge sector's states, and ``member_gf`` runs once per member inside it.
-    class _GreensFunctionVisitor:
-        def visit(self, member, state):
-            # The auto GF cap is sized once, by the first member's first stage, and every later member runs at the
-            # same cap: a calculation has one cap, not one per member. The member's GF state lives in its own run
-            # scope, so the ground-state basis keeps none of it.
-            pins = _inherit_gf_caps(state.basis.size, running["gf_caps"])
-            with gf_run_scope(state.basis, GfRunState(pins=pins)):
-                return member_gf(
-                    state.states,
-                    state.es,
-                    state.basis,
-                    state.truncation,
-                    state.convergence,
-                    label=f"[N_total = {member.total}] ",
-                    member_weight=member.walk_weight,
-                )
-
-    t_phase = time.perf_counter()
-    _psis, _es, _basis, thermal_rho, gs_info = calc_gs(
-        h,
-        basis_setup_of(gs_problem),
-        block_structure,
-        rot_to_spherical,
-        verbosity,
-        slaterWeightMin=slaterWeightMin,
-        shell_ls=sb.shell_ls,
-        spec=gs_problem.spec,
-        visitor=_GreensFunctionVisitor(),
-        report_files=ReportFiles.for_label(cluster_label, report_dir),
-    )
-    _report_phase_time(report, "ground state", t_phase)
+    # The interacting Green's function of every member, in the order the walk visited them: the first member sizes
+    # the auto GF cap every later one inherits, and the drop rule normalises against the members so far. The
+    # results are kept in the realised order, the order the merge sums them in.
+    gs_info = gs.gs_info
+    thermal_rho = gs.thermal_rho
+    member_results = [None] * len(gs.members)
+    for gs_member in sorted(gs.members, key=lambda m: m.visit_index):
+        # The auto GF cap is sized once, by the first member's first stage, and every later member runs at the
+        # same cap: a calculation has one cap, not one per member. The member's GF state lives in its own run
+        # scope, so the ground-state basis keeps none of it.
+        pins = _inherit_gf_caps(gs_member.basis.size, running["gf_caps"])
+        with gf_run_scope(gs_member.basis, GfRunState(pins=pins)):
+            member_results[gs_member.realised_index] = member_gf(
+                gs_member.states,
+                gs_member.es,
+                gs_member.basis,
+                gs_member.truncation,
+                gs_member.convergence,
+                label=f"[N_total = {gs_member.total}] ",
+                member_weight=gs_member.member.walk_weight,
+            )
+        if release:
+            gs.release(gs_member, by="selfenergy_from_ground_state")
     ensemble = gs_info["ensemble"]
-    member_results = gs_info["member_results"]
     weights = [m["weight"] for m in ensemble["members"]]
     live = [(wt, r) for wt, r in zip(weights, member_results) if r is not None]
     if len(live) == 1:
@@ -970,7 +964,7 @@ def calc_selfenergy(
     # Predicted-vs-measured peak feedback for re-calibrating the byte model on
     # production-size runs (doc/plans/truncation_reliability.md). Collective on comm,
     # so it runs unconditionally; only the printing is verbosity-gated.
-    log_peak_vs_predicted(memory_budget, comm=comm, verbose=verbosity > 0, label=cluster_label)
+    log_peak_vs_predicted(ctx.memory_budget, comm=comm, verbose=verbosity > 0, label=cluster_label)
 
     return {
         "sigma": sigma_full,

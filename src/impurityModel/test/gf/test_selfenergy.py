@@ -397,26 +397,45 @@ def test_get_sigma_non_full_width_block_uses_matching_orbitals():
 
 
 def _fake_calc_gs(psis, es, basis, thermal_rho, gs_info):
-    """A ``calc_gs`` stand-in with the real contract: one member, handed to the caller's visitor.
+    """A ground-state stage stand-in with the real contract: a finished one-member :class:`GroundStateResult`.
 
-    ``calc_selfenergy`` no longer receives states back to work on; it passes a visitor and reads the per-member
-    results and the ensemble record from ``gs_info``. The fake calls the visitor once and fills both.
+    ``calc_selfenergy`` solves the ground state to completion and then runs its Green's function on the result;
+    the fake skips the solve and hands back one member holding ``psis`` on ``basis``.
     """
+    from impurityModel.ed.gs_stage import GroundStateMember, GroundStateResult
 
-    def fake(*_args, visitor=None, **_kwargs):
-        state = SimpleNamespace(
-            basis=basis, states=psis, es=np.asarray(es, dtype=float), truncation=None, convergence=None
+    def fake(problem, *_args, **_kwargs):
+        es_arr = np.asarray(es, dtype=float)
+        member = GroundStateMember(
+            member=SimpleNamespace(total=0, walk_weight=1.0),
+            visit_index=0,
+            realised_index=0,
+            es=es_arr,
+            es_ref=es_arr,
+            manifolds=None,
+            truncation=None,
+            convergence=None,
+            e0=float(np.min(es_arr)),
+            z=1.0,
+            c_s=1.0,
+            _states=psis,
+            _basis=basis,
         )
-        member = SimpleNamespace(total=0, walk_weight=1.0)
-        result = visitor.visit(member, state)
         info = dict(gs_info)
-        info["member_results"] = [result]
         info["ensemble"] = {
             "members": [{"weight": 1.0, "total": 0, "e0": float(np.min(es))}],
             "es": list(es),
             "mixed_valence": False,
         }
-        return psis, es, basis, thermal_rho, info
+        return GroundStateResult(
+            members=(member,),
+            union_es=es_arr,
+            thermal_rho=thermal_rho,
+            gs_info=info,
+            mixed_valence=False,
+            report_basis=basis,
+            problem=problem,
+        )
 
     return fake
 
@@ -429,7 +448,7 @@ def _identity_moments(n_corr=1, max_order=3):
 
 
 @patch("impurityModel.ed.selfenergy.get_greens_function_moments")
-@patch("impurityModel.ed.selfenergy.calc_gs")
+@patch("impurityModel.ed.gs_problem.solve_ground_state_stage")
 @patch("impurityModel.ed.selfenergy.get_Greens_function")
 def test_calc_selfenergy(mock_get_gf, mock_calc_gs, mock_moments):
     # Setup mocks
@@ -461,7 +480,7 @@ def test_calc_selfenergy(mock_get_gf, mock_calc_gs, mock_moments):
 
 
 @patch("impurityModel.ed.selfenergy.get_greens_function_moments")
-@patch("impurityModel.ed.selfenergy.calc_gs")
+@patch("impurityModel.ed.gs_problem.solve_ground_state_stage")
 @patch("impurityModel.ed.selfenergy.get_Greens_function")
 def test_calc_selfenergy_solves_the_ground_state_once(mock_get_gf, mock_calc_gs, mock_moments):
     """The ground-state solve returns every state inside the thermal window, certified, so a
@@ -490,7 +509,7 @@ def test_calc_selfenergy_solves_the_ground_state_once(mock_get_gf, mock_calc_gs,
 
 
 @patch("impurityModel.ed.selfenergy.get_greens_function_moments")
-@patch("impurityModel.ed.selfenergy.calc_gs")
+@patch("impurityModel.ed.gs_problem.solve_ground_state_stage")
 @patch("impurityModel.ed.selfenergy.get_Greens_function")
 def test_calc_selfenergy_no_matsubara(mock_get_gf, mock_calc_gs, mock_moments):
     mock_calc_gs.side_effect = _fake_calc_gs(
@@ -509,7 +528,7 @@ def test_calc_selfenergy_no_matsubara(mock_get_gf, mock_calc_gs, mock_moments):
     assert res["sigma_moment_2"] is not None
 
 
-@patch("impurityModel.ed.selfenergy.calc_gs")
+@patch("impurityModel.ed.gs_problem.solve_ground_state_stage")
 @patch("impurityModel.ed.selfenergy.get_Greens_function")
 def test_calc_selfenergy_exceptions(mock_get_gf, mock_calc_gs):
     # Test Unphysical greens function in matsubara
@@ -533,7 +552,7 @@ def test_calc_selfenergy_exceptions(mock_get_gf, mock_calc_gs):
 
 @patch("impurityModel.ed.selfenergy.get_greens_function_moments", return_value=None)
 @patch("impurityModel.ed.selfenergy.save_Greens_function")
-@patch("impurityModel.ed.selfenergy.calc_gs")
+@patch("impurityModel.ed.gs_problem.solve_ground_state_stage")
 @patch("impurityModel.ed.selfenergy.get_Greens_function")
 @patch("impurityModel.ed.sigma_estimators.get_sigma")
 def test_calc_selfenergy_sigma_exceptions(mock_get_sigma, mock_get_gf, mock_calc_gs, mock_save_gf, mock_moments):
@@ -697,7 +716,7 @@ def test_greens_function_moments_hubbard_atom():
     ],
 )
 @patch("impurityModel.ed.selfenergy.save_Greens_function")
-@patch("impurityModel.ed.selfenergy.calc_gs")
+@patch("impurityModel.ed.gs_problem.solve_ground_state_stage")
 @patch("impurityModel.ed.selfenergy.get_Greens_function")
 @patch("impurityModel.ed.sigma_estimators.get_sigma")
 def test_calc_selfenergy_hands_the_default_pruning_and_refinement_to_the_green_function(

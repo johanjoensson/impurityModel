@@ -11,7 +11,7 @@ enabled it
   ``get_noninteracting_hamiltonian_operator`` with a stale positional arg order, so it
   cannot be reused as the driver);
 * installs **non-invasive per-phase timers** by monkeypatching the phase entry points
-  in the ``selfenergy`` namespace (``calc_gs``, ``get_Greens_function``, ``get_sigma``,
+  in the ``selfenergy`` namespace (``solve_valence_ground_state``, ``get_Greens_function``, ``get_sigma``,
   ``get_Sigma_static``) with pass-through wrappers that accumulate wall time — no edits
   to production code;
 * runs the whole solve under ``cProfile`` for function-level attribution.
@@ -107,7 +107,7 @@ def _phase_timers():
 
     # get_sigma is looked up by the Dyson estimator, not by calc_selfenergy itself.
     targets = [
-        (se, "calc_gs"),
+        (se, "solve_valence_ground_state"),
         (se, "get_Greens_function"),
         (sigma_estimators, "get_sigma"),
         (se, "get_Sigma_static"),
@@ -241,7 +241,7 @@ def test_calc_selfenergy_benchmark():
             other = total - sum(_PHASE_TIME.values())
             print(f"\n[selfenergy-bench] === rep {rep}: wall = {total:.2f} s ===", flush=True)
             print(f"  {'phase':<22}{'time(s)':>10}{'%':>8}{'calls':>8}")
-            for name in ["calc_gs", "get_Greens_function", "get_sigma", "get_Sigma_static"]:
+            for name in ["solve_valence_ground_state", "get_Greens_function", "get_sigma", "get_Sigma_static"]:
                 t = _PHASE_TIME.get(name, 0.0)
                 print(f"  {name:<22}{t:>10.2f}{100 * t / total:>8.1f}{_PHASE_CALLS.get(name, 0):>8d}")
             print(f"  {'other (build/IO)':<22}{other:>10.2f}{100 * other / total:>8.1f}{'':>8}")

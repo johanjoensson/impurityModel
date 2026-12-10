@@ -295,7 +295,8 @@ class GroundStateProblem:
     """What the ground-state stage solves: the Hamiltonian, the orbital layout and what decides the state found.
 
     ``slater_weight_min`` is the solve's (and the report's) amplitude floor; ``comm`` the communicator every
-    collective of the stage runs on.
+    collective of the stage runs on. ``context`` is what the driver that built the problem hands its second stage
+    (a :class:`~impurityModel.ed.gs_problem.ValenceContext` for a valence problem); the stage does not read it.
     """
 
     h: ManyBodyOperator
@@ -303,6 +304,7 @@ class GroundStateProblem:
     spec: GroundStateSpec
     slater_weight_min: float
     comm: object
+    context: object = None
 
 
 class ReleasedMemberError(RuntimeError):

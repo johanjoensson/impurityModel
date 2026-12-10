@@ -1,0 +1,101 @@
+"""The self-energy as two stages: a finished ground state, then the Green's function on it (C8b).
+
+The minimal three-member SIAM of ``test_selfenergy_ensemble`` (``tau = 0.2``: N = 0, 1, 2 inside the window).
+"""
+
+import os
+
+import numpy as np
+import pytest
+from mpi4py import MPI
+
+from impurityModel.ed import selfenergy
+from impurityModel.ed.gs_problem import solve_valence_ground_state
+from impurityModel.ed.gs_stage import ReleasedMemberError
+from impurityModel.ed.model import BasisOptions, SolverOptions
+from impurityModel.test.gf.test_selfenergy_end_to_end import _meshes, _siam_model
+
+TAU = 0.2
+_ARRAYS = ("sigma", "sigma_real", "sigma_static", "sigma_moment_1", "sigma_moment_2", "gs_matsubara", "thermal_rho")
+
+
+def _options():
+    basis = BasisOptions(
+        nominal_occ={0: 1},
+        mixed_valence="on",
+        dN=None,
+        truncation_threshold=np.inf,
+        chain_restrict=False,
+        occ_cutoff=1e-10,
+        slater_weight_min=1e-10,
+        tau=TAU,
+    )
+    return basis, SolverOptions(dense_cutoff=500, sparse_green=True)
+
+
+def _ground_state(comm, report_dir=None):
+    basis, solver = _options()
+    return solve_valence_ground_state(
+        _siam_model(), basis, solver, comm=comm, cluster_label="stages", report_dir=report_dir
+    )
+
+
+def _same(a, b):
+    for key in _ARRAYS:
+        if a[key] is None or b[key] is None:
+            assert a[key] is None and b[key] is None, key
+        else:
+            assert np.array_equal(np.asarray(a[key]), np.asarray(b[key])), key
+
+
+@pytest.mark.mpi
+def test_the_two_stages_are_calc_selfenergy_bit_for_bit():
+    comm = MPI.COMM_WORLD
+    basis, solver = _options()
+    whole = selfenergy.calc_selfenergy(_siam_model(), _meshes(), basis, solver, comm=comm, cluster_label="stages")
+    gs = _ground_state(comm)
+    assert len(gs.members) == 3
+    staged = selfenergy.selfenergy_from_ground_state(gs, _meshes(), solver)
+    _same(whole, staged)
+    assert not any(m.released for m in gs.members), "release=False keeps every member"
+
+
+@pytest.mark.mpi
+def test_a_held_ground_state_feeds_a_second_consumer_unchanged():
+    """Nothing of the first consumer's Green's function (pinned caps, fan-out, masks on H) reaches the second."""
+    comm = MPI.COMM_WORLD
+    _basis, solver = _options()
+    gs = _ground_state(comm)
+    first = selfenergy.selfenergy_from_ground_state(gs, _meshes(), solver)
+    assert all("_gf_run_state" not in m.basis.__dict__ for m in gs.members)
+    second = selfenergy.selfenergy_from_ground_state(gs, _meshes(), solver, release=True)
+    _same(first, second)
+    assert all(m.released for m in gs.members)
+    with pytest.raises(ReleasedMemberError, match="selfenergy_from_ground_state"):
+        selfenergy.selfenergy_from_ground_state(gs, _meshes(), solver)
+
+
+@pytest.mark.mpi
+def test_the_ground_state_report_is_out_before_the_green_function_starts(tmp_path, monkeypatch, capsys):
+    """A Green's function that fails (an OOM kill, a raise) no longer takes the ground-state report with it."""
+    comm = MPI.COMM_WORLD
+    report_dir = str(tmp_path)  # rank 0 writes the report
+    seen = {}
+
+    class _Boom(RuntimeError):
+        pass
+
+    def broken(*_args, **_kwargs):
+        seen["report"] = os.path.exists(os.path.join(report_dir, "ground_state-stages.txt"))
+        seen["stdout"] = capsys.readouterr().out
+        raise _Boom("the Green's function failed")
+
+    monkeypatch.setattr(selfenergy, "get_Greens_function", broken)
+    basis, solver = _options()
+    with pytest.raises(_Boom):
+        selfenergy.calc_selfenergy(
+            _siam_model(), _meshes(), basis, solver, comm=comm, cluster_label="stages", report_dir=report_dir
+        )
+    if comm.rank == 0:
+        assert seen["report"], "the report file is written before the first Green's function"
+        assert "N_imp" in seen["stdout"], "the printed report precedes the Green's function"

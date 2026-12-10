@@ -39,7 +39,7 @@ pytestmark = [
 
 
 #: The phases :func:`_phase_timers` records, in the order they are printed.
-_PHASE_NAMES = ["calc_gs", "get_Greens_function", "gf_units", "moments", "dyson"]
+_PHASE_NAMES = ["ground_state", "get_Greens_function", "gf_units", "moments", "dyson"]
 
 
 def _env_int(name):
@@ -51,7 +51,7 @@ def _env_int(name):
 def _phase_timers(phases):
     """Time the self-energy phases at their call sites, and each rank's busy time in GF units.
 
-    ``phases[name]`` accumulates rank-local seconds for the ground state (``calc_gs``), the
+    ``phases[name]`` accumulates rank-local seconds for the ground state (``ground_state``), the
     Green's function (``get_Greens_function``), the exact moments and the Dyson step, plus
     ``gf_units``: the time this rank spent inside unit kernels. ``gf_units`` over
     ``get_Greens_function`` is the rank's busy fraction of the GF phase; the rest is split
@@ -109,7 +109,7 @@ def _phase_timers(phases):
         return out
 
     targets = [
-        (selfenergy, "calc_gs", "calc_gs"),
+        (selfenergy, "solve_valence_ground_state", "ground_state"),
         (selfenergy, "get_Greens_function", "get_Greens_function"),
         (selfenergy, "get_greens_function_moments", "moments"),
         (sigma_estimators, "get_sigma", "dyson"),
