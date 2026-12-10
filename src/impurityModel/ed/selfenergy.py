@@ -899,7 +899,7 @@ def calc_selfenergy(
                 state.truncation,
                 state.convergence,
                 label=f"[N_total = {member.total}] ",
-                member_weight=member.weight,
+                member_weight=member.walk_weight,
             )
 
     t_phase = time.perf_counter()

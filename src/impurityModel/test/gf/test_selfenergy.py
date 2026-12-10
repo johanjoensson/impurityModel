@@ -407,7 +407,7 @@ def _fake_calc_gs(psis, es, basis, thermal_rho, gs_info):
         state = SimpleNamespace(
             basis=basis, states=psis, es=np.asarray(es, dtype=float), truncation=None, convergence=None
         )
-        member = SimpleNamespace(total=0, weight=1.0)
+        member = SimpleNamespace(total=0, walk_weight=1.0)
         result = visitor.visit(member, state)
         info = dict(gs_info)
         info["member_results"] = [result]

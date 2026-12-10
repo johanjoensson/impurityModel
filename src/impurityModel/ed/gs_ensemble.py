@@ -191,6 +191,11 @@ class EnsembleResult(NamedTuple):
     search: object
     #: ``(lo, hi)`` of ``<N_imp>`` over the members' energy uncertainty (``None`` for one member).
     n_imp_interval: tuple | None = None
+    #: Per member (realised order), the position at which it was visited (plan order): ``visit_index[k]`` is when
+    #: ``members[k]`` was solved and handed to the visitor. Replicated (the plan is).
+    visit_index: tuple = ()
+    #: Per member (realised order), its thermal partition function ``sum exp(-(e - e0_s)/tau)``, rank 0's.
+    z: tuple = ()
 
 
 def _ensemble_interval(members, realised, z, residuals, tau, comm):
@@ -445,4 +450,6 @@ def solve_charge_sector_ensemble(
         convergence,
         search,
         interval,
+        tuple(order),
+        tuple(z),
     )

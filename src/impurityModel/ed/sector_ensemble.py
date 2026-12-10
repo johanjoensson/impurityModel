@@ -96,7 +96,7 @@ class EnsembleMember:
     """One admitted charge sector.
 
     ``walk_energy`` and ``residual`` are the walk's ground-state energy of the sector and its PT2 error bar;
-    ``weight`` is the Boltzmann weight ``p_s`` of the sector's lowest level among the members (degeneracy
+    ``walk_weight`` is the walk's Boltzmann weight ``p_s`` of the sector's lowest level among the members (degeneracy
     ignored: it only sizes the error bar), ``error_bar`` its contribution ``p_s |N_s - <N>| err_s / tau`` to the
     error on ``<N_imp>``.
     """
@@ -107,7 +107,7 @@ class EnsembleMember:
     residual: float
     certified: bool | None
     cap_bound: bool
-    weight: float = 0.0
+    walk_weight: float = 0.0
     error_bar: float = 0.0
 
 
@@ -236,7 +236,7 @@ def _members(admitted, tau) -> tuple:
                 res,
                 r.certified,
                 bool(r.cap_bound),
-                weight=float(ps),
+                walk_weight=float(ps),
                 error_bar=float(ps * abs(ns - n_avg) * res / tau),
             )
         )

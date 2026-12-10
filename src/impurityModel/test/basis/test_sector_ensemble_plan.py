@@ -194,6 +194,12 @@ def test_the_ensemble_weights_are_the_exact_grand_canonical_sector_weights_and_e
     realised = result.realised
     assert result.visited == [m.total for m in result.members] == [m for m, _ in kept]
     assert sorted(result.visited) == expected
+    # visit_index maps each realised member to its visit; z is its partition function (rank 0's energies).
+    assert [kept[i][0] for i in result.visit_index] == [m.total for m in result.members]
+    assert sorted(result.visit_index) == list(range(len(kept)))
+    for k, i in enumerate(result.visit_index):
+        e = kept[i][1]
+        assert np.isclose(result.z[k], np.exp(-(e - e.min()) / tau).sum(), rtol=1e-10)
     totals = [t for t, _ in kept]
     e0 = np.array([e.min() for _, e in kept])
     z = np.array([np.exp(-(e - e.min()) / tau).sum() for _, e in kept])
