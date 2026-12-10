@@ -440,6 +440,16 @@ CLASS_DENSE_MAX = 128
 LOWEST_SERIAL_NNZ = 100_000
 
 
+def _kernel_verbose(basis):
+    """Whether the ground-state eigensolve kernels print their per-iteration lines: only for a ``debug`` basis.
+
+    At any CLI verbosity they are noise: a UO2 run printed ~1,400 ``[BlockLanczos] it=`` lines between its class
+    tables. The drivers hand the ground state a bool, so no verbosity level reaches here to gate on; the basis's
+    ``debug`` flag (library use) turns them back on. Print only: the kernels never gate a collective on it.
+    """
+    return bool(basis.verbose) and bool(getattr(basis, "debug", False))
+
+
 class CIPSISolver:
     def __init__(self, basis: Basis):
         self.basis = basis
@@ -1759,7 +1769,7 @@ class CIPSISolver:
                 tol=_eigen_tol(slaterWeightMin),
                 n_global=len(self.basis),
                 max_restarts=100,
-                verbose=self.basis.verbose,
+                verbose=_kernel_verbose(self.basis),
                 davidson=self.davidson,
                 serial=serial,
             )
@@ -1793,7 +1803,7 @@ class CIPSISolver:
                 n_global=len(self.basis),
                 n_random=self.n_random,
                 max_restarts=100,
-                verbose=self.basis.verbose,
+                verbose=_kernel_verbose(self.basis),
             )
         eig.generation = self.basis.generation
         eig.manifold = Within(max_energy)
