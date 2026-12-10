@@ -46,7 +46,7 @@ def _problem(index, comm, mixed_valence):
     return GroundStateProblem(h=h_op, layout=layout, spec=spec, slater_weight_min=1e-12, comm=comm)
 
 
-def _calc_gs(problem, tmp_path, visitor=None):
+def _calc_gs(problem, tmp_path):
     layout = problem.layout
     setup = {"impurity_orbitals": layout.impurity_orbitals, "bath_states": layout.bath_states, "N0": layout.N0}
     setup["comm"] = problem.comm
@@ -58,7 +58,6 @@ def _calc_gs(problem, tmp_path, visitor=None):
         0,
         slaterWeightMin=problem.slater_weight_min,
         spec=problem.spec,
-        visitor=visitor,
         report_files=ReportFiles(json=str(tmp_path / "calc_gs.json")),
     )
 
@@ -93,7 +92,7 @@ def test_one_member_stage_is_calc_gs_bit_for_bit(comm, tmp_path):
 @pytest.mark.parametrize("comm", COMMS)
 def test_every_member_is_held_in_realised_order_with_the_states_a_driver_would_get(comm, tmp_path, monkeypatch):
     """The plan reversed, so the realised order differs from the visit order: each member must still carry its own
-    states and basis (what a driver visiting it would have received) and its visit position."""
+    states on its own basis, and its visit position."""
     from impurityModel.ed import gs_ensemble
 
     real = gs_ensemble.plan_ensemble
@@ -104,17 +103,6 @@ def test_every_member_is_held_in_realised_order_with_the_states_a_driver_would_g
 
     monkeypatch.setattr(gs_ensemble, "plan_ensemble", reversed_plan)
     problem = _problem(3, comm, "on")
-    seen = {}
-
-    class Recorder:
-        def visit(self, member, state):
-            seen[member.total] = (
-                [_dense(s, state.basis) for s in state.states],
-                np.array(state.es),
-                sum(state.basis.ground_state_occupation.values()),
-            )
-
-    _calc_gs(problem, tmp_path, visitor=Recorder())
     result = _stage(problem, tmp_path)
     assert len(result.members) >= 2
     assert [m.realised_index for m in result.members] == list(range(len(result.members)))
@@ -123,11 +111,11 @@ def test_every_member_is_held_in_realised_order_with_the_states_a_driver_would_g
     assert [m.e0 for m in result.members] == sorted(m.e0 for m in result.members)
     assert sum(m.c_s for m in result.members) == pytest.approx(1.0)
     for m in result.members:
-        states, es, total = seen[m.total]
-        assert sum(m.basis.ground_state_occupation.values()) == total == m.total
-        assert np.array_equal(m.es, es)
-        assert [_dense(s, m.basis) for s in m.states] == states
+        assert sum(m.basis.ground_state_occupation.values()) == m.total
+        local = set(m.basis.local_basis)
+        assert all(det in local for state in m.states for det in _dense(state, m.basis))
         assert len(m.states) == len(m.es)  # on every rank, an empty one included
+        assert m.e0 == pytest.approx(float(np.min(m.es_ref)))
 
 
 @pytest.mark.mpi
@@ -147,6 +135,9 @@ def test_release_drops_the_member_and_a_later_read_says_who_released_it(comm, tm
     # The other members are untouched, and the replicated data stays.
     assert all(not m.released for m in result.members[:-1])
     assert result.thermal_rho is not None and result.summary()["members"][-1]["n_imp"] == member.total
+    import json
+
+    assert json.loads(json.dumps(result.summary()))["members"][-1]["n_imp"] == member.total  # what RSPt records
     result.release_all()
     assert all(m.released for m in result.members)
 

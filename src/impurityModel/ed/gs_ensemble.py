@@ -3,7 +3,7 @@
 :func:`solve_charge_sector_ensemble` walks the charge sectors (via
 :func:`~impurityModel.ed.groundstate.find_ground_state_sector`), plans the members, solves each,
 and hands every finished member to a visitor. The per-member state
-(:class:`MemberState`, :class:`DrivenState`), the refusal rule (:func:`member_refusal`) and the
+(:class:`MemberState`), the refusal rule (:func:`member_refusal`) and the
 truncation roll-up live here; :mod:`~impurityModel.ed.gs_calc` drives it for the selfenergy/spectra solve.
 """
 
@@ -134,22 +134,6 @@ class MemberState:
         """The raw thermal block; this member no longer references it afterwards."""
         psis, self.psis = self.psis, None
         return psis
-
-
-class DrivenState(NamedTuple):
-    """What a driver visitor of :func:`calc_gs` gets for one member: the thermal ``states`` it works on.
-
-    ``states`` are the member's width-1 states redistributed onto ``basis`` and pruned -- the states the
-    ground-state report was measured on, and the only copy of them that is alive (``len(es)`` of them on every
-    rank). The other fields are those of :class:`MemberState`.
-    """
-
-    basis: Basis
-    es: np.ndarray
-    states: list
-    occupation: dict
-    truncation: dict | None
-    convergence: dict | None
 
 
 def release(ground_state):

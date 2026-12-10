@@ -9,7 +9,6 @@ import json
 import numpy as np
 import pytest
 
-from impurityModel.ed.gs_calc import calc_gs
 from impurityModel.ed.gs_report import (
     ReportFiles,
     finalize_members,
@@ -19,7 +18,7 @@ from impurityModel.ed.gs_report import (
 )
 from impurityModel.ed.gs_statistics import _NumpyEncoder
 from impurityModel.ed.ManyBodyUtils import ManyBodyState
-from impurityModel.test.basis.test_calc_gs_ensemble import _hook, _setup
+from impurityModel.test.basis.test_calc_gs_ensemble import _setup
 from impurityModel.test.support.comms import COMMS
 
 
@@ -76,23 +75,15 @@ def _redistributed(basis, psis):
 @pytest.mark.parametrize("comm", COMMS)
 @pytest.mark.parametrize("index, n_members, tol", [(20, 1, 0.0), (3, 2, 1e-10)])
 def test_members_replayed_equal_the_one_shot_report(comm, index, n_members, tol, tmp_path):
+    from impurityModel.ed.gs_stage import _run_stage
+
     h_op, setup, bs, rot, _, _ = _setup(index, comm, "on")
-    captured = []
-
-    def hook(member, basis, es, psis, truncation, convergence):
-        captured.append((member.total, basis, np.array(es), _redistributed(basis, psis).to_states()))
-        return len(es)
-
-    calc_gs(
-        h_op,
-        setup,
-        bs,
-        rot,
-        0,
-        slaterWeightMin=1e-12,
-        report_files=ReportFiles(json=str(tmp_path / "gs.json")),
-        visitor=_hook(hook),
-    )
+    result = _run_stage(h_op, setup, bs, rot, 0, 1e-12, None, None, ReportFiles(json=str(tmp_path / "gs.json")))
+    # Each member's thermal states as the stage keeps them (redistributed, sharpened), in the order it solved them.
+    captured = [
+        (m.total, m.basis, np.array(m.es), _redistributed(m.basis, m.states).to_states())
+        for m in sorted(result.members, key=lambda m: m.visit_index)
+    ]
     assert len(captured) == n_members
     if n_members > 1:  # the union order must really permute the concatenated members
         union = np.concatenate([e for _, _, e, _ in captured])
@@ -192,17 +183,3 @@ def test_a_taped_failure_does_not_keep_the_states_alive():
     assert ref() is None
     kind, exc = src.tape["k"]
     assert kind == "err" and isinstance(exc, Boom) and exc.__traceback__ is None and "failed on Block" in str(exc)
-
-
-def test_driver_text_is_held_back_but_warnings_go_to_stderr_at_once(capsys):
-    from impurityModel.ed.gs_calc import _HeldBack, _replay_driver_output
-
-    buf, empty = _HeldBack(), _HeldBack()
-    buf.write("plain line\nWARNING: unconverged\npartial")
-    err = capsys.readouterr().err
-    assert "WARNING: unconverged" in err and "plain" not in err
-    buf.write(" line two\n")
-    _replay_driver_output([(1, buf), (2, empty)], True)
-    out = capsys.readouterr().out
-    assert out.startswith("--- N_imp = 1 ---\nplain line\nWARNING: unconverged\npartial line two\n")
-    assert "N_imp = 2" not in out  # a member that wrote nothing gets no header

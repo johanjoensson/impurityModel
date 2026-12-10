@@ -11,9 +11,6 @@ and may :meth:`GroundStateResult.release` each member once it is done with it.
 states, its energies and basis), kept for its callers.
 """
 
-import contextlib
-import io
-import sys
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -25,7 +22,7 @@ from impurityModel.ed.basis_restrictions import (
 )
 from impurityModel.ed.block_structure import BlockStructure
 from impurityModel.ed.groundstate import GS_DE2_MIN, GS_E_PT2_TOL
-from impurityModel.ed.gs_ensemble import DrivenState, _agree_on_switch, solve_charge_sector_ensemble
+from impurityModel.ed.gs_ensemble import _agree_on_switch, solve_charge_sector_ensemble
 from impurityModel.ed.gs_report import (
     finalize_members,
     measure_member,
@@ -114,47 +111,20 @@ class GroundStateSpec:
         )
 
 
-class _HeldBack(io.StringIO):
-    """A driver's stdout, held back until the ground-state report has printed.
-
-    ``WARNING`` lines are also written to stderr at once, so they are not lost if the job is killed.
-    """
-
-    def __init__(self):
-        super().__init__()
-        self._line = ""
-
-    def write(self, text):
-        n = super().write(text)
-        *whole, self._line = (self._line + text).split("\n")
-        for line in whole:
-            if line.startswith("WARNING"):
-                print(line, file=sys.stderr, flush=True)
-        return n
-
-
 class _MeasureVisitor:
-    """The ground-state report's own visitor: measures each member, then runs the driver's on the same states.
+    """The stage's visitor: measures each member for the report and keeps its thermal states.
 
     The member's raw block is taken from its :class:`MemberState` (which then holds no reference), redistributed
     and pruned once, measured (:func:`~impurityModel.ed.gs_report.measure_member`: only small per-state results
-    are kept) and converted once to the width-1 ``states`` the driver works on. No other copy of the thermal
-    states is alive while the driver runs, and none is kept after it returns unless there is no driver
-    (``states`` is then the caller's return value).
+    are kept) and converted once to the width-1 ``states`` the second stage works on: the only copy of them.
 
-    ``visit`` returns ``(measurement, truncation, convergence, driver_result, states, basis)``; only the first
-    visited member's measurement keeps its basis (it carries the report). ``states`` and ``basis`` are ``None`` when
-    a driver consumed them; without a driver ``basis`` is the member's own, so the caller can hand back a member's
-    states together with the basis they were redistributed onto.
+    ``visit`` returns ``(measurement, truncation, convergence, states, basis)``; only the first visited member's
+    measurement keeps its basis (it carries the report).
     """
 
-    def __init__(self, report_args, driver_visitor=None):
+    def __init__(self, report_args):
         self.report_args = report_args
-        self.driver = driver_visitor
         self.count = 0
-        # (total, text) per driven member, in visit order: what each driver printed, held back so the ground-state
-        # report comes first. Appended when the driver returns or raises, so a failing member's text is here too.
-        self.captured = []
         # What a failure path can still report: the members measured so far, and the one being visited (None
         # between visits, i.e. the failure came from a solve).
         self.measured = []
@@ -198,32 +168,10 @@ class _MeasureVisitor:
         del blk
         # A rank that received no rows holds a width-0 block whose to_states() is []: keep len(es) states on every rank.
         states = states if states else [ManyBodyState(width=1) for _ in range(n)]
-        driven = None
-        if self.driver is not None:
-            if basis.comm is None or basis.comm.rank == 0:
-                print(f"[N_imp={member.total}] ground state measured; running the driver ...", flush=True)
-            # stdout of the driver is held back on every rank (a split-communicator colour root prints from any
-            # rank); stderr, WARNINGs included, stays live.
-            buffer = _HeldBack()
-            self.captured.append((member.total, buffer))
-            with contextlib.redirect_stdout(buffer):
-                driven = self.driver.visit(
-                    member,
-                    DrivenState(basis, state.es, states, state.occupation, state.truncation, state.convergence),
-                )
-            states = None
+        if basis.comm is None or basis.comm.rank == 0:
+            print(f"[N_imp={member.total}] ground state solved", flush=True)
         self.current = None
-        return measurement, state.truncation, state.convergence, driven, states, (basis if states is not None else None)
-
-
-def _replay_driver_output(captured, with_headers):
-    """Print what the drivers wrote while the members ran (held back by :class:`_MeasureVisitor`), per rank."""
-    for total, buffer in captured:
-        text = buffer.getvalue()
-        if text:
-            if with_headers and len(captured) > 1:
-                print(f"--- N_imp = {total} ---")
-            print(text, end="" if text.endswith("\n") else "\n", flush=True)
+        return measurement, state.truncation, state.convergence, states, basis
 
 
 def _report_what_exists(
@@ -231,10 +179,9 @@ def _report_what_exists(
 ):
     """Failure path of :func:`calc_gs`: print the reports gathered so far; never raises, never communicates.
 
-    A partial ground-state report over the members already measured (rank 0), then every rank's own held-back
-    driver text (the failing member's up to the failure). No collectives, so it cannot deadlock a run in which
-    only some ranks failed; the statistics JSON is not written. Anything going wrong in here is reduced to one
-    line on stderr so the original exception is the one that propagates.
+    A partial ground-state report over the members already measured (rank 0). No collectives, so it cannot
+    deadlock a run in which only some ranks failed; the statistics JSON is not written. Anything going wrong in
+    here is reduced to one line on stderr so the original exception is the one that propagates.
     """
     try:
         done = [m.total for m in measure.measured]
@@ -247,7 +194,7 @@ def _report_what_exists(
             f"failed at {where} ({type(exc).__name__}: {exc})"
         )
         if stage != "solve":
-            header = f"GROUND-STATE REPORT FAILED in {stage} ({type(exc).__name__}: {exc}); driver output follows"
+            header = f"GROUND-STATE REPORT FAILED in {stage} ({type(exc).__name__}: {exc})"
         if measure.measured and stage == "solve":
             finalize_members(
                 Hop,
@@ -265,7 +212,6 @@ def _report_what_exists(
             )
         else:
             print(header, flush=True)
-        _replay_driver_output(measure.captured, True)
     except BaseException as printing:
         import sys
 
@@ -321,8 +267,7 @@ class GroundStateMember:
     arranged by the report's sharpening (``manifolds``), in the eigensolver's order; ``es`` their energies as this
     rank's eigensolver returned them, ``es_ref`` rank 0's copy (identical everywhere: what any decision that must
     agree across ranks reads). ``e0``, ``z`` and ``c_s`` are the realised lowest energy, partition function and
-    ensemble weight, replicated. ``driven`` is what a driver visitor returned for it (``None`` without one), and
-    ``states``/``basis`` are then ``None``.
+    ensemble weight, replicated.
     """
 
     member: object
@@ -336,7 +281,6 @@ class GroundStateMember:
     e0: float
     z: float
     c_s: float
-    driven: object = None
     _states: Optional[list] = field(default=None, repr=False)
     _basis: object = field(default=None, repr=False)
     _released_by: Optional[str] = field(default=None, repr=False)
@@ -378,7 +322,7 @@ class GroundStateResult:
     ``members`` are in the realised order (the dominant member first). ``union_es`` are the energies of all members'
     states merged in ascending order (rank 0's), the order ``thermal_rho``'s ``rhos`` and ``gs_info["ensemble"]
     ["state_sector"]`` follow. ``gs_info`` is the report data (``rhos``, ``statistics``, ``truncation``, ...,
-    ``ensemble``, ``member_results``). ``report_basis`` is the basis the report read its layout from (the first
+    ``ensemble``). ``report_basis`` is the basis the report read its layout from (the first
     member visited). ``mixed_valence`` is the resolved charge-sector switch.
     """
 
@@ -449,7 +393,6 @@ def _run_stage(
     slaterWeightMin,
     shell_ls,
     spec,
-    visitor,
     report_files,
 ):
     """The ground-state stage on a normalised ``basis_setup`` (see :func:`~impurityModel.ed.gs_calc.calc_gs`)."""
@@ -507,8 +450,7 @@ def _run_stage(
             "spin_layout": layout,
             "shell_ls": shell_ls,
             "slater_weight_min": slaterWeightMin,
-        },
-        visitor,
+        }
     )
     try:
         result = solve_charge_sector_ensemble(
@@ -585,7 +527,7 @@ def _run_stage(
             ensemble=info if mixed_valence else None,
         )
     except BaseException as exc:
-        # Every member is done; what failed is the report itself. The drivers' text must not die with it.
+        # Every member is done; what failed is the report itself.
         _report_what_exists(
             measure,
             exc,
@@ -601,8 +543,6 @@ def _run_stage(
         )
         raise
     gs_info["ensemble"] = info
-    gs_info["member_results"] = [k[3] for k in kept]
-    _replay_driver_output(measure.captured, mixed_valence)
     visit_index = result.visit_index or tuple(range(len(kept)))
     z = result.z or tuple(np.nan for _ in kept)
     members = tuple(
@@ -618,9 +558,8 @@ def _run_stage(
             e0=float(result.realised[k]),
             z=float(z[k]),
             c_s=float(result.weights[k]),
-            driven=kept[k][3],
-            _states=kept[k][4],
-            _basis=kept[k][5],
+            _states=kept[k][3],
+            _basis=kept[k][4],
         )
         for k, (member, m) in enumerate(zip(result.members, measurements))
     )
@@ -669,7 +608,6 @@ def solve_ground_state_stage(problem: GroundStateProblem, *, verbose, report_fil
         problem.slater_weight_min,
         layout.shell_ls,
         problem.spec,
-        None,
         report_files,
     )
     result.problem = problem

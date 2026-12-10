@@ -2,8 +2,8 @@
 
 The stage itself (:func:`~impurityModel.ed.gs_stage.solve_ground_state_stage`) lives in
 :mod:`~impurityModel.ed.gs_stage`; ``calc_gs`` normalises its historical arguments, runs it, and returns the
-dominant member's thermal state the way its callers have always taken it. ``GroundStateSpec`` and the measuring
-visitor are re-exported from here for those callers.
+dominant member's thermal state the way its callers have always taken it. ``GroundStateSpec`` is re-exported from
+here for those callers.
 """
 
 import warnings
@@ -15,10 +15,7 @@ from impurityModel.ed.block_structure import BlockStructure
 from impurityModel.ed.gs_report import ReportFiles
 from impurityModel.ed.gs_stage import (  # noqa: F401 -- re-exported: callers import them from here
     GroundStateSpec,
-    _HeldBack,
     _MeasureVisitor,
-    _replay_driver_output,
-    _report_what_exists,
     _run_stage,
 )
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator
@@ -36,7 +33,6 @@ def calc_gs(
     stats_path=_UNSET,
     shell_ls=None,
     spec: Optional[GroundStateSpec] = None,
-    visitor=None,
     report_files: Optional[ReportFiles] = None,
     **kwargs,
 ):
@@ -80,17 +76,11 @@ def calc_gs(
     slaterWeightMin : float
         Minimum weight threshold for determinants in the basis.
 
-    visitor : MemberVisitor, optional
-        Called collectively as ``visitor.visit(member, state)`` for each charge-sector member (one under
-        ``mixed_valence`` off) while its basis is alive; the returns are listed in ``gs_info["member_results"]``,
-        dominant member first. ``state`` is a :class:`DrivenState`: the member's thermal ``states`` (width-1,
-        redistributed onto its basis; the only live copy of them) and no raw ``psis``. What the visitor prints is
-        held back and shown after the ground-state report (``WARNING`` lines also go to stderr at once).
-
     Returns
     -------
     psis : list of ManyBodyState or None
-        The low-energy eigenstates of the dominant member; ``None`` when a ``visitor`` consumed them.
+        The low-energy eigenstates of the dominant member (every member is in
+        :func:`~impurityModel.ed.gs_stage.solve_ground_state_stage`'s result).
     es : ndarray
         The corresponding eigen-energies.
     ground_state_basis : Basis
@@ -101,6 +91,11 @@ def calc_gs(
         A dictionary containing additional ground-state info (e.g. 'rhos' list).
     """
 
+    if "visitor" in kwargs:
+        raise TypeError(
+            "calc_gs no longer runs a driver visitor: solve the ground state with "
+            "gs_stage.solve_ground_state_stage and consume its members"
+        )
     if stats_path is not _UNSET:
         warnings.warn(
             "calc_gs(stats_path=...) is deprecated; pass report_files=ReportFiles(json=...)",
@@ -124,16 +119,12 @@ def calc_gs(
         slaterWeightMin,
         shell_ls,
         spec,
-        visitor,
         report_files,
     )
     gs_info = result.gs_info
     dominant_member = result.members[0]
     es = result.dominant_es()
-    if visitor is not None:
-        # The driver consumed every member's states; none is held for the return.
-        return None, es, result.report_basis, result.thermal_rho, gs_info
-    # No driver: the dominant member's states, as the single-sector contract hands them on, in ascending energy
+    # The dominant member's states, as the single-sector contract hands them on, in ascending energy
     # (the union's order restricted to the member; one member keeps its own order). Its basis goes with them: the
     # report's lead is the first-*visited* member, which is another member whenever the thermal solves rank the
     # sectors differently from the walk.

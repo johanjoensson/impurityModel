@@ -81,8 +81,8 @@ def test_the_merged_density_matrix_carries_the_grand_canonical_electron_count(co
 @pytest.mark.mpi
 @pytest.mark.parametrize("comm", COMMS)
 @pytest.mark.parametrize("index, n_members", [(20, 1), (3, 2)])
-def test_the_hook_runs_after_the_solver_is_released(comm, index, n_members, tmp_path, monkeypatch):
-    """A member's solver (and its Krylov store) must be gone before the hook builds its own workspace."""
+def test_the_solver_is_released_before_the_member_is_measured(comm, index, n_members, tmp_path, monkeypatch):
+    """A member's solver (and its Krylov store) must be gone before the stage measures the member."""
     import gc
     import weakref
 
@@ -96,28 +96,23 @@ def test_the_hook_runs_after_the_solver_is_released(comm, index, n_members, tmp_
         return real(solver, walk_report)
 
     monkeypatch.setattr(gs_ensemble, "refined_truncation_report", spy)
-    alive_at_hook, calls, widths = [], [], []
+    from impurityModel.ed import gs_stage
 
-    def hook(member, basis, es, psis, truncation, convergence):
+    real_measure = gs_stage.measure_member
+    alive_at_measure = []
+
+    def measuring(*args, **kwargs):
         gc.collect()
-        alive_at_hook.append(solvers[len(calls)]() is not None)
-        calls.append(member.total)
-        widths.append(len(es))
-        return len(es)
+        alive_at_measure.append(solvers[len(alive_at_measure)]() is not None)
+        return real_measure(*args, **kwargs)
 
+    monkeypatch.setattr(gs_stage, "measure_member", measuring)
     h_op, setup, bs, rot, _, _ = _setup(index, comm, "on")
     out = calc_gs(
-        h_op,
-        setup,
-        bs,
-        rot,
-        0,
-        slaterWeightMin=1e-12,
-        report_files=ReportFiles(json=str(tmp_path / "gs.json")),
-        visitor=_hook(hook),
+        h_op, setup, bs, rot, 0, slaterWeightMin=1e-12, report_files=ReportFiles(json=str(tmp_path / "gs.json"))
     )
-    assert len(calls) == n_members and out[4]["member_results"] == widths
-    assert not any(alive_at_hook)
+    assert len(alive_at_measure) == n_members == len(out[4]["ensemble"]["members"])
+    assert not any(alive_at_measure)
 
 
 @pytest.mark.mpi
@@ -167,26 +162,14 @@ def test_a_member_whose_thermal_solve_is_held_by_the_memory_guard_is_not_merged(
     monkeypatch.setattr(sector_solver, "_solve_window_per_label", cap_bound_blocks)
     h_op, setup, bs, rot, _, _ = _setup(3, comm, True)
     setup["truncation_threshold"] = 10
-    hooks = []
-
-    def hook(member, *_):
-        hooks.append(member.total)
-
-    run = lambda: calc_gs(  # noqa: E731
-        h_op,
-        setup,
-        bs,
-        rot,
-        0,
-        slaterWeightMin=1e-12,
-        report_files=ReportFiles(json=str(tmp_path / "gs.json")),
-        visitor=_hook(hook),
+    measured = _measured(monkeypatch)
+    *_, info = calc_gs(
+        h_op, setup, bs, rot, 0, slaterWeightMin=1e-12, report_files=ReportFiles(json=str(tmp_path / "gs.json"))
     )
-    *_, info = run()
     ens = info["ensemble"]
     assert "held by the measured-memory guard" in ens["refused_reason"]
     assert [m["total"] for m in ens["members"]] == [1] and ens["members"][0]["weight"] == 1.0
-    assert hooks == [1] and len(info["member_results"]) == 1
+    assert measured == [1]
     assert set(ens["state_sector"]) == {1}
     if comm is None or comm.rank == 0:
         assert "keeps the single N_imp = 1 sector" in capsys.readouterr().out
@@ -206,14 +189,21 @@ def test_a_failed_statistics_write_on_rank_0_is_raised_on_every_rank(tmp_path, m
         _run(20, MPI.COMM_WORLD, "off", tmp_path)
 
 
-def _hook(function):
-    """A visitor calling ``function(member, basis, es, psis, truncation, convergence)`` (the pre-visitor hook shape)."""
+def _measured(monkeypatch, fail_at=None, exc=None):
+    """Record the totals of the members the stage measures, in visit order; raise ``exc`` at call ``fail_at``."""
+    from impurityModel.ed import gs_stage
 
-    class Visitor:
-        def visit(self, member, state):
-            return function(member, state.basis, state.es, state.states, state.truncation, state.convergence)
+    real = gs_stage.measure_member
+    seen = []
 
-    return Visitor()
+    def spy(*args, **kwargs):
+        seen.append(kwargs["total"])
+        if fail_at is not None and len(seen) == fail_at:
+            raise exc
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(gs_stage, "measure_member", spy)
+    return seen
 
 
 def _fake_member_state(truncation=None, **convergence):
@@ -275,7 +265,7 @@ def test_the_union_is_ascending_labelled_and_the_dominant_member_holds_the_groun
 @pytest.mark.parametrize("comm", COMMS)
 def test_the_dominant_member_is_the_realised_lowest_whatever_the_plans_order(comm, tmp_path, monkeypatch):
     """H-MV6: the plan is walk-ordered. With it reversed, the realised lowest member is solved second; calc_gs must
-    still put it first, its hook result with it, and hand back its states."""
+    still put it first and hand back its states."""
     import dataclasses
 
     from impurityModel.ed import gs_ensemble
@@ -288,16 +278,14 @@ def test_the_dominant_member_is_the_realised_lowest_whatever_the_plans_order(com
 
     monkeypatch.setattr(gs_ensemble, "plan_ensemble", reversed_plan)
     h_op, setup, bs, rot, _, _ = _setup(3, comm, "on")
-    hooks = []
+    measured = _measured(monkeypatch)
     _, es, _, _, info = calc_gs(
-        h_op, setup, bs, rot, 0, slaterWeightMin=1e-12, report_files=ReportFiles(json=str(tmp_path / "gs2.json")),
-        visitor=_hook(lambda member, *_: hooks.append(member.total) or member.total),
-    )  # fmt: skip
+        h_op, setup, bs, rot, 0, slaterWeightMin=1e-12, report_files=ReportFiles(json=str(tmp_path / "gs2.json"))
+    )
     ens = info["ensemble"]
     e0 = [m["e0"] for m in ens["members"]]
     assert e0[0] == min(e0)
-    assert info["member_results"] == [m["total"] for m in ens["members"]]  # the hook results follow the members
-    assert hooks == [m["total"] for m in ens["members"]][::-1]  # solved in the reversed plan's order
+    assert measured == [m["total"] for m in ens["members"]][::-1]  # solved in the reversed plan's order
     assert min(es) == min(ens["es"])
 
 
@@ -349,30 +337,18 @@ def test_a_failing_later_member_cuts_the_ensemble_there_keeping_the_members_befo
     comm, tmp_path, monkeypatch, capsys
 ):
     """7b (owner decision): at tau 0.3 model 33 forms N = 0, 1, 2. When N = 2's thermal solve fails, N = 0 and 1 were
-    already handed to the hook; they stay in the ensemble instead of being thrown away for the winner alone."""
+    already measured; they stay in the ensemble instead of being thrown away for the winner alone."""
     h_op, setup, bs, rot, _, _ = _setup(33, comm, "auto")
     setup["tau"] = 0.3
     _failing_member(monkeypatch, 2)
-    hooks = []
-
-    def hook(member, *_):
-        hooks.append(member.total)
-        return member.total
-
+    measured = _measured(monkeypatch)
     *_, info = calc_gs(
-        h_op,
-        setup,
-        bs,
-        rot,
-        0,
-        slaterWeightMin=1e-12,
-        report_files=ReportFiles(json=str(tmp_path / "gs.json")),
-        visitor=_hook(hook),
+        h_op, setup, bs, rot, 0, slaterWeightMin=1e-12, report_files=ReportFiles(json=str(tmp_path / "gs.json"))
     )
     ens = info["ensemble"]
     assert "injected" in ens["refused_reason"]
     assert sorted(m["total"] for m in ens["members"]) == [0, 1]
-    assert hooks == [0, 1] and sorted(info["member_results"]) == [0, 1]
+    assert measured == [0, 1]
     assert set(ens["state_sector"]) == {0, 1}
     assert sum(m["weight"] for m in ens["members"]) == pytest.approx(1.0)
     if comm is None or comm.rank == 0:
@@ -399,143 +375,47 @@ def test_an_ensemble_cut_to_its_winner_still_warns_about_a_near_neighbour(comm, 
         assert "neighbouring sector lies within the thermal window (N_imp = 1:" in out, out
 
 
-@pytest.mark.mpi
-@pytest.mark.parametrize("comm", COMMS)
-@pytest.mark.parametrize("index, n_members", [(20, 1), (3, 2)])
-def test_the_driver_gets_the_only_copy_of_the_thermal_states(comm, index, n_members, tmp_path, monkeypatch):
-    """The raw block goes to the measure visitor alone; the driver works on converted ``states``, not on the block."""
-    from impurityModel.ed import gs_ensemble
-    from impurityModel.ed.ManyBodyUtils import ManyBodyState
-
-    taken, members, driven = [], [], []
-    real_take = gs_ensemble.MemberState.take_psis
-
-    def spy(self):
-        members.append(self)
-        raw = real_take(self)
-        taken.append(raw)
-        return raw
-
-    monkeypatch.setattr(gs_ensemble.MemberState, "take_psis", spy)
-
-    class Driver:
-        def visit(self, member, state):
-            driven.append(state)
-            return len(state.states)
-
-    h_op, setup, bs, rot, _, _ = _setup(index, comm, "on")
-    psis, _es, _, _, info = calc_gs(
-        h_op,
-        setup,
-        bs,
-        rot,
-        0,
-        slaterWeightMin=1e-12,
-        report_files=ReportFiles(json=str(tmp_path / "gs.json")),
-        visitor=Driver(),
-    )
-    assert len(taken) == len(driven) == n_members
-    assert all(m.psis is None for m in members)  # the member holds no reference to its raw block afterwards
-    for raw, state in zip(taken, driven):
-        assert not hasattr(state, "psis") and state.states is not raw
-        assert isinstance(state.states, list) and all(isinstance(s, ManyBodyState) for s in state.states)
-        assert len(state.states) == len(state.es)
-    assert psis is None  # a driver consumed the states; none is held for the return
-    assert info["member_results"] == [len(d.states) for d in driven]
-
-
-@pytest.mark.mpi
-@pytest.mark.parametrize("comm", COMMS)
-@pytest.mark.parametrize("index, n_members", [(20, 1), (3, 2)])
-def test_driver_output_follows_the_ground_state_report(comm, index, n_members, tmp_path, capfd):
-    """Progress lines first, then the ground-state report, then each driver's held-back text (headed when K > 1)."""
-
-    class Driver:
-        def visit(self, member, state):
-            print(f"DRIVER-TEXT {member.total}")
-            return 0
-
-    h_op, setup, bs, rot, _, _ = _setup(index, comm, "on")
-    calc_gs(
-        h_op,
-        setup,
-        bs,
-        rot,
-        1,
-        slaterWeightMin=1e-12,
-        report_files=ReportFiles(json=str(tmp_path / "gs.json")),
-        visitor=Driver(),
-    )
-    out = capfd.readouterr().out
-    if (comm.rank if comm is not None else 0) != 0:
-        assert "DRIVER-TEXT" in out and "E0 = " not in out
-        return
-    progress, report, driver = out.find("running the driver"), out.find("E0 = "), out.find("DRIVER-TEXT")
-    assert 0 <= progress < report < driver
-    assert out.count("DRIVER-TEXT") == n_members
-    assert ("--- N_imp =" in out) == (n_members > 1)
-
-
 class _Boom(RuntimeError):
     pass
 
 
 @pytest.mark.mpi
 @pytest.mark.parametrize("comm", COMMS)
-def test_a_failing_member_prints_the_reports_gathered_so_far(comm, tmp_path, capfd):
-    """A driver failing on member 2 prints a PARTIAL report and member 1's text, writes no JSON, re-raises.
+def test_a_failing_member_prints_the_reports_gathered_so_far(comm, tmp_path, capfd, monkeypatch):
+    """A failure while measuring member 2 prints a PARTIAL report over member 1, writes no JSON, re-raises.
 
     Every rank raises: with only one failing rank the others would wait in the solve's next collective, which no
     handler can prevent. The handler itself communicates nothing.
     """
-
-    class Driver:
-        def __init__(self):
-            self.n = 0
-
-        def visit(self, member, state):
-            self.n += 1
-            print(f"DRIVER-TEXT {member.total}")
-            if self.n == 2:
-                raise _Boom("member two broke")
-            return 0
-
+    _measured(monkeypatch, fail_at=2, exc=_Boom("member two broke"))
     stats = tmp_path / "gs.json"
     h_op, setup, bs, rot, _, _ = _setup(3, comm, "on")
     with pytest.raises(_Boom):
-        calc_gs(
-            h_op, setup, bs, rot, 1, slaterWeightMin=1e-12, report_files=ReportFiles(json=str(stats)), visitor=Driver()
-        )
+        calc_gs(h_op, setup, bs, rot, 1, slaterWeightMin=1e-12, report_files=ReportFiles(json=str(stats)))
     out = capfd.readouterr().out
     assert not stats.exists()
     if (comm.rank if comm is not None else 0) == 0:
         assert "PARTIAL GROUND-STATE REPORT" in out and "_Boom: member two broke" in out
-        assert "E0 = " in out and out.count("DRIVER-TEXT") == 2
-        assert out.find("PARTIAL") < out.find("DRIVER-TEXT")
+        assert "E0 = " in out
 
 
 @pytest.mark.mpi
 @pytest.mark.parametrize("comm", COMMS)
 def test_a_failing_second_solve_prints_the_first_members_reports(comm, tmp_path, capfd, monkeypatch):
-    """A failure before member 2's visit (in its solve) still prints member 1's report and driver text."""
-    from impurityModel.ed import gs_calc
+    """A failure before member 2's visit (in its solve) still prints member 1's report."""
+    from impurityModel.ed import gs_stage
 
-    class Driver:
-        def visit(self, member, state):
-            print(f"DRIVER-TEXT {member.total}")
-            return 0
-
-    real = gs_calc._MeasureVisitor.visit
+    real = gs_stage._MeasureVisitor.visit
     seen = []
 
     def visit(self, member, state):
         out = real(self, member, state)
         seen.append(member.total)
         if len(seen) == 1:
-            raise _Boom("between members")  # after member 1 is measured and driven, before member 2
+            raise _Boom("between members")  # after member 1 is measured, before member 2
         return out
 
-    monkeypatch.setattr(gs_calc._MeasureVisitor, "visit", visit)
+    monkeypatch.setattr(gs_stage._MeasureVisitor, "visit", visit)
     h_op, setup, bs, rot, _, _ = _setup(3, comm, "on")
     with pytest.raises(_Boom):
         calc_gs(
@@ -546,41 +426,7 @@ def test_a_failing_second_solve_prints_the_first_members_reports(comm, tmp_path,
             1,
             slaterWeightMin=1e-12,
             report_files=ReportFiles(json=str(tmp_path / "gs.json")),
-            visitor=Driver(),
         )
     out = capfd.readouterr().out
     if (comm.rank if comm is not None else 0) == 0:
-        assert "PARTIAL GROUND-STATE REPORT" in out and "E0 = " in out and "DRIVER-TEXT" in out
-
-
-@pytest.mark.mpi
-@pytest.mark.parametrize("comm", COMMS)
-def test_driver_text_survives_a_failing_report(comm, tmp_path, capfd, monkeypatch):
-    """A failure after every member is done (in the report) must not lose what the drivers printed."""
-    from impurityModel.ed import gs_stage
-
-    class Driver:
-        def visit(self, member, state):
-            print(f"DRIVER-TEXT {member.total}")
-            return 0
-
-    def broken(*args, **kwargs):
-        raise _Boom("report broke")
-
-    monkeypatch.setattr(gs_stage, "finalize_members", broken)
-    h_op, setup, bs, rot, _, _ = _setup(3, comm, "on")
-    with pytest.raises(_Boom):
-        calc_gs(
-            h_op,
-            setup,
-            bs,
-            rot,
-            1,
-            slaterWeightMin=1e-12,
-            report_files=ReportFiles(json=str(tmp_path / "gs.json")),
-            visitor=Driver(),
-        )
-    out = capfd.readouterr().out
-    assert out.count("DRIVER-TEXT") == 2
-    if (comm.rank if comm is not None else 0) == 0:
-        assert "GROUND-STATE REPORT FAILED" in out and "report broke" in out
+        assert "PARTIAL GROUND-STATE REPORT" in out and "E0 = " in out
