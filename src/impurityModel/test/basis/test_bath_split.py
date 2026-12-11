@@ -61,24 +61,36 @@ def test_an_invalid_split_raises(split):
 
 
 def test_every_driver_hands_the_model_split_to_prepare_solver_basis():
-    """DC, self-energy and susceptibility must classify the bath the same way: all pass ``model.bath_states``."""
+    """DC, self-energy and susceptibility must classify the bath the same way: all pass ``model.bath_states``.
+
+    Every driver derives its solver basis through ``solver_basis_for`` (self-energy and susceptibility via
+    ``gs_problem.solve_valence_ground_state``), so that one call is where the split is pinned, and no
+    driver may call ``prepare_solver_basis`` on its own.
+    """
     import ast
     import pathlib
 
     import impurityModel.ed as ed_pkg
 
-    callers = ("selfenergy.py", "dc_occupation.py", "dc_sector_context.py", "susceptibility.py")
     root = pathlib.Path(ed_pkg.__file__).parent
-    for name in callers:
-        calls = [
+
+    def calls_to(name, fname):
+        return [
             n
             for n in ast.walk(ast.parse((root / name).read_text()))
-            if isinstance(n, ast.Call) and getattr(n.func, "id", None) == "prepare_solver_basis"
+            if isinstance(n, ast.Call) and getattr(n.func, "id", None) == fname
         ]
-        assert calls, name
-        for call in calls:
-            kw = {k.arg: ast.unparse(k.value) for k in call.keywords}
-            assert kw.get("bath_split") == "model.bath_states", name
+
+    calls = calls_to("solver_basis.py", "prepare_solver_basis")
+    assert len(calls) == 1
+    kw = {k.arg: ast.unparse(k.value) for k in calls[0].keywords}
+    assert kw.get("bath_split") == "model.bath_states"
+    for name in ("gs_problem.py", "dc_occupation.py", "dc_sector_context.py"):
+        assert calls_to(name, "solver_basis_for"), name
+    for name in ("selfenergy.py", "susceptibility.py"):
+        assert calls_to(name, "solve_valence_ground_state"), name
+    for name in ("gs_problem.py", "selfenergy.py", "dc_occupation.py", "dc_sector_context.py", "susceptibility.py"):
+        assert not calls_to(name, "prepare_solver_basis"), name
 
 
 def _chain_end(mix):

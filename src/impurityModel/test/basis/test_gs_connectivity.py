@@ -77,16 +77,23 @@ def test_a_cap_the_user_set_is_not_measured(monkeypatch):
 def test_every_driver_hands_its_solver_basis_connectivity_to_the_cap_resolver():
     """The double-counting search and the self-energy must size one cap from one set of numbers."""
     from impurityModel.ed import (
+        dc_occupation,
         dc_sector_context,
         groundstate,
+        gs_problem,
         selfenergy,
         susceptibility,
     )
 
-    drivers = (selfenergy, susceptibility, dc_sector_context, groundstate)
-    for module, count in zip(drivers, (1, 1, 1, 1)):
+    # Self-energy and susceptibility resolve their cap inside the valence ground-state stage.
+    for module in (gs_problem, dc_sector_context, dc_occupation):
         src = Path(module.__file__).read_text()
-        assert src.count("connectivity=") >= count and "resolve_cap_policy(" in src, module.__name__
+        assert "connectivity=solver_basis_connectivity(sb, comm)" in src, module.__name__
+        assert "resolve_cap_policy(" in src, module.__name__
+    src = Path(groundstate.__file__).read_text()
+    assert "connectivity=lambda: measure_gs_connectivity(" in src and "resolve_cap_policy(" in src
+    for module in (selfenergy, susceptibility):
+        assert "solve_valence_ground_state(" in Path(module.__file__).read_text(), module.__name__
 
 
 def test_the_window_width_is_the_lowest_levels_degeneracy_of_the_seed():
