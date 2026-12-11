@@ -95,4 +95,28 @@ inherits:
 ## Measurements
 
 `impurityModel.test.support.gs_stage_probe` runs a self-energy from an archive and records per member the
-layout lines, matrix modes, GF peak and Sigma. Bitwise legs: see Identity. Auto-cap legs (D2): see below.
+layout lines, matrix modes, GF peak and Sigma. Bitwise legs: see Identity.
+
+**Auto-cap legs (D2), FCC Ni 4-bath `Ni 1`, 2 ranks, no cap, default scheduler (queue), base (93c2da39) vs
+after C8d (62441eb8), each under `MemoryMax=8G`.** Both runs shared the machine with test runs, so the RSS
+figures carry that noise.
+
+| | base | after C8d |
+|---|---|---|
+| GS cap (auto) | 643,216 | 641,866 |
+| GF cap per unit (auto) | 3,366,750 | 3,388,744 (+0.65 %) |
+| colours per member (units) | 2, 1, 1, 1 (88, 120, 16, 8) | the same |
+| scheduler | queue | queue |
+| matrix mode | `discovered` for every unit | the same |
+| `cap_hit`, memory-frozen units, refusals | 0 | 0 |
+| GF peak per member (own phase, MiB) | 348, 439, 538, 1218 | 362, 441, 543, 1194 |
+| wall (s) | 1389 | 1446 |
+| max abs(dSigma) (Matsubara, real axis, static) | | 0.0 |
+
+The decision rule (a GF-cap move above 5 %, a colour or scheduler change on the dominant member, a refusal,
+or a Sigma change above tolerance) did not trip, so deterministic GF budgeting stays a contingent follow-up.
+Holding the other three members through each GF did not shrink the GF cap; it rose slightly, because the
+cap is now sized after the stage, once the GS solver's workspace is gone. The 0.2 % GS-cap difference is the
+resident-set noise of the shared machine (the GS cap is sized before anything is held). The probe's run-wide `peak_rss_bytes` is the peak since the last `measured_phase` reset
+and is not comparable between the two trees (the base run resets it again in the report work after the last
+Green's function); the per-call peaks above are.
