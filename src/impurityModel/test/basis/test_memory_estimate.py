@@ -749,15 +749,22 @@ def test_every_driver_sizes_the_auto_cap_through_the_one_ground_state_function()
     solver chose its own cap -- the under-count behind the SrMnO3 crash's 20,358,272 cap
     (`doc/plans/dc_smo_memory.md`, round 9). Every driver now resolves through
     `resolve_cap_policy`, which sizes with `suggest_gs_truncation_threshold`, which reads the knob
-    itself; so the structural pin is that no driver sizes a cap any other way.
+    itself; so the structural pin is that no driver sizes a cap any other way. The self-energy and
+    susceptibility drivers reach it through the valence ground-state stage
+    (`gs_problem.solve_valence_ground_state`).
     """
     from pathlib import Path
 
-    from impurityModel.ed import groundstate, selfenergy, susceptibility
+    from impurityModel.ed import groundstate, gs_problem, selfenergy, susceptibility
 
-    for module in (selfenergy, susceptibility, groundstate):
+    for module in (gs_problem, groundstate):
         src = Path(module.__file__).read_text()
         assert "resolve_cap_policy(" in src, module.__name__
+    for module in (selfenergy, susceptibility):
+        src = Path(module.__file__).read_text()
+        assert "solve_valence_ground_state(" in src, f"{module.__name__} bypasses the ground-state stage"
+    for module in (selfenergy, susceptibility, groundstate, gs_problem):
+        src = Path(module.__file__).read_text()
         assert "suggest_truncation_threshold(" not in src, f"{module.__name__} sizes a cap on its own"
         assert "resolve_sizing_block_width" not in src, f"{module.__name__} charges the GF width to the GS cap"
 
