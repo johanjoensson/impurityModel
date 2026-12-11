@@ -433,7 +433,6 @@ def _fake_calc_gs(psis, es, basis, thermal_rho, gs_info):
             thermal_rho=thermal_rho,
             gs_info=info,
             mixed_valence=False,
-            report_basis=basis,
             problem=problem,
         )
 

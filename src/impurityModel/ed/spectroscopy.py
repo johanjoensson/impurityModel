@@ -28,6 +28,7 @@ from impurityModel.ed.gs_stage import (
     GroundStateResult,
     GroundStateSpec,
     OrbitalLayout,
+    clear_masks,
     solve_ground_state_stage,
 )
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator
@@ -610,12 +611,10 @@ def spectroscopy_from_ground_state(sgs, *, verbosity=V_RESULT, release=False):
     gs_info = gs.gs_info
     ensemble = gs_info["ensemble"]
     es = gs.dominant_es()
-    # Masks are sticky on the operator: start from none, whatever an earlier stage left on it.
-    hOp.set_restrictions(None)
-    hOp.set_weighted_restrictions(None)
 
     def spectra_of(member_es, member_psis, member_basis):
         """One member's spectra; the one-sector run and every ensemble member share it."""
+        clear_masks(hOp)
         target = SpectraTarget(
             hOp=hOp,
             psis=member_psis,

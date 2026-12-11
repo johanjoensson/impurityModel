@@ -36,6 +36,7 @@ from impurityModel.ed.greens_function import (
     save_Greens_function,
 )
 from impurityModel.ed.gs_problem import solve_valence_ground_state
+from impurityModel.ed.gs_stage import clear_masks
 from impurityModel.ed.memory_estimate import (
     log_peak_vs_predicted,
 )
@@ -623,10 +624,6 @@ def selfenergy_from_ground_state(gs, meshes, solver, *, verbosity=0, release=Fal
     report = Reporter(verbosity, rank)
 
     h = problem.h
-    # Masks are sticky on the operator and cannot be read back: start from none, whatever the ground-state solve
-    # or an earlier consumer of this ground state left on it (every GF stage below sets its own).
-    h.set_restrictions(None)
-    h.set_weighted_restrictions(None)
     h0_solve = sb.h0_solve
     block_structure = sb.block_structure
     total_impurity_orbitals = sb.total_impurity_orbitals
@@ -853,6 +850,7 @@ def selfenergy_from_ground_state(gs, meshes, solver, *, verbosity=0, release=Fal
         # same cap: a calculation has one cap, not one per member. The member's GF state lives in its own run
         # scope, so the ground-state basis keeps none of it.
         pins = _inherit_gf_caps(gs_member.basis.size, running["gf_caps"])
+        clear_masks(h)
         with gf_run_scope(gs_member.basis, GfRunState(pins=pins)):
             member_results[gs_member.realised_index] = member_gf(
                 gs_member.states,

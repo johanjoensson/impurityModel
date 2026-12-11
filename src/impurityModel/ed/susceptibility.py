@@ -53,6 +53,7 @@ from impurityModel.ed import config, spectra
 from impurityModel.ed.average import ThermalEnsemble
 from impurityModel.ed.degeneracy import MANIFOLD_TOL
 from impurityModel.ed.gf_units import gf_run_scope
+from impurityModel.ed.gs_stage import clear_masks
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, inner
 from impurityModel.ed.mpi_root import on_every_rank
 from impurityModel.ed.observables import make_impurity_casimir_operators, make_spin_operators
@@ -560,11 +561,9 @@ def susceptibility_from_ground_state(gs, meshes, *, verbosity=0, n_matsubara=64,
     tau = problem.spec.tau
     matsubara_mesh = bosonic_matsubara_mesh(tau, n_matsubara) if n_matsubara > 0 else None
     h = problem.h
-    # Masks are sticky on the operator: start from none, whatever an earlier stage left on it.
-    h.set_restrictions(None)
-    h.set_weighted_restrictions(None)
     member_results = [None] * len(gs.members)
     for member in sorted(gs.members, key=lambda m: m.visit_index):
+        clear_masks(h)
         member_results[member.realised_index] = calc_susceptibility(
             h,
             member.states,

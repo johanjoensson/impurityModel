@@ -138,8 +138,13 @@ def test_release_drops_the_member_and_a_later_read_says_who_released_it(comm, tm
     import json
 
     assert json.loads(json.dumps(result.summary()))["members"][-1]["n_imp"] == member.total  # what RSPt records
+    # Every basis goes with its member -- the first-visited one too, which the report was read from.
+    refs = [weakref.ref(m.basis) for m in result.members if not m.released]
+    assert any(m.visit_index == 0 for m in result.members if not m.released)
     result.release_all()
+    gc.collect()
     assert all(m.released for m in result.members)
+    assert all(ref() is None for ref in refs)
 
 
 @pytest.mark.mpi

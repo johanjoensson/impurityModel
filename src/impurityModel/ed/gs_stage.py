@@ -177,7 +177,7 @@ class _MeasureVisitor:
 def _report_what_exists(
     measure, exc, Hop, tau, block_structure, rot_to_spherical, verbose, layout, shell_ls, comm=None, stage="solve"
 ):
-    """Failure path of :func:`calc_gs`: print the reports gathered so far; never raises, never communicates.
+    """Failure path of the ground-state stage: print the reports gathered so far; never raises, never communicates.
 
     A partial ground-state report over the members already measured (rank 0). No collectives, so it cannot
     deadlock a run in which only some ranks failed; the statistics JSON is not written. Anything going wrong in
@@ -322,8 +322,8 @@ class GroundStateResult:
     ``members`` are in the realised order (the dominant member first). ``union_es`` are the energies of all members'
     states merged in ascending order (rank 0's), the order ``thermal_rho``'s ``rhos`` and ``gs_info["ensemble"]
     ["state_sector"]`` follow. ``gs_info`` is the report data (``rhos``, ``statistics``, ``truncation``, ...,
-    ``ensemble``). ``report_basis`` is the basis the report read its layout from (the first
-    member visited). ``mixed_valence`` is the resolved charge-sector switch.
+    ``ensemble``). ``mixed_valence`` is the resolved charge-sector switch. The result keeps no basis beside the
+    members' own, so :meth:`release` frees each one.
     """
 
     members: tuple
@@ -331,7 +331,6 @@ class GroundStateResult:
     thermal_rho: np.ndarray
     gs_info: dict
     mixed_valence: bool
-    report_basis: object
     problem: Optional[GroundStateProblem] = None
 
     @property
@@ -511,7 +510,7 @@ def _run_stage(
             "state_sector": [int(labels[k]) for k in union],
             "es": [float(e) for e in union_es[union]],
         }
-        _, es, basis, thermal_rho, gs_info = finalize_members(
+        _, es, _lead_basis, thermal_rho, gs_info = finalize_members(
             Hop,
             measurements,
             tau,
@@ -570,8 +569,19 @@ def _run_stage(
         thermal_rho=thermal_rho,
         gs_info=gs_info,
         mixed_valence=bool(mixed_valence),
-        report_basis=basis,
     )
+
+
+def clear_masks(h):
+    """Take every occupation mask off ``h``: a consumer calls it before each member's work.
+
+    Masks are sticky on the operator and cannot be read back, so whatever the ground-state solve, an earlier
+    consumer or the previous member's Green's functions left on it would otherwise steer a reader that applies
+    ``h`` without setting its own (``spectra._component_seed_moments``, for one). Each member starts unmasked,
+    as the first one does.
+    """
+    h.set_restrictions(None)
+    h.set_weighted_restrictions(None)
 
 
 def basis_setup_of(problem: GroundStateProblem) -> dict:

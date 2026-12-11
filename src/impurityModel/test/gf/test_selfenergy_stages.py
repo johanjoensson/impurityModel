@@ -118,3 +118,27 @@ def test_a_susceptibility_between_two_self_energies_on_one_ground_state_changes_
     assert (chi is not None) == (comm.rank == 0)
     second = selfenergy.selfenergy_from_ground_state(gs, _meshes(), solver)
     _same(first, second)
+
+
+@pytest.mark.mpi
+@pytest.mark.parametrize("consumer", ["selfenergy", "susceptibility"])
+def test_every_member_starts_from_an_unmasked_hamiltonian(consumer, monkeypatch):
+    """Masks are sticky on ``h``: each member's work starts by clearing them, not only the consumer's first member
+    (the second member would otherwise run under whatever the first member's last Green's function left on it)."""
+    from impurityModel.ed import gs_stage, susceptibility
+
+    module = selfenergy if consumer == "selfenergy" else susceptibility
+    cleared = []
+
+    def clear_masks(h):
+        cleared.append(h)
+        gs_stage.clear_masks(h)
+
+    monkeypatch.setattr(module, "clear_masks", clear_masks)
+    gs = _ground_state(MPI.COMM_WORLD)
+    if consumer == "selfenergy":
+        selfenergy.selfenergy_from_ground_state(gs, _meshes(), _options()[1])
+    else:
+        susceptibility.susceptibility_from_ground_state(gs, _meshes(), n_matsubara=0)
+    assert len(gs.members) == 3 and len(cleared) == 3
+    assert all(h is gs.problem.h for h in cleared)
