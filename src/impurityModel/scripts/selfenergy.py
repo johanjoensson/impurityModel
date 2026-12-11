@@ -1,13 +1,17 @@
 """``impurityModel selfenergy`` -- impurity self-energy Sigma(w) / Sigma(i nu) and G_imp.
 
-Builds an :class:`impurityModel.ed.model.ImpurityModel` from a non-interacting ``h0`` file and
-runs :func:`impurityModel.ed.selfenergy.calc_selfenergy`. On rank 0 the results are written to
+Builds an :class:`impurityModel.ed.model.ImpurityModel` from a non-interacting ``h0`` file and runs the
+calculation in its two stages (:func:`solve_and_save`): the ground state
+(:func:`impurityModel.ed.gs_problem.solve_valence_ground_state`, which prints its report and writes
+``ground_state-<label>.{txt,json}`` when it returns), then the self-energy on it
+(:func:`impurityModel.ed.selfenergy.selfenergy_from_ground_state`). On rank 0 the results are written to
 disk: the frequency-dependent self-energy and impurity Green's function in RSPt ``.dat`` format
 (:func:`impurityModel.ed.greens_function.save_Greens_function`), the static self-energy to a
 ``.dat`` file, and everything into a per-cluster HDF5 archive.
 """
 
 import argparse
+import json
 import os
 from dataclasses import replace
 
@@ -22,7 +26,6 @@ from impurityModel.ed.model import (
     load_model,
 )
 from impurityModel.ed.options import OPTION_SPECS
-from impurityModel.ed.selfenergy import calc_selfenergy
 from impurityModel.scripts._cap import CAP_NOT_GIVEN, add_cap_argument, requested_cap
 from impurityModel.scripts._units import convert_energy_args
 from impurityModel.scripts._verbosity import add_verbosity_argument, resolve_verbosity
@@ -145,11 +148,43 @@ def _save_static(sigma_static, cluster_label, directory=None):
     print(f"Wrote static self-energy to {filename}")
 
 
-def _save_results(result, meshes, cluster_label, output, directory=None):
+def solve_and_save(model, meshes, basis, solver, *, comm, verbosity, cluster_label, output, report_dir=None):
+    """The two stages, then the files: ground state, self-energy on it, and (rank 0) :func:`_save_results`.
+
+    Collective on ``comm``. The ground state is solved and reported before any Green's function starts, so its
+    report files exist even when the self-energy fails; each member is released once its self-energy is done.
+    ``report_dir`` is where the ground-state report and the ``.dat`` files go (``None``: the current directory).
+    """
+    # Looked up on the modules at call time, so a test can stand in for either stage.
+    from impurityModel.ed import gs_problem
+    from impurityModel.ed import selfenergy as selfenergy_module
+
+    ground_state = gs_problem.solve_valence_ground_state(
+        model,
+        basis,
+        solver,
+        comm=comm,
+        verbosity=verbosity,
+        cluster_label=cluster_label,
+        report_dir=report_dir,
+    )
+    summary = ground_state.summary()
+    result = selfenergy_module.selfenergy_from_ground_state(
+        ground_state, meshes, solver, verbosity=verbosity, release=True
+    )
+    del ground_state
+    if (comm is None or comm.rank == 0) and result is not None:
+        _save_results(result, meshes, cluster_label, output, directory=report_dir, ground_state=summary)
+    return result
+
+
+def _save_results(result, meshes, cluster_label, output, directory=None, ground_state=None):
     """Rank-0 saving: RSPt ``.dat`` files for Sigma/G, static Sigma, and a per-cluster HDF5 archive.
 
     The ``.dat`` files go to ``directory`` (default: the current directory, where RSPt reads
-    them); ``output`` is the archive's own path.
+    them); ``output`` is the archive's own path. ``ground_state`` (a
+    :meth:`~impurityModel.ed.gs_stage.GroundStateResult.summary`) is stored as the cluster group's
+    ``"ground state"`` attribute (JSON).
     """
     import h5py
 
@@ -166,6 +201,8 @@ def _save_results(result, meshes, cluster_label, output, directory=None):
     output = output or f"selfenergy-{cluster_label}.h5"
     with h5py.File(output, "w") as f:
         g = f.create_group(cluster_label)
+        if ground_state is not None:
+            g.attrs["ground state"] = json.dumps(ground_state)
         g.create_dataset("Sigma Static", data=result["sigma_static"])
         # High-frequency self-energy moments: Sigma(z) = Sigma_Static + Moment1/z + Moment2/z^2 + ...
         g.create_dataset("Sigma Moment 1", data=result["sigma_moment_1"])
@@ -273,9 +310,16 @@ def run(args):
         solver = SolverOptions(sparse_green=args.sparse_green, **given_options(args, "solver"))
         cluster_label = args.clustername
 
-    result = calc_selfenergy(model, meshes, basis, solver, comm=comm, verbosity=verbosity, cluster_label=cluster_label)
-    if comm.rank == 0 and result is not None:
-        _save_results(result, meshes, cluster_label, args.output)
+    solve_and_save(
+        model,
+        meshes,
+        basis,
+        solver,
+        comm=comm,
+        verbosity=verbosity,
+        cluster_label=cluster_label,
+        output=args.output,
+    )
 
 
 def main():

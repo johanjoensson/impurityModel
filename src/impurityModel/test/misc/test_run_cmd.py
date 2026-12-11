@@ -229,6 +229,7 @@ def test_a_selfenergy_run_writes_every_output_under_outdir(tmp_path, monkeypatch
     import numpy as np
 
     import impurityModel.ed.selfenergy as selfenergy_module
+    from impurityModel.ed import gs_problem
 
     n_orb, iw, w = 2, 1j * np.linspace(0.5, 3.0, 4), np.linspace(-1.0, 1.0, 5)
     g_iw, g_w = np.ones((4, n_orb, n_orb), complex), np.ones((5, n_orb, n_orb), complex)
@@ -243,7 +244,8 @@ def test_a_selfenergy_run_writes_every_output_under_outdir(tmp_path, monkeypatch
         "thermal_rho": np.eye(n_orb),
         "gs_energies": np.zeros(1),
     }
-    monkeypatch.setattr(selfenergy_module, "calc_selfenergy", lambda *args, **kwargs: result)
+    monkeypatch.setattr(gs_problem, "solve_valence_ground_state", lambda *args, **kwargs: _FakeGroundState())
+    monkeypatch.setattr(selfenergy_module, "selfenergy_from_ground_state", lambda *args, **kwargs: result)
 
     outdir, elsewhere = tmp_path / "out", tmp_path / "cwd"
     outdir.mkdir()
@@ -258,10 +260,85 @@ def test_a_selfenergy_run_writes_every_output_under_outdir(tmp_path, monkeypatch
     assert sorted(p.name for p in elsewhere.iterdir()) == [], "outputs leaked into the working directory"
     written = sorted(p.name for p in outdir.iterdir())
     assert "selfenergy-c.h5" in written
+    with h5py.File(outdir / "selfenergy-c.h5", "r") as f:
+        assert json.loads(f["c"].attrs["ground state"]) == _FakeGroundState().summary()
     assert "sigma_static-c.dat" in written
     for label in ("Sigma", "Gimp"):
         for axis in ("", "-realaxis"):
             assert f"real-{label}{axis}-c.dat" in written and f"imag-{label}{axis}-c.dat" in written
+
+
+class _FakeGroundState:
+    def summary(self):
+        return {"e0": 0.0, "members": [{"n_imp": 1, "weight": 1.0, "e0": 0.0, "n_states": 1}]}
+
+
+def _stub_stages(monkeypatch, gs_module, gs_name, consumer_module, consumer_name, result):
+    """Replace one ground-state entry and its consumer; returns the ordered record of what ran."""
+    calls = []
+    ground_state = _FakeGroundState()
+
+    def solve(*args, **kwargs):
+        calls.append("ground state")
+        return ground_state
+
+    def consume(gs, *args, release=False, **kwargs):
+        assert gs is ground_state, "the consumer must get the ground state the first stage returned"
+        calls.append(("consumer", release))
+        return result
+
+    monkeypatch.setattr(gs_module, gs_name, solve)
+    monkeypatch.setattr(consumer_module, consumer_name, consume)
+    return calls
+
+
+@pytest.mark.parametrize("calculation", ["spectroscopy", "selfenergy", "susceptibility"])
+def test_run_calls_the_ground_state_stage_then_the_calculation_on_it(calculation, tmp_path, monkeypatch):
+    """`run` drives the two stages itself: the ground state, then the calculation on it, releasing as it goes."""
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from impurityModel.ed import gs_problem, selfenergy, spectroscopy, susceptibility
+
+    saved = []
+    if calculation == "spectroscopy":
+        calls = _stub_stages(
+            monkeypatch,
+            spectroscopy,
+            "solve_spectroscopy_ground_state",
+            spectroscopy,
+            "spectroscopy_from_ground_state",
+            {"E": 0.0},
+        )
+        monkeypatch.setattr(spectroscopy, "save_spectra", lambda result, name: saved.append(name))
+    elif calculation == "selfenergy":
+        calls = _stub_stages(
+            monkeypatch, gs_problem, "solve_valence_ground_state", selfenergy, "selfenergy_from_ground_state", {}
+        )
+        import impurityModel.scripts.selfenergy as cli
+
+        monkeypatch.setattr(cli, "_save_results", lambda *a, **k: saved.append(k["ground_state"]))
+    else:
+        calls = _stub_stages(
+            monkeypatch, gs_problem, "solve_valence_ground_state", susceptibility, "susceptibility_from_ground_state", {}
+        )
+        monkeypatch.setattr(susceptibility, "print_susceptibility_summary", lambda result: None)
+        monkeypatch.setattr(susceptibility, "save_susceptibility", lambda result, name: saved.append(name))
+    built = SimpleNamespace(
+        model=None,
+        meshes=SimpleNamespace(iw=None, w=np.zeros(1)),
+        basis=None,
+        solver=None,
+        spectra=[],
+        extra={"cluster_label": "c", "auto_block_structure": True},
+    )
+    target = run_cmd._dispatch(SimpleNamespace(calculation=calculation), built, None, 0, str(tmp_path))
+    assert calls == ["ground state", ("consumer", True)]
+    if calculation == "selfenergy":
+        assert saved == [_FakeGroundState().summary()]  # the archive records the ground state
+    else:
+        assert saved == [target]
 
 
 def _hubbard_i_input(tmp_path):

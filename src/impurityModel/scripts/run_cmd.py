@@ -158,27 +158,33 @@ def _dispatch(resolved, built, comm, verbosity, outdir):
     output = built.extra.get("output")
     cluster = built.extra.get("cluster_label", "cluster")
 
+    # Every calculation runs in two stages: the ground state (reported, with its files, when it returns), then
+    # the requested calculation on it, which releases each member as soon as it is done with it.
     if resolved.calculation == "spectroscopy":
-        from impurityModel.ed.spectroscopy import run_spectra
+        from impurityModel.ed import spectroscopy
 
         target = str(Path(outdir, output or "spectra.h5"))
-        run_spectra(
+        ground_state = spectroscopy.solve_spectroscopy_ground_state(
             built.model,
             built.spectra,
             built.basis,
-            comm,
+            built.solver,
+            comm=comm,
             verbosity=verbosity,
-            output_filename=target,
-            solver=built.solver,
+            cluster_label=os.path.splitext(os.path.basename(target))[0],
+            report_dir=os.path.dirname(target) or None,
             auto_block_structure=built.extra["auto_block_structure"],
         )
+        result = spectroscopy.spectroscopy_from_ground_state(ground_state, verbosity=verbosity, release=True)
+        del ground_state
+        spectroscopy.save_spectra(result, target)
         return target
 
     if resolved.calculation == "selfenergy":
-        from impurityModel.ed.selfenergy import calc_selfenergy
-        from impurityModel.scripts.selfenergy import _save_results
+        from impurityModel.scripts.selfenergy import solve_and_save
 
-        result = calc_selfenergy(
+        target = str(Path(outdir, output or f"selfenergy-{cluster}.h5"))
+        solve_and_save(
             built.model,
             built.meshes,
             built.basis,
@@ -186,17 +192,15 @@ def _dispatch(resolved, built, comm, verbosity, outdir):
             comm=comm,
             verbosity=verbosity,
             cluster_label=cluster,
+            output=target,
             report_dir=outdir,
         )
-        target = str(Path(outdir, output or f"selfenergy-{cluster}.h5"))
-        if (comm is None or comm.rank == 0) and result is not None:
-            _save_results(result, built.meshes, cluster, target, directory=outdir)
         return target
 
-    from impurityModel.ed.susceptibility import calc_susceptibility_workflow
+    from impurityModel.scripts.susceptibility import solve_and_save
 
     target = str(Path(outdir, output or "chi.h5"))
-    calc_susceptibility_workflow(
+    solve_and_save(
         built.model,
         built.meshes,
         built.basis,
@@ -205,7 +209,7 @@ def _dispatch(resolved, built, comm, verbosity, outdir):
         verbosity=verbosity,
         cluster_label=cluster,
         n_matsubara=built.extra.get("n_matsubara", 0),
-        output_filename=target,
+        output=target,
     )
     return target
 

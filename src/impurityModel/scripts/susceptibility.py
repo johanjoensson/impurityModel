@@ -1,10 +1,13 @@
 """``impurityModel susceptibility`` -- dynamical impurity susceptibilities chi(w) / chi(i nu).
 
-Builds an :class:`impurityModel.ed.model.ImpurityModel` from a non-interacting ``h0`` file and
-runs :func:`impurityModel.ed.susceptibility.calc_susceptibility_workflow`, which writes a
-``chi.h5`` file (one group per operator) and prints the static / screening-scale summary.
+Builds an :class:`impurityModel.ed.model.ImpurityModel` from a non-interacting ``h0`` file and runs the
+calculation in its two stages (:func:`solve_and_save`): the ground state
+(:func:`impurityModel.ed.gs_problem.solve_valence_ground_state`), then the susceptibilities on it
+(:func:`impurityModel.ed.susceptibility.susceptibility_from_ground_state`). Rank 0 writes a ``chi.h5`` file
+(one group per operator) and prints the static / screening-scale summary.
 """
 
+import os
 from dataclasses import replace
 
 import numpy as np
@@ -12,13 +15,45 @@ from mpi4py import MPI
 
 from impurityModel.ed.archive import load_selfenergy_archive
 from impurityModel.ed.model import BasisOptions, Meshes, SolverOptions, load_model
-from impurityModel.ed.susceptibility import calc_susceptibility_workflow
 from impurityModel.scripts._cap import CAP_NOT_GIVEN, add_cap_argument, requested_cap
 from impurityModel.scripts._units import convert_energy_args
 from impurityModel.scripts._verbosity import add_verbosity_argument, resolve_verbosity
 
 #: CLI attributes converted by --unit; kept in one place so add_arguments and run agree on scope.
 _ENERGY_FIELDS = ("Fdd", "xi", "hField", "tau", "w_min", "w_max", "delta")
+
+
+def solve_and_save(model, meshes, basis, solver, *, comm, verbosity, cluster_label, n_matsubara, output):
+    """The two stages, then the file: ground state, susceptibilities on it, and (rank 0) ``output`` + summary.
+
+    Collective on ``comm``. The ground state is the self-energy's (same builder, same options), solved and reported
+    (``ground_state-<label>.{txt,json}`` next to ``output``) before any response function starts; each member
+    is released once its response is done. ``output=None`` skips the file.
+    """
+    # Looked up on the modules at call time, so a test can stand in for either stage.
+    from impurityModel.ed import gs_problem, susceptibility
+
+    ground_state = gs_problem.solve_valence_ground_state(
+        model,
+        basis,
+        solver,
+        comm=comm,
+        verbosity=verbosity,
+        cluster_label=cluster_label,
+        report_dir=(os.path.dirname(output) if output else None) or None,
+        log="derived",
+        cap_label="",
+    )
+    result = susceptibility.susceptibility_from_ground_state(
+        ground_state, meshes, verbosity=verbosity, n_matsubara=n_matsubara, release=True
+    )
+    del ground_state
+    if (comm is None or comm.rank == 0) and result is not None:
+        susceptibility.print_susceptibility_summary(result)
+        if output is not None:
+            susceptibility.save_susceptibility(result, output)
+            print(f"\nSusceptibilities written to {output} (cluster '{cluster_label}').")
+    return result
 
 
 def add_arguments(parser):
@@ -150,7 +185,7 @@ def run(args):
     meshes = Meshes(w=np.linspace(args.w_min, args.w_max, args.w_n), delta=args.delta)
     solver = SolverOptions()
 
-    calc_susceptibility_workflow(
+    solve_and_save(
         model,
         meshes,
         basis,
@@ -159,7 +194,7 @@ def run(args):
         verbosity=verbosity,
         cluster_label=cluster_label,
         n_matsubara=args.n_matsubara,
-        output_filename=args.output,
+        output=args.output,
     )
 
 
