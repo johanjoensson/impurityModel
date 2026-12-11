@@ -403,14 +403,15 @@ def prepare_solver_basis(
     )
 
 
-def solver_basis_for(model, basis, *, comm, verbosity, operators=None):
+def solver_basis_for(model, basis, *, comm, verbosity):
     """:func:`prepare_solver_basis` for a model and its basis options: the one call every valence-problem driver makes.
 
-    ``model`` is anything with ``h0``, ``dc``, ``u4``, ``impurity_orbitals``, ``rot_to_spherical``, ``shell_ls``
-    and ``bath_states`` (an :class:`~impurityModel.ed.model.ImpurityModel`); ``basis`` anything with
-    ``nominal_occ`` and ``interaction_merges_blocks`` (a ``BasisOptions``). The self-energy, the susceptibility
-    and the double-counting criteria all derive their solver basis through it, so they solve the same layout.
-    ``operators`` (the model's local operators, for the spin ladder) is passed by the caller that uses it.
+    ``model`` is anything with ``h0``, ``dc``, ``u4``, ``impurity_orbitals``, ``rot_to_spherical``, ``shell_ls``,
+    ``bath_states`` and ``operators`` (an :class:`~impurityModel.ed.model.ImpurityModel`); ``basis`` anything
+    with ``nominal_occ`` and ``interaction_merges_blocks`` (a ``BasisOptions``). The self-energy, the
+    susceptibility and the double-counting criteria all derive their solver basis through it, so they solve the
+    same layout -- the same spin layout included: the model's supplied ``operators`` (its spin ladder) reach the
+    spin-pair resolution for every one of them.
     """
     return prepare_solver_basis(
         model.h0,
@@ -425,7 +426,7 @@ def solver_basis_for(model, basis, *, comm, verbosity, operators=None):
         shell_ls=model.shell_ls,
         interaction_merges_blocks=basis.interaction_merges_blocks,
         bath_split=model.bath_states,
-        operators=operators,
+        operators=model.operators,
     )
 
 

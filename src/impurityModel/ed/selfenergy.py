@@ -570,7 +570,6 @@ def calc_selfenergy(
         cluster_label=cluster_label,
         cap_ledger=cap_ledger,
         report_dir=report_dir,
-        operators=model.operators,
     )
     return selfenergy_from_ground_state(gs, meshes, solver, verbosity=verbosity, release=True)
 

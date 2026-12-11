@@ -105,15 +105,14 @@ def solve_valence_ground_state(
     cluster_label="cluster",
     cap_ledger=None,
     report_dir=None,
-    operators=None,
     log="always",
     cap_label=None,
 ) -> GroundStateResult:
     """The first stage of a valence calculation: derive the solver basis, size the cap, solve the ground state.
 
     Collective on ``comm``. Prints the ground-state report and writes ``ground_state-<label>.{txt,json}`` (into
-    ``report_dir``) before it returns. ``operators`` are the model's local operators (the spin ladder the
-    solve's symmetry closure uses); ``log``, ``cap_label`` and ``cap_ledger`` go to
+    ``report_dir``) before it returns. The model's ``operators`` (its spin ladder) reach the spin layout through
+    :func:`~impurityModel.ed.solver_basis.solver_basis_for`. ``log``, ``cap_label`` and ``cap_ledger`` go to
     :func:`~impurityModel.ed.memory_estimate.resolve_cap_policy` (``cap_label`` defaults to ``cluster_label``).
     The result's ``problem.context`` is a :class:`ValenceContext`.
     """
@@ -123,7 +122,7 @@ def solve_valence_ground_state(
     mixed_valence, mv_note = resolve_mixed_valence(basis.mixed_valence, driver_default="on")
     if mv_note is not None:
         report(mv_note, level=V_RESULT)
-    sb = solver_basis_for(model, basis, comm=comm, verbosity=verbosity, operators=operators)
+    sb = solver_basis_for(model, basis, comm=comm, verbosity=verbosity)
     # Resolve the basis cap: None means "as many determinants as fit in RAM". Collective on comm
     # (provenance broadcast + memory probe), so unconditional on every rank; only the printing is
     # verbosity-gated. An auto cap is sized on the ground-state path alone, exactly as the

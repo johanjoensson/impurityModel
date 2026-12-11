@@ -26,7 +26,7 @@ from impurityModel.ed.eigensolvers import Lowest
 from impurityModel.ed.groundstate import GS_DE2_MIN, GS_E_PT2_TOL, solve_sector
 from impurityModel.ed.gs_connectivity import measure_gs_connectivity
 from impurityModel.ed.memory_estimate import quiet_memory_warnings
-from impurityModel.ed.solver_basis import prepare_solver_basis
+from impurityModel.ed.solver_basis import solver_basis_for
 
 #: Default largest probe cap. The smaller probe runs at a quarter of it.
 PROBE_DET_BUDGET = 10_000
@@ -98,21 +98,7 @@ def probe_basis_cost(model, basis, *, comm=None, det_budget=PROBE_DET_BUDGET, ve
     not used (the probe sets its own caps). Collective on ``comm``; every rank returns the same value.
     """
     start = time.perf_counter()
-    sb = prepare_solver_basis(
-        model.h0,
-        model.dc,
-        model.u4,
-        model.impurity_orbitals,
-        basis.nominal_occ,
-        rot_to_spherical=model.rot_to_spherical,
-        verbosity=0,
-        rank=comm.rank if comm is not None else 0,
-        comm=comm,
-        shell_ls=model.shell_ls,
-        interaction_merges_blocks=basis.interaction_merges_blocks,
-        bath_split=model.bath_states,
-        operators=model.operators,
-    )
+    sb = solver_basis_for(model, basis, comm=comm, verbosity=0)
     connectivity = measure_gs_connectivity(
         sb.h, sb.impurity_orbitals, sb.bath_states, sb.nominal_occ, comm, frozen_occupations=sb.seed_window
     )
