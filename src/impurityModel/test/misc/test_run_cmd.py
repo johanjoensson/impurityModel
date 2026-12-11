@@ -321,7 +321,12 @@ def test_run_calls_the_ground_state_stage_then_the_calculation_on_it(calculation
         monkeypatch.setattr(cli, "_save_results", lambda *a, **k: saved.append(k["ground_state"]))
     else:
         calls = _stub_stages(
-            monkeypatch, gs_problem, "solve_valence_ground_state", susceptibility, "susceptibility_from_ground_state", {}
+            monkeypatch,
+            gs_problem,
+            "solve_valence_ground_state",
+            susceptibility,
+            "susceptibility_from_ground_state",
+            {},
         )
         monkeypatch.setattr(susceptibility, "print_susceptibility_summary", lambda result: None)
         monkeypatch.setattr(susceptibility, "save_susceptibility", lambda result, name: saved.append(name))
