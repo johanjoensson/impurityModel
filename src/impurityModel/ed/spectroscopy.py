@@ -15,7 +15,6 @@ import os
 from collections import OrderedDict
 from dataclasses import dataclass
 
-import h5py
 import numpy as np
 
 from impurityModel.ed import config
@@ -713,6 +712,11 @@ def save_spectra(result, filename):
         "wLoss": shared(("rixs", "nixs"), "wLoss"),
     }
     nixs = meshes.get("nixs")
+    # Imported here, as every other h5py user in the package does: importing h5py calls
+    # platform.processor(), which spawns `uname -p`, and a process spawn after MPI init
+    # deadlocks under a preloaded libtsan (CI's test-tsan hung in collection on it).
+    import h5py
+
     with h5py.File(filename, "w") as h5f:
         h5f.create_dataset("E", data=result["E"])
         for name, mesh in legacy.items():
