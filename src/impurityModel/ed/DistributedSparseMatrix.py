@@ -79,21 +79,6 @@ def _is_identity(goff, ptab):
     return bool(np.array_equal(ptab, np.arange(len(ptab), dtype=np.int64) - starts))
 
 
-class _PSlotKeys:
-    """The determinants of a matrix' P slots, in slot order, as a sequence that makes each one on access."""
-
-    def __init__(self, matrix):
-        self._m = matrix
-        self._n = matrix.n_p_local
-
-    def __len__(self):
-        return self._n
-
-    def __getitem__(self, i):
-        m = self._m
-        return m._kstore.key_at(int(m._pos_of_slot[m._p_kslot[i]]))
-
-
 class _Layout:
     """What one matvec needs: the exchange plan (``None`` on one rank) and the row-index tables. With ``reads`` the
     product reads its input instead: from ``vector``, the node's shared copy, or on one rank (``None``) from the
@@ -334,65 +319,71 @@ class DistributedSparseMatrix:
         if self._keyless:
             raise TypeError(f"{what} needs determinant keys; this matrix was built from scipy/dense data")
 
-    def _new_keys(self, keys):
-        """The determinants of ``keys`` that are not in ``P``, in ascending key order, registered in ``K``."""
+    def _new_kslots(self, keys):
+        """The K slots of the determinants of ``keys`` that are not in ``P``, in ascending key order. One that is new
+        to ``K`` is registered there."""
         keys = list(keys)
         for key in keys:
             if self.size > 1 and key.routing_hash() % self.size != self.rank:
                 raise ValueError("this takes determinants the rank owns")
-        todo = ManyBodyState.from_keys(keys).keys() if keys else []
-        if todo:
-            slots = self.key_slots(todo)
-            fresh = slots < 0
-            if fresh.any():
-                self._append_keys(ManyBodyState.from_keys([k for k, f in zip(todo, fresh) if f]))
-                slots = self.key_slots(todo)
-            keep = self._k_pslot[slots] < 0
-            todo = [k for k, kp in zip(todo, keep) if kp]
-        return todo
+        if not keys:
+            return np.zeros(0, dtype=np.int64)
+        kslots = self._slots_of_packed(ManyBodyState.from_keys(keys).packed_keys(self.cps))
+        return kslots[self._k_pslot[kslots] < 0]
 
-    def _batches(self, todo):
-        """Apply the operator to each of ``todo`` and look the images up, a batch of about ``batch`` matrix
-        elements at a time. Yields ``(batch_keys, counts, packed, vals)``. **Collective**: every rank runs
-        the same number of batches (``allreduce(not exhausted, LOR)``), a rank with nothing left enters each
-        one empty."""
-        i = 0
+    def _images(self, kslots):
+        """The operator applied to the first ``n`` determinants of ``kslots``, one after the other: about ``batch``
+        matrix elements.
+
+        Returns ``(n, keys, columns)``: the packed determinants to look up, and a function that takes where each is
+        (packed ``owner << 32 | slot``, ``-1``: left out) and gives the columns as ``(indptr, packed, values)``."""
         unit = ManyBodyState()
+        sizes, keys, values = [0], [np.zeros(0, dtype=np.uint64)], [np.zeros(0, dtype=complex)]
+        elements = 0
+        for i, slot in enumerate(kslots):
+            if elements >= self._batch:
+                break
+            if i % _QUEUE_POKE_KETS == 0:
+                queue_progress()  # see _QUEUE_POKE_KETS
+            key = self._kstore.key_at(int(self._pos_of_slot[slot]))
+            unit[key] = 1.0
+            image = (
+                applyOp(self.hop, unit, cutoff=0) if self._keep is None else self.hop.apply_block(unit, 0.0, self._keep)
+            )
+            unit.erase(key)
+            sizes.append(len(image))
+            if len(image):
+                keys.append(image.packed_keys(self.cps))
+                values.append(np.asarray(image)[:, 0].copy())
+            elements += len(image)
+        n = len(sizes) - 1
+        indptr, values = np.cumsum(sizes, dtype=np.int64), np.concatenate(values)
+
+        def columns(packed):
+            hit = packed >= 0
+            if hit.all():
+                return indptr, packed, values
+            kept = np.concatenate(([0], np.cumsum(hit)))
+            return kept[indptr], packed[hit], values[hit]
+
+        return n, np.concatenate(keys), columns
+
+    def _batches(self, kslots):
+        """Apply the operator to each of the determinants at ``kslots`` and look the images up, a batch of about
+        ``batch`` matrix elements at a time. Yields ``(batch_kslots, indptr, packed, values)``. **Collective**: every
+        rank runs the same number of batches (``allreduce(not exhausted, LOR)``), a rank with nothing left enters
+        each one empty."""
+        done = 0
         while True:
-            batch_keys, counts, out_keys, vals = [], [], [], []
-            elements = 0
-            while i < len(todo) and elements < self._batch:
-                if i % _QUEUE_POKE_KETS == 0:
-                    queue_progress()  # see _QUEUE_POKE_KETS
-                unit[todo[i]] = 1.0
-                image = (
-                    applyOp(self.hop, unit, cutoff=0)
-                    if self._keep is None
-                    else self.hop.apply_block(unit, 0.0, self._keep)
-                )
-                unit.erase(todo[i])
-                self.n_applied += 1
-                counts.append(len(image))
-                if len(image):
-                    out_keys.append(image.packed_keys(self.cps))
-                    vals.append(np.asarray(image)[:, 0].copy())
-                elements += len(image)
-                batch_keys.append(todo[i])
-                i += 1
-            out_keys = np.concatenate(out_keys) if out_keys else np.zeros(0, dtype=np.uint64)
-            packed = self._lookup(out_keys, append=self.keep_frontier)
-            data = np.concatenate(vals) if vals else np.zeros(0, dtype=complex)
-            if not self.keep_frontier and len(packed):
-                hit = packed >= 0
-                if not hit.all():
-                    col = np.repeat(np.arange(len(counts)), counts)
-                    counts = np.bincount(col[hit], minlength=len(counts))
-                    packed, data = packed[hit], data[hit]
-            yield batch_keys, counts, packed, data
+            n, keys, columns = self._images(kslots[done:])
+            self.n_applied += n
+            packed = self._lookup(keys, append=self.keep_frontier)
+            yield kslots[done : done + n], *columns(packed)
+            done += n
             if self.size == 1:
-                if i >= len(todo):
+                if done >= len(kslots):
                     break
-            elif not self.comm.allreduce(i < len(todo), op=MPI.LOR):
+            elif not self.comm.allreduce(done < len(kslots), op=MPI.LOR):
                 break
 
     def grow(self, keys):
@@ -404,9 +395,8 @@ class DistributedSparseMatrix:
         self._split = None  # stale after this: its memory goes before the new columns come
         admitted = []
         with stage("grow"):
-            todo = self._new_keys(keys)
-            for batch_keys, counts, packed, data in self._batches(todo):
-                admitted.extend(self._append_columns(batch_keys, counts, packed, data))
+            for batch in self._batches(self._new_kslots(keys)):
+                admitted.extend(self._append_columns(*batch))
         self._new_epoch()
         return np.asarray(admitted, dtype=np.int64)
 
@@ -416,8 +406,9 @@ class DistributedSparseMatrix:
         store, the live mask) and build it once at the freeze. Returns the new P slots. Not collective in
         itself, but advances the epoch: every rank calls it, each with its own keys."""
         self._need_keys("admit_keys")
-        todo = self._new_keys(keys)
-        out = self._append_columns(todo, [0] * len(todo), np.zeros(0, dtype=np.int64), np.zeros(0, dtype=complex))
+        kslots = self._new_kslots(keys)
+        empty = np.zeros(len(kslots) + 1, dtype=np.int64)
+        out = self._append_columns(kslots, empty, np.zeros(0, dtype=np.int64), np.zeros(0, dtype=complex))
         self._new_epoch()
         return np.asarray(out, dtype=np.int64)
 
@@ -489,18 +480,14 @@ class DistributedSparseMatrix:
         alive = self.alive()
         if not alive.all():
             raise ValueError("build_columns needs every P slot live (compact_p_slots first)")
-        keys = _PSlotKeys(self)  # one determinant object at a time, not a list of every P key
         self._segments = []
         self._segment_owner_cache = {}
         col_begin = 0
         with stage("build_columns"):
-            for batch_keys, counts, packed, data in self._batches(keys):
-                n = len(batch_keys)
-                if n:
-                    indptr = np.zeros(n + 1, dtype=np.int64)
-                    np.cumsum(np.asarray(counts, dtype=np.int64), out=indptr[1:])
+            for kslots, indptr, packed, data in self._batches(self._p_kslot):
+                if len(kslots):
                     self._segments.append((col_begin, indptr, self._compact(packed), data))
-                    col_begin += n
+                    col_begin += len(kslots)
         self._new_epoch()
 
     def _compact(self, packed):
@@ -526,14 +513,11 @@ class DistributedSparseMatrix:
             return wide >> self._slot_bits, wide & ((1 << self._slot_bits) - 1)
         return packed >> 32, packed & _SLOT_MASK
 
-    def _append_columns(self, batch_keys, counts, packed, data):
-        n = len(batch_keys)
+    def _append_columns(self, kslots, indptr, packed, data):
+        n = len(kslots)
         if n == 0:
             return []
-        indptr = np.zeros(n + 1, dtype=np.int64)
-        np.cumsum(np.asarray(counts, dtype=np.int64), out=indptr[1:])
         col_begin = self.n_p_local
-        kslots = self.key_slots(batch_keys)
         self._segments.append((col_begin, indptr, self._compact(packed), data))
         if col_begin + n > self._alive.shape[0]:
             grown = np.zeros(max(2 * self._alive.shape[0], col_begin + n), dtype=np.int8)
