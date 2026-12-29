@@ -43,6 +43,9 @@ from impurityModel.ed.ManyBodyUtils import (
 _MAX_CACHED_GRAPHS = 8
 _graph_comm_cache: "dict[int, tuple]" = {}
 
+#: Keyed by id(comm) -> (comm, its :class:`NodeGroup`); pinned and freed as the graph cache is.
+_node_group_cache: "dict[int, tuple]" = {}
+
 
 def _cached_dist_graph(comm, sources, destinations):
     """Return a dist_graph communicator for this ``(sources, destinations)`` neighbourhood,
@@ -98,8 +101,54 @@ def _cached_dist_graph(comm, sources, destinations):
     return graph_comm
 
 
+class NodeGroup:
+    """Which ranks of a communicator share this rank's node, and how a block vector reaches every node once.
+
+    ``node`` is the communicator of this rank's node: the communicator itself when all of it lies on one node, so the
+    usual Green's-function group makes no new one. Between nodes the ranks are paired: this rank sends its rows to one
+    rank on every other node (``destinations``) and receives, for its whole node, the rows of ``sources``. A row then
+    crosses to a node once, not once per rank that reads it. ``smallest`` is the least number of ranks on any node;
+    it and ``one_node`` are the same on every rank.
+    """
+
+    __slots__ = ("destinations", "node", "one_node", "smallest", "sources")
+
+    def __init__(self, comm):
+        node = _split_by_node(comm)
+        mine = np.array([node.allreduce(comm.rank, op=MPI.MIN), node.rank, node.size], dtype=np.int64)
+        table = np.empty((comm.size, 3), dtype=np.int64)
+        comm.Allgather(mine, table)
+        sizes = {int(lead): int(size) for lead, _index, size in table}
+        self.smallest = min(sizes.values())
+        self.one_node = len(sizes) == 1
+        if self.one_node:
+            node.Free()
+            node = comm
+        self.node = node
+        lead, index, size = (int(v) for v in mine)
+        rank_at = {(int(other), int(i)): r for r, (other, i, _size) in enumerate(table)}
+        self.destinations = [rank_at[other, index % n] for other, n in sorted(sizes.items()) if other != lead]
+        self.sources = [r for r, (other, i, _size) in enumerate(table) if other != lead and i % size == index]
+
+
+def _split_by_node(comm):
+    """The communicator of the ranks that can share memory with this one (tests replace it to pretend several nodes)."""
+    return comm.Split_type(MPI.COMM_TYPE_SHARED)
+
+
+def node_group(comm):
+    """The :class:`NodeGroup` of ``comm``, made on first use and kept until :func:`forget_comm`.
+
+    **Collective on** ``comm`` the first time, on every rank alike: the cache holds ``comm`` on all of them or on none.
+    """
+    entry = _node_group_cache.get(id(comm))
+    if entry is None:
+        entry = _node_group_cache[id(comm)] = (comm, NodeGroup(comm))
+    return entry[1]
+
+
 def forget_comm(comm):
-    """Free and drop every cached dist-graph communicator built on ``comm``.
+    """Free and drop every cached dist-graph communicator built on ``comm``, and its node communicator.
 
     The cache pins its parent communicator and caps the graphs *per parent*, but nothing else
     removes a parent: every cloned communicator that ever redistributed states -- one per RIXS
@@ -109,11 +158,13 @@ def forget_comm(comm):
     their creation order -- hence this loop's order -- is identical on every rank.
     """
     entry = _graph_comm_cache.pop(id(comm), None)
-    if entry is None:
-        return
-    _pinned_comm, graphs = entry
-    for graph in graphs.values():
-        graph.Free()
+    if entry is not None:
+        _pinned_comm, graphs = entry
+        for graph in graphs.values():
+            graph.Free()
+    entry = _node_group_cache.pop(id(comm), None)
+    if entry is not None and not entry[1].one_node:
+        entry[1].node.Free()
 
 
 def dict_chunks_from_one_MPI_rank(data, comm, chunk_maxsize=1 * 10**6, root=0):
@@ -698,6 +749,20 @@ MATVEC_EXCHANGE_MAX_BYTES = 1 << 30
 _COMPLEX_BYTES = 16
 
 
+def agreed_block_width(comm, width, largest=0):
+    """The largest ``largest`` over the ranks; raises on every rank when they disagree about the block ``width``.
+    One ``Allreduce``: **collective**."""
+    probe = np.array([largest, width, -width], dtype=np.int64)
+    comm.Allreduce(MPI.IN_PLACE, probe, op=MPI.MAX)
+    if probe[1] != -probe[2]:
+        raise RuntimeError(
+            f"block width disagrees across ranks: this rank has width {width}, the communicator "
+            f"spans [{-probe[2]}, {probe[1]}]. The width is set by block_tsqr's retained rank, "
+            "computed from a replicated R, and must be rank-invariant."
+        )
+    return int(probe[0])
+
+
 def matvec_column_chunk_width(need_max, width, budget_bytes):
     """Columns per exchange round so that neither the send nor the receive buffer exceeds
     ``budget_bytes``: ``need_max`` is the larger of the two buffers' row counts (rank-invariant by
@@ -786,15 +851,7 @@ class MatvecExchangePlan:
         self.total_send_rows = int(self.send_rows.sum())
         self.total_recv_rows = self.n_local * len(self.sources)
 
-        probe = np.array([max(self.total_send_rows, self.total_recv_rows), width, -width], dtype=np.int64)
-        comm.Allreduce(MPI.IN_PLACE, probe, op=MPI.MAX)
-        if probe[1] != -probe[2]:
-            raise RuntimeError(
-                f"block width disagrees across ranks: this rank has width {width}, the communicator "
-                f"spans [{-probe[2]}, {probe[1]}]. The width is set by block_tsqr's retained rank, "
-                "computed from a replicated R, and must be rank-invariant."
-            )
-        self.need_max = int(probe[0])
+        self.need_max = agreed_block_width(comm, width, max(self.total_send_rows, self.total_recv_rows))
         self.width = int(width)
         self.w_c = matvec_column_chunk_width(self.need_max, self.width, budget_bytes)
 

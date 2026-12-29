@@ -42,6 +42,7 @@ buffers) are absorbed by ``DEFAULT_MEMORY_SAFETY``.
 
 import math
 import os
+import weakref
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from itertools import pairwise
@@ -1688,18 +1689,35 @@ def node_shmem_bytes():
 _SHARED_MEMORY_RANKS = [None]
 
 
+#: The live :class:`~impurityModel.ed.node_shared.NodeSharedMemory` of this process.
+_NODE_SHARED: weakref.WeakSet = weakref.WeakSet()
+
+
+def charge_once_per_node(memory):
+    """Have the memory guards charge this rank its share of ``memory`` (``touched`` bytes over ``ranks`` ranks) from now
+    until it is freed. Every rank of the node maps all of it, so ``VmRSS`` holds the whole of it on each of them."""
+    _NODE_SHARED.add(memory)
+
+
+def _others_share_bytes():
+    """The part of this rank's ``VmRSS`` that is the other ranks' share of our own node-shared memory."""
+    excess = sum(memory.touched - memory.touched // memory.ranks for memory in _NODE_SHARED)
+    return min(excess, _proc_status_bytes("RssShmem:")) if excess else 0
+
+
 def resident_set_bytes():
     """The resident set the memory guards measure: the ground-state (CIPSI) guards and the Green's-function guard
     and fit checks. Rank-local; no collective.
 
-    ``VmRSS`` (:func:`current_rss_bytes`), unless a :func:`shared_memory_accounting` block is active
+    ``VmRSS`` (:func:`current_rss_bytes`) with our own node-shared memory charged once per node
+    (:func:`charge_once_per_node`), unless a :func:`shared_memory_accounting` block is active
     (``GF_SHARED_MEMORY_PER_NODE``): then ``RssAnon + RssFile`` plus the node's ``Shmem`` over the ranks on the node,
     so the node's ranks together are charged its shared pool once instead of once each. Falls back to ``VmRSS``
     where ``/proc/self/status`` has no breakdown.
     """
     ranks = _SHARED_MEMORY_RANKS[0]
     if ranks is None:
-        return current_rss_bytes()
+        return current_rss_bytes() - _others_share_bytes()
     parts = rss_breakdown()
     if not (parts["anon"] or parts["file"] or parts["shmem"]):
         return current_rss_bytes()
@@ -1709,16 +1727,21 @@ def resident_set_bytes():
 def peak_resident_set_bytes():
     """The high-water mark in the measure of :func:`resident_set_bytes`. Rank-local; no collective.
 
-    ``VmHWM`` (:func:`peak_rss_bytes`) outside a :func:`shared_memory_accounting` block. Inside one, ``VmHWM`` has
-    no anon/shmem split, so the shared pages this rank holds *now* (``RssShmem``) are taken out of it and the
-    node's share put back: ``VmHWM - RssShmem + Shmem / ranks``, and never below :func:`resident_set_bytes`.
+    ``VmHWM`` (:func:`peak_rss_bytes`) outside a :func:`shared_memory_accounting` block, less the other ranks' share
+    of our own node-shared memory while it is alive (never below the peak from before it existed). Inside one,
+    ``VmHWM`` has no anon/shmem split, so the shared pages this rank holds *now* (``RssShmem``) are taken out of it
+    and the node's share put back: ``VmHWM - RssShmem + Shmem / ranks``, and never below :func:`resident_set_bytes`.
     Shared pages are not handed back while the MPI library keeps its transport pool mapped, so ``RssShmem`` now is
     at least what the peak held; where it grew after the peak, the estimate is low by that growth, and the floor
     at the current resident set bounds the error.
     """
     ranks = _SHARED_MEMORY_RANKS[0]
     if ranks is None:
-        return peak_rss_bytes()
+        excess = _others_share_bytes()
+        if not excess:
+            return peak_rss_bytes()
+        before = max((memory.peak_before for memory in _NODE_SHARED), default=0)
+        return max(peak_rss_bytes() - excess, before, resident_set_bytes())
     parts = rss_breakdown()
     if not (parts["anon"] or parts["file"] or parts["shmem"]):
         return peak_rss_bytes()
