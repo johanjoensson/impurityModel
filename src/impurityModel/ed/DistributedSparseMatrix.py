@@ -393,10 +393,11 @@ class DistributedSparseMatrix:
         skipped, one that was dropped is re-admitted as a new column. Returns the P slots of the keys
         admitted, in the order of their columns (ascending key order). **Collective**."""
         self._need_keys("grow")
-        todo = self._new_keys(keys)
         admitted = []
-        for batch_keys, counts, packed, data in self._batches(todo):
-            admitted.extend(self._append_columns(batch_keys, counts, packed, data))
+        with stage("grow"):
+            todo = self._new_keys(keys)
+            for batch_keys, counts, packed, data in self._batches(todo):
+                admitted.extend(self._append_columns(batch_keys, counts, packed, data))
         self.epoch += 1
         self._tables = None
         return np.asarray(admitted, dtype=np.int64)
