@@ -248,11 +248,10 @@ def _score_candidates(overlaps, e_ref, e_Dj, groups, chunk_size=None):
     scores = np.zeros(n_Dj, dtype=float)
     for batch in _chunk_groups(groups, chunk_size):
         idx = np.fromiter(itertools.chain.from_iterable(batch), dtype=np.intp)
-        de = np.maximum(np.abs(e_ref[idx, None] - e_Dj[None, :]), 1e-12)
-        ov = overlaps[idx]
-        de2 = np.zeros(ov.shape, dtype=float)
-        mask = np.abs(ov) > 1e-12
-        de2[mask] = np.square(np.abs(ov[mask])) / de[mask]
+        size = np.abs(overlaps[idx])
+        de2 = np.square(size)
+        de2 /= np.maximum(np.abs(e_ref[idx, None] - e_Dj[None, :]), 1e-12)
+        de2[~(size > 1e-12)] = 0.0
         offset = 0
         for g in batch:
             width = len(g)
