@@ -3,6 +3,7 @@ doc/plans/blocklanczos_partial_perf_memory.md): shared-support block container â
 conversion round-trips, union-support semantics, row pruning (any-column-survives),
 zero-copy buffer protocol with its export guard."""
 
+import bisect
 import pickle
 
 import numpy as np
@@ -1289,6 +1290,60 @@ def test_a_missing_determinant_reports_the_row_count_in_every_lookup_form():
         block.find_rows_packed(np.array([9, 9], dtype=np.uint64), 2),
         np.array([len(block)], dtype=np.int64),
     )
+
+
+@pytest.mark.parametrize("n_words", [1, 2, 3])
+@pytest.mark.parametrize("n_rows", [0, 1, 2, 15, 16, 17, 1000])
+def test_the_batched_search_finds_what_bisect_finds(n_rows, n_words):
+    """``find_rows_packed`` runs sixteen searches in lockstep; the oracle is ``bisect`` on tuples of words.
+
+    The queries hit every row, fall between rows and beyond both ends, and their number is no multiple of sixteen. The
+    words come from a small range, so keys share their leading words and a later one has to decide; half of the first
+    words have the top bit set, where a signed comparison would put them first.
+    """
+    rng = np.random.default_rng(100 * n_rows + n_words)
+    span = max(4, int(3 * (n_rows + 1) ** (1 / n_words)))
+
+    def draw(n):
+        words = rng.integers(1, span, size=(n, n_words))
+        return [(int(w[0]) | (int(rng.integers(2)) << 63), *(int(c) for c in w[1:])) for w in words]
+
+    rows = sorted(set(draw(2 * n_rows)))[:n_rows]
+    assert len(rows) == n_rows
+    queries = [*rows, *draw(n_rows + 5), (0,) * n_words, (2**64 - 1,) * n_words]
+    queries += [(0,) * n_words] * (len(queries) % 16 == 0)
+    queries = [queries[i] for i in rng.permutation(len(queries))]
+    at = [bisect.bisect_left(rows, q) for q in queries]
+    expected = [i if i < n_rows and rows[i] == q else n_rows for i, q in zip(at, queries)]
+
+    block = ManyBodyState.from_keys([SlaterDeterminant(r) for r in rows])
+    packed = np.array(queries, dtype=np.uint64).ravel()
+    np.testing.assert_array_equal(block.find_rows_packed(packed, n_words), expected)
+
+
+@pytest.mark.parametrize("n_words", [1, 2, 3])
+def test_a_block_from_packed_keys_equals_the_one_from_objects_and_gives_every_key_its_row(n_words):
+    rng = np.random.default_rng(n_words)
+    raw = rng.integers(0, 6, size=(300, n_words), dtype=np.uint64)
+    raw[::2, 0] |= np.uint64(1) << np.uint64(63)
+    block, rows = ManyBodyState.from_packed_keys(raw.ravel(), n_words)
+
+    assert block == ManyBodyState.from_keys([SlaterDeterminant(tuple(int(w) for w in r)) for r in raw])
+    assert block.width == 0 and len(block) < len(raw), "the fixture must hold repeats"
+    stored = np.array([list(k) for k in block.keys()], dtype=np.uint64)
+    np.testing.assert_array_equal(stored[rows], raw)
+    np.testing.assert_array_equal(block.packed_keys(n_words), stored.ravel())
+
+
+def test_packed_keys_refuse_a_wrong_word_count_and_accept_none():
+    empty, rows = ManyBodyState.from_packed_keys(np.zeros(0, dtype=np.uint64), 2)
+    assert empty == ManyBodyState.from_keys([]) and len(rows) == 0
+    assert len(empty.packed_keys(2)) == 0
+    for n_words in (0, 2):
+        with pytest.raises(ValueError, match="whole determinants"):
+            ManyBodyState.from_packed_keys(np.zeros(3, dtype=np.uint64), n_words)
+    with pytest.raises(ValueError, match="2 words, not 1"):
+        ManyBodyState.from_keys([_key(1, 2)]).packed_keys(1)
 
 
 # ---------------------------------------------------------------------------

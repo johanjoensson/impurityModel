@@ -4,12 +4,16 @@ from SlaterDeterminant cimport SlaterDeterminant
 from libcpp.vector cimport vector
 from libcpp.pair cimport pair
 from libcpp.complex cimport complex
-from libc.stdint cimport uint64_t
+from libc.stdint cimport int64_t, uint64_t
 
 cdef extern from "ManyBodyBlockState.h" nogil:
     cdef cppclass FlatKeyStore:
         size_t chunks()
         size_t rows()
+        const vector[uint64_t]& data()
+        void find_many(const uint64_t*, size_t, size_t, int64_t*)
+        @staticmethod
+        FlatKeyStore from_packed(const uint64_t*, size_t, size_t, int64_t*) except +
 
     # One determinant's amplitudes: std::span where the standard library has it,
     # the header's stand-in otherwise. Declared as a class so Cython can name the

@@ -197,6 +197,66 @@ public:
   std::size_t find(const Key &k) const noexcept { return find(k.data(), k.size()); }
 
   /**
+   * @brief `find` for `n` keys packed back to back in `q`, `n_words` words each: `out[i]` is the row of key `i`, or
+   * `rows()` when it is absent.
+   *
+   * The searches run in lockstep, sixteen at a time. Every search over the same rows halves the same lengths, so one
+   * pass can prefetch all sixteen probes of a level before any of them is read: in a store larger than the cache the
+   * misses overlap instead of following each other.
+   */
+  void find_many(const uint64_t *q, std::size_t n, std::size_t n_words, int64_t *out) const noexcept {
+    if (empty() || n_words != m_n_chunks) {
+      for (std::size_t i = 0; i < n; ++i) {
+        out[i] = static_cast<int64_t>(find(q + i * n_words, n_words));
+      }
+    } else if (n_words == 1) {
+      find_lockstep<1>(q, n, out);
+    } else if (n_words == 2) {
+      find_lockstep<2>(q, n, out);
+    } else {
+      find_lockstep<0>(q, n, out);
+    }
+  }
+
+  /**
+   * @brief The distinct keys among the `n` packed back to back in `q` (`n_words` words each, any order), sorted.
+   * `row_of[i]` receives the row of packed key `i`. No key object is made.
+   */
+  static FlatKeyStore from_packed(const uint64_t *q, std::size_t n, std::size_t n_words, int64_t *row_of) {
+    struct Entry {
+      uint64_t head; // the first word, which decides most comparisons without touching `q`
+      std::size_t at;
+    };
+    std::vector<Entry> order(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      order[i] = Entry{q[i * n_words], i};
+    }
+    std::sort(order.begin(), order.end(), [q, n_words](const Entry &a, const Entry &b) {
+      if (a.head != b.head) {
+        return a.head < b.head;
+      }
+      return less(q + a.at * n_words + 1, n_words - 1, q + b.at * n_words + 1, n_words - 1);
+    });
+    std::size_t n_rows = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+      if (i > 0 && !equal(q + order[i - 1].at * n_words, n_words, q + order[i].at * n_words, n_words)) {
+        ++n_rows;
+      }
+      row_of[order[i].at] = static_cast<int64_t>(n_rows);
+    }
+    FlatKeyStore out;
+    if (n == 0) {
+      return out;
+    }
+    out.set_chunks(n_words);
+    out.m_data.resize((n_rows + 1) * n_words);
+    for (const Entry &e : order) {
+      std::copy_n(q + e.at * n_words, n_words, out.m_data.data() + static_cast<std::size_t>(row_of[e.at]) * n_words);
+    }
+    return out;
+  }
+
+  /**
    * @brief Adopt `n` as this store's chunk width, or verify it against the existing one.
    *
    * **Enforced, not assumed.** This previously assigned only when the width was still 0 and
@@ -354,6 +414,45 @@ public:
   bool operator!=(const FlatKeyStore &o) const noexcept { return !(*this == o); }
 
 private:
+  /** @brief `find_many` for a non-empty store of `NW`-word keys (0: `m_n_chunks`, not known at compile time). */
+  template <std::size_t NW>
+  void find_lockstep(const uint64_t *q, std::size_t n, int64_t *out) const noexcept {
+    constexpr std::size_t GROUP = 16;
+    const std::size_t nw = NW == 0 ? m_n_chunks : NW;
+    const auto before = [nw](const uint64_t *a, const uint64_t *b) noexcept {
+      if constexpr (NW == 1) {
+        return a[0] < b[0];
+      } else if constexpr (NW == 2) {
+        return a[0] < b[0] || (a[0] == b[0] && a[1] < b[1]);
+      } else {
+        return less(a, nw, b, nw);
+      }
+    };
+    const uint64_t *keys = m_data.data();
+    const std::size_t n_rows = rows();
+    std::size_t at[GROUP];
+    for (std::size_t first = 0; first < n; first += GROUP) {
+      const std::size_t g = n - first < GROUP ? n - first : GROUP;
+      const uint64_t *wanted = q + first * nw;
+      std::fill_n(at, g, std::size_t{0});
+      for (std::size_t len = n_rows; len > 1;) { // the lower bound of j is in [at[j], at[j] + len]
+        const std::size_t half = len / 2;
+        for (std::size_t j = 0; j < g; ++j) {
+          __builtin_prefetch(keys + (at[j] + half - 1) * nw);
+        }
+        for (std::size_t j = 0; j < g; ++j) {
+          at[j] += before(keys + (at[j] + half - 1) * nw, wanted + j * nw) ? half : 0;
+        }
+        len -= half;
+      }
+      for (std::size_t j = 0; j < g; ++j) {
+        const uint64_t *key = wanted + j * nw;
+        const std::size_t row = at[j] + (before(keys + at[j] * nw, key) ? 1 : 0);
+        out[first + j] = static_cast<int64_t>(row < n_rows && equal(keys + row * nw, nw, key, nw) ? row : n_rows);
+      }
+    }
+  }
+
   std::vector<uint64_t> m_data;
   std::size_t m_n_chunks{0};
 };

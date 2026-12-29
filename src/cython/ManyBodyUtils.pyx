@@ -5,6 +5,7 @@
 
 
 from ManyBodyBlockState cimport (
+    FlatKeyStore as FlatKeyStore_cpp,
     ManyBodyBlockState as ManyBodyBlockState_cpp,
     block_inner as c_block_inner,
     block_add_scaled as c_block_add_scaled,
