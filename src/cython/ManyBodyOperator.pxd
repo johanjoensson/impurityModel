@@ -54,6 +54,7 @@ cdef extern from "ManyBodyOperator.h" nogil:
         ManyBodyBlockState apply(const ManyBodyBlockState&, double, const KeyBloom*)
         vector[ManyBodyBlockState.Value] diagonal(const ManyBodyBlockState&)
         unique_ptr[SplitPlan] split_plan(const uint64_t*, size_t, size_t, size_t, const KeyBloom*) except +
+        void split_diagonal(const uint64_t*, size_t, size_t, mapped_type*) except + nogil
 
         mapped_type constant()
         void set_constant(mapped_type)

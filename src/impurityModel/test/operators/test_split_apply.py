@@ -21,6 +21,7 @@ from impurityModel.ed.ManyBodyUtils import (
     SplitPlan,
     add_rows,
     packed_owners,
+    split_diagonal,
 )
 
 from .apply_reference import assert_matches, orbitals_from_chunks, reference_apply, sd_from_orbitals
@@ -210,6 +211,48 @@ def test_columns_of_nothing():
         plan.columns(np.zeros(1, np.int64))
 
 
+def _diagonals(op, determinants, n_chunks):
+    """``(split, one by one)``, in the order of ``determinants``."""
+    packed = _pack(determinants, n_chunks)
+    block, rows = ManyBodyState.from_packed_keys(packed, n_chunks)
+    return split_diagonal(op, packed, n_chunks), op.diagonal(block)[rows]
+
+
+@pytest.mark.parametrize("n_lead, n_orb, n_chunks", SHAPES)
+def test_the_split_diagonal(n_lead, n_orb, n_chunks):
+    rng = random.Random(n_orb)
+    op = _hamiltonian(rng, n_lead, n_orb)
+    determinants = [*_determinants(rng, n_orb, 300, n_lead), frozenset(), frozenset(range(n_orb))]
+    got, want = _diagonals(op, determinants, n_chunks)
+    assert len(set(np.round(want, 6))) > 100
+    np.testing.assert_allclose(got, want, rtol=0, atol=1e-13)
+
+
+def test_the_split_diagonal_counts_empty_orbitals_too():
+    """``c_i c^+_i`` is a density of the hole. Normal ordering rewrites it, unless the operator keeps its strings."""
+    op = ManyBodyOperator()
+    op.set_normal_ordering(False)
+    for i, value in ((0, 1.0), (1, 0.5), (5, 0.25), (40, 2.0), (70, 4.0)):
+        op[((i, "a"), (i, "c"))] = value
+        op[((i, "c"), (i, "a"))] = 0.125 * value
+    op[((0, "c"), (1, "c"), (1, "a"), (0, "a"))] = 8.0
+    op[((1, "c"), (0, "c"), (1, "a"), (0, "a"))] = 16.0  # with a sign
+    determinants = _determinants(random.Random(2), 80, 200)
+    got, want = _diagonals(op, determinants, 2)
+    assert len(set(want)) > 20
+    np.testing.assert_allclose(got, want, rtol=0, atol=1e-13)
+
+
+def test_the_split_diagonal_of_nothing_and_of_what_it_does_not_take():
+    op = _hamiltonian(random.Random(1), 4, 20)
+    assert split_diagonal(op, np.zeros(0, np.uint64), 1).shape == (0,)
+    with pytest.raises(ValueError, match="not whole determinants"):
+        split_diagonal(op, np.zeros(3, np.uint64), 2)
+    far = ManyBodyOperator({((70, "c"), (0, "c"), (0, "a"), (70, "a")): 1.0})
+    with pytest.raises(ValueError, match="first 64"):
+        split_diagonal(far, np.zeros(2, np.uint64), 2)
+
+
 RESTRICTIONS = {
     "impurity": ({frozenset(range(6)): (2, 3)}, None),
     "bath": ({frozenset(range(6, 40)): (10, 14)}, None),
@@ -249,6 +292,9 @@ def test_restrictions_hold_for_every_row(name):
             summed[d] = summed.get(d, 0.0) + element * x
     assert_matches(summed, expected)
     assert _within(summed, restrictions, weighted)
+    split, one_by_one = _diagonals(op, determinants, 1)
+    assert np.count_nonzero(one_by_one) < 200
+    np.testing.assert_allclose(split, one_by_one, rtol=0, atol=1e-13)
 
 
 def _within(rows, restrictions, weighted):

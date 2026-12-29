@@ -26,6 +26,7 @@ from impurityModel.ed.eigensolvers import Within
 from impurityModel.ed.groundstate import GS_DE2_MIN
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, SlaterDeterminant
+from impurityModel.test.support.comms import COMMS
 
 IMPURITY_ORBITALS = {0: [[0, 1]]}
 BATH_STATES = ({0: [[2, 3]]}, {0: [[4, 5]]})
@@ -123,6 +124,16 @@ def test_bound_never_shrinks_the_width_ratio_below_one():
     assert a(100 * MiB, 400 * MiB) == b(100 * MiB, 400 * MiB)
 
 
+def test_bound_takes_the_larger_of_the_round_and_the_eigensolve_before_it():
+    # The eigensolve peaked at 700 MiB, 300 above the baseline: with 600 MiB of headroom the basis may double.
+    affordable = _memory_growth_bound(1000 * MiB, 1000, 10, 10, solve_peak_bytes=700 * MiB)
+    assert affordable(100 * MiB, 400 * MiB) == (1000, "transient")
+    # The round's own 400 MiB decide, and an eigensolve below the baseline says nothing.
+    assert affordable(400 * MiB, 400 * MiB) == (500, "transient")
+    assert affordable(100 * MiB, 750 * MiB) == (1500, "transient")
+    assert affordable(0, 400 * MiB) == (None, "unmeasured")
+
+
 # ---------------------------------------------------------------------------------------
 # Through expand
 # ---------------------------------------------------------------------------------------
@@ -183,6 +194,36 @@ def test_tight_budget_stops_growth_before_the_predicted_overrun(monkeypatch):
     # And it bound *ahead* of the overrun, not after it: the largest basis any round ran on is
     # within what the bound allowed from the round before.
     assert solver.basis.size < 1024 * MiB / (40 * MiB)
+
+
+@pytest.mark.parametrize("comm", COMMS)
+def test_a_round_from_a_plan_leaves_room_for_the_eigensolve(comm, monkeypatch):
+    """The rounds cost next to nothing here and the eigensolves 40 MiB per determinant."""
+
+    def run(plan):
+        monkeypatch.setenv("MATVEC_APPLY_PLAN", plan)
+        solver = _make_solver(comm)
+        fake = _FakeMemory(monkeypatch, solver, bytes_per_det=40 * MiB)
+        select, solve = solver.determine_new_Dj, solver.get_eigenvectors
+
+        def costing(bytes_per_det, call):
+            def wrapped(*args, **kwargs):
+                fake.bytes_per_det = bytes_per_det
+                fake._reset()
+                return call(*args, **kwargs)
+
+            return wrapped
+
+        monkeypatch.setattr(solver, "determine_new_Dj", costing(1, select))
+        monkeypatch.setattr(solver, "get_eigenvectors", costing(40 * MiB, solve))
+        solver.expand(
+            _hamiltonian(), Within.thermal(solver.basis.tau), de2_min=GS_DE2_MIN, memory_budget_bytes=600 * MiB
+        )
+        return solver
+
+    planned = run("1")
+    assert planned.truncation_report["memory_bound"] and planned.basis.size * 40 <= 500
+    assert run("0").basis.size > planned.basis.size
 
 
 def test_the_look_ahead_never_loosens_a_caller_cap(monkeypatch):

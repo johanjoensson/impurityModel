@@ -78,7 +78,8 @@ read off the stored column `j` (`SparseGather.h`), from one copy per node of the
 (`node_shared.NodeSharedVector`). The `K` rows a growing basis needs have no column to read. They are scattered, or with
 `MATVEC_APPLY_PLAN` (off by default) computed from the operator: a `SplitPlan` of the admitted determinants, made once
 per epoch, and an exchange of finished rows (`split_product.SplitProduct`). The same setting builds the stored columns
-from plans, a batch of determinants at a time, instead of applying the operator to one after the other.
+from plans, a batch of determinants at a time, instead of applying the operator to one after the other, and has a CIPSI
+selection round find its candidates with one (`split_product.rows_reached`), without a matrix.
 
 The restart logic (thick restart, locking, energy-window mode, result assembly) lives in `ed/trlm.py`
 (`trlm`), on distributed dense blocks only.
@@ -123,12 +124,13 @@ modules; `setup.py` lists them in each Extension's `depends=` so edits trigger a
 ### Two ways to apply an operator
 
 `ManyBodyOperator.apply_block` takes one block, finds every determinant it leads to, and forgets everything it worked
-out. `SplitPlan` (`SplitApply.cpp`) is for a set of determinants that is multiplied more than once: which rows the
-operator connects, with which sign and coefficient, and which rank owns each row of the output are worked out once, and
-a product then only adds up amplitudes. The plan is small because a determinant is split into its leading orbitals
-(the impurity) and the rest (the bath): the interaction is worked out once per distinct impurity configuration, and a
-hop takes 8 bytes per pair of rows it connects. `SplitPlan.columns` writes the same contributions out as matrix
-elements. Both ways apply the operator's restrictions to every row of the output.
+out. `SplitPlan` (`SplitApply.cpp`) is for many determinants, the more so if they are multiplied more than once: which
+rows the operator connects, with which sign and coefficient, and which rank owns each row of the output are worked out
+once, and a product then only adds up amplitudes. The plan is small because a determinant is split into its leading
+orbitals (the impurity) and the rest (the bath): the interaction is worked out once per distinct impurity
+configuration, and a hop takes 8 bytes per pair of rows it connects. `SplitPlan.columns` writes the same contributions
+out as matrix elements, and `split_diagonal` gets `<D|H|D>` from the same split. Both ways apply the operator's
+restrictions to every row of the output.
 
 ## Python Codebase (`src/impurityModel/ed/`)
 

@@ -700,9 +700,71 @@ public:
     return std::make_unique<PlanOf<W>>(m_program, keys, n, n_ranks, keep);
   }
 
+  void diagonal(const Word *keys, std::size_t n, Complex *out) const override;
+
 private:
   std::shared_ptr<const Program<W>> m_program;
 };
+
+// The strings on the lead are added up once per distinct lead. Those on the rest are densities of one orbital each:
+// their sum is one number per byte of the determinant, from a table of what the 256 values of that byte make.
+template <int W> void SplitterOf<W>::diagonal(const Word *keys, std::size_t n, Complex *out) const {
+  const Program<W> &op = *m_program;
+  const std::size_t n_both = op.both_forms.size();
+  constexpr std::size_t kBytes = 8 * W;
+  for (std::size_t u = 0; u < op.n_rest_ops; ++u) {
+    Word changes = 0;
+    for (std::size_t j = 0; j < W; ++j) changes |= op.flip[j * op.stride + u];
+    for (std::size_t q = op.user_ptr[u]; q < op.user_ptr[u + 1]; ++q) {
+      if ((changes | op.actions[op.users[q].action].flip) == 0) throw Unsupported("a density across the two parts");
+    }
+  }
+  std::vector<Complex> table(256 * kBytes, 0.0);
+  for (const auto &string : op.on_rest) {
+    int filled_bits = 0, bit = 0;
+    for (int j = 0; j < W; ++j) {
+      if (string.care.w[j] != 0) bit = 64 * j + __builtin_ctzll(string.care.w[j]);
+      filled_bits += __builtin_popcountll(string.care.w[j]);
+    }
+    if (filled_bits != 1) throw Unsupported("a density of more than one orbital outside the interaction");
+    const bool needs = (string.need.w[bit / 64] >> (bit % 64)) & 1;
+    for (std::size_t v = 0; v < 256; ++v) {
+      if (((v >> (bit % 8)) & 1) == needs) table[256 * (bit / 8) + v] += string.coeff;
+    }
+  }
+  struct Lead {
+    Complex energy;
+    bool kept;
+  };
+  KeyTable<1> numbers(256);
+  std::vector<Lead> leads;
+  std::vector<long> lead_sum; // of the restrictions on both parts
+  for (std::size_t r = 0; r < n; ++r) {
+    const Key<W> key = load<W>(keys, r), rest = op.rest_part(key);
+    const Key<1> lead{{key.w[0] & op.lead_mask}};
+    const Row i = numbers.number(lead, lead.hash());
+    if (i == leads.size()) {
+      Lead made{0.0, op.allows_lead(lead.w[0])};
+      for (const auto &string : op.on_lead) {
+        if (string.action.flip != 0 || !string.action.fires(lead.w[0])) continue;
+        made.energy += string.action.odd(lead.w[0]) ? -string.coeff : string.coeff;
+      }
+      leads.push_back(made);
+      for (const auto &form : op.both_forms) lead_sum.push_back(form.of_lead(lead.w[0]));
+    }
+    bool kept = leads[i].kept && op.allows_rest(rest);
+    for (std::size_t f = 0; f < n_both && kept; ++f) {
+      kept = op.both_forms[f].allows(op.both_forms[f].of_rest(rest) + lead_sum[i * n_both + f]);
+    }
+    if (!kept) {
+      out[r] = 0.0;
+      continue;
+    }
+    Complex energy = leads[i].energy;
+    for (std::size_t b = 0; b < kBytes; ++b) energy += table[256 * b + ((rest.w[b / 8] >> (8 * (b % 8))) & 0xFF)];
+    out[r] = energy;
+  }
+}
 
 template <int P> void add_rows_of(const std::int32_t *slot, std::size_t n, std::size_t width, const double *x, double *y) {
   constexpr std::size_t kAhead = 16;
@@ -748,6 +810,11 @@ std::unique_ptr<split_apply::Plan> ManyBodyOperator::split_plan(const std::uint6
                                                                 std::size_t n_words, std::size_t n_ranks,
                                                                 const KeyBloom *keep) const {
   return splitter(n_words).plan(keys, n, n_ranks, keep);
+}
+
+void ManyBodyOperator::split_diagonal(const std::uint64_t *keys, std::size_t n, std::size_t n_words,
+                                      std::complex<double> *out) const {
+  splitter(n_words).diagonal(keys, n, out);
 }
 
 const split_apply::Splitter &ManyBodyOperator::splitter(std::size_t n_words) const {

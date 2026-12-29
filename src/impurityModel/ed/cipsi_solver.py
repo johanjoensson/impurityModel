@@ -30,7 +30,7 @@ from impurityModel.ed.manybody_basis import (
     collective_mass_cutoff,
     collective_top_k_mask,
 )
-from impurityModel.ed.ManyBodyUtils import KeyIndex, ManyBodyOperator, ManyBodyState
+from impurityModel.ed.ManyBodyUtils import KeyIndex, ManyBodyOperator, ManyBodyState, split_diagonal
 from impurityModel.ed.memory_estimate import (
     emit_memory_warning,
     format_bytes,
@@ -43,6 +43,7 @@ from impurityModel.ed.memory_estimate import (
 )
 from impurityModel.ed.solver_trace import note as _trace_note
 from impurityModel.ed.solver_trace import timed as _trace_timed
+from impurityModel.ed.split_product import rows_reached
 from impurityModel.ed.utils import Heartbeat
 
 #: Headroom, in states, on the number of eigenstates one CIPSI cycle asks the eigensolver to retain
@@ -265,7 +266,7 @@ class _Reached(NamedTuple):
 
     couplings: np.ndarray  #: ``(rows, p)``, ``<D|H|psi_i>`` of every determinant ``D`` reached
     rows: np.ndarray  #: the candidates' rows in it
-    candidates: PackedKeys  #: the candidates, in key order
+    candidates: PackedKeys  #: the candidates, in no order that anything may rely on
     energies: np.ndarray  #: ``<D|H|D>`` of each
     n_rows: int  #: how many rows have a coupling
 
@@ -328,7 +329,7 @@ def _manifold_request(n_kept, prev_kept):
     return n_kept + max(_EIGENSTATE_PAD, 2 * growth)
 
 
-def _memory_growth_bound(budget_bytes, basis_size, p_now, p_next):
+def _memory_growth_bound(budget_bytes, basis_size, p_now, p_next, solve_peak_bytes=0):
     """The look-ahead half of ``expand``'s memory guard, as a callable for ``determine_new_Dj``.
 
     A CIPSI selection round's transient memory scales with the candidate space it enumerates,
@@ -348,6 +349,11 @@ def _memory_growth_bound(budget_bytes, basis_size, p_now, p_next):
     :func:`memory_estimate.absolute_rss_budget` -- because ``rss_bytes`` is an absolute reading.
     Handing it the *free*-memory fraction instead is what pinned the SrMnO3 gap-DC search at its
     seed basis in every sector after the first (``doc/plans/dc_smo_memory.md``, round 9).
+
+    ``solve_peak_bytes`` is the RSS the eigensolve before the round peaked at. The next one grows with
+    the basis as the round does, so what it took above the round's baseline is the transient when it is
+    the larger of the two -- as it can be when the round works from a plan, which holds half as much.
+    Zero leaves it out.
 
     Returns ``callable(transient_bytes, rss_bytes) -> (int | None, str)``: the affordable
     admission and *why* it came out that way --
@@ -375,7 +381,8 @@ def _memory_growth_bound(budget_bytes, basis_size, p_now, p_next):
         headroom = budget_bytes - float(rss_bytes)
         if headroom <= 0.0:
             return 0, "budget"
-        next_max = basis_size * headroom / (float(transient_bytes) * p_ratio)
+        transient_bytes = max(float(transient_bytes), solve_peak_bytes - float(rss_bytes))
+        next_max = basis_size * headroom / (transient_bytes * p_ratio)
         return max(0, int(next_max) - basis_size), "transient"
 
     return affordable
@@ -792,6 +799,41 @@ class CIPSISolver:
             n_rows=len(block),
         )
 
+    def _reached_by_plan(self, H, psi_ref, cutoff):
+        """What :meth:`_candidates_of` makes of :meth:`_apply_block_and_redistribute`, from a
+        :class:`~impurityModel.ed.ManyBodyUtils.SplitPlan`; ``None`` on every rank when that is not for ``H``.
+
+        Every coupling is summed at its determinant's owner before it is cut, as there. One copy of the couplings is
+        all that grows with the number of reference states: a rank sends each row once, some at a time.
+        **Collective**.
+        """
+        basis = self.basis
+        words = basis.chunks_per_state
+        block = psi_ref if isinstance(psi_ref, ManyBodyState) else ManyBodyState.from_states(psi_ref)
+        found = rows_reached(
+            H,
+            block.packed_keys(words),
+            np.asarray(block),
+            words,
+            basis.comm if basis.is_distributed else None,
+            first=basis.packed_keys(),
+        )
+        if found is None:
+            return None
+        index, couplings = found
+        if cutoff > 0.0:
+            _zero_entries_at_most(couplings, cutoff)
+        touched = np.flatnonzero(couplings.any(axis=1))
+        rows = touched[touched >= len(basis.local_basis)]  # the basis has the first ones
+        keys = index.take(rows)
+        return _Reached(
+            couplings=couplings,
+            rows=rows,
+            candidates=PackedKeys(keys.reshape(-1, words)),
+            energies=np.real(split_diagonal(H, keys, words)),
+            n_rows=len(touched),
+        )
+
     def _top_k_mask(self, scores, keys, k):
         """Local mask of the global top ``k`` of ``scores`` (``keys``: this rank's determinants, aligned).
 
@@ -906,7 +948,9 @@ class CIPSISolver:
         if measure:
             rss_start = resident_set_bytes()
             peak_is_own = reset_peak_rss()
-        reached = self._candidates_of(H, self._apply_block_and_redistribute(H, psi_ref, slater_cutoff))
+        reached = self._reached_by_plan(H, psi_ref, slater_cutoff) if config.MATVEC_APPLY_PLAN.get() else None
+        if reached is None:
+            reached = self._candidates_of(H, self._apply_block_and_redistribute(H, psi_ref, slater_cutoff))
         candidates = reached.candidates
         # Global row count of the shared support H|psi_ref> spans (before the not-in-basis
         # filter): the quantity `_apply_block_and_redistribute`'s per-round
@@ -1177,8 +1221,13 @@ class CIPSISolver:
             affordable_growth = None
             if measuring:
                 p_now = _psi_ref_width(psi_refs)
+                planned = config.MATVEC_APPLY_PLAN.get()
                 affordable_growth = _memory_growth_bound(
-                    memory_budget_bytes, old_size, p_now, 1 if lowest else _manifold_request(p_now, self._prev_kept)
+                    memory_budget_bytes,
+                    old_size,
+                    p_now,
+                    1 if lowest else _manifold_request(p_now, self._prev_kept),
+                    solve_peak_bytes=self._allreduce_max(int(eigensolve_peak[1])) if planned else 0,
                 )
             with _trace_timed("cipsi_selection", cycle=cycle) as _sel_event:
                 new_Dj = self.determine_new_Dj(

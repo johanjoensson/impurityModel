@@ -13,7 +13,7 @@ import numpy as np
 from mpi4py import MPI
 
 from impurityModel.ed import config
-from impurityModel.ed.ManyBodyUtils import SplitPlan, add_rows
+from impurityModel.ed.ManyBodyUtils import KeyIndex, SplitPlan, add_rows
 from impurityModel.ed.mpi_comm import agreed_block_width
 from impurityModel.ed.solver_trace import note as _trace_note
 from impurityModel.ed.stage_timer import stage
@@ -167,3 +167,41 @@ def split_product(op, keys, chunks_per_state, comm, width, place, buffers):
         _trace_note("split_plan_refused", why=refused)
         return None
     return SplitProduct(plan, comm, width, place, buffers)
+
+
+def rows_reached(op, keys, X, chunks_per_state, comm, first=()):
+    """``op X`` on whatever determinants it reaches, for a single product: ``(index, amplitudes)``.
+
+    Parameters
+    ----------
+    op : ManyBodyOperator
+    keys : np.ndarray
+        This rank's determinants, packed; row ``i`` of ``X`` belongs to the ``i``-th.
+    X : np.ndarray
+        Complex, as wide on every rank.
+    chunks_per_state : int
+    comm : mpi4py communicator or None
+    first : np.ndarray, optional
+        Determinants of this rank that get the first rows, reached or not.
+
+    Returns
+    -------
+    index : KeyIndex
+        The row of every determinant this rank owns: those of ``first``, then the others.
+    amplitudes : np.ndarray
+
+    ``None`` on every rank when the operator or some rank's determinants are not for :class:`SplitPlan`.
+    **Collective**.
+    """
+    index = KeyIndex(chunks_per_state)
+    if len(first):
+        index.add(first)
+    width = X.shape[1]
+    product = split_product(
+        op, keys, chunks_per_state, comm, width, lambda rows: index.add(rows).astype(np.int32), Buffers()
+    )
+    if product is None:
+        return None
+    amplitudes = np.empty((len(index), width), dtype=complex)
+    product(X, amplitudes)
+    return index, amplitudes

@@ -142,6 +142,21 @@ cdef class SplitPlan:
         return dereference(self.p).bytes()
 
 
+def split_diagonal(ManyBodyOperator op, const uint64_t[::1] keys, size_t chunks_per_state):
+    """:meth:`ManyBodyOperator.diagonal` of packed determinants, in any order: many times faster, and rounded
+    differently. Raises ``ValueError`` for an operator that :class:`SplitPlan` does not take."""
+    if chunks_per_state == 0 or keys.shape[0] % <Py_ssize_t>chunks_per_state != 0:
+        raise ValueError(f"{keys.shape[0]} words are not whole determinants of {chunks_per_state} words")
+    out = np.empty(keys.shape[0] // <Py_ssize_t>chunks_per_state, dtype=complex)
+    cdef double complex[::1] view = out
+    if view.shape[0]:
+        with nogil:
+            op.o.split_diagonal(
+                &keys[0], <size_t>view.shape[0], chunks_per_state, <complex_cpp[double]*>&view[0]
+            )
+    return out
+
+
 def add_rows(const int32_t[::1] slots, const double complex[:, ::1] X, double complex[:, ::1] out):
     """``out[slots[i]] += X[i]`` for every row ``i`` of ``X``; a row with a negative slot is left out."""
     if X.shape[0] != slots.shape[0] or X.shape[1] != out.shape[1]:

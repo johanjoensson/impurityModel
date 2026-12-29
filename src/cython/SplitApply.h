@@ -72,6 +72,8 @@ public:
   // For `n` determinants, in any order and no two alike. With `keep`, rows it rules out are dropped.
   virtual std::unique_ptr<Plan> plan(const Word *keys, std::size_t n, std::size_t n_ranks,
                                      const KeyBloom *keep) const = 0;
+  // <D|H|D> of n determinants, in any order; zero for one outside the restrictions.
+  virtual void diagonal(const Word *keys, std::size_t n, Complex *out) const = 0;
 };
 
 // `lead_bits`: how many of the first orbitals are the lead.

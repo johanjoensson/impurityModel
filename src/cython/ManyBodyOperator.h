@@ -240,6 +240,12 @@ public:
                                                               std::size_t n_words, std::size_t n_ranks,
                                                               const KeyBloom *keep = nullptr) const;
 
+  /**
+   * @brief diagonal() for `n` determinants of `n_words` words each, in any order: many times faster, and with other
+   * rounding. Throws `split_apply::Unsupported` for an operator that split_plan() does not take.
+   */
+  void split_diagonal(const std::uint64_t *keys, std::size_t n, std::size_t n_words, std::complex<double> *out) const;
+
   [[nodiscard]] size_type size() const noexcept;
   [[nodiscard]] bool empty() const noexcept;
   bool clear();
