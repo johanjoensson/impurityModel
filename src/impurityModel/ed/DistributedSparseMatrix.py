@@ -15,6 +15,14 @@ nothing is renumbered when ``K`` grows. ``rows="all"`` returns the ``K`` rows; `
 only the rows that are in ``P`` (the frozen recurrence's ``P H P``), translated through a per-epoch
 table of every rank's ``K -> P slot`` map.
 
+**Reading instead of sending** (``MATVEC_DIRECT_READS``, ``rows="P"`` only). ``P H P`` is Hermitian, so row ``j`` of
+the product is ``sum_i conj(H_ij) x_i`` over the stored column ``j``: a rank computes its own rows from its own
+columns, given ``x``. The ranks of a node hold one copy of ``x`` together
+(:class:`~impurityModel.ed.node_shared.NodeSharedVector`) and no partial sum is ever sent. While the frontier is
+stored, the entries of each column with a row in ``P`` are moved to its front once per epoch, with a 4-byte note of
+where each one reads, so that the product never walks over the others. The rows of ``K`` outside ``P`` have no column
+to read, so ``rows="all"`` always scatters.
+
 **Collective contract.** :meth:`grow`, :meth:`drop_columns`, :meth:`compact_p_slots`,
 :meth:`exchange_plan`, :meth:`matvec` and :meth:`to_scipy` are called on every rank, in the same
 order, each with its own (possibly empty) arguments. The first three advance ``epoch``, which
@@ -34,15 +42,23 @@ from mpi4py import MPI
 
 from impurityModel.ed import config
 from impurityModel.ed.ManyBodyUtils import ManyBodyState, applyOp
-from impurityModel.ed.mpi_comm import MatvecExchangePlan, routed_index_lookup
+from impurityModel.ed.mpi_comm import MatvecExchangePlan, agreed_block_width, routed_index_lookup
+from impurityModel.ed.node_shared import NodeSharedVector
 from impurityModel.ed.solver_trace import note as _trace_note
-from impurityModel.ed.SparseScatter import scatter_discovered
+from impurityModel.ed.SparseScatter import gather_discovered, scatter_discovered, split_discovered
 from impurityModel.ed.work_queue import queue_progress
 
 #: Matrix elements per collective key lookup in :meth:`DistributedSparseMatrix.grow` (30-50 MiB of transient).
 _GROW_BATCH = 1 << 19
 
 _SLOT_MASK = (1 << 32) - 1
+
+#: How far the stored ``P H P`` may be from Hermitian, relative to the size of the products it is tested with, for a
+#: product that reads (:meth:`DistributedSparseMatrix._stored_hermitian`). Rounding leaves about 1e-16.
+_HERMITIAN_TOL = 1e-13
+
+#: Rows a vector may have to be read: ``split_discovered`` numbers them in int32.
+_MAX_READ_ROWS = 1 << 31
 
 #: Kets between two answers to the GF unit queue while a column batch is built (``work_queue.queue_progress``): a
 #: build runs for minutes with no Lanczos block in it, and the rank hosting the queue must still serve the other
@@ -107,12 +123,30 @@ class _PSlotKeys:
 
 
 class _Layout:
-    """What one matvec needs: the exchange plan (``None`` on one rank) and the row-index tables."""
+    """What one matvec needs: the exchange plan (``None`` on one rank) and the row-index tables. With ``reads`` the
+    product reads its input instead: from ``vector``, the node's shared copy, or on one rank (``None``) from the
+    input itself; ``inside`` names the stored entries it reads (``None``: all of them)."""
 
-    __slots__ = ("base", "epoch", "goff", "n_rows", "plan", "ptab", "rows", "send_rows", "use_ptab")
+    __slots__ = (
+        "base",
+        "epoch",
+        "goff",
+        "inside",
+        "n_rows",
+        "plan",
+        "ptab",
+        "reads",
+        "rows",
+        "send_rows",
+        "use_ptab",
+        "vector",
+    )
 
-    def __init__(self, rows, plan, base, goff, ptab, n_rows, epoch, use_ptab):
+    def __init__(self, rows, plan, base, goff, ptab, n_rows, epoch, use_ptab, reads=False, vector=None, inside=None):
         self.rows = rows
+        self.reads = reads
+        self.vector = vector
+        self.inside = inside
         self.plan = plan
         self.base = base
         self.goff = goff
@@ -176,6 +210,9 @@ class DistributedSparseMatrix:
         self._tables = None
         self._flags = None
         self._segment_owner_cache = {}
+        self._node_memory = None  # where the node's copy of x goes; kept between layouts, freed with the matrix
+        self._reads_checked = (-1, False)  # (epoch, whether a rows="P" product may read its input)
+        self._inside = None  # split_discovered's list for this epoch, made by the first layout that reads
 
     # -- sizes ----------------------------------------------------------------------------------
 
@@ -209,6 +246,8 @@ class DistributedSparseMatrix:
             + self._p_kslot.nbytes
             + self._alive.nbytes
             + (self._tables[1][3].nbytes if self._tables is not None else 0)
+            + (self._node_memory.n_bytes // self._node_memory.ranks if self._node_memory is not None else 0)
+            + sum(row_ptr.nbytes + where.nbytes for row_ptr, where in self._inside or ())
         )
 
     def p_nnz(self):
@@ -388,8 +427,7 @@ class DistributedSparseMatrix:
             todo = self._new_keys(keys)
             for batch_keys, counts, packed, data in self._batches(todo):
                 admitted.extend(self._append_columns(batch_keys, counts, packed, data))
-        self.epoch += 1
-        self._tables = None
+        self._new_epoch()
         return np.asarray(admitted, dtype=np.int64)
 
     def admit_keys(self, keys):
@@ -400,8 +438,7 @@ class DistributedSparseMatrix:
         self._need_keys("admit_keys")
         todo = self._new_keys(keys)
         out = self._append_columns(todo, [0] * len(todo), np.zeros(0, dtype=np.int64), np.zeros(0, dtype=complex))
-        self.epoch += 1
-        self._tables = None
+        self._new_epoch()
         return np.asarray(out, dtype=np.int64)
 
     def sort_p_slots(self):
@@ -416,8 +453,7 @@ class DistributedSparseMatrix:
             self._permute_columns(order)
         self._p_kslot = self._p_kslot[order]
         self._k_pslot[self._p_kslot] = np.arange(len(order), dtype=np.int64)
-        self.epoch += 1
-        self._tables = None
+        self._new_epoch()
         return order
 
     def _permute_columns(self, order):
@@ -485,8 +521,7 @@ class DistributedSparseMatrix:
                     np.cumsum(np.asarray(counts, dtype=np.int64), out=indptr[1:])
                     self._segments.append((col_begin, indptr, self._compact(packed), data))
                     col_begin += n
-        self.epoch += 1
-        self._tables = None
+        self._new_epoch()
 
     def _compact(self, packed):
         """``packed`` (int64 ``owner << 32 | slot``) as int32 ``owner << slot_bits | slot`` when every slot fits."""
@@ -541,8 +576,7 @@ class DistributedSparseMatrix:
             pslots = pslots[live]
             self._alive[pslots] = 0
             self._k_pslot[self._p_kslot[pslots]] = -1
-        self.epoch += 1
-        self._tables = None
+        self._new_epoch()
 
     def compact_p_slots(self):
         """Drop the dead P slots for good and renumber the live ones in order. Returns the old P slots
@@ -573,8 +607,7 @@ class DistributedSparseMatrix:
         self._k_pslot[:] = -1
         self._k_pslot[self._p_kslot] = np.arange(len(keep), dtype=np.int64)
         self._alive = np.ones(max(16, len(keep)), dtype=np.int8)
-        self.epoch += 1
-        self._tables = None
+        self._new_epoch()
         return keep
 
     def drop_frontier(self):
@@ -593,6 +626,7 @@ class DistributedSparseMatrix:
         if not all_live[0]:
             return False
         _rc, _cc, goff, ptab, use_ptab = self._gather_tables("P")
+        self._inside = None
         if use_ptab:
             # One segment at a time, its entries in chunks: the transient is a chunk's decode, not the matrix twice.
             chunk = _GROW_BATCH
@@ -633,11 +667,16 @@ class DistributedSparseMatrix:
         self.keep_frontier = False
         self._segment_owner_cache = {}
         self._flags = None
-        self.epoch += 1
-        self._tables = None
+        self._new_epoch()
         return True
 
     # -- the exchange layout ------------------------------------------------------------------------
+
+    def _new_epoch(self):
+        """The columns or their numbering changed: what was derived from the old ones is stale, and freed here."""
+        self.epoch += 1
+        self._tables = None
+        self._inside = None
 
     def _gather_tables(self, rows):
         """``(row_counts, col_counts, goff, ptab, use_ptab)`` for ``rows``; cached per ``(rows, epoch)``. Collective
@@ -723,6 +762,10 @@ class DistributedSparseMatrix:
         gather when the epoch changed); build one per kernel call. ``site`` labels the trace note."""
         with stage("plan_tables"):
             row_counts, col_counts, goff, ptab, use_ptab = self._gather_tables(rows)
+        if rows == "P" and config.MATVEC_DIRECT_READS.get():
+            layout = self._reading_layout(width, site, col_counts, goff, ptab, use_ptab)
+            if layout is not None:
+                return layout
         if self.comm is None:
             return _Layout(
                 rows, None, np.zeros(1, dtype=np.int64), goff, ptab, int(row_counts[0]), self.epoch, use_ptab
@@ -745,6 +788,62 @@ class DistributedSparseMatrix:
         base[self.rank] = plan.total_send_rows
         _trace_note("matvec_exchange", site=site, **plan.describe())
         return _Layout(rows, plan, base, goff, ptab, int(row_counts[self.rank]), self.epoch, use_ptab)
+
+    def _reading_layout(self, width, site, counts, goff, ptab, use_ptab):
+        """The layout of a ``rows="P"`` product that reads its input, or ``None`` when it has to be scattered: no
+        memory to share, or a stored matrix that is not Hermitian (:meth:`_stored_hermitian`). The same answer on
+        every rank. **Collective**."""
+        checked, usable = self._reads_checked
+        if (checked == self.epoch and not usable) or int(counts.sum()) > _MAX_READ_ROWS:
+            return None
+        vector = None
+        if self.comm is not None:
+            agreed_block_width(self.comm, int(width))
+            vector = NodeSharedVector(
+                self.comm, counts, width, config.GS_MATVEC_EXCHANGE_BYTES.get(), memory=self._node_memory
+            )
+            self._node_memory = vector.memory
+            if vector.memory is None:
+                self._reads_checked = (self.epoch, False)
+                return None
+        if use_ptab and self._inside is None:
+            start = np.zeros(1, dtype=np.int64) if vector is None else vector.start
+            with stage("split_columns"):
+                self._inside = split_discovered(self._segments, start, goff, ptab, self._slot_bits)
+        n_rows = self.n_p_local
+        layout = _Layout("P", None, None, goff, ptab, n_rows, self.epoch, use_ptab, True, vector, self._inside)
+        if checked != self.epoch:
+            with stage("reads_check"):
+                usable = self._stored_hermitian(layout)
+            self._reads_checked = (self.epoch, usable)
+            if not usable:
+                self._node_memory = None
+                self._inside = None
+                _trace_note("matvec_reads_refused", site=site)
+                return None
+        rounds = 1 if vector is None else len(vector.rounds(width))
+        _trace_note("matvec_reads", site=site, rounds=rounds)
+        return layout
+
+    def _stored_hermitian(self, layout):
+        """Whether the stored ``P H P`` is Hermitian, which reading relies on: it multiplies by the conjugate of column
+        ``j`` where row ``j`` is meant. The operator is Hermitian, but the stored columns need not be: a determinant
+        of ``P`` outside the operator's restrictions has a column and no row, and without the frontier a column
+        lacks the rows of determinants admitted after it. Tested on the product itself with random vectors ``U``:
+        ``U^H (M U)`` is Hermitian for every ``U`` only if ``M`` is. The tolerance is relative to ``|U| |M U|``, so in
+        a basis of ``N`` determinants one lone element below about ``N * _HERMITIAN_TOL`` times ``H`` passes. The cases
+        above are far from that: they miss every coupling of a determinant. One product. **Collective**, replicated."""
+        probe = np.random.default_rng((71, self.rank)).standard_normal((self.n_p_local, 4)).view(complex)
+        image = self._read_product(probe, layout, np.empty_like(probe), False)
+        sums = np.empty((3, 2), dtype=complex)
+        sums[:2] = probe.conj().T @ image
+        sums[2] = np.vdot(probe, probe), np.vdot(image, image)
+        if self.comm is not None:
+            self.comm.Allreduce(MPI.IN_PLACE, sums, op=MPI.SUM)
+        gram = sums[:2]
+        size = np.sqrt(sums[2, 0].real * sums[2, 1].real)
+        hermitian = bool(np.abs(gram - gram.conj().T).max() <= _HERMITIAN_TOL * size)
+        return hermitian if self.comm is None else self.comm.allreduce(hermitian, op=MPI.LAND)
 
     # -- the matvec -------------------------------------------------------------------------------
 
@@ -778,6 +877,8 @@ class DistributedSparseMatrix:
             raise ValueError("the layout is stale or was built for other rows")
         if out is None:
             out = np.empty((plan.n_rows, p), dtype=complex)
+        if plan.reads:
+            return self._read_product(X, plan, out, squared)
         alive = self._alive[: self.n_p_local]
         if plan.plan is None:
             out[...] = 0.0
@@ -823,6 +924,29 @@ class DistributedSparseMatrix:
             with stage("exchange"):
                 ex.exchange(wc)
                 ex.accumulate(out[:, c0:c1], wc)
+        return out
+
+    def _read_product(self, X, plan, out, squared):
+        """The ``rows="P"`` product by reading (see the module docstring). ``out`` is overwritten and returned."""
+        alive = self._alive[: self.n_p_local]
+        if sum(len(indptr) - 1 for _, indptr, _, _ in self._segments) < self.n_p_local:
+            out[...] = 0.0  # the kernel writes the rows of stored columns only
+
+        def gather(x, start, c0):
+            with stage("gather_P"):
+                gather_discovered(
+                    self._scatter_segments(squared), plan.inside, alive, x, start, out, c0, self._slot_bits
+                )
+
+        if plan.vector is None:
+            gather(X, np.zeros(1, dtype=np.int64), 0)
+            return out
+        for c0, c1 in plan.vector.rounds(X.shape[1]):
+            with stage("share"):
+                x = plan.vector.share(X[:, c0:c1])
+            gather(x, plan.vector.start, c0)
+            with stage("share"):
+                plan.vector.done()
         return out
 
     # -- the sparse-operator contract (what the eigensolvers and the array kernels read) ------------

@@ -413,6 +413,7 @@ def test_dropping_the_frontier_keeps_the_p_rows_bitwise_and_needs_no_translation
     assert mat._gather_tables("P")[4], "the fixture must need the translation before the drop"
     X = _x_of(mat.p_keys())
     before = mat.matvec(X, rows="P").copy()
+    all_before = mat.matvec(X, rows="all")[mat.p_to_k_slot()]
     keys_before = [_key(k) for k in mat.p_keys()]
     diag_before = np.array(mat.k_diagonal()[mat.p_to_k_slot()])
     p_diag_before = mat.diagonal()
@@ -429,7 +430,7 @@ def test_dropping_the_frontier_keeps_the_p_rows_bitwise_and_needs_no_translation
     np.testing.assert_array_equal(mat.key_slots(mat.p_keys()), np.arange(mat.n_p_local))
     assert mat.nnz == p_nnz, "only the entries outside P may go"
     np.testing.assert_array_equal(mat.matvec(X, rows="P"), before)
-    np.testing.assert_array_equal(mat.matvec(X, rows="all"), before)
+    np.testing.assert_array_equal(mat.matvec(X, rows="all"), all_before)
     np.testing.assert_array_equal(mat.k_diagonal(), diag_before)
     np.testing.assert_array_equal(mat.diagonal(), p_diag_before)
 
