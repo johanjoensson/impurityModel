@@ -75,38 +75,6 @@ int set_bits(SlaterKey::value_type byte) noexcept {
   return n_set % 2 ? -1 : 1;
 }
 
-// Undo helper for the in-place apply (Phase 1a): toggle the occupation bit of
-// orbital `idx`. Only ever called on orbitals whose create/annihilate already
-// succeeded, so `state_idx` is in range. Bit-toggle is its own inverse and
-// order-independent, so re-toggling every successfully-applied operator
-// restores the determinant to its input value without copying it again per
-// term.
-static inline void toggle_bit(SlaterKey &state,
-                              size_t idx) noexcept {
-  const size_t num_bits = 8 * sizeof(SlaterKey::value_type);
-  const size_t state_idx = idx / num_bits;
-  const size_t bit_idx = num_bits - 1 - (idx % num_bits);
-  state[state_idx] ^=
-      (static_cast<SlaterKey::value_type>(1) << bit_idx);
-}
-
-// Phase 2b fast-path test: are all orbitals in `mask` occupied in `state`?
-// Chunks of `mask` beyond `state.size()` would require occupied orbitals the
-// determinant cannot hold, so they fail. Zero mask chunks (and the empty mask
-// of a constant term) pass.
-static inline bool mask_occupied(const SlaterKey &state,
-                                 const SlaterKey &mask) noexcept {
-  for (size_t j = 0; j < mask.size(); j++) {
-    if (mask[j] == 0) {
-      continue;
-    }
-    if (j >= state.size() || (state[j] & mask[j]) != mask[j]) {
-      return false;
-    }
-  }
-  return true;
-}
-
 // Pack `nw * 64` flag bytes (0x00 / 0xFF, one per term) into `nw` words, bit k of word w = flag 64 w + k.
 static inline void pack_flags(const uint8_t *flags, std::size_t nw, uint64_t *words) noexcept {
   for (std::size_t w = 0; w < nw; ++w) {
@@ -168,31 +136,6 @@ using FireFn = void (*)(const uint64_t *, std::size_t, const uint64_t *, const u
                         uint64_t *);
 static FireFn fire_kernel(std::size_t n_words) noexcept {
   return n_words == 1 ? &fire_bitmap<1> : n_words == 2 ? &fire_bitmap<2> : &fire_bitmap<0>;
-}
-
-// Is orbital `idx` occupied in `state`? (chunks beyond the determinant are
-// empty.)
-static inline bool bit_set(const SlaterKey &state,
-                           size_t idx) noexcept {
-  const size_t num_bits = 8 * sizeof(SlaterKey::value_type);
-  const size_t state_idx = idx / num_bits;
-  if (state_idx >= state.size()) {
-    return false;
-  }
-  const size_t bit_idx = num_bits - 1 - (idx % num_bits);
-  return (state[state_idx] >> bit_idx) & 1U;
-}
-
-// Parity (0/1) of the number of occupied orbitals selected by `mask` -- the
-// one-body fermion sign exponent. Loops over the actual key_size chunks.
-static inline int mask_parity(const SlaterKey &state,
-                              const SlaterKey &mask) noexcept {
-  int pc = 0;
-  const size_t lim = std::min(state.size(), mask.size());
-  for (size_t j = 0; j < lim; j++) {
-    pc += set_bits(state[j] & mask[j]);
-  }
-  return pc & 1;
 }
 
 // Every constructor leaves the operator canonical (see canonicalize()), so the
@@ -810,7 +753,6 @@ ManyBodyOperator::diagonal(const ManyBodyBlockState &block) const {
                                   !m_weighted_restrictions_mask.empty();
   std::vector<uint8_t> flags(m_only_dens_tpad);
   std::vector<uint64_t> words(m_only_dens_tpad / 64);
-  SLATER scratch;
   // The block keeps its keys in ONE flat buffer, so `key(r)` materializes. Copy the
   // view into a scratch key declared outside the loop instead: `assign` into existing
   // capacity does not allocate, while `key(r)` per row would.
@@ -847,16 +789,14 @@ ManyBodyOperator::diagonal(const ManyBodyBlockState &block) const {
     if (dsum != std::complex<double>(0.0, 0.0)) {
       diag_accum += dsum;
     }
-    for (const std::size_t op_idx : m_other_diagonal) {
-      scratch = slater;
-      double sign = 1;
-      for (size_t i = m_flat_offsets[op_idx]; i < m_flat_offsets[op_idx + 1] && sign != 0; i++) {
-        const int64_t idx = m_flat_indices[i];
-        sign *= idx >= 0 ? create(scratch, static_cast<size_t>(idx))
-                         : annihilate(scratch, static_cast<size_t>(-(idx + 1)));
+    for (const std::size_t t : m_other_diagonal) {
+      bool fires = true;
+      for (std::size_t j = 0; j < nc; ++j) {
+        const uint64_t occ = m_fire_occ[j * m_fire_tpad + t];
+        fires = fires && (slater[j] & occ) == occ && (slater[j] & m_fire_vac[j * m_fire_tpad + t]) == 0;
       }
-      if (sign != 0) {
-        diag_accum += m_flat_coeffs[op_idx] * sign;
+      if (fires) {
+        diag_accum += m_signed_coeff[t] * term_sign(slater.data(), t);
       }
     }
     out[r] = diag_accum;
@@ -885,13 +825,14 @@ ManyBodyOperator::apply(const ManyBodyBlockState &block, double cutoff,
   const std::size_t n_forms = m_restr_forms.size();
   // The row's restriction values, and whether the row itself is inside every bound. An output's value is
   // the row's plus the term's constant delta, so no popcount pass runs per emitted determinant.
-  const auto row_restrictions = [&](const SlaterKey &state, long *row_val) {
+  const std::size_t fire_nc = block.key_store().chunks();
+  const auto row_restrictions = [&](const uint64_t *state, long *row_val) {
     bool ok = true;
     for (std::size_t f = 0; f < n_forms; f++) {
       long v = 0;
       for (const auto &[weight, mask] : m_restr_forms[f]) {
         std::size_t bits = 0;
-        const std::size_t limit = std::min(mask.size(), state.size());
+        const std::size_t limit = std::min(mask.size(), fire_nc);
         for (std::size_t j = 0; j < limit; j++) {
           bits += set_bits(state[j] & mask[j]);
         }
@@ -918,17 +859,13 @@ ManyBodyOperator::apply(const ManyBodyBlockState &block, double cutoff,
   if (block.rows() == 0) {
     return ManyBodyBlockState(p); // nothing to apply; do not disturb the firing-mask cache
   }
-  const std::size_t fire_nc = block.key_store().chunks();
   if (m_fire_nc != fire_nc) {
     build_fire_masks(fire_nc);
   }
   const std::size_t n_terms = m_flat_coeffs.size();
   const std::size_t tpad = m_fire_tpad;
   const FireFn fire_fn = fire_kernel(fire_nc);
-  // The caller's keep filter: an out-determinant it rules out is never emitted.
-  const auto kept = [keep](const SlaterKey &k) {
-    return keep == nullptr || keep->may_contain(k.data(), k.size());
-  };
+  const std::vector<uint64_t> no_flip(fire_nc, 0); // a row's own entry
 
   // Distinct out-determinants in a flat key arena (see `KeyArena`) plus the row-major amplitudes.
   const std::size_t n_chunks = block.key_store().chunks();
@@ -951,8 +888,6 @@ ManyBodyOperator::apply(const ManyBodyBlockState &block, double cutoff,
     std::vector<ManyBodyBlockState::Value> diag_accum;
     std::vector<uint8_t> flags;
     std::vector<uint64_t> words;
-    SlaterKey slater;
-    SlaterKey out_sd;
   };
 
   // One input row: sweep the firing test over every term, then visit only the terms that fire, in term order
@@ -960,15 +895,9 @@ ManyBodyOperator::apply(const ManyBodyBlockState &block, double cutoff,
   // adaptor (`SerialAccum` / `BucketedAccum`). Shared by the serial and the threaded path; it touches only
   // `sc` and read-only operator state, so threads may run it concurrently.
   const auto process_row = [&](std::size_t r, RowScratch &sc, auto &&emit) {
-    SlaterKey &slater = sc.slater;
-    SlaterKey &out_sd = sc.out_sd;
-    // The block keeps its keys in ONE flat buffer, so `key(r)` materializes. Copy the view into the scratch
-    // key instead: `assign` into existing capacity does not allocate, while `key(r)` per row would.
-    const auto kv = block.key_view(r);
-    slater.assign(kv.data(), kv.data() + kv.size());
+    const uint64_t *s = block.key_view(r).data();
     const ManyBodyBlockState::ConstRow amp = block.row(r);
-    out_sd = slater;
-    const bool row_ok = check_restrictions ? row_restrictions(slater, sc.row_val.data()) : true;
+    const bool row_ok = check_restrictions ? row_restrictions(s, sc.row_val.data()) : true;
     std::fill(sc.diag_accum.begin(), sc.diag_accum.end(), ManyBodyBlockState::Value{0.0, 0.0});
     // Emissions are queued and flushed in three passes (hash + prefetch the slot, prefetch the key and amplitude
     // rows the slot names, then the real probe and accumulate), so the ~20 random table accesses of one input row
@@ -997,16 +926,23 @@ ManyBodyOperator::apply(const ManyBodyBlockState &block, double cutoff,
       }
       sc.q_n = 0;
     };
-    const auto queue = [&](const SlaterKey &k, std::complex<double> coeff, bool diag) {
+    // Queue the out-determinant `s ^ flip`, unless the caller's keep filter rules it out.
+    const auto queue = [&](const uint64_t *flip, std::complex<double> coeff, bool diag) {
       if (sc.q_n == kEmitQueueCap) {
         flush();
       }
-      std::copy(k.data(), k.data() + fire_nc, sc.q_keys.data() + sc.q_n * fire_nc);
+      uint64_t *k = sc.q_keys.data() + sc.q_n * fire_nc;
+      for (std::size_t j = 0; j < fire_nc; ++j) {
+        k[j] = s[j] ^ flip[j];
+      }
+      if (keep != nullptr && !keep->may_contain(k, fire_nc)) {
+        return;
+      }
       sc.q_coef[sc.q_n] = coeff;
       sc.q_diag[sc.q_n] = diag ? 1 : 0;
       ++sc.q_n;
     };
-    fire_fn(slater.data(), fire_nc, m_fire_occ.data(), m_fire_vac.data(), tpad, sc.flags.data(), sc.words.data());
+    fire_fn(s, fire_nc, m_fire_occ.data(), m_fire_vac.data(), tpad, sc.flags.data(), sc.words.data());
     // Diagonal contribution of the firing density terms: sum their coefficients first (two independent chains
     // each for the real and imaginary parts), multiply by the row's amplitudes once. This reassociates the
     // diagonal sum relative to adding coeff * amp term by term (equal to rounding).
@@ -1037,59 +973,19 @@ ManyBodyOperator::apply(const ManyBodyBlockState &block, double cutoff,
       }
     }
     for (std::size_t w = 0; w < tpad / 64; ++w) {
-      uint64_t word = sc.words[w];
-      while (word != 0) {
-        const std::size_t op_idx = w * 64 + static_cast<std::size_t>(__builtin_ctzll(word));
-        word &= word - 1;
-        assert(op_idx < n_terms);
-        const uint8_t kind = m_term_kind[op_idx];
-        if (kind == 3) { // one-body hop c^d_i c_j: j occupied and i empty, as the firing test established
-          const size_t ob_i = m_onebody_i[op_idx];
-          const size_t ob_j = m_onebody_j[op_idx];
-          const uint64_t *between = m_between_flat.data() + op_idx * fire_nc;
-          int parity = 0;
-          for (std::size_t j = 0; j < fire_nc; ++j) {
-            parity += set_bits(slater[j] & between[j]);
-          }
-          const double sgn = (parity & 1) ? -1.0 : 1.0;
-          toggle_bit(out_sd, ob_j); // remove j
-          toggle_bit(out_sd, ob_i); // add i
-          if ((!check_restrictions || output_ok(op_idx, row_ok, sc.row_val.data())) && kept(out_sd)) {
-            queue(out_sd, m_flat_coeffs[op_idx] * sgn, false);
-          }
-          toggle_bit(out_sd, ob_j); // restore scratch
-          toggle_bit(out_sd, ob_i);
+      for (uint64_t word = sc.words[w]; word != 0; word &= word - 1) {
+        const std::size_t t = w * 64 + static_cast<std::size_t>(__builtin_ctzll(word));
+        assert(t < n_terms);
+        if (check_restrictions && !output_ok(t, row_ok, sc.row_val.data())) {
           continue;
         }
-        double sign = 1;
-        const size_t start_idx = m_flat_offsets[op_idx];
-        const size_t end_idx = m_flat_offsets[op_idx + 1];
-        const auto coeff = m_flat_coeffs[op_idx];
-        size_t i = start_idx;
-        for (; i < end_idx; i++) {
-          const int64_t idx = m_flat_indices[i];
-          const int s = idx >= 0 ? create(out_sd, static_cast<size_t>(idx))
-                                 : annihilate(out_sd, static_cast<size_t>(-(idx + 1)));
-          if (s == 0) {
-            sign = 0;
-            break;
+        const std::complex<double> coeff = m_signed_coeff[t] * term_sign(s, t);
+        if (m_term_kind[t] == 1) { // a diagonal string: the output is the input determinant
+          for (std::size_t c = 0; c < p; ++c) {
+            sc.diag_accum[c] += coeff * amp[c];
           }
-          sign *= s;
-        }
-        if (sign != 0 && (!check_restrictions || output_ok(op_idx, row_ok, sc.row_val.data()))) {
-          const auto scaled = coeff * sign;
-          if (kind == 1) {
-            // out_sd == slater here (occupation conserved).
-            for (std::size_t c = 0; c < p; ++c) {
-              sc.diag_accum[c] += scaled * amp[c];
-            }
-          } else if (kept(out_sd)) {
-            queue(out_sd, scaled, false);
-          }
-        }
-        for (size_t j = start_idx; j < i; j++) {
-          const int64_t idx = m_flat_indices[j];
-          toggle_bit(out_sd, idx >= 0 ? static_cast<size_t>(idx) : static_cast<size_t>(-(idx + 1)));
+        } else {
+          queue(m_flip.data() + t * fire_nc, coeff, false);
         }
       }
     }
@@ -1100,8 +996,8 @@ ManyBodyOperator::apply(const ManyBodyBlockState &block, double cutoff,
         break;
       }
     }
-    if (any_diag && kept(slater)) {
-      queue(slater, std::complex<double>(0.0, 0.0), true);
+    if (any_diag) {
+      queue(no_flip.data(), std::complex<double>(0.0, 0.0), true);
     }
     flush();
   };
@@ -1579,6 +1475,15 @@ void ManyBodyOperator::canonicalize() {
 
 bool ManyBodyOperator::is_canonical() const noexcept { return m_canonical; }
 
+double ManyBodyOperator::term_sign(const uint64_t *state, std::size_t t) const noexcept {
+  const uint64_t *below = m_sign_mask.data() + t * m_fire_nc;
+  uint64_t odd = 0;
+  for (std::size_t j = 0; j < m_fire_nc; ++j) {
+    odd ^= state[j] & below[j];
+  }
+  return (set_bits(odd) & 1) != 0 ? -1.0 : 1.0;
+}
+
 void ManyBodyOperator::build_fire_masks(std::size_t n_chunks) const {
   const std::size_t n_terms = m_flat_coeffs.size();
   const std::size_t num_bits = 8 * sizeof(SlaterKey::value_type);
@@ -1587,7 +1492,9 @@ void ManyBodyOperator::build_fire_masks(std::size_t n_chunks) const {
   m_fire_occ.assign(tpad * n_chunks, 0);
   m_fire_vac.assign(tpad * n_chunks, 0);
   m_term_kind.assign(tpad, 0);
-  m_between_flat.assign(n_terms * n_chunks, 0);
+  m_flip.assign(n_terms * n_chunks, 0);
+  m_sign_mask.assign(n_terms * n_chunks, 0);
+  m_signed_coeff.assign(n_terms, {0.0, 0.0});
   m_dens_re.assign(tpad, 0.0);
   m_dens_im.assign(tpad, 0.0);
   m_dens_words.assign(tpad / 64, 0);
@@ -1630,25 +1537,12 @@ void ManyBodyOperator::build_fire_masks(std::size_t n_chunks) const {
       }
       continue;
     }
-    if (m_flat_onebody[t]) {
-      m_term_kind[t] = 3;
-      const std::size_t oi = m_onebody_i[t];
-      const std::size_t oj = m_onebody_j[t];
-      if (oi / num_bits >= n_chunks || oj / num_bits >= n_chunks) {
-        kill(t); // create()/annihilate() return 0 for an orbital beyond the determinant
-        continue;
-      }
-      m_fire_occ[(oj / num_bits) * tpad + t] |= bit_of(oj);
-      m_fire_vac[(oi / num_bits) * tpad + t] |= bit_of(oi);
-      const SlaterKey &between = m_onebody_between[t];
-      for (std::size_t j = 0; j < between.size() && j < n_chunks; j++) {
-        m_between_flat[t * n_chunks + j] = between[j];
-      }
-      continue;
-    }
     m_term_kind[t] = m_flat_diagonal[t] ? 1 : 0;
     touched.clear();
     bool live = true;
+    bool odd = false; // the constant part of the sign
+    uint64_t *flip = m_flip.data() + t * n_chunks;
+    uint64_t *below = m_sign_mask.data() + t * n_chunks;
     for (std::size_t i = m_flat_offsets[t]; i < m_flat_offsets[t + 1] && live; i++) {
       const int64_t idx = m_flat_indices[i];
       const bool is_create = idx >= 0;
@@ -1667,7 +1561,19 @@ void ManyBodyOperator::build_fire_masks(std::size_t n_chunks) const {
         }
         it->occupied = is_create;
       }
+      // This operator's sign is the parity of the occupied orbitals below `o`: those of the input determinant,
+      // corrected by every earlier operator of the string that toggled one of them.
+      for (std::size_t j = 0; j < o / num_bits; j++) {
+        below[j] ^= ~static_cast<uint64_t>(0);
+      }
+      below[o / num_bits] ^= ~(bit_of(o) | (bit_of(o) - 1)); // orbital 0 is the highest bit
+      for (std::size_t k = m_flat_offsets[t]; k < i; k++) {
+        const int64_t before = m_flat_indices[k];
+        odd ^= static_cast<std::size_t>(before >= 0 ? before : -(before + 1)) < o;
+      }
+      flip[o / num_bits] ^= bit_of(o);
     }
+    m_signed_coeff[t] = odd ? -m_flat_coeffs[t] : m_flat_coeffs[t];
     if (!live) {
       kill(t);
     }
@@ -1754,10 +1660,6 @@ void ManyBodyOperator::build_flat_representation() const {
   m_flat_density.clear();
   m_density_mask.clear();
   m_density_coeff.clear();
-  m_flat_onebody.clear();
-  m_onebody_i.clear();
-  m_onebody_j.clear();
-  m_onebody_between.clear();
 
   // Canonical storage is already normal-ordered and merged, so the flat rep is
   // a plain copy and the (potentially expensive) anticommutator recursion is
@@ -1841,36 +1743,6 @@ void ManyBodyOperator::build_flat_representation() const {
     m_flat_density.push_back(is_density ? 1 : 0);
     m_density_mask.push_back(std::move(mask));
     m_density_coeff.push_back(signed_coeff);
-
-    // Off-diagonal one-body hop c^d_i c_j (i != j): exactly one creator and one
-    // annihilator on different orbitals (Phase 2c). Precompute the between-mask
-    // so the fermion sign is one popcount at apply time.
-    const bool is_onebody = !diagonal && creators.size() == 1 &&
-                            annihilators.size() == 1 &&
-                            creators[0] != annihilators[0];
-    size_t ob_i = 0;
-    size_t ob_j = 0;
-    SlaterKey between;
-    if (is_onebody) {
-      ob_i = static_cast<size_t>(creators[0]);     // created orbital
-      ob_j = static_cast<size_t>(annihilators[0]); // annihilated orbital
-      const size_t num_bits = 8 * sizeof(SlaterKey::value_type);
-      const size_t lo = std::min(ob_i, ob_j);
-      const size_t hi = std::max(ob_i, ob_j);
-      for (size_t o = lo + 1; o < hi; o++) {
-        const size_t chunk = o / num_bits;
-        const size_t bit = num_bits - 1 - (o % num_bits);
-        if (chunk >= between.size()) {
-          between.resize(chunk + 1, 0);
-        }
-        between[chunk] |= static_cast<SlaterKey::value_type>(1)
-                          << bit;
-      }
-    }
-    m_flat_onebody.push_back(is_onebody ? 1 : 0);
-    m_onebody_i.push_back(ob_i);
-    m_onebody_j.push_back(ob_j);
-    m_onebody_between.push_back(std::move(between));
   }
   m_flat_dirty = false;
 }
