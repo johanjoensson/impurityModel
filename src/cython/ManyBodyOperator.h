@@ -5,8 +5,14 @@
 #include "SlaterDeterminant.h"
 #include <complex>
 #include <cstdint>
+#include <memory>
 #include <utility>
 #include <vector>
+
+namespace split_apply {
+class Plan;
+class Splitter;
+} // namespace split_apply
 
 /**
  * @brief True when compiled with the opt-in threaded apply
@@ -222,6 +228,17 @@ public:
    */
   [[nodiscard]] std::vector<std::complex<double>>
   diagonal(const ManyBodyBlockState &block) const;
+
+  /**
+   * @brief What this operator, restrictions included, makes of `n` determinants of `n_words` words each, worked out
+   * once for any amplitudes (SplitApply.h).
+   *
+   * The determinants come in any order, no two alike; the output's rows are owned by `n_ranks` ranks, and with @p keep
+   * those it rules out are left out. Throws `split_apply::Unsupported` where only apply() will do.
+   */
+  [[nodiscard]] std::unique_ptr<split_apply::Plan> split_plan(const std::uint64_t *keys, std::size_t n,
+                                                              std::size_t n_words, std::size_t n_ranks,
+                                                              const KeyBloom *keep = nullptr) const;
 
   [[nodiscard]] size_type size() const noexcept;
   [[nodiscard]] bool empty() const noexcept;
@@ -555,6 +572,11 @@ private:
   mutable std::vector<uint64_t> m_only_dens_vac;
   mutable std::vector<std::size_t> m_other_diagonal;
   void build_fire_masks(std::size_t n_chunks) const;
+  // The operator as split_plan() needs it, and for determinants of how many words. Made on first use, and dropped by
+  // the two builders above that clear the dirty flags: whichever runs first has seen the change.
+  const split_apply::Splitter &splitter(std::size_t n_words) const;
+  mutable std::shared_ptr<const split_apply::Splitter> m_splitter;
+  mutable std::size_t m_splitter_words{0};
   // The state-dependent sign (+1.0 or -1.0) of string `t` on a determinant of `m_fire_nc` words it fires on.
   [[nodiscard]] double term_sign(const uint64_t *state, std::size_t t) const noexcept;
 

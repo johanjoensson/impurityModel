@@ -1601,6 +1601,7 @@ void ManyBodyOperator::build_fire_masks(std::size_t n_chunks) const {
 }
 
 void ManyBodyOperator::build_restriction_deltas() const {
+  m_splitter.reset();
   m_restr_forms.clear();
   m_restr_bounds.clear();
   const auto &[masks, min_vals, max_vals] = m_restrictions_mask;
@@ -1653,6 +1654,7 @@ void ManyBodyOperator::build_flat_representation() const {
     return;
   m_restr_delta_dirty = true;
   m_fire_nc = 0;
+  m_splitter.reset();
   m_flat_indices.clear();
   m_flat_offsets.clear();
   m_flat_coeffs.clear();

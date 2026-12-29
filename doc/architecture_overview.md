@@ -113,8 +113,17 @@ modules; `setup.py` lists them in each Extension's `depends=` so edits trigger a
   `_block_ops.pxi` (representation-dispatching block primitives, `DenseKrylovStore`) +
   `_lanczos_step.pxi` (`lanczos_step`, `_lanczos_loop`, the two front ends). `TSQR` is its only
   upstream dependency.
-- `ManyBodyUtils.pyx` = `_slater_state.pxi` + `_operator.pxi` + `_mpi_pack.pxi` +
+- `ManyBodyUtils.pyx` = `_slater_state.pxi` + `_operator.pxi` + `_split_apply.pxi` + `_mpi_pack.pxi` +
   `_krylov_store.pxi` (`SparseKrylovDense`) + `_block_state.pxi` (`ManyBodyState`).
+
+### Two ways to apply an operator
+
+`ManyBodyOperator.apply_block` takes one block, finds every determinant it leads to, and forgets everything it worked
+out. `SplitPlan` (`SplitApply.cpp`) is for a set of determinants that is multiplied more than once: which rows the
+operator connects, with which sign and coefficient, and which rank owns each row of the output are worked out once, and
+a product then only adds up amplitudes. The plan is small because a determinant is split into its leading orbitals
+(the impurity) and the rest (the bath): the interaction is worked out once per distinct impurity configuration, and a
+hop takes 8 bytes per pair of rows it connects. Both apply the operator's restrictions to every row of the output.
 
 ## Python Codebase (`src/impurityModel/ed/`)
 

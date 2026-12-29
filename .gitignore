@@ -6,6 +6,10 @@ doc/sphinx/_doc_build/*
 ManyBodyUtils.cpp
 src/cython/*.cpp
 src/cython/*.html
+# ... but these are written by hand
+!src/cython/ManyBodyOperator.cpp
+!src/cython/MpiUtils.cpp
+!src/cython/SplitApply.cpp
 # Compiled Modules
 *.pyc
 *.so
