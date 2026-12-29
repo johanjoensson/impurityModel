@@ -21,7 +21,13 @@ its own columns, given ``x``. The ranks of a node hold one copy of ``x`` togethe
 (:class:`~impurityModel.ed.node_shared.NodeSharedVector`) and no partial sum is ever sent. While the frontier is
 stored, the entries of each column with a row in ``P`` are moved to its front once per epoch, with a 4-byte note of
 where each one reads, so that the product never walks over the others. The rows of ``K`` outside ``P`` have no column
-to read, so ``rows="all"`` always scatters.
+to read, so ``rows="all"`` never reads.
+
+**The operator instead of the columns** (``MATVEC_APPLY_PLAN``, off by default; ``rows="all"`` only). While the frontier
+is stored, a product over all of ``K`` is ``H x`` itself, so it can come from the operator: from a plan of what ``H``
+does to the determinants of ``P``, made once per epoch (:class:`~impurityModel.ed.split_product.SplitProduct`). Each
+rank sums what its determinants contribute to a row before it sends that row, and sends no others; the stored columns
+send a partial sum for every row of ``K``, reached or not.
 
 **Collective contract.** :meth:`grow`, :meth:`drop_columns`, :meth:`compact_p_slots`,
 :meth:`exchange_plan`, :meth:`matvec` and :meth:`to_scipy` are called on every rank, in the same
@@ -42,6 +48,7 @@ from impurityModel.ed.mpi_comm import MatvecExchangePlan, agreed_block_width, ro
 from impurityModel.ed.node_shared import NodeSharedVector
 from impurityModel.ed.solver_trace import note as _trace_note
 from impurityModel.ed.SparseScatter import gather_discovered, scatter_discovered, split_discovered
+from impurityModel.ed.split_product import Buffers, split_product
 from impurityModel.ed.stage_timer import stage
 from impurityModel.ed.work_queue import queue_progress
 
@@ -61,6 +68,7 @@ _MAX_READ_ROWS = 1 << 31
 #: build runs for minutes with no Lanczos block in it, and the rank hosting the queue must still serve the other
 #: colours' fetches.
 _QUEUE_POKE_KETS = 4096
+
 
 def _is_identity(goff, ptab):
     """Whether ``ptab`` maps every K row to the P slot of the same number (nothing outside P, nothing dead):
@@ -177,6 +185,9 @@ class DistributedSparseMatrix:
         self._node_memory = None  # where the node's copy of x goes; kept between layouts, freed with the matrix
         self._reads_checked = (-1, False)  # (epoch, whether a rows="P" product may read its input)
         self._inside = None  # split_discovered's list for this epoch, made by the first layout that reads
+        self._split = None  # this epoch's SplitProduct, made by the first rows="all" product that uses one
+        self._split_refused = False  # this operator is not for a SplitPlan
+        self._buffers = Buffers()
 
     # -- sizes ----------------------------------------------------------------------------------
 
@@ -214,6 +225,8 @@ class DistributedSparseMatrix:
             + (self._tables[1][3].nbytes if self._tables is not None else 0)
             + (self._node_memory.n_bytes // self._node_memory.ranks if self._node_memory is not None else 0)
             + sum(row_ptr.nbytes + where.nbytes for row_ptr, where in self._inside or ())
+            + (self._split.nbytes if self._split is not None else 0)
+            + self._buffers.nbytes
         )
 
     def p_nnz(self):
@@ -388,6 +401,7 @@ class DistributedSparseMatrix:
         skipped, one that was dropped is re-admitted as a new column. Returns the P slots of the keys
         admitted, in the order of their columns (ascending key order). **Collective**."""
         self._need_keys("grow")
+        self._split = None  # stale after this: its memory goes before the new columns come
         admitted = []
         with stage("grow"):
             todo = self._new_keys(keys)
@@ -643,6 +657,7 @@ class DistributedSparseMatrix:
         self.epoch += 1
         self._tables = None
         self._inside = None
+        self._split = None
 
     def _gather_tables(self, rows):
         """``(row_counts, col_counts, goff, ptab, use_ptab)`` for ``rows``; cached per ``(rows, epoch)``. Collective
@@ -836,6 +851,16 @@ class DistributedSparseMatrix:
         if X.ndim != 2 or X.shape[0] != self.n_p_local:
             raise ValueError(f"block has {X.shape} rows, the matrix has {self.n_p_local} P slots")
         p = X.shape[1]
+        if rows == "P":
+            self._split, self._buffers = None, Buffers()  # the basis has stopped growing
+        elif plan is None and not squared:
+            product = self._operator_product(p)
+            if product is not None:
+                if out is None:
+                    out = np.empty((self.n_k_local, p), dtype=complex)
+                alive = self.alive()
+                product(X if alive.all() else X[alive], out)
+                return out
         if plan is None:
             with stage("plan_P" if rows == "P" else "plan_all"):
                 plan = self.exchange_plan(p, "block_apply", rows=rows)
@@ -891,6 +916,36 @@ class DistributedSparseMatrix:
                 ex.exchange(wc)
                 ex.accumulate(out[:, c0:c1], wc)
         return out
+
+    def _operator_product(self, width):
+        """The :class:`~impurityModel.ed.split_product.SplitProduct` over the live columns, for blocks of ``width``
+        columns; ``None`` when the stored columns have to do: it is not for this operator, or reaches a determinant
+        that no stored column does. Made once per epoch. The same answer on every rank. **Collective**."""
+        if not (config.MATVEC_APPLY_PLAN.get() and self.keep_frontier) or self._keyless or self._split_refused:
+            return None
+        if self._split is None or self._split.width < width:
+            self._split = None
+            with stage("split_plan"):
+                keys = self._kstore.packed_keys(self.cps).reshape(-1, self.cps)
+                keys = keys[self._pos_of_slot[self._p_kslot[self.alive()]]].reshape(-1)
+                self._split = split_product(
+                    self.hop,
+                    keys,
+                    self.cps,
+                    self.comm,
+                    width,
+                    lambda rows: self._slots_of_packed(rows, append=False).astype(np.int32),
+                    self._buffers,
+                )
+            if self._split is not None and self._agreed_any(self._split.left_out):
+                _trace_note("split_plan_refused", why=f"{self._split.left_out} rows outside K")
+                self._split = None
+            self._split_refused = self._split is None
+        return self._split
+
+    def _agreed_any(self, here):
+        """Whether ``here`` holds on any rank. **Collective**."""
+        return bool(here) if self.comm is None else self.comm.allreduce(bool(here), op=MPI.LOR)
 
     def _read_product(self, X, plan, out, squared):
         """The ``rows="P"`` product by reading (see the module docstring). ``out`` is overwritten and returned."""

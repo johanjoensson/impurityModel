@@ -532,6 +532,21 @@ MATVEC_DIRECT_READS = Knob(
 )
 
 
+MATVEC_APPLY_PLAN = Knob(
+    name="MATVEC_APPLY_PLAN",
+    kind="bool",
+    default=False,
+    group="groundstate",
+    doc="""While the basis of a Green's function grows, compute `H x` from the operator instead of from the stored
+    matrix. What the operator does to the present determinants is worked out once, for as long as the basis stays as it
+    is: which rows it connects, with which sign and coefficient, and which rank owns each. A product then only adds up
+    amplitudes, and sends each row of the result once, where the stored matrix sends partial sums for every row of
+    the whole space. The operator's occupation restrictions hold as before. The results differ by rounding (another
+    order of summation). An operator this does not work for (an interaction beyond the first 64 orbitals, more than
+    256 orbitals in all) is left to the stored matrix. The buffers are bounded by `GS_MATVEC_EXCHANGE_BYTES`.""",
+)
+
+
 GS_NUM_WANTED = Knob(
     name="GS_NUM_WANTED",
     kind="int",
@@ -629,6 +644,7 @@ KNOBS: dict[str, Knob] = _register(
     GS_SELECTION_CHUNK,
     GS_MATVEC_EXCHANGE_BYTES,
     MATVEC_DIRECT_READS,
+    MATVEC_APPLY_PLAN,
     APPLY_ROW_CHUNKS,
     GS_NUM_WANTED,
     GS_MEMORY_BUDGET_SAFETY,

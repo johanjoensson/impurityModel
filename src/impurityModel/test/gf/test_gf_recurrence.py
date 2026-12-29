@@ -109,6 +109,24 @@ def test_every_matvec_mode_gives_the_same_green_function(comm, mode, kw):
 
 
 @pytest.mark.parametrize("comm", COMMS)
+@pytest.mark.parametrize("kw", [{"cap": 2500}, {"cap": 10**9, "slater_min": 1e-3}, {"cap": 10**9, "prune_tol": 2e-2}])
+def test_growing_by_the_operator_gives_the_same_green_function(comm, kw, monkeypatch):
+    """``MATVEC_APPLY_PLAN``: the products of the growing basis computed from the operator, not the stored columns."""
+    from impurityModel.ed import stage_timer
+
+    monkeypatch.setattr(stage_timer, "_PROF", True)
+    monkeypatch.setenv("MATVEC_APPLY_PLAN", "0")
+    ref = run_chain(comm, kernel=block_Green_discovered, matrix_mode="discovered", **kw)
+    monkeypatch.setenv("MATVEC_APPLY_PLAN", "1")
+    stage_timer._STAGES.clear()
+    got = run_chain(comm, kernel=block_Green_discovered, matrix_mode="discovered", **kw)
+    stages = {name: calls for name, (_sec, calls, _rss) in stage_timer._STAGES.items()}
+    assert stages["split_sum"] >= stages["matvec_all"] >= stages["split_plan"] > 0 and "scatter_all" not in stages
+    np.testing.assert_allclose(_g(got), _g(ref), atol=1e-9)
+    assert got[3]["retained_size"] == ref[3]["retained_size"] and got[3]["cap_hit"] == ref[3]["cap_hit"]
+
+
+@pytest.mark.parametrize("comm", COMMS)
 def test_block_green_sparse_runs_the_recurrence_on_a_matrix(comm, monkeypatch):
     """``block_Green_sparse`` is the recurrence: by default it prices the matvec mode (the retained mode without a
     consumer of the frontier rows), and ``set_gf_switches(matrix_mode=...)`` forces one."""

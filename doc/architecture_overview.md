@@ -75,7 +75,9 @@ recurrence (`gf_recurrence.py`) grows it incrementally. The exchange is `mpi_com
 (`Neighbor_alltoallv`); one rank takes a plan-less path through the same scatter kernel. With `MATVEC_DIRECT_READS`
 (on by default) the `P` rows are computed without sending partial sums: the stored `P H P` is Hermitian, so row `j` is
 read off the stored column `j` (`SparseGather.h`), from one copy per node of the input block
-(`node_shared.NodeSharedVector`). The `K` rows a growing basis needs have no column to read and are always scattered.
+(`node_shared.NodeSharedVector`). The `K` rows a growing basis needs have no column to read. They are scattered, or with
+`MATVEC_APPLY_PLAN` (off by default) computed from the operator: a `SplitPlan` of the admitted determinants, made once
+per epoch, and an exchange of finished rows (`split_product.SplitProduct`).
 
 The restart logic (thick restart, locking, energy-window mode, result assembly) lives in `ed/trlm.py`
 (`trlm`), on distributed dense blocks only.
@@ -132,7 +134,7 @@ CLIs sit strictly on top. **Physics/operator-algebra modules never import solver
 
 ```
 Layer 0: average, utils, config, polarization, product_state_representation, op_parser,
-         h0_format, mpi_comm, node_shared, solver_trace, stage_timer, dc_record,
+         h0_format, mpi_comm, node_shared, split_product, solver_trace, stage_timer, dc_record,
          ManyBodyUtils (Cython)
 Layer 1: operator_algebra, dc_search
 Layer 2: atomic_physics, lie_algebra, symmetries, block_structure,
