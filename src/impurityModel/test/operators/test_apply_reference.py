@@ -1,4 +1,5 @@
-"""``ManyBodyOperator.apply_block`` against the independent pure-Python reference (``apply_reference``).
+"""``ManyBodyOperator.apply_block`` and ``diagonal`` against the independent pure-Python reference
+(``apply_reference``).
 
 Fixtures are chosen to hit the places a term-visit rewrite can go wrong: term counts around the 64-term word
 boundary, orbitals either side of the chunk boundary (63/64), one to four chunks per determinant, raw
@@ -14,7 +15,13 @@ import pytest
 
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator
 
-from .apply_reference import assert_matches, block_from_orbital_sets, block_to_orbital_sets, reference_apply
+from .apply_reference import (
+    assert_matches,
+    block_from_orbital_sets,
+    block_to_orbital_sets,
+    orbitals_from_chunks,
+    reference_apply,
+)
 
 
 def _random_states(rng, pool, n_states, n_lo, n_hi, p):
@@ -34,7 +41,12 @@ def _check(op, terms, states, n_chunks, restrictions=None, weighted=None):
         op.set_restrictions(restrictions)
     if weighted:
         op.set_weighted_restrictions(weighted)
-    got = block_to_orbital_sets(op.apply_block(block_from_orbital_sets(states, n_chunks), 0.0))
+    block = block_from_orbital_sets(states, n_chunks)
+    for key, value in zip(block.keys(), op.diagonal(block), strict=True):
+        occ = orbitals_from_chunks(tuple(key))
+        alone = reference_apply(terms, {occ: np.ones(1, dtype=complex)}, n_chunks, restrictions, weighted)
+        np.testing.assert_allclose(value, alone[occ][0] if occ in alone else 0.0, atol=1e-13)
+    got = block_to_orbital_sets(op.apply_block(block, 0.0))
     ref = reference_apply(terms, states, n_chunks, restrictions, weighted)
     assert ref, "the fixture produces nothing, so it tests nothing"
     assert_matches(got, ref)

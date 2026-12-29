@@ -205,10 +205,10 @@ public:
    * @p block, in row order. Amplitudes and width are ignored: only the keys
    * are read.
    *
-   * Exactly the `diag_accum` half of apply(): the same term loop in the same
-   * order, keeping only the terms that map a determinant to itself (the
-   * density terms and the general strings flagged m_flat_diagonal; a one-body
-   * hop has i != j and is never diagonal), and emitting no rows at all. So the
+   * Exactly the `diag_accum` half of apply(): the same sums in the same order,
+   * over only the terms that map a determinant to itself (the density terms
+   * and the general strings flagged m_flat_diagonal; a one-body hop has i != j
+   * and is never diagonal), and emitting no rows at all. So the
    * result is bit-identical to reading back row D of `apply()` applied to the
    * single-determinant state {D: 1} -- no off-diagonal term can contribute to
    * that row, because a term maps D to D for one determinant only if its
@@ -218,8 +218,8 @@ public:
    * This exists because Epstein-Nesbet PT2 needs <D|H|D> and nothing else,
    * while obtaining it from apply() costs the whole off-diagonal image: the
    * CIPSI selection round measured a 10:1 ratio of rows built to rows read
-   * (doc/plans/dc_smo_memory.md round 9). Cost is O(rows x terms) time and
-   * O(rows) memory, with no accumulator and no hashing.
+   * (doc/plans/dc_smo_memory.md round 9). Cost is O(rows x diagonal terms)
+   * time and O(rows) memory, with no accumulator and no hashing.
    */
   [[nodiscard]] std::vector<std::complex<double>>
   diagonal(const ManyBodyBlockState &block) const;
@@ -552,6 +552,14 @@ private:
   mutable std::vector<double> m_dens_re;
   mutable std::vector<double> m_dens_im;
   mutable std::vector<uint64_t> m_dens_words;
+  // The firing masks of the density terms once more, without the other kinds in between, for `diagonal()`: entry k is
+  // term `m_only_dens_term[k]` (ascending), laid out and padded as `m_fire_occ`. `m_other_diagonal` lists the
+  // diagonal terms that are no density term; normal ordering leaves none.
+  mutable std::size_t m_only_dens_tpad{0};
+  mutable std::vector<std::size_t> m_only_dens_term;
+  mutable std::vector<uint64_t> m_only_dens_occ;
+  mutable std::vector<uint64_t> m_only_dens_vac;
+  mutable std::vector<std::size_t> m_other_diagonal;
   void build_fire_masks(std::size_t n_chunks) const;
 
   [[nodiscard]] bool

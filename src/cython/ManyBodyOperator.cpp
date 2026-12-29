@@ -791,17 +791,26 @@ bool apply_parallel_build() noexcept {
 
 [[nodiscard]] std::vector<std::complex<double>>
 ManyBodyOperator::diagonal(const ManyBodyBlockState &block) const {
-  // The diagonal half of apply(), lifted out: same flat-term loop, same order,
-  // every row-emitting branch dropped. Serial on purpose -- this is O(rows x
-  // terms) with no accumulator and no hashing, and it replaces an apply() whose
-  // output was 10x the rows anyone read.
+  // The diagonal half of apply(), lifted out: the same firing test, over the diagonal terms only, and the same
+  // sums in the same order. Serial on purpose -- there is no accumulator and no hashing, and it replaces an
+  // apply() whose output was 10x the rows anyone read.
   if (m_flat_dirty) {
     build_flat_representation();
   }
+  std::vector<std::complex<double>> out(block.rows(), {0.0, 0.0});
+  if (block.rows() == 0) {
+    return out;
+  }
+  const std::size_t nc = block.key_store().chunks();
+  if (m_fire_nc != nc) {
+    build_fire_masks(nc);
+  }
+  const FireFn fire_fn = fire_kernel(nc);
   const bool check_restrictions = !std::get<0>(m_restrictions_mask).empty() ||
                                   !m_weighted_restrictions_mask.empty();
-  std::vector<std::complex<double>> out(block.rows(), {0.0, 0.0});
-  SLATER out_slater_determinant;
+  std::vector<uint8_t> flags(m_only_dens_tpad);
+  std::vector<uint64_t> words(m_only_dens_tpad / 64);
+  SLATER scratch;
   // The block keeps its keys in ONE flat buffer, so `key(r)` materializes. Copy the
   // view into a scratch key declared outside the loop instead: `assign` into existing
   // capacity does not allocate, while `key(r)` per row would.
@@ -809,75 +818,45 @@ ManyBodyOperator::diagonal(const ManyBodyBlockState &block) const {
   for (std::size_t r = 0; r < block.rows(); ++r) {
     const auto kv = block.key_view(r);
     slater.assign(kv.data(), kv.data() + kv.size());
-    std::complex<double> diag_accum{0.0, 0.0};
-    out_slater_determinant = slater;
-    const bool row_ok = !check_restrictions || state_is_within_restrictions(slater);
+    if (check_restrictions && !state_is_within_restrictions(slater)) {
+      continue; // a diagonal term leads back to this row, which the restrictions exclude
+    }
     // Density terms first, summed exactly as `apply`'s row kernel sums them: the firing ones in term order, two
-    // alternating chains per 64-term word, chains added at the end. Then the other diagonal strings in term
-    // order. `apply` on {D: 1} reproduces this bit for bit, which candidate ranking relies on.
-    {
-      double re[2] = {0.0, 0.0};
-      double im[2] = {0.0, 0.0};
-      std::size_t word = ~static_cast<std::size_t>(0);
-      std::size_t in_word = 0;
-      for (size_t op_idx = 0; op_idx < m_flat_coeffs.size(); op_idx++) {
-        if (!m_flat_density[op_idx] || !mask_occupied(slater, m_density_mask[op_idx])) {
-          continue;
-        }
-        if (op_idx / 64 != word) {
-          word = op_idx / 64;
+    // alternating chains per 64-term word of the full term list, chains added at the end. Then the other diagonal
+    // strings in term order. `apply` on {D: 1} reproduces this bit for bit, which candidate ranking relies on.
+    fire_fn(slater.data(), nc, m_only_dens_occ.data(), m_only_dens_vac.data(), m_only_dens_tpad, flags.data(),
+            words.data());
+    double re[2] = {0.0, 0.0};
+    double im[2] = {0.0, 0.0};
+    std::size_t word = ~static_cast<std::size_t>(0);
+    std::size_t in_word = 0;
+    for (std::size_t w = 0; w < words.size(); ++w) {
+      for (uint64_t fired = words[w]; fired != 0; fired &= fired - 1) {
+        const std::size_t t = m_only_dens_term[w * 64 + static_cast<std::size_t>(__builtin_ctzll(fired))];
+        if (t / 64 != word) {
+          word = t / 64;
           in_word = 0;
         }
-        re[in_word & 1] += m_density_coeff[op_idx].real();
-        im[in_word & 1] += m_density_coeff[op_idx].imag();
+        re[in_word & 1] += m_dens_re[t];
+        im[in_word & 1] += m_dens_im[t];
         ++in_word;
       }
-      const std::complex<double> dsum(re[0] + re[1], im[0] + im[1]);
-      if (row_ok && dsum != std::complex<double>(0.0, 0.0)) {
-        diag_accum += dsum;
-      }
     }
-    for (size_t op_idx = 0; op_idx < m_flat_coeffs.size(); op_idx++) {
-      if (m_flat_density[op_idx]) {
-        continue;
-      }
-      if (m_flat_onebody[op_idx]) {
-        // c^d_i c_j with i != j: moves an electron, so never diagonal.
-        continue;
-      }
-      if (!m_flat_diagonal[op_idx]) {
-        // Off-diagonal string: apply() would emit a row here and we want none.
-        // Skipping it before touching the scratch determinant is what makes
-        // this cheap -- no create/annihilate, no restore pass.
-        continue;
-      }
+    std::complex<double> diag_accum{0.0, 0.0};
+    const std::complex<double> dsum(re[0] + re[1], im[0] + im[1]);
+    if (dsum != std::complex<double>(0.0, 0.0)) {
+      diag_accum += dsum;
+    }
+    for (const std::size_t op_idx : m_other_diagonal) {
+      scratch = slater;
       double sign = 1;
-      const size_t start_idx = m_flat_offsets[op_idx];
-      const size_t end_idx = m_flat_offsets[op_idx + 1];
-      size_t i = start_idx;
-      for (; i < end_idx; i++) {
+      for (size_t i = m_flat_offsets[op_idx]; i < m_flat_offsets[op_idx + 1] && sign != 0; i++) {
         const int64_t idx = m_flat_indices[i];
-        const int s =
-            idx >= 0 ? create(out_slater_determinant, static_cast<size_t>(idx))
-                     : annihilate(out_slater_determinant,
-                                  static_cast<size_t>(-(idx + 1)));
-        if (s == 0) {
-          sign = 0;
-          break;
-        }
-        sign *= s;
+        sign *= idx >= 0 ? create(scratch, static_cast<size_t>(idx))
+                         : annihilate(scratch, static_cast<size_t>(-(idx + 1)));
       }
-      if (sign != 0 && (!check_restrictions ||
-                        state_is_within_restrictions(out_slater_determinant))) {
-        // out_slater_determinant == slater here (occupation conserved), which
-        // is what m_flat_diagonal certifies.
+      if (sign != 0) {
         diag_accum += m_flat_coeffs[op_idx] * sign;
-      }
-      for (size_t j = start_idx; j < i; j++) {
-        const int64_t idx = m_flat_indices[j];
-        toggle_bit(out_slater_determinant,
-                   idx >= 0 ? static_cast<size_t>(idx)
-                            : static_cast<size_t>(-(idx + 1)));
       }
     }
     out[r] = diag_accum;
@@ -1691,6 +1670,25 @@ void ManyBodyOperator::build_fire_masks(std::size_t n_chunks) const {
     }
     if (!live) {
       kill(t);
+    }
+  }
+  m_only_dens_term.clear();
+  m_other_diagonal.clear();
+  for (std::size_t t = 0; t < n_terms; t++) {
+    if (m_flat_density[t]) {
+      m_only_dens_term.push_back(t);
+    } else if (m_flat_diagonal[t]) {
+      m_other_diagonal.push_back(t);
+    }
+  }
+  const std::size_t n_dens = m_only_dens_term.size();
+  m_only_dens_tpad = (n_dens + 63) / 64 * 64;
+  m_only_dens_occ.assign(m_only_dens_tpad * n_chunks, ~static_cast<uint64_t>(0)); // the padding contradicts itself:
+  m_only_dens_vac.assign(m_only_dens_tpad * n_chunks, ~static_cast<uint64_t>(0)); // it never fires
+  for (std::size_t c = 0; c < n_chunks; c++) {
+    for (std::size_t k = 0; k < n_dens; k++) {
+      m_only_dens_occ[c * m_only_dens_tpad + k] = m_fire_occ[c * tpad + m_only_dens_term[k]];
+      m_only_dens_vac[c * m_only_dens_tpad + k] = m_fire_vac[c * tpad + m_only_dens_term[k]];
     }
   }
   m_fire_nc = n_chunks;
