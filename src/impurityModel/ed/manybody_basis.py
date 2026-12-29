@@ -250,6 +250,26 @@ def collective_mass_cutoff(scores, budget, comm):
     return lo
 
 
+class PackedKeys(Sequence):
+    """Determinants as an array, ``words[i]`` the ``uint64`` words of the ``i``-th. An object is made of one when it is
+    asked for, which is for few of the millions that a selection round looks at."""
+
+    __slots__ = ("words",)
+
+    def __init__(self, words):
+        self.words = words
+
+    def __len__(self):
+        return len(self.words)
+
+    def __getitem__(self, i):
+        return SlaterDeterminant(tuple(self.words[i].tolist()))
+
+    def take(self, rows):
+        """Those at ``rows`` (indices or a mask)."""
+        return PackedKeys(self.words[rows])
+
+
 class _LocalBasisView:
     """A read-only sequence view of a rank's local determinants.
 
@@ -575,6 +595,15 @@ class Basis:
     @local_basis.setter
     def local_basis(self, states) -> None:
         self._keys = ManyBodyState.from_keys(states)
+
+    @property
+    def chunks_per_state(self) -> int:
+        """The ``uint64`` words of one determinant."""
+        return (self.n_bytes + 7) // 8
+
+    def packed_keys(self):
+        """This rank's determinants in order, packed back to back (a copy)."""
+        return self._keys.packed_keys(self.chunks_per_state)
 
     def _as_determinant(self, state):
         """Convert ``state`` to this basis's determinant type at its canonical width.

@@ -1,4 +1,5 @@
 import itertools
+from typing import NamedTuple
 
 import numpy as np
 from mpi4py import MPI
@@ -25,10 +26,11 @@ from impurityModel.ed.eigensolvers import (
 )
 from impurityModel.ed.manybody_basis import (
     Basis,
+    PackedKeys,
     collective_mass_cutoff,
     collective_top_k_mask,
 )
-from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState
+from impurityModel.ed.ManyBodyUtils import KeyIndex, ManyBodyOperator, ManyBodyState
 from impurityModel.ed.memory_estimate import (
     emit_memory_warning,
     format_bytes,
@@ -221,10 +223,7 @@ def _score_candidates(overlaps, e_ref, e_Dj, groups, chunk_size=None):
     (``doc/plans/dc_smo_memory.md``): the temporaries this function needs live only for one
     batch's rows (``de``, ``de2``, ``mask``, all ``(batch_width, n_Dj)``) rather than for the
     whole ``p``, at the cost of processing ``overlaps`` in ``ceil(p / chunk_size)`` passes
-    instead of one. ``overlaps`` and ``e_Dj`` themselves are **not** chunked here -- they come
-    from :meth:`CIPSISolver._candidate_overlaps_and_energies`'s single, unchanged diagonal-probe
-    pass, which is unsound to chunk (the probe needs the full candidate support to see every
-    candidate-candidate coupling).
+    instead of one. :func:`_score_reached` cuts the other axis, the candidates.
 
     Parameters
     ----------
@@ -259,6 +258,32 @@ def _score_candidates(overlaps, e_ref, e_Dj, groups, chunk_size=None):
             width = len(g)
             np.maximum(scores, de2[offset : offset + width].sum(axis=0), out=scores)
             offset += width
+    return scores
+
+
+class _Reached(NamedTuple):
+    """What ``H`` makes of the reference states on one rank, and the candidates among it: what the basis lacks."""
+
+    couplings: np.ndarray  #: ``(rows, p)``, ``<D|H|psi_i>`` of every determinant ``D`` reached
+    rows: np.ndarray  #: the candidates' rows in it
+    candidates: PackedKeys  #: the candidates, in key order
+    energies: np.ndarray  #: ``<D|H|D>`` of each
+    n_rows: int  #: how many rows have a coupling
+
+
+#: Couplings that are scored at a time. The temporaries then stay in the cache, and the candidates' couplings are never
+#: copied as a whole: with hundreds of reference states that copy was among the largest arrays of the round.
+_SCORED_AT_ONCE = 1 << 17
+
+
+def _score_reached(reached, e_ref, groups, chunk_size=None):
+    """:func:`_score_candidates` of every candidate of ``reached`` (a :class:`_Reached`), some at a time."""
+    scores = np.empty(len(reached.rows))
+    step = max(2, _SCORED_AT_ONCE // len(e_ref))
+    for lo in range(0, len(scores), step):
+        part = slice(lo, lo + step)
+        couplings = np.ascontiguousarray(reached.couplings[reached.rows[part]].T)
+        scores[part] = _score_candidates(couplings, e_ref, reached.energies[part], groups, chunk_size=chunk_size)
     return scores
 
 
@@ -559,7 +584,7 @@ class CIPSISolver:
         if target is None:
             target = self.basis.truncation_threshold
         # `psis` is normally the block `get_eigenvectors` returns; a list of width-1 states is
-        # still accepted, the same way `_candidate_overlaps_and_energies` takes either.
+        # still accepted, the same way `_candidates_of` takes either.
         #
         # `.copy()`, NOT the caller's object: `keep_rows` and `prune_rows` below mutate IN
         # PLACE, and `redistribute_block` returns its argument unchanged on a non-distributed
@@ -686,7 +711,7 @@ class CIPSISolver:
         the identical ``prune_rows(0.0)`` after the redistribute below drops it either
         way).
 
-        Returns the merged **block** (not a list): ``_candidate_overlaps_and_energies``
+        Returns the merged **block** (not a list): :meth:`_candidates_of`
         reads it via the buffer protocol (``np.asarray``) instead of iterating
         ``.items()``. ``prune_rows(0.0)`` after the redistribute is what turns an exact
         cross-rank cancellation on every column of a row into that row's removal -- a
@@ -742,63 +767,31 @@ class CIPSISolver:
         merged.prune_rows(0.0)
         return merged
 
-    def _candidate_overlaps_and_energies(self, H, Hpsi_ref, slaterWeightMin: float = 0):
-        """Enumerate the out-of-basis candidates of ``Hpsi_ref`` with couplings and energies.
+    def _candidates_of(self, H, block):
+        """The candidates among the rows of ``block``, ``H`` on the reference states as
+        :meth:`_apply_block_and_redistribute` returns it (a list of width-1 states will do): a :class:`_Reached`.
 
-        The candidate machinery under :func:`_score_candidates`'s Epstein-Nesbet score (the
-        importance denominator is applied on top): this rank's hash-owned candidate
-        determinants ``local_Djs`` (sorted, so rank-independent given ``Hpsi_ref`` is
-        redistributed), the coupling matrix ``overlaps[i, j] = <Dj | H | psi_i>`` read off
-        ``Hpsi_ref``, and the candidate diagonal energies ``e_Dj[j] = <Dj|H|Dj>``.
-
-        ``Hpsi_ref`` is normally the block :meth:`_apply_block_and_redistribute` returns
-        (already redistributed and pruned to its own support); a bare list of width-1
-        states is also accepted (wrapped via ``from_states``) for direct callers. Reading
-        the block via the buffer protocol (``np.asarray``) instead of ``.items()`` avoids
-        allocating a ``SlaterDeterminant`` and a ``Row`` object per row per column -- the
-        dominant Python-level cost of a selection round (measured: 33-43% of the round
-        across two problem sizes, `doc/plans/manybodystate_block_unification.md`'s
-        Phase 9 write-up).
-
-        Rank-local: nothing here communicates. It used to, because ``e_Dj`` was estimated
-        by applying ``H`` to one random-phase superposition of every candidate and reading
-        back the diagonal, which made each rank's estimate depend on the partition and so
-        needed a ``redistribute_psis`` to restore rank-independence. That probe was also an
-        *approximation* -- the superposition contributes ``Re(sum_{k != j} conj(p_j) p_k
-        <Dj|H|Dk>)`` on top of the wanted element, which the random phases scatter the sign
-        of but do not remove. Measured on the SrMnO3 workload it reached 63% of the
-        Epstein-Nesbet denominator, and only 67% of the top-1% admitted set agreed with the
-        exact ranking (``doc/plans/dc_smo_memory.md`` round 9). Epstein-Nesbet needs the
-        diagonal and nothing else, so :meth:`ManyBodyOperator.diagonal` now computes it
-        exactly, for a tenth of the memory and no collective.
+        Rank-local. The energies are the exact diagonal elements (:meth:`ManyBodyOperator.diagonal`), which depend on
+        nothing but the determinant. An estimate from one random superposition of all candidates, which this once was,
+        depended on the partition and got a third of the best 1% wrong on SrMnO3 (``doc/plans/dc_smo_memory.md``,
+        round 9).
         """
         if isinstance(H, dict):
             H = ManyBodyOperator(H)
-
-        _contains = self.basis.contains_local
-        blk = Hpsi_ref if isinstance(Hpsi_ref, ManyBodyState) else ManyBodyState.from_states(Hpsi_ref)
-
-        # `keys()` returns the shared support in row (sorted) order -- the same order the
-        # old `sorted({state for hp in Hpsi_ref for state in hp ...})` produced over the
-        # per-state dicts, so no re-sort is needed here (verified by an explicit
-        # `keys() == sorted(...)` assertion in the block/list equivalence test rather than
-        # taken on faith -- SlaterDeterminant's `__lt__` and the C++ key-vector ordering
-        # are the same comparator, but that equivalence is exactly the kind of thing this
-        # campaign has been bitten by before).
-        keys = blk.keys()
-        amps = np.asarray(blk)  # (rows, p) zero-copy buffer-protocol view
-        new_mask = np.fromiter((not _contains(k) for k in keys), dtype=bool, count=len(keys))
-        local_Djs = list(itertools.compress(keys, new_mask))
-        overlaps = np.ascontiguousarray(amps[new_mask].T)  # (p, n_Dj); boolean indexing copies
-        del amps  # release the buffer export before any later mutation of Hpsi_ref
-
-        # The candidate diagonals <Dj|H|Dj>, evaluated directly. `diagonal` reads only the
-        # block's keys, so this needs no state built for the purpose: it runs over the whole
-        # `Hpsi_ref` support (a few percent more determinants than there are candidates) and
-        # the mask selects the candidates out. Purely rank-local -- a determinant's diagonal
-        # element depends on nothing but the determinant.
-        e_Dj = np.real(H.diagonal(blk))[new_mask]
-        return local_Djs, overlaps, e_Dj
+        if not isinstance(block, ManyBodyState):
+            block = ManyBodyState.from_states(block)
+        words = self.basis.chunks_per_state
+        keys = block.packed_keys(words)
+        known = KeyIndex(words)
+        known.add(self.basis.packed_keys())
+        rows = np.flatnonzero(known.find(keys) < 0)
+        return _Reached(
+            couplings=np.asarray(block),
+            rows=rows,
+            candidates=PackedKeys(keys.reshape(-1, words)[rows]),
+            energies=np.real(H.diagonal(block))[rows],
+            n_rows=len(block),
+        )
 
     def _top_k_mask(self, scores, keys, k):
         """Local mask of the global top ``k`` of ``scores`` (``keys``: this rank's determinants, aligned).
@@ -842,7 +835,7 @@ class CIPSISolver:
                 mask = np.zeros_like(mask)
             else:
                 admitted = np.zeros_like(mask)
-                admitted[mask] = self._top_k_mask(scores[mask], list(itertools.compress(keys, mask)), int(max_new))
+                admitted[mask] = self._top_k_mask(scores[mask], keys.take(mask), int(max_new))
                 discarded_de2_mass = self._allreduce_sum(float(scores[mask & ~admitted].sum()))
                 mask = admitted
         stats = {
@@ -914,13 +907,13 @@ class CIPSISolver:
         if measure:
             rss_start = resident_set_bytes()
             peak_is_own = reset_peak_rss()
-        Hpsi_ref = self._apply_block_and_redistribute(H, psi_ref, slater_cutoff)
+        reached = self._candidates_of(H, self._apply_block_and_redistribute(H, psi_ref, slater_cutoff))
+        candidates = reached.candidates
         # Global row count of the shared support H|psi_ref> spans (before the not-in-basis
         # filter): the quantity `_apply_block_and_redistribute`'s per-round
         # transient scale with (see doc/plans/dc_smo_memory.md) -- recorded here, once, rather
         # than re-derived by every caller that wants the per-cycle memory/timing picture.
-        hpsi_rows = self._allreduce_sum(len(Hpsi_ref))
-        local_Djs, overlaps, e_Dj = self._candidate_overlaps_and_energies(H, Hpsi_ref, 0)
+        hpsi_rows = self._allreduce_sum(reached.n_rows)
         # Importance = max over reference *manifolds* of the manifold-summed de2, not max over
         # individual reference states. Within a degenerate manifold the eigensolver returns an
         # arbitrary basis (all rotations share the same residual), and `max_i |<Dj|H|psi_i>|^2`
@@ -931,9 +924,9 @@ class CIPSISolver:
         # that eigenspace and is rotation invariant; the shared `|e_i - e_Dj|` denominator makes
         # summing de2 directly equivalent. Reduces to the old max when the spectrum is
         # non-degenerate.
-        if len(local_Djs):
+        if len(candidates):
             groups = degenerate_groups(e_ref, tol=_degeneracy_tol(e_ref, slater_cutoff))
-            scores = _score_candidates(overlaps, e_ref, e_Dj, groups, chunk_size=config.GS_SELECTION_CHUNK.get())
+            scores = _score_reached(reached, e_ref, groups, chunk_size=config.GS_SELECTION_CHUNK.get())
         else:
             scores = np.zeros(0)
         memory_stats = {}
@@ -945,7 +938,7 @@ class CIPSISolver:
             transient = (peak_resident_set_bytes() - rss_start) if peak_is_own else -1
             transient = self._allreduce_max(int(transient))
             # The baseline is the RSS the round *started* from, not the RSS now: at this point
-            # the candidate space (`Hpsi_ref`, `local_Djs`, `overlaps`, `scores`) is still
+            # the candidate space (`reached`, `scores`) is still
             # resident, so "now" already contains most of the transient and would count it
             # twice in the prediction `baseline + transient * growth`. Measured on SrMnO3 at
             # 2 ranks: 953 MiB "now" against a ~600 MiB start, under a 1.2 GiB transient.
@@ -971,9 +964,9 @@ class CIPSISolver:
             preselect &= scores > collective_mass_cutoff(scores, float(e_pt2_tol), comm)
         if self.orbits is not None:
             # Whole symmetry orbits: collective and unconditional (a rank with no candidates takes part).
-            new_Dj, selection_stats = self.orbits.select_new(self.basis, local_Djs, scores, preselect, max_new)
+            new_Dj, selection_stats = self.orbits.select_new(self.basis, candidates, scores, preselect, max_new)
         else:
-            de2_mask, selection_stats = self._admit_top(scores, preselect, max_new, local_Djs)
+            de2_mask, selection_stats = self._admit_top(scores, preselect, max_new, candidates)
         selection_stats["hpsi_rows"] = hpsi_rows
         # The reference states this round scored, i.e. the states `residual_pt2` covers. Not
         # `psi_refs` after `expand` returns: a capped run exits at the loop head, after an
@@ -982,7 +975,7 @@ class CIPSISolver:
         selection_stats.update(memory_stats)
         self.last_selection = selection_stats
         if self.orbits is None:
-            new_Dj = set(itertools.compress(local_Djs, de2_mask))
+            new_Dj = set(candidates.take(de2_mask))
 
         return new_Dj
 

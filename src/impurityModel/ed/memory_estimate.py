@@ -143,7 +143,7 @@ _GF_MATVEC_ROW_FANOUT_DEFAULT = 8.1
 #: one-shot path bit-for-bit -- so the model reads it rather than assuming the default.
 _GF_CHUNK_DIVISOR_ANCHORS = ((1, 1.0), (2, 1.3), (4, 1.9), (8, 3.4))
 # Per (determinant, reference-column) pair, the CIPSI selection round's own temporaries
-# (`CIPSISolver._apply_block_and_redistribute`, `_candidate_overlaps_and_energies`,
+# (`CIPSISolver._apply_block_and_redistribute`, `_candidates_of`,
 # `_score_candidates`) hold at once, summed from the arrays that survive Phase 2's rewrite
 # (`doc/plans/dc_smo_memory.md`): the redistributed H|psi_ref> block and the derived coupling
 # matrix `overlaps` (complex128, 16 B each -- roughly equal-sized and briefly coexistent, so
@@ -793,7 +793,7 @@ def estimate_gs_peak_bytes(
     5 GiB/rank budget -- 15-23x too optimistic across every plausible choice of its other
     inputs, because nothing here charged for ``CIPSISolver.determine_new_Dj``'s own
     per-cycle arrays (``_apply_block_and_redistribute``'s redistributed ``H|psi_ref>``
-    block, ``_candidate_overlaps_and_energies``'s coupling matrix, ``_score_candidates``'s
+    block, ``_candidates_of``'s coupling matrix, ``_score_candidates``'s
     Epstein-Nesbet temporaries), which scale with the *raw* candidate connectivity, not
     with the basis or the stored Hamiltonian this function already counted.
 
@@ -874,7 +874,7 @@ def estimate_gs_peak_bytes(
     # approximates the stored CSR nnz above -- a different, larger quantity (raw connectivity
     # before pruning), times `block_width` reference columns, times the per-pair cost that
     # survives Phase 2's rewrite of `_apply_block_and_redistribute` /
-    # `_candidate_overlaps_and_energies` / `_score_candidates`.
+    # `_candidates_of` / `_score_candidates`.
     # Calibrated against the one-shot apply; the row-chunked default (APPLY_ROW_CHUNKS=4)
     # holds ~1/2.8 of that on the step that set the constant, so this is now an upper bound
     # (deliberately: the model's failure mode was optimism, see GS_MEMORY_BUDGET_SAFETY).

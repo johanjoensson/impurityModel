@@ -9,6 +9,7 @@ from mpi4py import MPI
 
 from impurityModel.ed import sector_certify
 from impurityModel.ed.cipsi_solver import CIPSISolver
+from impurityModel.ed.manybody_basis import PackedKeys
 from impurityModel.ed.sector_certify import (
     RANK_FLOOR,
     CertificationJob,
@@ -279,7 +280,7 @@ def test_a_selection_round_reports_its_whole_pt2_with_the_residual_and_the_disca
     solver._allreduce_sum = lambda value: value
     solver._top_k_mask = lambda scores, keys, k: CIPSISolver._top_k_mask(solver, scores, keys, k)
     scores = np.array([5e-2, 3e-2, 1e-2, 4e-3, 1e-7])
-    keys = [bytes([k]) for k in range(len(scores))]
+    keys = PackedKeys(np.arange(len(scores), dtype=np.uint64)[:, None])
     mask = scores >= 1e-6
     _admitted, stats = CIPSISolver._admit_top(solver, scores, mask, 2, keys)
     assert stats["scored_pt2"] == pytest.approx(scores.sum())

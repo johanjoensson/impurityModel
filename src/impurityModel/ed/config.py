@@ -421,7 +421,7 @@ GS_SELECTION_CHUNK = Knob(
     peak-setter -- `_apply_block_and_redistribute` reaches **5,508 MiB** absolute against
     `_score_candidates`' 4,747. **At `GS_APPLY_ROW_CHUNKS=8` that inverts**: the apply drops to
     4,323 MiB and `_score_candidates` becomes the high-water mark at 4,778, with
-    `_candidate_overlaps_and_energies` next at 4,114. So on a workload whose `p` is in the
+    `_candidates_of` next at 4,114. So on a workload whose `p` is in the
     hundreds, set the apply chunking first; this knob is then the one acting on the peak, and
     its remaining headroom is the ~660 MiB between those two sites. Measured at 128 ranks, cap
     2,745,510 (`doc/plans/dc_smo_memory.md`, round 9 step 7). Chunking happens on
