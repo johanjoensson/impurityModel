@@ -227,7 +227,7 @@ def collective_mass_cutoff(scores, budget, comm):
         The cutoff; retain entries with ``score > cutoff``.
     """
     mpi = comm is not None and comm.size > 1
-    positive = scores[scores > 0.0] if scores.size else scores
+    positive = scores[scores > 0.0]  # a copy
 
     def global_sum(value):
         return comm.allreduce(float(value), op=MPI.SUM) if mpi else float(value)
@@ -240,10 +240,12 @@ def collective_mass_cutoff(scores, budget, comm):
     lo = comm.allreduce(local_min, op=MPI.MIN) if mpi else local_min
     # Floor just below the smallest nonzero score: its tail is empty, so it is always feasible.
     lo *= 0.5
+    # In ascending order with their running sum, a step looks its tail up and does not add up all scores again.
+    positive.sort()
+    tail = np.concatenate(([0.0], np.cumsum(positive)))
     for _ in range(45):
         mid = np.sqrt(lo * hi)
-        # `where=`, not `positive[positive <= mid]`: no filtered copy of the scores per step.
-        if global_sum(np.sum(positive, where=positive <= mid)) <= budget:
+        if global_sum(tail[np.searchsorted(positive, mid, side="right")]) <= budget:
             lo = mid
         else:
             hi = mid
