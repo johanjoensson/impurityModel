@@ -132,7 +132,8 @@ CLIs sit strictly on top. **Physics/operator-algebra modules never import solver
 
 ```
 Layer 0: average, utils, config, polarization, product_state_representation, op_parser,
-         h0_format, mpi_comm, node_shared, solver_trace, dc_record, ManyBodyUtils (Cython)
+         h0_format, mpi_comm, node_shared, solver_trace, stage_timer, dc_record,
+         ManyBodyUtils (Cython)
 Layer 1: operator_algebra, dc_search
 Layer 2: atomic_physics, lie_algebra, symmetries, block_structure,
          transition_operators

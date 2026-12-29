@@ -126,18 +126,18 @@ def test_block_green_sparse_runs_the_recurrence_on_a_matrix(comm, monkeypatch):
 @pytest.mark.parametrize("mode", ["discovered", "retained"])
 def test_the_stage_table_names_the_recurrences_stages(comm, mode, monkeypatch):
     """``IMPMOD_MATVEC_PROF`` stage names are read by the measurement harness, so they are pinned."""
-    from impurityModel.ed import DistributedSparseMatrix as discovered_matrix
+    from impurityModel.ed import stage_timer
 
-    monkeypatch.setattr(discovered_matrix, "_PROF", True)
-    discovered_matrix._STAGES.clear()
+    monkeypatch.setattr(stage_timer, "_PROF", True)
+    stage_timer._STAGES.clear()
     run_chain(comm, kernel=block_Green_discovered, matrix_mode=mode, cap=2500)
-    names = set(discovered_matrix._STAGES)
+    names = set(stage_timer._STAGES)
     assert {"apply", "step_dense", "tsqr"} <= names
     if mode == "discovered":
         assert "matvec_all" in names
     else:
         assert {"grow_apply", "grow_keys", "decide", "build_columns", "frozen_kernel"} <= names
-    assert all(calls > 0 and sec >= 0.0 for sec, calls, _rss in discovered_matrix._STAGES.values())
+    assert all(calls > 0 and sec >= 0.0 for sec, calls, _rss in stage_timer._STAGES.values())
 
 
 @pytest.fixture

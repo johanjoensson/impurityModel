@@ -32,10 +32,6 @@ matching epochs.
 ``comm`` is ``None`` (or of size 1) for a matrix on one rank.
 """
 
-import contextlib
-import sys
-import time
-
 import numpy as np
 import scipy.sparse as sps
 from mpi4py import MPI
@@ -46,6 +42,7 @@ from impurityModel.ed.mpi_comm import MatvecExchangePlan, agreed_block_width, ro
 from impurityModel.ed.node_shared import NodeSharedVector
 from impurityModel.ed.solver_trace import note as _trace_note
 from impurityModel.ed.SparseScatter import gather_discovered, scatter_discovered, split_discovered
+from impurityModel.ed.stage_timer import stage
 from impurityModel.ed.work_queue import queue_progress
 
 #: Matrix elements per collective key lookup in :meth:`DistributedSparseMatrix.grow` (30-50 MiB of transient).
@@ -64,39 +61,6 @@ _MAX_READ_ROWS = 1 << 31
 #: build runs for minutes with no Lanczos block in it, and the rank hosting the queue must still serve the other
 #: colours' fetches.
 _QUEUE_POKE_KETS = 4096
-
-#: Opt-in stage timer (``IMPMOD_MATVEC_PROF=1``): seconds, calls and the resident-set high-water per stage of the
-#: Green's-function recurrence, printed to stderr every 30 s (a killed run still leaves numbers). Measurement
-#: aid only: no collective inside, nothing read back.
-_PROF = config.IMPMOD_MATVEC_PROF.get()
-_STAGES: dict = {}
-_LAST_DUMP = [0.0]
-
-
-@contextlib.contextmanager
-def _timed(name):
-    t0 = time.perf_counter()
-    try:
-        yield
-    finally:
-        from impurityModel.ed.memory_estimate import current_rss_bytes
-
-        now = time.perf_counter()
-        entry = _STAGES.setdefault(name, [0.0, 0, 0])
-        entry[0] += now - t0
-        entry[1] += 1
-        entry[2] = max(entry[2], current_rss_bytes())
-        if now - _LAST_DUMP[0] >= 30.0:
-            _LAST_DUMP[0] = now
-            for key, (sec, calls, rss) in sorted(_STAGES.items(), key=lambda kv: -kv[1][0]):
-                print(f"STAGE {key:16s} {sec:10.2f} s {calls:7d} calls  rss<= {rss / 2**30:.2f} GiB", file=sys.stderr)
-            print("STAGE ----", file=sys.stderr, flush=True)
-
-
-def stage(name):
-    """A context manager that records the time spent inside it under ``name`` (a no-op without the env knob)."""
-    return _timed(name) if _PROF else contextlib.nullcontext()
-
 
 def _is_identity(goff, ptab):
     """Whether ``ptab`` maps every K row to the P slot of the same number (nothing outside P, nothing dead):

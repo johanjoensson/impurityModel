@@ -32,7 +32,7 @@ from scipy.linalg.blas import zgemm as _zgemm
 from impurityModel.ed import BlockLanczosCore, config, gf_growth_score
 from impurityModel.ed.basis_transcription import comm_support_filter
 from impurityModel.ed.BlockLanczosCore import apply_and_redistribute, divergence_guard
-from impurityModel.ed.DistributedSparseMatrix import DistributedSparseMatrix, stage
+from impurityModel.ed.DistributedSparseMatrix import DistributedSparseMatrix
 from impurityModel.ed.gf_convergence import (
     _gf_monitor_tol,
     _make_gf_convergence_monitor,
@@ -49,6 +49,7 @@ from impurityModel.ed.gf_primitives import (
 )
 from impurityModel.ed.ManyBodyUtils import ManyBodyState
 from impurityModel.ed.memory_estimate import format_bytes, resident_set_bytes
+from impurityModel.ed.stage_timer import stage
 from impurityModel.ed.TSQR import DEFLATE_TOL_SEEDS, spectral_norm, tsqr
 
 #: Fields of :class:`DiscoveredSupport` that live on its :class:`SupportDecisions` (the names callers read).
