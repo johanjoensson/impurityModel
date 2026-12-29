@@ -133,8 +133,10 @@ def test_noise_in_the_imaginary_parts_does_not_make_a_real_operator_complex():
     X = _block(60, 3)
     for size in (1e-17, 1e-9, 0.3):
         noisy = ManyBodyOperator({key: c + 1j * size * rng.uniform(0.5, 1.0) for key, c in op.to_dict().items()})
-        got = _run(SplitPlan(noisy, _pack(determinants, 1), 1), X)
-        assert_matches(got, _expected(noisy, determinants, X, 1), tol=1e-14 * 60)
+        plan = SplitPlan(noisy, _pack(determinants, 1), 1)
+        assert_matches(_run(plan, X), _expected(noisy, determinants, X, 1), tol=1e-14 * 60)
+        columns, _ = _columns(plan)
+        assert any(x.imag.any() for column in columns for x in column.values()) == (size > 1e-16)
 
 
 def test_strings_that_cancel_make_no_row():
@@ -241,6 +243,12 @@ def test_restrictions_hold_for_every_row(name):
         got = _run(plan, X, n_rounds)
         assert_matches(got, expected)
         assert _within(got, restrictions, weighted)
+    summed = {}
+    for column, x in zip(_columns(plan)[0], X, strict=True):
+        for d, element in column.items():
+            summed[d] = summed.get(d, 0.0) + element * x
+    assert_matches(summed, expected)
+    assert _within(summed, restrictions, weighted)
 
 
 def _within(rows, restrictions, weighted):

@@ -34,6 +34,31 @@ def test_numbers_are_given_in_the_order_of_appearance(words):
     assert index.nbytes >= by_number.nbytes
 
 
+def _last_word(first, wanted):
+    """The word that gives a determinant which begins with ``first`` the hash ``wanted`` (``Key::hash`` backwards)."""
+
+    def fold(h):  # its own inverse
+        return h ^ (h >> 32)
+
+    a, b, full = 0x9E3779B97F4A7C15, 0xD6E8FEB86659FD93, 1 << 64
+    h = 0
+    for word in first:
+        h = fold((h ^ word) * a % full)
+    return fold(fold(wanted) * pow(b, -1, full) % full) * pow(a, -1, full) % full ^ h
+
+
+@pytest.mark.parametrize("words", [1, 2, 3, 4])
+def test_determinants_whose_hashes_look_alike_are_told_apart(words):
+    """The table keeps 32 bits of a hash beside each number. These agree in all of them and in where the search begins,
+    so only the comparison of the determinants is left, and they differ in the last word only."""
+    first = [7] * (words - 1)
+    keys = np.array([[*first, _last_word(first, 0x12345678 << 32 | n << 20 | 5)] for n in range(20)], dtype=np.uint64)
+    assert len(set(keys[:, words - 1].tolist())) == 20
+    index = KeyIndex(words)
+    np.testing.assert_array_equal(index.add(keys[:15].reshape(-1)), np.arange(15))
+    np.testing.assert_array_equal(index.find(keys.reshape(-1)), [*range(15), *[-1] * 5])
+
+
 def test_what_is_not_a_determinant_is_an_error():
     index = KeyIndex(2)
     index.add(np.zeros(2, dtype=np.uint64))
