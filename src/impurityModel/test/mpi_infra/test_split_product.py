@@ -1,13 +1,17 @@
-"""``MATVEC_APPLY_PLAN``: the ``rows="all"`` product computed from the operator (``split_product.SplitProduct``).
+"""``MATVEC_APPLY_PLAN``: the stored columns built from plans, and the ``rows="all"`` product computed from the operator
+(``split_product.SplitProduct``).
 
 While a basis grows, ``DistributedSparseMatrix`` can compute ``H x`` over all of ``K`` from a plan of what the operator
 does to the admitted determinants, instead of from the stored columns.
 
-Pinned here: the two products agree on every row of ``K``, for every width, with and without restrictions, and after
-every kind of change of the basis; one plan serves all products between two changes; a block goes through in rounds
-when it has to; ranks that own nothing take part; when one rank cannot make a plan, all of them use the stored columns,
-and none asks again; and what the products keep is counted, and freed once the basis has stopped growing.
+Pinned here: columns from plans hold the same elements as columns made one determinant at a time, also when one rank
+cannot make a plan; the two products agree on every row of ``K``, for every width, with and without restrictions, and
+after every kind of change of the basis; one plan serves all products between two changes; a block goes through in
+rounds when it has to; ranks that own nothing take part; when one rank cannot make a plan, all of them use the stored
+columns, and none asks again; and what the products keep is counted, and freed once the basis has stopped growing.
 """
+
+from itertools import pairwise
 
 import numpy as np
 import pytest
@@ -63,6 +67,56 @@ def _both(matrix, width, monkeypatch, refused=False):
 def _agree(pair):
     stored, computed = pair
     np.testing.assert_allclose(computed, stored, rtol=0, atol=1e-13 * max(1.0, np.abs(stored).max(initial=0.0)))
+
+
+def _columns(matrix):
+    """``{determinant: {determinant: element}}``: this rank's stored columns. **Collective**."""
+    own = [tuple(map(int, det)) for det in matrix.keys_of(np.arange(matrix.n_k_local))]
+    everywhere = [own] if matrix.comm is None else matrix.comm.allgather(own)
+    columns = {}
+    for first, indptr, packed, values in matrix._segments:
+        owner, slot = matrix._decode(packed)
+        rows = [everywhere[r][s] for r, s in zip(owner.tolist(), slot.tolist(), strict=True)]
+        for i, (a, b) in enumerate(pairwise(indptr.tolist())):
+            column = dict(zip(rows[a:b], values[a:b].tolist(), strict=True))
+            assert len(column) == b - a, "a row comes twice"
+            columns[own[matrix.p_to_k_slot()[first + i]]] = column
+    assert len(columns) == matrix.n_p_local
+    return columns
+
+
+@pytest.mark.parametrize("comm", COMMS)
+@pytest.mark.parametrize("batch", [1 << 19, 300])
+@pytest.mark.parametrize("words, limits", [(1, None), (2, LIMITS)], ids=["free", "limited"])
+@pytest.mark.parametrize("refused", [False, True], ids=["planned", "one rank refused"])
+def test_columns_from_plans_hold_the_same_elements(comm, batch, words, limits, refused, monkeypatch):
+    def built(plan):
+        monkeypatch.setenv("MATVEC_APPLY_PLAN", plan)
+        op = _operator()
+        op.set_restrictions(limits)
+        matrix = DistributedSparseMatrix(op, words, comm, batch=batch)
+        for n in (20, 150):
+            matrix.grow(_determinants(n, comm, words))
+        return matrix
+
+    one_by_one = built("0")
+    if refused and (comm is None or comm.rank == comm.size - 1):
+
+        def no(*args):
+            raise ValueError("too many different impurity parts")
+
+        monkeypatch.setattr(matrix_module, "SplitPlan", no)
+    else:
+        monkeypatch.setattr(DistributedSparseMatrix, "_images", None)
+    planned = built("1")
+    if batch == 300 and (comm is None or comm.size == 1):
+        assert len(planned._segments) > 5, "the fixture must span several plans"
+    assert planned.n_applied == one_by_one.n_applied and planned.n_k_local == one_by_one.n_k_local
+    want, got = _columns(one_by_one), _columns(planned)
+    assert got.keys() == want.keys()
+    for det, column in want.items():
+        assert got[det].keys() == column.keys()
+        assert max((abs(got[det][row] - element) for row, element in column.items()), default=0) < 1e-14
 
 
 @pytest.mark.parametrize("comm", COMMS)

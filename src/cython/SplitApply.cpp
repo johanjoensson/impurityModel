@@ -245,6 +245,7 @@ public:
     if (n_ranks >= kSmallLimit) throw Unsupported("too many ranks");
   }
   std::size_t n_parts() const override { return m_out_ptr.size() - 1; }
+  std::size_t n_elements() const override;
   void cut(std::size_t n_rounds, std::int64_t *bounds) const override;
   void count(std::size_t first, std::size_t last, std::int64_t *per_rank) const override;
   void product(const Complex *x, std::size_t stride, std::size_t width, std::size_t first, std::size_t last,
@@ -297,6 +298,12 @@ private:
   const std::vector<Complex> &m_coeffs; // the program's
   std::vector<double> m_sums;           // a row per lead; zero between products
 };
+
+std::size_t PlanBody::n_elements() const {
+  std::size_t n = m_row.size() + m_hops.size();
+  for (const Small i : m_row_lead) n += m_link_ptr[i + 1] - m_link_ptr[i];
+  return n;
+}
 
 void PlanBody::cut(std::size_t n_rounds, std::int64_t *bounds) const {
   const std::size_t rows = m_out.size();

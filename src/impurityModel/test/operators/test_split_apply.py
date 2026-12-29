@@ -178,6 +178,7 @@ def test_columns_are_the_images_of_the_determinants(n_lead, n_orb, n_chunks, rea
     plan = SplitPlan(op, _pack(determinants, n_chunks), n_chunks, 5)
     images = [_expected(op, [d], np.ones((1, 1), complex), n_chunks) for d in determinants]
     whole, _ = _columns(plan)
+    assert sum(map(len, whole)) <= plan.n_elements <= 1.1 * sum(map(len, whole))
     for got, image in zip(whole, images, strict=True):
         assert_matches(got, image)
     some, out = _columns(plan, leave_out=0.3)

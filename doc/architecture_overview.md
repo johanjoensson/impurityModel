@@ -77,7 +77,8 @@ recurrence (`gf_recurrence.py`) grows it incrementally. The exchange is `mpi_com
 read off the stored column `j` (`SparseGather.h`), from one copy per node of the input block
 (`node_shared.NodeSharedVector`). The `K` rows a growing basis needs have no column to read. They are scattered, or with
 `MATVEC_APPLY_PLAN` (off by default) computed from the operator: a `SplitPlan` of the admitted determinants, made once
-per epoch, and an exchange of finished rows (`split_product.SplitProduct`).
+per epoch, and an exchange of finished rows (`split_product.SplitProduct`). The same setting builds the stored columns
+from plans, a batch of determinants at a time, instead of applying the operator to one after the other.
 
 The restart logic (thick restart, locking, energy-window mode, result assembly) lives in `ed/trlm.py`
 (`trlm`), on distributed dense blocks only.
@@ -126,7 +127,8 @@ out. `SplitPlan` (`SplitApply.cpp`) is for a set of determinants that is multipl
 operator connects, with which sign and coefficient, and which rank owns each row of the output are worked out once, and
 a product then only adds up amplitudes. The plan is small because a determinant is split into its leading orbitals
 (the impurity) and the rest (the bath): the interaction is worked out once per distinct impurity configuration, and a
-hop takes 8 bytes per pair of rows it connects. Both apply the operator's restrictions to every row of the output.
+hop takes 8 bytes per pair of rows it connects. `SplitPlan.columns` writes the same contributions out as matrix
+elements. Both ways apply the operator's restrictions to every row of the output.
 
 ## Python Codebase (`src/impurityModel/ed/`)
 

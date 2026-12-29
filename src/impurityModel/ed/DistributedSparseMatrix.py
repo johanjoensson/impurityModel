@@ -47,6 +47,7 @@ from impurityModel.ed.ManyBodyUtils import (
     KeyIndex,
     ManyBodyState,
     SlaterDeterminant,
+    SplitPlan,
     applyOp,
     pack_determinants_ordered_cy,
 )
@@ -60,6 +61,9 @@ from impurityModel.ed.work_queue import queue_progress
 
 #: Matrix elements per collective key lookup in :meth:`DistributedSparseMatrix.grow` (30-50 MiB of transient).
 _GROW_BATCH = 1 << 19
+
+#: Determinants in the first plan a matrix builds columns from, which shows how many elements a column has.
+_FIRST_PLAN = 256
 
 _SLOT_MASK = (1 << 32) - 1
 
@@ -169,6 +173,7 @@ class DistributedSparseMatrix:
         self._p_kslot = np.zeros(0, dtype=np.int64)  # P slot -> K slot of the column's own key
         self.epoch = 0
         self.n_applied = 0  # hop applications, one per admitted key (tests count it)
+        self._images_per_plan = _FIRST_PLAN  # determinants to plan the images of at once: about ``batch`` elements
         self._tables = None
         self._flags = None
         self._segment_owner_cache = {}
@@ -376,14 +381,33 @@ class DistributedSparseMatrix:
 
         return n, np.concatenate(keys), columns
 
+    def _planned_images(self, kslots):
+        """:meth:`_images` by a :class:`~impurityModel.ed.ManyBodyUtils.SplitPlan` of the first ``n`` determinants of
+        ``kslots``: one that several of them reach is looked up once. ``None``: it is not for this operator."""
+        n = min(len(kslots), self._images_per_plan)
+        queue_progress()  # see _QUEUE_POKE_KETS
+        try:
+            plan = SplitPlan(self.hop, self._packed_keys(kslots[:n]), self.cps, self.size, self._keep)
+        except ValueError as refusal:
+            _trace_note("split_plan_refused", why=str(refusal))
+            return None
+        if n:
+            self._images_per_plan = max(1, self._batch * n // max(plan.n_elements, 1))
+        rows = plan.counts(0, len(plan))
+        keys = np.empty(int(rows.sum()) * self.cps, dtype=np.uint64)
+        plan.keys(0, len(plan), np.cumsum(rows) - rows, keys)
+        return n, keys, plan.columns
+
     def _batches(self, kslots):
         """Apply the operator to each of the determinants at ``kslots`` and look the images up, a batch of about
         ``batch`` matrix elements at a time. Yields ``(batch_kslots, indptr, packed, values)``. **Collective**: every
         rank runs the same number of batches (``allreduce(not exhausted, LOR)``), a rank with nothing left enters
         each one empty."""
-        done = 0
+        done, planned = 0, config.MATVEC_APPLY_PLAN.get()
         while True:
-            n, keys, columns = self._images(kslots[done:])
+            images = self._planned_images(kslots[done:]) if planned else None
+            planned = images is not None  # refused once: that will not change
+            n, keys, columns = images or self._images(kslots[done:])
             self.n_applied += n
             packed = self._lookup(keys, append=self.keep_frontier)
             yield kslots[done : done + n], *columns(packed)

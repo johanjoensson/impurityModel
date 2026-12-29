@@ -44,6 +44,8 @@ class Plan {
 public:
   virtual ~Plan() = default;
   virtual std::size_t n_parts() const = 0;
+  // How many matrix elements `columns` can have at most.
+  virtual std::size_t n_elements() const = 0;
   // n_rounds + 1 bounds that cut the parts into rounds with about as many rows each.
   virtual void cut(std::size_t n_rounds, std::int64_t *bounds) const = 0;
   // The rows of the parts [first, last) that each rank owns.

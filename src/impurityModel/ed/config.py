@@ -537,13 +537,15 @@ MATVEC_APPLY_PLAN = Knob(
     kind="bool",
     default=False,
     group="groundstate",
-    doc="""While the basis of a Green's function grows, compute `H x` from the operator instead of from the stored
-    matrix. What the operator does to the present determinants is worked out once, for as long as the basis stays as it
-    is: which rows it connects, with which sign and coefficient, and which rank owns each. A product then only adds up
-    amplitudes, and sends each row of the result once, where the stored matrix sends partial sums for every row of
-    the whole space. The operator's occupation restrictions hold as before. The results differ by rounding (another
-    order of summation). An operator this does not work for (an interaction beyond the first 64 orbitals, more than
-    256 orbitals in all) is left to the stored matrix. The buffers are bounded by `GS_MATVEC_EXCHANGE_BYTES`.""",
+    doc="""Work out what the operator does to many determinants at once: which rows it connects, with which sign and
+    coefficient, and which rank owns each. Two things then use such a plan. The columns of the stored matrix, of the
+    ground state and of the Green's functions, are built from one, where otherwise the operator is applied to one
+    determinant after the other. And while the basis of a Green's function grows, `H x` is computed from the plan
+    instead of from the stored matrix: a product only adds up amplitudes, and sends each row of the result once, where
+    the stored matrix sends partial sums for every row of the whole space. The operator's occupation restrictions hold
+    as before. The results differ by rounding (another order of summation). An operator this does not work for (an
+    interaction beyond the first 64 orbitals, more than 256 orbitals in all) is applied as before. The buffers of a
+    product are bounded by 8 MiB, or `GS_MATVEC_EXCHANGE_BYTES` if that is less.""",
 )
 
 

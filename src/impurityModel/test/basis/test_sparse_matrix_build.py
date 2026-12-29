@@ -209,17 +209,48 @@ def test_a_strided_walk_visits_exactly_the_requested_local_states():
 
 @pytest.mark.mpi
 @pytest.mark.parametrize("serial", [True, False])
-def test_the_build_answers_the_gf_unit_queue_as_it_goes(monkeypatch, serial):
+@pytest.mark.parametrize("planned", [False, True])
+def test_the_build_answers_the_gf_unit_queue_as_it_goes(monkeypatch, serial, planned):
     """The build of a frozen-basis CSR runs for minutes with no Lanczos block in it; on the rank
     hosting the GF unit queue it must still answer the other colors' fetches. With one poke per
-    ket every local ket is a poke."""
+    ket every local ket is a poke; built from plans, every plan (a batch of columns) is one."""
     pokes = []
+    monkeypatch.setenv("MATVEC_APPLY_PLAN", str(int(planned)))
     monkeypatch.setattr(sparse_matrix_module, "_QUEUE_POKE_KETS", 1)
     monkeypatch.setattr(sparse_matrix_module, "queue_progress", lambda: pokes.append(1))
     comm = MPI.COMM_SELF if serial else MPI.COMM_WORLD
     basis = _basis(_all_dets(), comm)
-    build_sparse_matrix(basis, _operator())
-    assert len(pokes) == len(basis.local_basis)
+    if planned:
+        monkeypatch.setattr(sparse_matrix_module, "_FIRST_PLAN", 2)
+        monkeypatch.setattr(basis_transcription, "_SPARSE_BUILD_BATCH", 100)
+    matrix = build_sparse_matrix(basis, _operator())
+    if planned:
+        assert len(pokes) >= max(1, len(matrix._segments)) and len(matrix._segments) > 5 * (
+            len(basis.local_basis) > 100
+        )
+    else:
+        assert len(pokes) == len(basis.local_basis)
+
+
+@pytest.mark.mpi
+@pytest.mark.parametrize("n_dets", [None, 2])
+@pytest.mark.parametrize("batch", [None, 100])
+def test_columns_from_plans_are_the_same_matrix(monkeypatch, n_dets, batch):
+    """``MATVEC_APPLY_PLAN``: ``P H P`` with its columns from plans, whose rows outside the basis are left out."""
+    if batch is not None:
+        monkeypatch.setattr(basis_transcription, "_SPARSE_BUILD_BATCH", batch)
+        monkeypatch.setattr(sparse_matrix_module, "_FIRST_PLAN", 3)
+    comm = MPI.COMM_WORLD
+    basis = _basis(_all_dets()[:n_dets], comm)
+    op = _operator()
+    monkeypatch.setenv("MATVEC_APPLY_PLAN", "0")
+    one_by_one = build_sparse_matrix(basis, op)
+    monkeypatch.setenv("MATVEC_APPLY_PLAN", "1")
+    monkeypatch.setattr(sparse_matrix_module, "applyOp", None)
+    monkeypatch.setattr(DistributedSparseMatrix, "_images", None)
+    planned = build_sparse_matrix(basis, op)
+    assert planned.nnz == one_by_one.nnz and planned.n_applied == len(basis.local_basis)
+    np.testing.assert_allclose(planned.to_scipy().toarray(), one_by_one.to_scipy().toarray(), rtol=0, atol=1e-14)
 
 
 @pytest.mark.mpi

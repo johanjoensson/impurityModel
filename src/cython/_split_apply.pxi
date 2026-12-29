@@ -133,6 +133,11 @@ cdef class SplitPlan:
         return indptr, rows, values
 
     @property
+    def n_elements(self):
+        """How many matrix elements :meth:`columns` can have at most (it has fewer if rows are left out)."""
+        return dereference(self.p).n_elements()
+
+    @property
     def nbytes(self):
         return dereference(self.p).bytes()
 
