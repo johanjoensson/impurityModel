@@ -130,22 +130,44 @@ static inline void pack_flags(const uint8_t *flags, std::size_t nw, uint64_t *wo
   }
 }
 
-// The firing test of every term against one determinant `s` of `NC` words (`NC == 0`: `nc` words, runtime): a
-// branch-free sweep over the structure-of-arrays masks that the compiler vectorises, then a pack into a bitmap
-// with bit t set iff term t fires (see `ManyBodyOperator::m_fire_occ`).
+// The firing test of every term against one determinant `s` of `NC` words: a branch-free sweep over the
+// structure-of-arrays masks that the compiler vectorises, then a pack into a bitmap with bit t set iff term t fires
+// (see `ManyBodyOperator::m_fire_occ`). `NC == 0` is the test for a number of words only known at run time, `nc`: it
+// takes 64 terms at a time and one word after the other, because a loop over the words of one term does not vectorise.
 template <int NC>
 static void fire_bitmap(const uint64_t *s, std::size_t nc, const uint64_t *occ, const uint64_t *vac,
                         std::size_t tpad, uint8_t *flags, uint64_t *words) noexcept {
-  const std::size_t n = NC != 0 ? static_cast<std::size_t>(NC) : nc;
-  for (std::size_t t = 0; t < tpad; ++t) {
-    bool f = true;
-    for (std::size_t c = 0; c < n; ++c) {
-      const uint64_t o = occ[c * tpad + t];
-      f &= ((s[c] & o) == o) & ((s[c] & vac[c * tpad + t]) == 0);
+  if constexpr (NC == 0) {
+    for (std::size_t first = 0; first < tpad; first += 64) {
+      uint64_t wrong[64] = {}; // per term: orbitals it needs occupied that are empty, or empty that are occupied
+      for (std::size_t c = 0; c < nc; ++c) {
+        const uint64_t *o = occ + c * tpad + first;
+        const uint64_t *v = vac + c * tpad + first;
+        for (std::size_t k = 0; k < 64; ++k) {
+          wrong[k] |= (o[k] & ~s[c]) | (v[k] & s[c]);
+        }
+      }
+      for (std::size_t k = 0; k < 64; ++k) {
+        flags[first + k] = wrong[k] == 0 ? 0xFF : 0x00;
+      }
     }
-    flags[t] = static_cast<uint8_t>(-static_cast<int>(f));
+  } else {
+    for (std::size_t t = 0; t < tpad; ++t) {
+      bool f = true;
+      for (std::size_t c = 0; c < static_cast<std::size_t>(NC); ++c) {
+        const uint64_t o = occ[c * tpad + t];
+        f &= ((s[c] & o) == o) & ((s[c] & vac[c * tpad + t]) == 0);
+      }
+      flags[t] = static_cast<uint8_t>(-static_cast<int>(f));
+    }
   }
   pack_flags(flags, tpad / 64, words);
+}
+
+using FireFn = void (*)(const uint64_t *, std::size_t, const uint64_t *, const uint64_t *, std::size_t, uint8_t *,
+                        uint64_t *);
+static FireFn fire_kernel(std::size_t n_words) noexcept {
+  return n_words == 1 ? &fire_bitmap<1> : n_words == 2 ? &fire_bitmap<2> : &fire_bitmap<0>;
 }
 
 // Is orbital `idx` occupied in `state`? (chunks beyond the determinant are
@@ -923,9 +945,7 @@ ManyBodyOperator::apply(const ManyBodyBlockState &block, double cutoff,
   }
   const std::size_t n_terms = m_flat_coeffs.size();
   const std::size_t tpad = m_fire_tpad;
-  using FireFn = void (*)(const uint64_t *, std::size_t, const uint64_t *, const uint64_t *, std::size_t, uint8_t *,
-                          uint64_t *);
-  const FireFn fire_fn = fire_nc == 1 ? &fire_bitmap<1> : fire_nc == 2 ? &fire_bitmap<2> : &fire_bitmap<0>;
+  const FireFn fire_fn = fire_kernel(fire_nc);
   // The caller's keep filter: an out-determinant it rules out is never emitted.
   const auto kept = [keep](const SlaterKey &k) {
     return keep == nullptr || keep->may_contain(k.data(), k.size());
