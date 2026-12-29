@@ -381,7 +381,8 @@ def test_the_diagonal_of_K_is_computed_once_per_determinant_and_equals_the_uncac
         out = real(self)
         made.append((before, len(out)))
         fresh = np.zeros(self.n_k_local, dtype=complex)
-        fresh[self._slot_of_pos] = self.hop.diagonal(self._kstore)
+        keys, kslots = self.sorted_k()
+        fresh[kslots] = self.hop.diagonal(keys)
         np.testing.assert_array_equal(out, fresh)
         assert not out.flags.writeable
         return out

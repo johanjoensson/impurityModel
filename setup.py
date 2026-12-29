@@ -192,6 +192,7 @@ ext_modules = [
             os.path.join(_cython_src_dir, "_slater_state.pxi"),
             os.path.join(_cython_src_dir, "_operator.pxi"),
             os.path.join(_cython_src_dir, "_split_apply.pxi"),
+            os.path.join(_cython_src_dir, "_key_index.pxi"),
             os.path.join(_cython_src_dir, "_mpi_pack.pxi"),
             os.path.join(_cython_src_dir, "_krylov_store.pxi"),
             os.path.join(_cython_src_dir, "_block_state.pxi"),

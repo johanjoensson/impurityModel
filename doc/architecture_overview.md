@@ -115,7 +115,8 @@ modules; `setup.py` lists them in each Extension's `depends=` so edits trigger a
   `_block_ops.pxi` (representation-dispatching block primitives, `DenseKrylovStore`) +
   `_lanczos_step.pxi` (`lanczos_step`, `_lanczos_loop`, the two front ends). `TSQR` is its only
   upstream dependency.
-- `ManyBodyUtils.pyx` = `_slater_state.pxi` + `_operator.pxi` + `_split_apply.pxi` + `_mpi_pack.pxi` +
+- `ManyBodyUtils.pyx` = `_slater_state.pxi` + `_operator.pxi` + `_split_apply.pxi` + `_key_index.pxi`
+  (`KeyIndex`: determinants numbered in the order in which they come, `KeyIndex.h`) + `_mpi_pack.pxi` +
   `_krylov_store.pxi` (`SparseKrylovDense`) + `_block_state.pxi` (`ManyBodyState`).
 
 ### Two ways to apply an operator

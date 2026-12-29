@@ -18,6 +18,7 @@ from ManyBodyOperator cimport (
     commutator as commutator_cpp,
     anticommutator as anticommutator_cpp,
 )
+from KeyIndex cimport KeyIndex as KeyIndex_cpp, make_key_index
 from SlaterDeterminant cimport SlaterDeterminant as SlaterDeterminant_cpp
 from SplitApply cimport (
     Plan as SplitPlan_cpp,
@@ -55,6 +56,7 @@ cdef extern from "<utility>" namespace "std" nogil:
 include "_slater_state.pxi"
 include "_operator.pxi"
 include "_split_apply.pxi"
+include "_key_index.pxi"
 include "_mpi_pack.pxi"
 include "_krylov_store.pxi"
 include "_block_state.pxi"

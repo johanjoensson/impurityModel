@@ -43,7 +43,13 @@ import scipy.sparse as sps
 from mpi4py import MPI
 
 from impurityModel.ed import config
-from impurityModel.ed.ManyBodyUtils import ManyBodyState, applyOp
+from impurityModel.ed.ManyBodyUtils import (
+    KeyIndex,
+    ManyBodyState,
+    SlaterDeterminant,
+    applyOp,
+    pack_determinants_ordered_cy,
+)
 from impurityModel.ed.mpi_comm import MatvecExchangePlan, agreed_block_width, routed_index_lookup
 from impurityModel.ed.node_shared import NodeSharedVector
 from impurityModel.ed.solver_trace import note as _trace_note
@@ -152,10 +158,9 @@ class DistributedSparseMatrix:
         # Entries store their row as int32 ``owner << slot_bits | slot`` while every slot fits (20 B per
         # element, as the old matrix), else as int64 ``owner << 32 | slot``; a segment's dtype says which.
         self._slot_bits = 31 - (self.size - 1).bit_length()
-        # K store: sorted unique keys; slots are append-only, positions are the sorted order.
-        self._kstore = ManyBodyState.from_keys([])
-        self._slot_of_pos = np.zeros(0, dtype=np.int64)
-        self._pos_of_slot = np.zeros(0, dtype=np.int64)
+        # K: a determinant's slot is its number in the index, and keeps it.
+        self._index = KeyIndex(self.cps) if self.cps else None
+        self._sorted = None  # what sorted_k returned
         self._k_pslot = np.zeros(0, dtype=np.int64)  # K slot -> P slot, -1 outside P
         self._k_diag = np.zeros(0, dtype=complex)  # <D|H|D> of the K slots computed so far (see k_diagonal)
         # P columns: segments (col_begin, indptr, packed rows, data), one per grow batch.
@@ -178,7 +183,7 @@ class DistributedSparseMatrix:
 
     @property
     def n_k_local(self):
-        return int(self._slot_of_pos.shape[0])
+        return int(self._k_pslot.shape[0])
 
     @property
     def n_p_local(self):
@@ -200,9 +205,8 @@ class DistributedSparseMatrix:
         seg = sum(ip.nbytes + pk.nbytes + d.nbytes for _, ip, pk, d in self._segments)
         return int(
             seg
-            + self._kstore.memory_bytes()
-            + self._slot_of_pos.nbytes
-            + self._pos_of_slot.nbytes
+            + (self._index.nbytes if self._index is not None else 0)
+            + (self._sorted[0].memory_bytes() + self._sorted[1].nbytes if self._sorted is not None else 0)
             + self._k_pslot.nbytes
             + self._k_diag.nbytes
             + self._p_kslot.nbytes
@@ -240,39 +244,17 @@ class DistributedSparseMatrix:
 
     # -- the K store ------------------------------------------------------------------------------
 
-    def _append_keys(self, new):
-        """Append the keys of the sorted, unique, absent block ``new`` as fresh K slots (in key order)."""
-        m = len(new)
-        if m == 0:
-            return
-        n_old = self.n_k_local
-        self._kstore.merge_keys(new)
-        pos_new = self._kstore.find_rows_packed(new.packed_keys(self.cps), self.cps)
-        slot_of_pos = np.empty(n_old + m, dtype=np.int64)
-        is_old = np.ones(n_old + m, dtype=bool)
-        is_old[pos_new] = False
-        slot_of_pos[is_old] = self._slot_of_pos
-        slot_of_pos[pos_new] = n_old + np.arange(m, dtype=np.int64)
-        pos_of_slot = np.empty(n_old + m, dtype=np.int64)
-        pos_of_slot[slot_of_pos] = np.arange(n_old + m, dtype=np.int64)
-        self._slot_of_pos = slot_of_pos
-        self._pos_of_slot = pos_of_slot
-        self._k_pslot = np.concatenate((self._k_pslot, np.full(m, -1, dtype=np.int64)))
-
     def _slots_of_packed(self, buf, append=True):
-        """K slot of every determinant packed in ``buf`` (``uint64`` chunks), appending the absent ones
-        (``append=False``: ``-1`` for an absent one)."""
+        """K slot of every determinant packed in ``buf`` (``uint64`` chunks). One that is not in ``K`` gets the next
+        slot (``append=False``: ``-1``)."""
         buf = np.ascontiguousarray(buf, dtype=np.uint64)
-        cps = self.cps
-        rows = self._kstore.find_rows_packed(buf, cps)
-        miss = rows == len(self._kstore)
-        out = np.full(len(rows), -1, dtype=np.int64)
-        out[~miss] = self._slot_of_pos[rows[~miss]]
-        if append and miss.any():
-            new, new_rows = ManyBodyState.from_packed_keys(buf.reshape(-1, cps)[miss].ravel(), cps)
-            out[miss] = self.n_k_local + new_rows  # the slots _append_keys gives them; no old slot moves
-            self._append_keys(new)
-        return out
+        if not append:
+            return self._index.find(buf)
+        slots = self._index.add(buf)
+        new = len(self._index) - self.n_k_local
+        if new:
+            self._k_pslot = np.concatenate((self._k_pslot, np.full(new, -1, dtype=np.int64)))
+        return slots
 
     def _lookup(self, keys, append=True):
         """Packed ``owner << 32 | slot`` of every determinant in ``keys`` (``uint64`` chunks, flat), appending the new
@@ -289,16 +271,41 @@ class DistributedSparseMatrix:
     def key_slots(self, keys):
         """K slot of each local ``key`` (this rank owns them all), ``-1`` for one not in K. Not collective."""
         self._need_keys("key_slots")
-        pos = self._kstore.find_rows(keys)
-        out = np.full(len(keys), -1, dtype=np.int64)
-        hit = pos < len(self._kstore)
-        out[hit] = self._slot_of_pos[pos[hit]]
-        return out
+        keys = list(keys)
+        packed = pack_determinants_ordered_cy(keys, np.arange(len(keys), dtype=np.int64), self.cps)
+        return self._index.find(packed)
+
+    def slots_of(self, state):
+        """K slot of each determinant of the :class:`ManyBodyState` ``state``, ``-1`` for one not in K. Rank-local."""
+        self._need_keys("slots_of")
+        return self._index.find(state.packed_keys(self.cps))
+
+    def _packed_keys(self, kslots):
+        """The determinants at K slots ``kslots``, packed."""
+        return self._index.take(np.ascontiguousarray(kslots, dtype=np.int64))
 
     def keys_of(self, kslots):
         """The determinants at K slots ``kslots``."""
         self._need_keys("keys_of")
-        return [self._kstore.key_at(int(self._pos_of_slot[s])) for s in np.asarray(kslots, dtype=np.int64)]
+        packed = self._packed_keys(kslots).reshape(-1, max(self.cps, 1))
+        return [SlaterDeterminant(tuple(words)) for words in packed.tolist()]
+
+    def sorted_k(self):
+        """``(keys, slots)``: the determinants of ``K`` in key order, as a :class:`ManyBodyState` without columns, and
+        the K slot of each. Kept until ``K`` changes. Rank-local."""
+        self._need_keys("sorted_k")
+        if self._sorted is None or len(self._sorted[1]) != self.n_k_local:
+            self._sorted = None
+            self._sorted = self._in_key_order(np.arange(self.n_k_local))
+        return self._sorted
+
+    def _in_key_order(self, kslots):
+        """The determinants at ``kslots`` (no two alike) as a width-0 :class:`ManyBodyState`, and ``order``: row ``i``
+        is the one at ``kslots[order[i]]``."""
+        keys, rows = ManyBodyState.from_packed_keys(self._packed_keys(kslots), self.cps)
+        order = np.empty(len(rows), dtype=np.int64)
+        order[rows] = np.arange(len(rows), dtype=np.int64)
+        return keys, order
 
     def p_keys(self):
         """The determinant of every P slot, in slot order (dead slots included)."""
@@ -340,12 +347,13 @@ class DistributedSparseMatrix:
         unit = ManyBodyState()
         sizes, keys, values = [0], [np.zeros(0, dtype=np.uint64)], [np.zeros(0, dtype=complex)]
         elements = 0
-        for i, slot in enumerate(kslots):
+        for i in range(len(kslots)):
             if elements >= self._batch:
                 break
             if i % _QUEUE_POKE_KETS == 0:
                 queue_progress()  # see _QUEUE_POKE_KETS
-            key = self._kstore.key_at(int(self._pos_of_slot[slot]))
+                some = self.keys_of(kslots[i : i + _QUEUE_POKE_KETS])  # objects for these only
+            key = some[i % _QUEUE_POKE_KETS]
             unit[key] = 1.0
             image = (
                 applyOp(self.hop, unit, cutoff=0) if self._keep is None else self.hop.apply_block(unit, 0.0, self._keep)
@@ -419,7 +427,7 @@ class DistributedSparseMatrix:
         order, so the sorted numbering is the cache-friendly one (the basis' own). **Collective** (epoch)."""
         if not self.alive().all():
             raise ValueError("sort_p_slots needs every P slot live (compact_p_slots first)")
-        order = np.argsort(self._pos_of_slot[self._p_kslot], kind="stable")
+        _keys, order = self._in_key_order(self._p_kslot)
         if self.nnz:
             self._permute_columns(order)
         self._p_kslot = self._p_kslot[order]
@@ -611,21 +619,16 @@ class DistributedSparseMatrix:
                 new_ptr = np.zeros(n + 1, dtype=np.int64)
                 np.cumsum(counts, out=new_ptr[1:])
                 self._segments[i] = (c0, new_ptr, self._compact(np.concatenate(kept_packed)), np.concatenate(kept_data))
-        # The K store holds the P keys in key order; K slot = P slot.
         n_p = self.n_p_local
-        old_pos = self._pos_of_slot[self._p_kslot]
-        order = np.argsort(old_pos, kind="stable")  # P slots in key order
-        kstore = self._kstore
-        self._kstore = ManyBodyState.from_keys([kstore.key_at(int(q)) for q in old_pos[order]])
+        index = KeyIndex(self.cps)
+        index.add(self._packed_keys(self._p_kslot))  # K slot = P slot
+        self._index, self._sorted = index, None
         if len(self._k_diag) == self.n_k_local:
             k_diag = np.array(self._k_diag[self._p_kslot])
             k_diag.flags.writeable = False
             self._k_diag = k_diag
         else:
             self._k_diag = np.zeros(0, dtype=complex)  # recomputed on the next k_diagonal()
-        self._slot_of_pos = order.astype(np.int64)
-        self._pos_of_slot = np.empty(n_p, dtype=np.int64)
-        self._pos_of_slot[order] = np.arange(n_p, dtype=np.int64)
         self._p_kslot = np.arange(n_p, dtype=np.int64)
         self._k_pslot = np.arange(n_p, dtype=np.int64)
         self.keep_frontier = False
@@ -910,11 +913,9 @@ class DistributedSparseMatrix:
         if self._split is None or self._split.width < width:
             self._split = None
             with stage("split_plan"):
-                keys = self._kstore.packed_keys(self.cps).reshape(-1, self.cps)
-                keys = keys[self._pos_of_slot[self._p_kslot[self.alive()]]].reshape(-1)
                 self._split = split_product(
                     self.hop,
-                    keys,
+                    self._packed_keys(self._p_kslot[self.alive()]),
                     self.cps,
                     self.comm,
                     width,
@@ -1002,11 +1003,10 @@ class DistributedSparseMatrix:
             # last call are computed (the growth rule asks at every scored decision; all of K each time was a quarter
             # of the growth's wall time on SMO).
             m = len(self._k_diag)
-            pos = np.sort(self._pos_of_slot[m:])
-            new = ManyBodyState.from_keys([self._kstore.key_at(int(q)) for q in pos]) if m else self._kstore
+            new, order = self._in_key_order(np.arange(m, n))
             diag = np.empty(n, dtype=complex)
             diag[:m] = self._k_diag
-            diag[self._slot_of_pos[pos]] = self.hop.diagonal(new)
+            diag[m + order] = self.hop.diagonal(new)
             diag.flags.writeable = False
             self._k_diag = diag
         return self._k_diag
@@ -1047,8 +1047,6 @@ class DistributedSparseMatrix:
         packed = (owner << 32) | (rows - offsets[owner])
         self._keyless = True
         self._shape = (n_rows, n_cols)
-        self._slot_of_pos = np.arange(n_cols, dtype=np.int64)
-        self._pos_of_slot = np.arange(n_cols, dtype=np.int64)
         self._k_pslot = np.arange(n_cols, dtype=np.int64)
         self._p_kslot = np.arange(n_cols, dtype=np.int64)
         self._alive = np.ones(max(16, n_cols), dtype=np.int8)

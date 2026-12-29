@@ -135,7 +135,8 @@ def test_a_large_block_goes_through_in_rounds(comm, monkeypatch):
     _agree(_both(cut, 4, monkeypatch))
     n_rounds = len(cut._split.rounds)
     assert n_rounds >= 4 and (comm is None or comm.allgather(n_rounds) == [n_rounds] * comm.size)
-    np.testing.assert_allclose(cut.matvec(_block(cut, 4), rows="all"), whole, atol=1e-13)
+    same = cut.key_slots(matrix.keys_of(np.arange(matrix.n_k_local)))  # the rows are numbered as they came
+    np.testing.assert_allclose(cut.matvec(_block(cut, 4), rows="all")[same], whole, atol=1e-13)
     assert cut._buffers.nbytes < 0.7 * matrix._buffers.nbytes
 
 

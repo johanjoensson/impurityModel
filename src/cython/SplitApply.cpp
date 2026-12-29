@@ -14,6 +14,7 @@
 // from one number of each.
 
 #include "SplitApply.h"
+#include "KeyIndex.h"
 #include "ManyBodyOperator.h"
 #include "SlaterDeterminant.h"
 #include <algorithm>
@@ -23,35 +24,14 @@
 namespace split_apply {
 namespace {
 
-using Row = std::uint32_t;   // numbers determinants
+using key_index::Key;
+using key_index::KeyTable;
+using key_index::Row;
 using Small = std::uint16_t; // numbers leads, coefficients and ranks
 constexpr std::size_t kSmallLimit = 65535;
 constexpr Small kNobody = 65535; // the rank of a row that is dropped
 constexpr Row kNoRow = ~Row{0};
 constexpr double kCancelled = 0x1p-46; // what is left of a sum, relative to its terms, when only rounding is
-
-template <int W> struct Key {
-  Word w[W];
-  bool operator==(const Key &o) const {
-    bool same = true;
-    for (int j = 0; j < W; ++j) same &= w[j] == o.w[j];
-    return same;
-  }
-  bool any() const {
-    Word a = 0;
-    for (int j = 0; j < W; ++j) a |= w[j];
-    return a != 0;
-  }
-  Word hash() const {
-    Word h = 0;
-    for (int j = 0; j < W; ++j) {
-      h = (h ^ w[j]) * 0x9E3779B97F4A7C15ULL;
-      h ^= h >> 32;
-    }
-    h *= 0xD6E8FEB86659FD93ULL; // a lead has high bits only, and a table reads the low ones
-    return h ^ (h >> 32);
-  }
-};
 
 template <int W> Key<W> load(const Word *words, std::size_t row) {
   Key<W> key;
@@ -63,73 +43,6 @@ template <int W> int filled(const Key<W> &a, const Key<W> &mask) {
   int n = 0;
   for (int j = 0; j < W; ++j) n += __builtin_popcountll(a.w[j] & mask.w[j]);
   return n;
-}
-
-// Distinct keys, numbered in the order they first appear.
-template <int W> class KeyTable {
-public:
-  explicit KeyTable(std::size_t expected = 0) {
-    std::size_t slots = 64;
-    while (slots < 2 * expected) slots *= 2;
-    m_slots.assign(slots, Slot{0, 0});
-    m_mask = slots - 1;
-    keys.reserve(expected);
-  }
-  void prefetch(Word hash) const { __builtin_prefetch(&m_slots[hash & m_mask]); }
-  // The number of `key`, which is keys.size() - 1 afterwards if it is new.
-  Row number(const Key<W> &key, Word hash) {
-    const std::uint32_t tag = tag_of(hash);
-    for (Word i = hash & m_mask;; i = (i + 1) & m_mask) {
-      const Slot s = m_slots[i];
-      if (s.number == 0) {
-        if (keys.size() >= 0x7FFFFFFE) throw Unsupported("too many determinants on one rank");
-        keys.push_back(key);
-        m_slots[i] = {static_cast<Row>(keys.size()), tag};
-        if (2 * keys.size() > m_mask) grow();
-        return static_cast<Row>(keys.size() - 1);
-      }
-      if (s.tag == tag && keys[s.number - 1] == key) return s.number - 1;
-    }
-  }
-  std::size_t bytes() const { return m_slots.capacity() * sizeof(Slot) + keys.capacity() * sizeof(Key<W>); }
-
-  std::vector<Key<W>> keys;
-
-private:
-  struct Slot {
-    Row number; // plus one; 0: empty
-    std::uint32_t tag;
-  };
-  static std::uint32_t tag_of(Word hash) { return static_cast<std::uint32_t>(hash >> 32); }
-  void grow() {
-    m_slots.assign(2 * m_slots.size(), Slot{0, 0});
-    m_mask = m_slots.size() - 1;
-    for (std::size_t n = 0; n < keys.size(); ++n) {
-      const Word h = keys[n].hash();
-      Word i = h & m_mask;
-      while (m_slots[i].number != 0) i = (i + 1) & m_mask;
-      m_slots[i] = {static_cast<Row>(n + 1), tag_of(h)};
-    }
-  }
-  std::vector<Slot> m_slots;
-  Word m_mask{0};
-};
-
-// Calls visit(i, key, hash) for the n keys key_of(i), with the table's slots fetched ahead.
-template <int W, class KeyOf, class Visit>
-void with_lookahead(const KeyTable<W> &table, std::size_t n, const KeyOf &key_of, const Visit &visit) {
-  constexpr std::size_t kAhead = 16;
-  Key<W> key[kAhead];
-  Word hash[kAhead];
-  for (std::size_t begin = 0; begin < n; begin += kAhead) {
-    const std::size_t m = std::min(kAhead, n - begin);
-    for (std::size_t i = 0; i < m; ++i) {
-      key[i] = key_of(begin + i);
-      hash[i] = key[i].hash();
-      table.prefetch(hash[i]);
-    }
-    for (std::size_t i = 0; i < m; ++i) visit(begin + i, key[i], hash[i]);
-  }
 }
 
 // A list that grows without copying what it has, and is given back piece by piece.
@@ -552,8 +465,8 @@ template <int W> void PlanOf<W>::split_rows(const Word *words, std::size_t n) {
   KeyTable<1> leads(256);
   std::vector<Row> rest(n);
   std::vector<Small> lead(n);
-  with_lookahead(rests, n, [&](std::size_t r) { return op.rest_part(load<W>(words, r)); },
-                 [&](std::size_t r, const Key<W> &key, Word hash) { rest[r] = rests.number(key, hash); });
+  rests.each(n, [&](std::size_t r) { return op.rest_part(load<W>(words, r)); },
+             [&](std::size_t r, const Key<W> &key, Word hash) { rest[r] = rests.number(key, hash); });
   for (std::size_t r = 0; r < n; ++r) {
     const Key<1> bits{{words[W * r] & op.lead_mask}};
     lead[r] = static_cast<Small>(leads.number(bits, bits.hash()));

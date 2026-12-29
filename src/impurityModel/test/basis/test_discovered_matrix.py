@@ -127,9 +127,9 @@ def test_one_application_per_admitted_key_in_any_arrival_order(comm):
 
 
 @pytest.mark.parametrize("comm", COMMS)
-def test_new_rows_take_the_next_slots_in_key_order_and_no_older_slot_moves(comm):
-    """One ``grow`` within a batch registers its own new columns first and then what their images reach, each group in
-    key order. A stored entry names its row by slot, so a slot that moved would silently relabel old columns."""
+def test_new_rows_take_the_next_slots_and_no_older_slot_moves(comm):
+    """One ``grow`` registers its own new columns first, in key order, and then what their images reach. A stored entry
+    names its row by slot, so a slot that moved would silently relabel old columns."""
     op = _operator()
     admitted = _admitted(30)
     mat = DistributedSparseMatrix(op, chunks_per_state=1, comm=comm)
@@ -138,14 +138,18 @@ def test_new_rows_take_the_next_slots_in_key_order_and_no_older_slot_moves(comm)
         fresh = sorted(set(_owned(part, comm)) - set(known))
         reached = {k for d in part for k in applyOp(op, ManyBodyState({d: 1.0}), cutoff=0).keys()}
         mat.grow(_owned(part, comm))
-        known += fresh + sorted(set(_owned(sorted(reached), comm)) - set(known) - set(fresh))
-        assert mat.keys_of(np.arange(mat.n_k_local)) == known
+        now = mat.keys_of(np.arange(mat.n_k_local))
+        n = len(known) + len(fresh)
+        assert now[:n] == known + fresh
+        assert sorted(now[n:]) == sorted(set(_owned(sorted(reached), comm)) - set(now[:n]))
+        known = now
         np.testing.assert_array_equal(mat.key_slots(known), np.arange(len(known)))
 
 
-def test_the_number_of_words_per_determinant_changes_nothing_but_the_keys():
+def test_the_number_of_words_per_determinant_changes_nothing_but_the_keys(monkeypatch):
     """The same operator with its orbitals spread over three words. The spread keeps their order, so key order, signs
     and every slot stay as they are, and all tables must come out identical."""
+    monkeypatch.setenv("MATVEC_APPLY_PLAN", "0")  # a plan lists the elements of a column in an order of its own
 
     def spread(o):
         return o % 4 + 64 * (o // 4)
@@ -167,7 +171,7 @@ def test_the_number_of_words_per_determinant_changes_nothing_but_the_keys():
         three.grow(wide_dets[part])
     assert len(one._segments) > 4, "the fixture must span several batches"
     for a, b in (
-        (one._slot_of_pos, three._slot_of_pos),
+        (one.sorted_k()[1], three.sorted_k()[1]),
         (one._k_pslot, three._k_pslot),
         (one._p_kslot, three._p_kslot),
     ):
@@ -399,6 +403,8 @@ def test_dropping_the_frontier_keeps_the_p_rows_bitwise_and_needs_no_translation
     translates through the K -> P table. Several grow batches and a tiny rewrite chunk cover the segment and
     chunk boundaries; ``sorted_slots`` the single segment a freeze's sort leaves."""
     from impurityModel.ed import DistributedSparseMatrix as dsm
+
+    monkeypatch.setenv("MATVEC_APPLY_PLAN", "0")  # bitwise: the stored entries on both sides of the drop
 
     op = _operator()
     admitted = _admitted(150)
