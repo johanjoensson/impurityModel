@@ -33,18 +33,13 @@ import scipy.sparse as sps
 from mpi4py import MPI
 
 from impurityModel.ed import config
-from impurityModel.ed.ManyBodyUtils import (
-    ManyBodyState,
-    SlaterDeterminant,
-    applyOp,
-    pack_determinants_ordered_cy,
-)
+from impurityModel.ed.ManyBodyUtils import ManyBodyState, applyOp
 from impurityModel.ed.mpi_comm import MatvecExchangePlan, routed_index_lookup
 from impurityModel.ed.solver_trace import note as _trace_note
 from impurityModel.ed.SparseScatter import scatter_discovered
 from impurityModel.ed.work_queue import queue_progress
 
-#: Matrix elements per collective key lookup in :meth:`DistributedSparseMatrix.grow` (~80 MiB of transient).
+#: Matrix elements per collective key lookup in :meth:`DistributedSparseMatrix.grow` (30-50 MiB of transient).
 _GROW_BATCH = 1 << 19
 
 _SLOT_MASK = (1 << 32) - 1
@@ -249,7 +244,7 @@ class DistributedSparseMatrix:
             return
         n_old = self.n_k_local
         self._kstore.merge_keys(new)
-        pos_new = self._kstore.find_rows(new.keys())
+        pos_new = self._kstore.find_rows_packed(new.packed_keys(self.cps), self.cps)
         slot_of_pos = np.empty(n_old + m, dtype=np.int64)
         is_old = np.ones(n_old + m, dtype=bool)
         is_old[pos_new] = False
@@ -268,29 +263,24 @@ class DistributedSparseMatrix:
         cps = self.cps
         rows = self._kstore.find_rows_packed(buf, cps)
         miss = rows == len(self._kstore)
-        if not append:
-            out = np.full(len(rows), -1, dtype=np.int64)
-            out[~miss] = self._slot_of_pos[rows[~miss]]
-            return out
-        if miss.any():
-            chunks = buf.reshape(-1, cps)[miss]
-            self._append_keys(
-                ManyBodyState.from_keys([SlaterDeterminant(tuple(int(c) for c in row)) for row in chunks])
-            )
-            rows = self._kstore.find_rows_packed(buf, cps)
-        return self._slot_of_pos[rows]
+        out = np.full(len(rows), -1, dtype=np.int64)
+        out[~miss] = self._slot_of_pos[rows[~miss]]
+        if append and miss.any():
+            new, new_rows = ManyBodyState.from_packed_keys(buf.reshape(-1, cps)[miss].ravel(), cps)
+            out[miss] = self.n_k_local + new_rows  # the slots _append_keys gives them; no old slot moves
+            self._append_keys(new)
+        return out
 
     def _lookup(self, keys, append=True):
-        """Packed ``owner << 32 | slot`` of every key, appending the new ones to their owner's K store
-        (``append=False``: ``-1`` for a key that is not in ``K``). Collective."""
+        """Packed ``owner << 32 | slot`` of every determinant in ``keys`` (``uint64`` chunks, flat), appending the new
+        ones to their owner's K store (``append=False``: ``-1`` for one that is not in ``K``). Collective."""
 
         def resolve(buf):
             slots = self._slots_of_packed(buf, append)
             return np.where(slots >= 0, (np.int64(self.rank) << 32) | np.maximum(slots, 0), -1)
 
         if self.comm is None:
-            order = np.arange(len(keys), dtype=np.int64)
-            return resolve(pack_determinants_ordered_cy(keys, order, self.cps))
+            return resolve(keys)
         return routed_index_lookup(keys, self.cps, resolve, self.comm)
 
     def key_slots(self, keys):
@@ -364,14 +354,14 @@ class DistributedSparseMatrix:
                 )
                 unit.erase(todo[i])
                 self.n_applied += 1
-                ks = image.keys()
-                counts.append(len(ks))
-                if ks:
-                    out_keys.extend(ks)
+                counts.append(len(image))
+                if len(image):
+                    out_keys.append(image.packed_keys(self.cps))
                     vals.append(np.asarray(image)[:, 0].copy())
-                elements += len(ks)
+                elements += len(image)
                 batch_keys.append(todo[i])
                 i += 1
+            out_keys = np.concatenate(out_keys) if out_keys else np.zeros(0, dtype=np.uint64)
             packed = self._lookup(out_keys, append=self.keep_frontier)
             data = np.concatenate(vals) if vals else np.zeros(0, dtype=complex)
             if not self.keep_frontier and len(packed):

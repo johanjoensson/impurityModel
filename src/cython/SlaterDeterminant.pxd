@@ -12,6 +12,8 @@ cdef extern from "SlaterDeterminant.h" nogil:
         # SlaterDeterminant& operator=(const SlaterDeterminant&)
         size_t hash()
         uint64_t routing_hash()
+        @staticmethod
+        uint64_t routing_hash_of(const CHUNK*, size_t)
         uint64_t routing_hash_nibble()
         uint64_t routing_hash_orbital()
         string to_string()

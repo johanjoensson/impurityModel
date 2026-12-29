@@ -17,8 +17,8 @@ import pytest
 from mpi4py import MPI
 
 from impurityModel.ed.DistributedSparseMatrix import DistributedSparseMatrix
-from impurityModel.ed.ManyBodyUtils import ManyBodyState, applyOp
-from impurityModel.test.basis.test_sparse_matrix_build import _N_BYTES, _all_dets, _operator
+from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant, applyOp
+from impurityModel.test.basis.test_sparse_matrix_build import _N_BYTES, N_ORB, _all_dets, _operator
 from impurityModel.test.support.comms import COMMS
 
 WIDTH = 2
@@ -124,6 +124,61 @@ def test_one_application_per_admitted_key_in_any_arrival_order(comm):
     reference = _matrix(op, comm, mine)
     assert reference.n_applied == len(mine)
     assert mat.nnz == reference.nnz
+
+
+@pytest.mark.parametrize("comm", COMMS)
+def test_new_rows_take_the_next_slots_in_key_order_and_no_older_slot_moves(comm):
+    """One ``grow`` within a batch registers its own new columns first and then what their images reach, each group in
+    key order. A stored entry names its row by slot, so a slot that moved would silently relabel old columns."""
+    op = _operator()
+    admitted = _admitted(30)
+    mat = DistributedSparseMatrix(op, chunks_per_state=1, comm=comm)
+    known = []
+    for part in (admitted[:3], admitted[3:11], admitted[11:]):
+        fresh = sorted(set(_owned(part, comm)) - set(known))
+        reached = {k for d in part for k in applyOp(op, ManyBodyState({d: 1.0}), cutoff=0).keys()}
+        mat.grow(_owned(part, comm))
+        known += fresh + sorted(set(_owned(sorted(reached), comm)) - set(known) - set(fresh))
+        assert mat.keys_of(np.arange(mat.n_k_local)) == known
+        np.testing.assert_array_equal(mat.key_slots(known), np.arange(len(known)))
+
+
+def test_the_number_of_words_per_determinant_changes_nothing_but_the_keys():
+    """The same operator with its orbitals spread over three words. The spread keeps their order, so key order, signs
+    and every slot stay as they are, and all tables must come out identical."""
+
+    def spread(o):
+        return o % 4 + 64 * (o // 4)
+
+    narrow = _operator()
+    wide = ManyBodyOperator({tuple((spread(o), k) for o, k in t): v for t, v in narrow.to_dict().items()})
+    dets = _admitted(40)
+    wide_dets = []
+    for d in dets:
+        words = [0, 0, 0]
+        for o in range(N_ORB):
+            if d[0] >> (63 - o) & 1:
+                words[spread(o) // 64] |= 1 << (63 - spread(o) % 64)
+        wide_dets.append(SlaterDeterminant(tuple(words)))
+    one = DistributedSparseMatrix(narrow, chunks_per_state=1, batch=50)
+    three = DistributedSparseMatrix(wide, chunks_per_state=3, batch=50)
+    for part in (slice(0, 15), slice(10, 40)):
+        one.grow(dets[part])
+        three.grow(wide_dets[part])
+    assert len(one._segments) > 4, "the fixture must span several batches"
+    for a, b in (
+        (one._slot_of_pos, three._slot_of_pos),
+        (one._k_pslot, three._k_pslot),
+        (one._p_kslot, three._p_kslot),
+    ):
+        np.testing.assert_array_equal(a, b)
+    for (c0, indptr, packed, data), (c1, indptr_3, packed_3, data_3) in zip(
+        one._segments, three._segments, strict=True
+    ):
+        assert c0 == c1
+        np.testing.assert_array_equal(indptr, indptr_3)
+        np.testing.assert_array_equal(packed, packed_3)
+        np.testing.assert_array_equal(data, data_3)
 
 
 @pytest.mark.mpi

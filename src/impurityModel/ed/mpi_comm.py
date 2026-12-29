@@ -18,6 +18,7 @@ from impurityModel.ed.ManyBodyUtils import (
     pack_block_fused_cy,
     pack_determinants_cy,
     pack_determinants_ordered_cy,
+    packed_owners,
     unpack_block_fused_cy,
     unpack_determinants_cy,
 )
@@ -385,8 +386,9 @@ def routed_index_lookup(keys, chunks_per_state, resolve, comm):
 
     Parameters
     ----------
-    keys : list[SlaterDeterminant]
-        This rank's queries, in any order; duplicates are kept and answered individually.
+    keys : list[SlaterDeterminant] or np.ndarray
+        This rank's queries, in any order; duplicates are kept and answered individually. An array holds them
+        packed already (flat ``uint64``, ``chunks_per_state`` words each).
     chunks_per_state : int
         ``uint64`` words per determinant. Every key must have exactly this many.
     resolve : callable
@@ -406,23 +408,24 @@ def routed_index_lookup(keys, chunks_per_state, resolve, comm):
     whatever its own query count, including none at all.
     """
     size = comm.size
-    n = len(keys)
     if chunks_per_state < 1:
         raise ValueError(f"chunks_per_state must be >= 1, got {chunks_per_state}")
-
-    dest = np.empty(n, dtype=np.int64)
-    for i, key in enumerate(keys):
-        dest[i] = key.routing_hash() % size
-    # Stable, so queries keep their relative order inside each destination bucket and the
-    # packed layout matches the per-destination counts below.
-    order = np.argsort(dest, kind="stable")
-    send_counts = np.bincount(dest, minlength=size).astype(np.int64) if n else np.zeros(size, dtype=np.int64)
 
     # Packed BEFORE the first collective, deliberately. `pack_determinants_ordered_cy`
     # validates every determinant's width and raises on a mismatch; raising after a collective
     # has run leaves the other ranks waiting in an exchange this one has already left, which
     # turns a loud local error into a hang. Everything that can fail locally fails here.
-    send_buf = pack_determinants_ordered_cy(keys, order, chunks_per_state)
+    if not isinstance(keys, np.ndarray):
+        keys = pack_determinants_ordered_cy(list(keys), np.arange(len(keys), dtype=np.int64), chunks_per_state)
+    elif keys.dtype != np.uint64 or keys.ndim != 1 or len(keys) % chunks_per_state:
+        raise ValueError(f"packed keys must be flat uint64 words, {chunks_per_state} per determinant")
+    dest = packed_owners(keys, chunks_per_state, size)
+    n = len(dest)
+    # Stable, so queries keep their relative order inside each destination bucket and the
+    # packed layout matches the per-destination counts below. (16-bit keys: numpy's stable sort is then linear.)
+    order = np.argsort(dest.astype(np.int16) if size < 2**15 else dest, kind="stable")
+    send_counts = np.bincount(dest, minlength=size).astype(np.int64) if n else np.zeros(size, dtype=np.int64)
+    send_buf = keys.reshape(-1, chunks_per_state)[order].ravel()
 
     recv_counts = np.empty(size, dtype=np.int64)
     comm.Alltoall(send_counts, recv_counts)
