@@ -95,6 +95,43 @@ cdef class SplitPlan:
                 <complex_cpp[double]*>&out[0, 0]
             )
 
+    def columns(self, const int64_t[::1] numbers):
+        """The matrix elements, by determinant of the plan.
+
+        Parameters
+        ----------
+        numbers : array of int64
+            What to call each row of the output: first those of rank 0, then those of rank 1, and so on, in the order
+            in which :meth:`keys` has their determinants. A row with a negative number is left out.
+
+        Returns
+        -------
+        indptr, rows, values : np.ndarray
+            The elements ``[indptr[i], indptr[i + 1])`` are those of determinant ``i``: the numbers of their rows
+            (``int64``), none twice and in no particular order, and their values. None is zero.
+        """
+        counts = self.counts(0, len(self))
+        if numbers.shape[0] != counts.sum():
+            raise ValueError(f"{numbers.shape[0]} numbers for {counts.sum()} rows")
+        cdef Py_ssize_t n = <Py_ssize_t>self.n_rows
+        cdef int64_t[::1] start = np.cumsum(counts) - counts
+        indptr = np.zeros(n + 1, dtype=np.int64)
+        cdef int64_t[::1] sizes = indptr[1:]
+        if n and numbers.shape[0]:
+            with nogil:
+                dereference(self.p).column_sizes(&numbers[0], &start[0], &sizes[0])
+        np.cumsum(indptr, out=indptr)
+        rows, values = np.empty(indptr[n], dtype=np.int64), np.empty(indptr[n], dtype=complex)
+        cdef int64_t[::1] next_ = indptr[:n].copy()
+        cdef int64_t[::1] rows_ = rows
+        cdef double complex[::1] values_ = values
+        if rows_.shape[0]:
+            with nogil:
+                dereference(self.p).columns(
+                    &numbers[0], &start[0], &next_[0], &rows_[0], <complex_cpp[double]*>&values_[0]
+                )
+        return indptr, rows, values
+
     @property
     def nbytes(self):
         return dereference(self.p).bytes()

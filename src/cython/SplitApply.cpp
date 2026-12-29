@@ -238,7 +238,11 @@ Program<W>::Program(const Strings &s, const std::vector<Bound> &bounds, int lead
   }
   real = imaginary <= 0x1p-53 * largest;
   using RestOp = std::vector<Word>; // need, care, flip, below of every word
-  std::map<RestOp, std::vector<std::pair<Action, Complex>>> by_rest;
+  struct Total {
+    Complex coeff{0.0};
+    double size{0.0}; // of its terms, all taken positive
+  };
+  std::map<RestOp, std::map<Action, Total>> by_rest; // strings that do the same are added up
   for (std::size_t t = 0; t < s.n_terms; ++t) {
     Key<W> occ, vac, fl, be;
     bool never = false;
@@ -261,7 +265,9 @@ Program<W>::Program(const Strings &s, const std::vector<Bound> &bounds, int lead
     } else {
       RestOp op;
       for (int j = 0; j < W; ++j) op.insert(op.end(), {r_need.w[j], r_care.w[j], r_flip.w[j], r_below.w[j]});
-      by_rest[op].push_back({lead, s.coeff[t]});
+      Total &total = by_rest[op][lead];
+      total.coeff += s.coeff[t];
+      total.size += std::abs(s.coeff[t]);
     }
   }
   n_rest_ops = by_rest.size();
@@ -277,7 +283,9 @@ Program<W>::Program(const Strings &s, const std::vector<Bound> &bounds, int lead
       flip[j * stride + u] = op[4 * j + 2];
       below[j * stride + u] = op[4 * j + 3];
     }
-    for (const auto &[lead, c] : strings) {
+    for (const auto &[lead, total] : strings) {
+      const Complex c = total.coeff;
+      if (std::abs(c) <= kCancelled * total.size) continue;
       const auto a = action_number.insert({lead, static_cast<std::uint32_t>(actions.size())});
       if (a.second) actions.push_back(lead);
       const auto k = coeff_number.insert({{c.real(), c.imag()}, static_cast<std::uint32_t>(coeffs.size())});
@@ -328,6 +336,9 @@ public:
   void count(std::size_t first, std::size_t last, std::int64_t *per_rank) const override;
   void product(const Complex *x, std::size_t stride, std::size_t width, std::size_t first, std::size_t last,
                const std::int64_t *start, Complex *out) override;
+  void column_sizes(const std::int64_t *number, const std::int64_t *start, std::int64_t *sizes) const override;
+  void columns(const std::int64_t *number, const std::int64_t *start, std::int64_t *next, std::int64_t *rows,
+               Complex *values) const override;
   std::size_t bytes() const override;
 
 protected:
@@ -366,6 +377,8 @@ private:
   template <int P, bool Real>
   void sum(const double *x, std::size_t stride, std::size_t width, std::size_t first, std::size_t last,
            std::int64_t *next, double *out);
+  template <class Visit>
+  void each_element(const std::int64_t *number, const std::int64_t *start, const Visit &visit) const;
 
   bool m_real;
   const std::vector<Complex> &m_coeffs; // the program's
@@ -449,6 +462,47 @@ void PlanBody::sum(const double *x, std::size_t stride, std::size_t width, std::
       for (std::size_t c = 0; c < p; ++c) row[c] = 0.0;
     }
   }
+}
+
+// Calls visit(column, number of the row, element) for the nonzero elements. No pair comes twice: strings that act alike
+// were added up, and two different ones that act on the rest never take a determinant to the same one, as they have at
+// most two operators.
+template <class Visit>
+void PlanBody::each_element(const std::int64_t *number, const std::int64_t *start, const Visit &visit) const {
+  std::vector<std::int64_t> next(start, start + m_n_ranks), row_of(m_leads.size());
+  const auto element = [&](Row column, Small lead, Complex value) {
+    if (m_real) value = value.real();
+    if (row_of[lead] >= 0 && value != 0.0) visit(column, row_of[lead], value);
+  };
+  for (std::size_t t = 0; t < n_parts(); ++t) {
+    for (std::size_t k = m_out_ptr[t]; k < m_out_ptr[t + 1]; ++k) {
+      row_of[m_out[k].lead] = m_out[k].rank == kNobody ? -1 : number[next[m_out[k].rank]++];
+    }
+    if (t < m_n_in && m_rest_kept[t]) {
+      for (Row r = m_row_ptr[t]; r < m_row_ptr[t + 1]; ++r) {
+        const Small i = m_row_lead[r];
+        if (m_lead_kept[i]) element(m_row[r], i, m_lead_diag[i] + m_rest_diag[t]);
+        for (Row e = m_link_ptr[i]; e < m_link_ptr[i + 1]; ++e) element(m_row[r], m_link_to[e], m_link_coeff[e]);
+      }
+    }
+    for (std::size_t e = m_hop_ptr[t]; e < m_hop_ptr[t + 1]; ++e) {
+      element(m_hops[e].row, m_hops[e].lead, m_coeffs[m_hops[e].coeff]);
+    }
+  }
+}
+
+void PlanBody::column_sizes(const std::int64_t *number, const std::int64_t *start, std::int64_t *sizes) const {
+  std::fill(sizes, sizes + m_row.size(), 0);
+  each_element(number, start, [&](Row column, std::int64_t, Complex) { ++sizes[column]; });
+}
+
+void PlanBody::columns(const std::int64_t *number, const std::int64_t *start, std::int64_t *next, std::int64_t *rows,
+                       Complex *values) const {
+  each_element(number, start, [&](Row column, std::int64_t row, Complex value) {
+    const std::int64_t at = next[column]++;
+    rows[at] = row;
+    values[at] = value;
+  });
 }
 
 template <int W> class PlanOf final : public PlanBody {

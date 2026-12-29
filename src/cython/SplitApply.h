@@ -54,6 +54,12 @@ public:
   // for two threads at once.
   virtual void product(const Complex *x, std::size_t stride, std::size_t width, std::size_t first, std::size_t last,
                        const std::int64_t *start, Complex *out) = 0;
+  // The matrix elements by column: column i holds what the i-th determinant contributes to every row. number[k] is
+  // what to call row k, the rows of all parts placed as `keys` places them; a row with a negative number is left out,
+  // and so is an element that is zero. First the sizes of the columns, then the elements, column i's from next[i] on.
+  virtual void column_sizes(const std::int64_t *number, const std::int64_t *start, std::int64_t *sizes) const = 0;
+  virtual void columns(const std::int64_t *number, const std::int64_t *start, std::int64_t *next, std::int64_t *rows,
+                       Complex *values) const = 0;
   virtual std::size_t bytes() const = 0;
 };
 

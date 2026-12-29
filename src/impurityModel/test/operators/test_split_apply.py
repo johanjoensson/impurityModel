@@ -150,6 +150,63 @@ def test_strings_that_cancel_make_no_row():
         assert _words(det, 1) in rows
 
 
+def _columns(plan, seed=0, leave_out=0.0):
+    """The matrix elements of ``plan``, a list with ``{words of the determinant: element}`` per column, asked for with
+    the rows numbered at random and a part of them left out; and the determinants that were."""
+    counts = plan.counts(0, len(plan))
+    keys = np.zeros(int(counts.sum()) * plan.chunks_per_state, np.uint64)
+    plan.keys(0, len(plan), np.cumsum(counts) - counts, keys)
+    words = list(map(tuple, keys.reshape(-1, plan.chunks_per_state).tolist()))
+    rng = np.random.default_rng(seed)
+    numbers = rng.permutation(len(words)) + (5 << 32)
+    out = rng.random(len(words)) < leave_out
+    names = dict(zip(numbers.tolist(), words, strict=True))
+    indptr, rows, values = plan.columns(np.where(out, -1, numbers))
+    assert indptr[0] == 0 and len(indptr) == plan.n_rows + 1 and len(rows) == len(values) == indptr[-1]
+    assert (values != 0).all()
+    columns = [dict(zip((names[r] for r in rows[a:b].tolist()), values[a:b, None])) for a, b in pairwise(indptr)]
+    assert sum(map(len, columns)) == len(rows)  # no element comes twice
+    return columns, {w for w, o in zip(words, out, strict=True) if o}
+
+
+@pytest.mark.parametrize("real", [False, True], ids=["complex", "real"])
+@pytest.mark.parametrize("n_lead, n_orb, n_chunks", SHAPES)
+def test_columns_are_the_images_of_the_determinants(n_lead, n_orb, n_chunks, real):
+    rng = random.Random(n_orb + real)
+    op = _hamiltonian(rng, n_lead, n_orb, real)
+    determinants = _determinants(rng, n_orb, 40, n_lead)
+    plan = SplitPlan(op, _pack(determinants, n_chunks), n_chunks, 5)
+    images = [_expected(op, [d], np.ones((1, 1), complex), n_chunks) for d in determinants]
+    whole, _ = _columns(plan)
+    for got, image in zip(whole, images, strict=True):
+        assert_matches(got, image)
+    some, out = _columns(plan, leave_out=0.3)
+    assert out
+    for got, image in zip(some, images, strict=True):
+        assert_matches(got, {d: x for d, x in image.items() if d not in out})
+
+
+def test_strings_that_do_the_same_make_one_element():
+    """An operator may name a hop twice, with its operators in another order."""
+    det = frozenset({1, 7})
+    for second, element in ((0.25, 0.75), (1.0, None)):  # c_7 c^+_0 is -c^+_0 c_7
+        terms = {((0, "c"), (7, "a")): 1.0, ((7, "a"), (0, "c")): second, ((1, "c"), (0, "c"), (0, "a"), (1, "a")): 1.0}
+        op = ManyBodyOperator(terms)
+        (column,), _ = _columns(SplitPlan(op, _pack([det], 1), 1))
+        assert_matches(column, _expected(op, [det], np.ones((1, 1), complex), 1))
+        assert len(column) == (element is not None)
+        assert element is None or abs(abs(column[_words({0, 1}, 1)][0]) - element) < 1e-15
+
+
+def test_columns_of_nothing():
+    op = _hamiltonian(random.Random(1), 4, 20)
+    indptr, rows, values = SplitPlan(op, np.zeros(0, np.uint64), 1, 3).columns(np.zeros(0, np.int64))
+    assert indptr.tolist() == [0] and len(rows) == len(values) == 0
+    plan = SplitPlan(op, _pack([{1, 15}], 1), 1, 3)
+    with pytest.raises(ValueError, match="numbers for"):
+        plan.columns(np.zeros(1, np.int64))
+
+
 RESTRICTIONS = {
     "impurity": ({frozenset(range(6)): (2, 3)}, None),
     "bath": ({frozenset(range(6, 40)): (10, 14)}, None),
