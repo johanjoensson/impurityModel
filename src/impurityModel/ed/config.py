@@ -517,7 +517,7 @@ GS_MATVEC_EXCHANGE_BYTES = Knob(
 MATVEC_DIRECT_READS = Knob(
     name="MATVEC_DIRECT_READS",
     kind="bool",
-    default=False,
+    default=True,
     group="groundstate",
     doc="""Compute the stored-matrix product on a fixed basis by reading the other ranks' vectors instead of sending
     partial sums. The stored `P H P` is Hermitian, so a rank gets its own rows from the columns it already stores
@@ -525,9 +525,10 @@ MATVEC_DIRECT_READS = Knob(
     (rows from other nodes are sent once per node). Measured on Dardel, two groups of 64 ranks on a node, four
     vectors: CrI3 455 to 73 ms per product, UO2 100 to 8.9 ms, SrMnO3 81 to 9.0 ms. It applies to the ground-state
     eigensolvers and to every Green's-function recurrence on a finished basis; while a basis grows the product is
-    unchanged. Results differ from the sent sums by rounding (another order of summation). The copy is bounded by
-    `GS_MATVEC_EXCHANGE_BYTES` per rank of the node. Without shared memory, or when the stored matrix turns out not
-    to be Hermitian, the product falls back to sending.""",
+    unchanged. The copy is bounded by `GS_MATVEC_EXCHANGE_BYTES` per rank of the node. Without shared memory, or when
+    the stored matrix turns out not to be Hermitian, the product falls back to sending. `0` always sends: the results
+    differ by rounding (another order of summation), and with a communicator over tens of nodes sending can be the
+    cheaper one, because every node receives the whole vector.""",
 )
 
 

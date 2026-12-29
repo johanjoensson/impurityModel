@@ -15,9 +15,9 @@ nothing is renumbered when ``K`` grows. ``rows="all"`` returns the ``K`` rows; `
 only the rows that are in ``P`` (the frozen recurrence's ``P H P``), translated through a per-epoch
 table of every rank's ``K -> P slot`` map.
 
-**Reading instead of sending** (``MATVEC_DIRECT_READS``, ``rows="P"`` only). ``P H P`` is Hermitian, so row ``j`` of
-the product is ``sum_i conj(H_ij) x_i`` over the stored column ``j``: a rank computes its own rows from its own
-columns, given ``x``. The ranks of a node hold one copy of ``x`` together
+**Reading instead of sending** (``MATVEC_DIRECT_READS``, on by default; ``rows="P"`` only). ``P H P`` is Hermitian, so
+row ``j`` of the product is ``sum_i conj(H_ij) x_i`` over the stored column ``j``: a rank computes its own rows from
+its own columns, given ``x``. The ranks of a node hold one copy of ``x`` together
 (:class:`~impurityModel.ed.node_shared.NodeSharedVector`) and no partial sum is ever sent. While the frontier is
 stored, the entries of each column with a row in ``P`` are moved to its front once per epoch, with a 4-byte note of
 where each one reads, so that the product never walks over the others. The rows of ``K`` outside ``P`` have no column
@@ -235,6 +235,8 @@ class DistributedSparseMatrix:
 
     @property
     def nbytes(self):
+        """Bytes this rank holds. What the first reading product adds (at most 4 per stored element, and this rank's
+        share of the node's copy of the input) counts once it exists."""
         seg = sum(ip.nbytes + pk.nbytes + d.nbytes for _, ip, pk, d in self._segments)
         return int(
             seg

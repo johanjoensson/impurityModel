@@ -73,9 +73,9 @@ need not equal the column partition and nothing is renumbered when `K` grows. Th
 matrix per `(H, restrictions)` across its cycles and `set_p_keys` grows, truncates and renumbers it; the GF
 recurrence (`gf_recurrence.py`) grows it incrementally. The exchange is `mpi_comm.MatvecExchangePlan`
 (`Neighbor_alltoallv`); one rank takes a plan-less path through the same scatter kernel. With `MATVEC_DIRECT_READS`
-the `P` rows are computed without sending partial sums: the stored `P H P` is Hermitian, so row `j` is read off the
-stored column `j` (`SparseGather.h`), from one copy per node of the input block (`node_shared.NodeSharedVector`). The
-`K` rows a growing basis needs have no column to read and are always scattered.
+(on by default) the `P` rows are computed without sending partial sums: the stored `P H P` is Hermitian, so row `j` is
+read off the stored column `j` (`SparseGather.h`), from one copy per node of the input block
+(`node_shared.NodeSharedVector`). The `K` rows a growing basis needs have no column to read and are always scattered.
 
 The restart logic (thick restart, locking, energy-window mode, result assembly) lives in `ed/trlm.py`
 (`trlm`), on distributed dense blocks only.
