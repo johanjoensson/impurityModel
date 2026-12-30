@@ -334,9 +334,10 @@ The projection is *not* harmless for derived quantities: a causal $G_P$ does **n
 $\Sigma = G_0^{-1} - G_P^{-1}$ causal, because the missing spectral weight enters through the
 inverse. Measured on FCC Ni at $C = 4\times10^5$: every method's $\Sigma(i\omega_n)$ —
 including per-frequency solves converged to $10^{-8}$ — violates
-$\mathrm{Im}\,\Sigma_{ii} \le 0$ and is rejected by the physicality guard. When the cap binds
-this hard, the resolution is more retained weight (larger cap, more ranks) or a better
-subspace, not a different solver.
+$\mathrm{Im}\,\Sigma_{ii} \le 0$. When the cap binds
+this hard, the resolution is more retained weight (larger cap, more ranks), a better
+subspace, or another way to get $\Sigma$ from the same subspace (the improved estimator of
+section 6.1), not a different solver.
 
 ### 3.5 Work distribution
 
@@ -521,7 +522,7 @@ states and filtered eigensolvers, where the fixed-basis assumption holds.
 ### 6.1 Dyson equation on the fitted model
 
 With the interacting $G$ from any method above, the impurity self-energy per Green's-function
-block is (`selfenergy.get_sigma`)
+block is (`sigma.get_sigma`)
 
 $$
 \Sigma(z) \;=\; G_0^{-1}(z) - G^{-1}(z), \qquad
@@ -541,17 +542,60 @@ $$
 
 Both $\Sigma(i\omega_n)$ (for the DMFT cycle) and $\Sigma(\omega + i\delta)$ (for analysis)
 come from the same machinery, differing only in the mesh handed to the Green's-function
-driver. Two error-propagation facts to keep in mind:
+driver. Three facts about the errors to keep in mind:
 
 * **The inversion amplifies where $|G|$ is small.** $\delta\Sigma \sim G^{-1}\,\delta G\,G^{-1}$,
   so between spectral features (small $|G|$) a Green's-function error is magnified — the
   measured reason the per-frequency driver's default residual tolerance ($10^{-8}$) had to be
   tightened (and its stagnating points GMRES-rescued) before $\sigma^{\mathrm{real}}$ at
   $\delta = 10^{-2}$ matched the recurrence.
-* **A bath pole amplifies.** For a scalar block $\operatorname{Im}\Sigma = \delta - \operatorname{Im}\Delta(\omega + i\delta) + \operatorname{Im}G/|G|^2$. Near a bath level $\varepsilon_k$ the hybridization is $-\operatorname{Im}\Delta \approx |W_k|^2/\delta$ and $G \approx -1/\Delta$, so $\operatorname{Im}\Sigma$ is the difference of two numbers of order $|W_k|^2/\delta$, and $|G|^{-2} \approx |W_k|^4/\delta^2$ turns an absolute error of $10^{-5}$ in $G$ into $10^{-3}$ in $\Sigma$ when $|W_k|^2/\delta$ dominates $|\omega - \varepsilon_d - \operatorname{Re}\Delta - \operatorname{Re}\Sigma|$ (check it against the saved $G$, not the asymptotic form). The causality attribution of `calc_selfenergy` reads the nearest bath level for this reason.
-* **Truncation is not causal in $\Sigma$** (section 3.4): the physicality guard
-  (`check_greens_function` / the $\mathrm{Im}\,\Sigma_{ii} \le 0$ check) is the last line of
-  defense and *raising* is collective (`_raise_together`) so no MPI rank deadlocks.
+* **A bath pole amplifies.** For a scalar block $\operatorname{Im}\Sigma = \delta - \operatorname{Im}\Delta(\omega + i\delta) + \operatorname{Im}G/|G|^2$. Near a bath level $\varepsilon_k$ the hybridization is $-\operatorname{Im}\Delta \approx |W_k|^2/\delta$ and $G \approx -1/\Delta$, so $\operatorname{Im}\Sigma$ is the difference of two numbers of order $|W_k|^2/\delta$, and $|G|^{-2} \approx |W_k|^4/\delta^2$ turns an absolute error of $10^{-5}$ in $G$ into $10^{-3}$ in $\Sigma$ when $|W_k|^2/\delta$ dominates $|\omega - \varepsilon_d - \operatorname{Re}\Delta - \operatorname{Re}\Sigma|$ (check it against the saved $G$, not the asymptotic form).
+* **Truncation is not causal in $\Sigma$** (section 3.4). The run looks at the eigenvalues of
+  $(\Sigma - \Sigma^\dagger)/2i$ (`causality.find_violation`). A block with a positive one is
+  computed again as follows.
+
+#### The symmetric improved estimator
+
+Instead of subtracting two large inverses one can compute what is left of them [28, 29]. With
+$H = H_0 + H_{\mathrm{int}}$ and $q_a = [c_a, H_{\mathrm{int}}]$ the equations of motion give
+
+$$
+\Sigma(z) \;=\; \Sigma_{HF} + G_{qq}(z) - G_{qc}(z)\, G^{-1}(z)\, G_{cq}(z), \qquad
+(\Sigma_{HF})_{ab} = \langle \{ q_a, c^\dagger_b \} \rangle .
+$$
+
+All four functions come from one calculation with the $2n$ operators $(c, q)$ instead of the $n$
+operators $c$ (`sigma_estimators.ImprovedEstimator`; `sigma_method = "improved"`).
+
+* **It is causal by construction.** The last two terms are the inverse of the lower right block of
+  $\left(\begin{smallmatrix} G & G_{cq} \\ G_{qc} & G_{qq} \end{smallmatrix}\right)^{-1}$. The
+  recurrence gives a causal matrix function whatever determinants it leaves out, and inverting it,
+  taking a diagonal block and inverting again keeps that.
+* **Errors are not amplified by $G^{-1}$.** With $\Sigma' = \Sigma - \Sigma_{HF}$ and the operators $q'$
+  of the next point, errors of the four functions change $\Sigma$ by
+  $\delta G_{qq} - \Sigma'\,\delta G_{cq} - \delta G_{qc}\,\Sigma' + \Sigma'\,\delta G\,\Sigma'$. In the Dyson
+  equation $\delta G$ is multiplied by $G^{-1}$ on both sides.
+* **The static part is taken out first.** The operators that are used are
+  $q' = q - \Sigma_{HF}\, c$. Taking a multiple of $c$ out of $q$ does not change the formula, but
+  $\Sigma_{HF}$ is up to a hundred times larger than what fluctuates, and left in $q$ it would have to
+  cancel between the last two terms. This is a Gram–Schmidt step on the operators:
+  $\langle\{q', c^\dagger\}\rangle = 0$, and $\langle\{q', q'^\dagger\}\rangle$ is the first moment of
+  $\Sigma$. What a thermal state makes of $(c, q')$ is then orthonormalized by a QR
+  factorization that begins with $c$.
+* **The square root of the overlap matrix is not needed**, and would lose digits: $S^{-1/2}$
+  (Löwdin) treats $c$ and $q$ alike, so what is special about $q$ becomes a small difference of
+  large numbers. The relative error of $\Sigma'$ in a small model, by block Lanczos in double precision:
+
+  | fluctuating / static part | $S^{-1/2}$ | QR beginning with $c$ | $q'$, then QR |
+  |---|---|---|---|
+  | $3\cdot10^{-3}$ | $5\cdot10^{-10}$ | $1\cdot10^{-13}$ | $3\cdot10^{-14}$ |
+  | $3\cdot10^{-5}$ | $1\cdot10^{-5}$ | $2\cdot10^{-11}$ | $7\cdot10^{-15}$ |
+  | $3\cdot10^{-7}$ | $6\cdot10^{-2}$ | $2\cdot10^{-9}$ | $5\cdot10^{-15}$ |
+
+* **What it costs.** Twice as many operators, 2.5 to 5.5 times the time on real shells. An
+  inaccurate ground state still gives an inaccurate self-energy, only a causal one. And
+  $q'$ acts on up to three orbitals at once, so narrow occupation windows can cut off part of its
+  weight; the run compares it with the exact first moment and says so.
 
 When RSPt requests it, the solver also *determines* the double counting: shift the impurity
 levels until a chosen spectral peak sits at a target energy (`fixed_peak_dc`), the *midpoint* of
@@ -581,7 +625,7 @@ RAM by the memory model below), `dN=None`. The diagnostics report printed at the
 run is the honest summary — read it: `thermal_cut` (ensemble truncation → auto-retry),
 `basis_cap` (cap hit; result exact on the retained subspace), `lanczos` (solver
 convergence, GMRES rescues), `mesh_density` (quadrature quality at the given $\delta$),
-`causality` (hard failure). The memory model
+`causality` (of $G$, where a violation is a numerical failure and ends the run). The memory model
 (`memory_estimate.estimate_gf_peak_bytes`) prices a run as
 
 $$
@@ -675,7 +719,7 @@ shrink it: the occupation restrictions (§1.4) and the determinant cap (§3.4).
 | knob | meaning | guidance |
 |---|---|---|
 | `reort` | ghost suppression vs Krylov store (§2.3, §3.2) | `none` (with the local pass, §2.3) for resolvents (default); `partial` when eigen-accuracy of the recurrence itself matters |
-| `truncation_threshold` | determinant cap = the memory budget (§3.4) | `None` → auto-size from RAM; watch `basis_cap` + `causality` diagnostics |
+| `truncation_threshold` | determinant cap = the memory budget (§3.4) | `None` → auto-size from RAM; watch the `basis_cap` diagnostic and the messages about causality |
 | `dN` (+ `imp/val/con_change`) | charge-fluctuation window of the excited sector (§1.4) | physical prior; measured **ineffective on metals** (FCC Ni: no reduction, 12% slower) |
 | `slaterWeightMin` | amplitude cutoff on states/seeds | sets the accuracy floor $\sim$`slaterWeightMin`$^2$ of the CF monitor |
 | `delta` | broadening: resolution on the real axis, core-hole lifetime in spectra | smaller δ = harder solves near poles (§4.2); mesh must resolve it (`check_mesh_density`) |
@@ -737,3 +781,7 @@ shrink it: the occupation restrictions (§1.4) and the determinant cap (§3.4).
 26. F. de Groot and A. Kotani, *Core Level Spectroscopy of Solids* (CRC Press, 2008).
 27. M. W. Haverkort, M. Zwierzycki, O. K. Andersen, *Multiplet ligand-field theory using
     Wannier orbitals*, Phys. Rev. B **85**, 165113 (2012).
+28. F. B. Kugler, *Improved estimator for numerical renormalization group calculations of the
+    self-energy*, Phys. Rev. B **105**, 245132 (2022).
+29. A. Zacinskis et al., *Symmetric estimator for discrete self-energy of discrete many-body
+    systems*, arXiv:2605.04974 (2026).

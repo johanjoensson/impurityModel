@@ -61,8 +61,8 @@ the moments clear it: masks are sticky on the operator object and cannot be read
 
 ## Self-energy estimators (`sigma_estimators.py`)
 
-`calc_selfenergy` asks a `SelfEnergyEstimator` (picked by `SolverOptions.sigma_method`) three
-things:
+`selfenergy_from_ground_state` asks a `SelfEnergyEstimator` (`make_estimator`, from
+`SolverOptions.sigma_method`) three things:
 
 - **`operator_families(block, solver_basis)`** returns `(X^dag, X)`, the operators the
   pipeline resolves for one block. `get_Greens_function(operator_families=...)` builds one
@@ -71,15 +71,18 @@ things:
   `c`, and the anticommutator sum rule is checked on those columns.
 - **`impurity_gf(g_family, block)`** returns the impurity `G` inside the family's `G`: the
   leading block.
-- **`sigma(mesh, g_families, ...)`** returns the self-energy read off the family's `G`.
+- **`sigma(mesh, g_families, ...)`** returns the self-energy read off the family's `G`, and the
+  terms it was computed from. The check for causality allows for their rounding errors.
 
-`DysonEstimator` is the production estimator: `X = c` and `Σ = G0^-1 - G^-1` (`sigma.get_sigma`).
-The symmetric improved estimator plugs in here. It resolves `X = [c, q]` with
-`q = [c, H_int]`, a `2n`-wide family, taking `H_int` from `SolverBasis.h_int` (`h - h0_solve`,
-built lazily, so the Dyson path never pays for a copy of the Coulomb operator). The
-test-only stub in `test/gf/test_gf_operator_families.py` checks two things:
-- the stub family's full `2n x 2n` `G` against the exact Lehmann oracle, on every kernel;
-- its seed-Gram cross block `<{q_a, c_b^dag}>` against production's `sigma_static`.
+`DysonEstimator` is the default: `X = c` and `Σ = G0^-1 - G^-1` (`sigma.get_sigma`).
+
+`ImprovedEstimator` resolves `X = [c, q']` with `q' = [c, H_int] - Σ_HF c`, a `2n`-wide family, and its
+self-energy is causal whatever is left out ([theory](greens_function_theory.md), section 6.1). It
+takes `H_int` from `SolverBasis.h_int` (`h - h0_solve`, built lazily, so the Dyson path never pays
+for a copy of the Coulomb operator) and `Σ_HF` from the moments, which are therefore computed
+before the Green's functions. A block whose Dyson self-energy fails the check is solved a second
+time with it (`_Calculation.repair`), for all charge sectors, because one block cannot mix
+families of different width.
 
 ## Resolvent kernel
 
@@ -212,7 +215,7 @@ the solve it is judging.
   (`gf_shift_recycling.py`).
 - A new distribution/parallelism concern → `gf_units.run_units_distributed` and
   `basis_split.py`; read [`mpi_model.md`](mpi_model.md) first.
-- A new self-energy estimator → `sigma_estimators.py` (the protocol, `DysonEstimator`, the
-  registry); the family reaches the engine through `get_Greens_function(operator_families=...)`.
+- A new self-energy estimator → `sigma_estimators.py` (the protocol and `make_estimator`) and
+  `config.SIGMA_METHODS`; the family reaches the engine through `get_Greens_function(operator_families=...)`.
 - A new unit kind → `gf_engine.py` (the unit kernel and reassembly) and
   `gf_units.enumerate_gf_units` (operator groups of any width).

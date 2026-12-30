@@ -16,11 +16,9 @@ determinants it kept and how it ended:
 | `frozen at the cap` | the unit wanted more determinants than the determinant cap allows; its result is truncated | raise the cap, or keep refinement on (`gf_refine_rounds`) so the cap is spent on the determinants that matter |
 | `stopped at the memory limit` | the unit ran out of the memory the run was allowed; its size is what fitted | give the run more memory (more nodes, or fewer ranks per node: replicated data is paid once per rank on a node), then re-run |
 
-If the self-energy is not causal (a spectral function with negative weight), the run stops and prints which orbital
-block fails, at which frequency and by how much, followed by a *likely cause* and *what to change*. Units that hit a
-limit are named first because they are the usual cause; otherwise the determinant sets were cut too coarsely near a
-weakly coupled bath level, and lowering `gf_prune_tol` (or `slater_min`) restores them. A larger broadening `delta`
-always makes the problem easier at the price of resolution.
+If the self-energy is not causal (a spectral function with negative weight), the run prints which orbitals fail, at which
+frequency and by how much, and computes them again with an estimator whose self-energy is always causal. What limits the
+accuracy then, and what to change, is in [known issues](known_issues.md).
 
 The sections below describe the mechanism in the terms a developer needs.
 
@@ -59,8 +57,10 @@ ask for pruning) now get pruned growth at `DEFAULT_GF_PRUNE_TOL` (1e-3), which s
 the frontier no longer carries weight. `gf_prune_tol = 0` runs the unpruned growth to the cap or to closure. An input
 that still carries a removed option fails with the reader's unknown-key error.
 
-If a self-energy fails the causality check, `calc_selfenergy` attributes it per block (cap or guard state, the
-nearest bath pole weighted by the block's own hybridisation) and says which knob to turn. Before that, a block that fails although some of its units were not limited by the cap or the memory is re-solved once with a finer selection (`RefineSpec.grow_tol` x0.1, twice the rounds) and re-judged.
+If a self-energy fails the causality check, its block is solved again with the improved estimator
+(`sigma_estimators.ImprovedEstimator`), not with a finer selection. Where the ground state limits the result a finer
+selection does not help, and a unit that the cap or the memory stopped gets worse: it spends the same room on fewer
+steps of the recurrence.
 
 ## Category A — amplitude cuts inside an already-decided support
 
@@ -188,8 +188,7 @@ then inside the whole budget. The unit line names the rule that grew it, and whe
 
 Limits. A unit with no real-frequency evaluation mesh (Matsubara only), one whose matrix mode is not `discovered`, or
 one without the memory for even the halved mesh, falls back to the amplitude rule with `gf_prune_tol = 1e-3` and says
-so in its log. The re-solve of a failing block
-(`gf_prune_tol`) does not run under `gf_pt2_tol`. Refinement acts on cap-frozen units only. Unmeasured: complex
+so in its log. Refinement acts on cap-frozen units only. Unmeasured: complex
 Hamiltonians, chunks wider than 2 states, cap-bound units other than SMO unit 7, Sigma on NiO and FCC Ni, NiO PM above
 about 50k rows, rank-count invariance on real archives, memory on NiO and FCC Ni.
 
@@ -244,8 +243,8 @@ holds two clusters 120 Ry apart. If no other stop can be reached, the unit runs 
 
 `closed`, `stalled`, `frozen` and `frozen_small` end the growth pass, and the driver restarts from the seeds on the final `P`.
 A closed support also freezes (`SupportDecisions.freeze_closed`: frozen, not `cap_hit`), so a unit that does not
-prune continues frozen in the same pass. It is reported as `closed` (cap_info, `UnitRecord`), and the
-acausal-block re-solve skips it: it already holds every determinant `H` reaches. Closure is a replicated count, of
+prune continues frozen in the same pass. It is reported as `closed` (cap_info, `UnitRecord`): it holds every
+determinant `H` reaches. Closure is a replicated count, of
 the `K` rows outside `P` in discovered mode, and in the retained/none modes (`K = P`) of an `H` probe over all of
 `P` with random phases.
 

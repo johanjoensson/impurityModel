@@ -91,8 +91,8 @@ The folder is deleted when the run is complete. Delete it yourself to start from
 - The number of nodes and MPI processes may change.
 - A part that the memory limit cut short is computed again if the job now has at least 25% more free memory. With less
   it is used as it is, so that repeated restarts get further.
-- A self-energy that was refused because it is not causal can be accepted without computing it again: raise
-  `sigma_causality_tol` and start the run again.
+- `sigma_causality_tol` and `sigma_method` may be changed, and what is finished is still used. To skip a repair that
+  takes too long, for example, stop the run, raise `sigma_causality_tol` and start it again.
 
 Runs started from RSPt keep nothing yet: they are not continued.
 
@@ -213,12 +213,21 @@ export `.dat` on request. See `--help` on each for the full option set.
 shares the ground-state and Green's-function machinery with `spectra`. Choose the frequency axes
 with `--w_min/--w_max/--w_n/--delta` (real) and `--n_matsubara` (fermionic Matsubara); the run
 writes the frequency-dependent Σ and impurity G in RSPt `.dat` format, the static Σ to a `.dat`
-file, and a per-cluster HDF5 archive, `selfenergy-<cluster>.h5`. A result that is not causal (a
-positive imaginary part above `sigma_causality_tol`) ends the run with an error. What was computed is
-then in `selfenergy-<cluster>-acausal.h5`: the same datasets, plus the message in `failed check`. The
-usual files are not written, so an acausal result cannot be picked up by accident. `--from-archive impurityModel_data.h5 [--cluster L]`
+file, and a per-cluster HDF5 archive, `selfenergy-<cluster>.h5`. `--from-archive impurityModel_data.h5 [--cluster L]`
 reproduces a recorded DFT-embedded run (model, meshes and solver options all come from the
-archive). The double-counting is fixed by pinning either a spectral peak or the impurity
+archive).
+
+The self-energy is `G0^-1 - G^-1`. That can have a positive imaginary part, which no self-energy has, because
+determinants are left out. If it is larger than `sigma_causality_tol` allows, the run computes the orbitals concerned
+again with the improved estimator, whose self-energy is causal by construction, and says how much the result changed.
+Take it as a sign that the rest is less accurate than it could be, too: [known issues](known_issues.md) says what to
+change. `--sigma-method improved` uses this estimator for all orbitals, for a few times the work.
+
+A run whose results are not causal even then ends with an error: that is a numerical failure. What was computed is in
+`selfenergy-<cluster>-acausal.h5`, with the same datasets and the message in `failed check`. The usual files are not
+written, so such a result cannot be picked up by accident.
+
+The double-counting is fixed by pinning either a spectral peak or the impurity
 occupation (`dc_peak.py`, `dc_gap.py`, `dc_occupation.py`; the closed-form FLL/AMF/Σ(∞) schemes are in `dc_static.py`).
 
 ## Susceptibilities
