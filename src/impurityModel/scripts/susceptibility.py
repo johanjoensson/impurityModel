@@ -16,6 +16,7 @@ from mpi4py import MPI
 
 from impurityModel.ed.archive import load_selfenergy_archive
 from impurityModel.ed.model import BasisOptions, Meshes, SolverOptions, load_model
+from impurityModel.ed.restart import RestartFolder
 from impurityModel.scripts._cap import CAP_NOT_GIVEN, add_cap_argument, requested_cap
 from impurityModel.scripts._program import run_program
 from impurityModel.scripts._units import convert_energy_args
@@ -25,12 +26,13 @@ from impurityModel.scripts._verbosity import add_verbosity_argument, resolve_ver
 _ENERGY_FIELDS = ("Fdd", "xi", "hField", "tau", "w_min", "w_max", "delta")
 
 
-def solve_and_save(model, meshes, basis, solver, *, comm, verbosity, cluster_label, n_matsubara, output):
+def solve_and_save(model, meshes, basis, solver, *, comm, verbosity, cluster_label, n_matsubara, output, restart=None):
     """The two stages, then the file: ground state, susceptibilities on it, and (rank 0) ``output`` + summary.
 
     Collective on ``comm``. The ground state is the self-energy's (same builder, same options), solved and reported
     (``ground_state-<label>.{txt,json}`` next to ``output``) before any response function starts; each member
-    is released once its response is done. ``output=None`` skips the file.
+    is released once its response is done. ``output=None`` skips the file. ``restart`` (a
+    :class:`~impurityModel.ed.restart.RestartFolder`) keeps the ground state in case the run is stopped.
     """
     # Looked up on the modules at call time, so a test can stand in for either stage.
     from impurityModel.ed import gs_problem, susceptibility
@@ -45,6 +47,7 @@ def solve_and_save(model, meshes, basis, solver, *, comm, verbosity, cluster_lab
         report_dir=(os.path.dirname(output) if output else None) or None,
         log="derived",
         cap_label="",
+        restart=restart,
     )
     result = susceptibility.susceptibility_from_ground_state(
         ground_state, meshes, verbosity=verbosity, n_matsubara=n_matsubara, release=True
@@ -187,6 +190,7 @@ def run(args):
     meshes = Meshes(w=np.linspace(args.w_min, args.w_max, args.w_n), delta=args.delta)
     solver = SolverOptions()
 
+    restart = RestartFolder.beside(os.path.dirname(args.output), "susceptibility", cluster_label, comm)
     solve_and_save(
         model,
         meshes,
@@ -197,7 +201,9 @@ def run(args):
         cluster_label=cluster_label,
         n_matsubara=args.n_matsubara,
         output=args.output,
+        restart=restart,
     )
+    restart.finish()
 
 
 def main():

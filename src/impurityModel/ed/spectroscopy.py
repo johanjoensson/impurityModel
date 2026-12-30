@@ -21,6 +21,7 @@ from impurityModel.ed import config
 from impurityModel.ed.block_structure import BlockStructure
 from impurityModel.ed.gf_units import gf_run_scope
 from impurityModel.ed.groundstate import GS_DE2_MIN, GS_E_PT2_TOL
+from impurityModel.ed.gs_connectivity import measure_gs_connectivity
 from impurityModel.ed.gs_report import ReportFiles
 from impurityModel.ed.gs_stage import (
     GroundStateProblem,
@@ -31,6 +32,7 @@ from impurityModel.ed.gs_stage import (
     solve_ground_state_stage,
 )
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator
+from impurityModel.ed.memory_estimate import resolve_cap_policy
 from impurityModel.ed.model import load_model
 
 # Local stuff
@@ -510,13 +512,15 @@ def solve_spectroscopy_ground_state(
     cluster_label="cluster",
     report_dir=None,
     auto_block_structure=True,
+    restart=None,
 ):
     """The first stage of :func:`calc_spectroscopy`: the ground state the requested spectra are calculated on.
 
     Collective on ``comm``. ``requests`` decide the block structure and the core shell, so they are fixed here and
     carried to :func:`spectroscopy_from_ground_state`. Prints the ground-state report and writes
-    ``ground_state-<label>.{txt,json}`` (into ``report_dir``) before it returns. The arguments are
-    :func:`calc_spectroscopy`'s.
+    ``ground_state-<label>.{txt,json}`` (into ``report_dir``) before it returns. With a ``restart``
+    (:class:`~impurityModel.ed.restart.RestartFolder`) the ground state is taken from there when it holds the one of
+    this calculation, else solved and stored there. The other arguments are :func:`calc_spectroscopy`'s.
     """
     config.assert_uniform(comm)  # collective: a rank-divergent env knob is an error, not a deadlock
     # Replicated input: a malformed value raises on every rank before any collective.  The default is on.
@@ -538,11 +542,34 @@ def solve_spectroscopy_ground_state(
         model, requests, auto_block_structure=auto_block_structure, hOp=hOp, report=report
     )
     l_core = layout.core_key
+    # Pin the core shell at generation time so it cannot drain into the valence shell (a
+    # 2p^4 d^10 configuration otherwise wins by ~23 eV and zeroes every core-level
+    # spectrum -- see doc/basis_and_restrictions.md). Keyed on the shell the model says is
+    # the core one, not on "the shell with no bath": those agreed only while both were the
+    # same inference, and a core shell that does carry bath states would be left unpinned.
+    frozen_occupations = set() if l_core is None else {l_core}
     # Measure how many physical processes the Hamiltonian contains.
     report(f"Hamiltonian contains {len(hOp)} terms.", level=V_RESULT)
     # Many body basis for the ground state
     report("Creating the many-body basis ...", level=V_RESULT, flush=True)
     tau = basis.tau
+    # None = "as many determinants as fit in RAM". Collective on comm; only the printing depends on the verbosity.
+    cap_policy, _logged = resolve_cap_policy(
+        basis.truncation_threshold,
+        model.n_spin_orbitals,
+        comm=comm,
+        verbose=verbosity > 0,
+        label="ground-state basis",
+        log="derived",
+        connectivity=lambda: measure_gs_connectivity(
+            hOp,
+            impurity_orbitals,
+            (valence_baths, conduction_baths),
+            basis.nominal_occ,
+            comm,
+            frozen_occupations=frozen_occupations,
+        ),
+    )
     # What decides which state is found, explicit (A1). Spectra solves at the calc_gs default Slater weight
     # (0) but builds its restrictions at basis.slater_weight_min. dense_cutoff and the CIPSI tolerances take
     # the values the self-energy takes (P2); chain_restrict stays False on purpose: the chain restriction
@@ -553,9 +580,7 @@ def solve_spectroscopy_ground_state(
         dense_cutoff=config.GS_DENSE_CUTOFF if solver is None else solver.dense_cutoff,
         e_pt2_tol=GS_E_PT2_TOL if basis.e_pt2_tol is None else basis.e_pt2_tol,
         de2_min=GS_DE2_MIN if basis.de2_min is None else basis.de2_min,
-        # None = "as many determinants as fit in RAM", resolved against the per-rank available memory inside
-        # find_ground_state_sector (see memory_estimate).
-        truncation_threshold=basis.truncation_threshold,
+        truncation_threshold=cap_policy,
         # No excitation budget: solve_member appends the bounds observed on the converged ground state; the
         # XAS/PES excited bases inherit them (widened) via spectra/greens_function; RIXS attaches them (rixs.py).
         cost_budget=basis.cost_budget,
@@ -570,21 +595,20 @@ def solve_spectroscopy_ground_state(
             N0=basis.nominal_occ,
             block_structure=block_structure,
             rot_to_spherical=rot_to_spherical,
-            # Pin the core shell at generation time so it cannot drain into the valence shell (a
-            # 2p^4 d^10 configuration otherwise wins by ~23 eV and zeroes every core-level
-            # spectrum -- see doc/basis_and_restrictions.md). Keyed on the shell the model says is
-            # the core one, not on "the shell with no bath": those agreed only while both were the
-            # same inference, and a core shell that does carry bath states would be left unpinned.
-            frozen_occupations=set() if l_core is None else {l_core},
+            frozen_occupations=frozen_occupations,
             # shell_ls and spin_layout None: the stage resolves the spin layout from the full operator.
         ),
         spec=gs_spec,
         slater_weight_min=0,  # the solve's amplitude floor (restrictions use basis.slater_weight_min, above)
         comm=comm,
     )
-    gs = solve_ground_state_stage(
-        problem, verbose=verbosity, report_files=ReportFiles.for_label(cluster_label, report_dir)
-    )
+
+    def solve():
+        return solve_ground_state_stage(
+            problem, verbose=verbosity, report_files=ReportFiles.for_label(cluster_label, report_dir)
+        )
+
+    gs = solve() if restart is None else restart.ground_state(problem, basis.truncation_threshold, solve)
     return SpectroscopyGroundState(gs=gs, requests=tuple(requests), shells=layout, basis_options=basis, solver=solver)
 
 

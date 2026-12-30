@@ -74,6 +74,28 @@ Lanczos diagnostics. The full report is also written to `ground_state-<label>.tx
 beside the `.dat` outputs at every verbosity. (`-v` used to jump
 straight to today's `-vv`; if a script parses stdout, re-check it against the new default.)
 
+### When a run is stopped
+
+If a job runs out of time, is cancelled or fails, start the same command again. It continues from the
+folder `restart-<calculation>-<cluster>` beside the results, where a run keeps its finished parts:
+
+| Calculation | Kept as soon as it is finished |
+|---|---|
+| `selfenergy` | the double counting, the ground state, and each Green's-function calculation |
+| `susceptibility`, `spectroscopy` | the double counting and the ground state |
+
+The folder is deleted when the run is complete. Delete it yourself to start from the beginning.
+
+- Only the same calculation continues. If the Hamiltonian, an option or the program itself has changed, the run names
+  the difference and computes everything again, so nothing passes from one DMFT iteration to the next.
+- The number of nodes and MPI processes may change.
+- A part that the memory limit cut short is computed again if the job now has at least 25% more free memory. With less
+  it is used as it is, so that repeated restarts get further.
+- A self-energy that was refused because it is not causal can be accepted without computing it again: raise
+  `sigma_causality_tol` and start the run again.
+
+Runs started from RSPt keep nothing yet: they are not continued.
+
 ## Inputs
 
 1. **The non-interacting Hamiltonian `h0`** — a single-particle Hamiltonian. Two families of

@@ -221,7 +221,8 @@ def test_a_ground_state_of_another_calculation_is_not_used(change, name, folder,
     _calculate(folder, **change())
     assert watch.solves == 1 and watch.units() >= n_units, "units of the old ground state were used with the new one"
     if COMM.rank == 0:
-        assert name in capsys.readouterr().out.split("different: ")[1].split(")")[0]
+        named = capsys.readouterr().out.split("different: ")[1].split(")")[0].split(", ")
+        assert named[0] == name or (name in named and "Hamiltonian" not in named), "the cause is named first"
         assert len({f.name.split("-")[1] for f in folder.glob("unit-*")}) == 1, "the old units were left behind"
 
 

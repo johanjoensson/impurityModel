@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 
+from impurityModel.ed.restart import RestartFolder
 from impurityModel.ed.sigma import UnphysicalGreensFunctionError
 from impurityModel.ed.utils import V_DEBUG
 from impurityModel.inputformat import schema
@@ -154,7 +155,7 @@ def _write_provenance(path, resolved, built):
         group.create_dataset("resolved", data=json.dumps(_provenance(resolved, built), indent=1, default=str))
 
 
-def _dispatch(resolved, built, comm, verbosity, outdir):
+def _dispatch(resolved, built, comm, verbosity, outdir, restart=None):
     """Call the driver this input file selected, with the arguments it actually takes."""
     output = built.extra.get("output")
     cluster = built.extra.get("cluster_label", "cluster")
@@ -175,6 +176,7 @@ def _dispatch(resolved, built, comm, verbosity, outdir):
             cluster_label=os.path.splitext(os.path.basename(target))[0],
             report_dir=os.path.dirname(target) or None,
             auto_block_structure=built.extra["auto_block_structure"],
+            restart=restart,
         )
         result = spectroscopy.spectroscopy_from_ground_state(ground_state, verbosity=verbosity, release=True)
         del ground_state
@@ -195,6 +197,7 @@ def _dispatch(resolved, built, comm, verbosity, outdir):
             cluster_label=cluster,
             output=target,
             report_dir=outdir,
+            restart=restart,
         )
         return target
 
@@ -211,6 +214,7 @@ def _dispatch(resolved, built, comm, verbosity, outdir):
         cluster_label=cluster,
         n_matsubara=built.extra.get("n_matsubara", 0),
         output=target,
+        restart=restart,
     )
     return target
 
@@ -249,7 +253,12 @@ def run(args):
     # call, on every rank -- is early enough. They are restored on the way out, which matters
     # for anything that calls this more than once in a process.
     with apply_environment(resolved.environment):
-        built = build(resolved, comm=comm, verbosity=verbosity)
+        outdir = resolved.tables["run"]["outdir"]
+        restart = None
+        if not args.show_resolved:
+            label = resolved.tables[resolved.calculation]["cluster"]
+            restart = RestartFolder.beside(outdir, resolved.calculation, label, comm)
+        built = build(resolved, comm=comm, verbosity=verbosity, restart=restart)
 
         if args.show_resolved:
             if comm.rank == 0:
@@ -260,13 +269,12 @@ def run(args):
             for note in built.notes:
                 print(f"note: {note}")
 
-        outdir = resolved.tables["run"]["outdir"]
         if comm.rank == 0:
             Path(outdir).mkdir(parents=True, exist_ok=True)
         comm.Barrier()
 
         try:
-            target = _dispatch(resolved, built, comm, verbosity, outdir)
+            target = _dispatch(resolved, built, comm, verbosity, outdir, restart)
         except UnphysicalGreensFunctionError as error:
             if comm.rank == 0 and error.saved_to is not None:
                 _write_provenance(error.saved_to, resolved, built)
@@ -275,6 +283,7 @@ def run(args):
     if comm.rank == 0:
         _write_provenance(target, resolved, built)
         print(f"Wrote {target} (with a provenance record of this input file).")
+    restart.finish()
     return 0
 
 

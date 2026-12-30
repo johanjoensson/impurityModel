@@ -111,13 +111,12 @@ def program():
 
 
 def facts_of(*options, **others):
-    """The facts of a part that depends on the dataclasses ``options`` and on ``others``: their fields by name, with
-    the program and the environment settings of :data:`_KNOBS`."""
-    facts = {"program": program(), "Hamiltonian": None}  # named first when they differ: most others follow from them
-    facts.update({knob.name: plain(knob.get()) for knob in _KNOBS})
+    """The facts of a part that depends on ``others`` and on the dataclasses ``options``: their fields by name, with
+    the program and the environment settings of :data:`_KNOBS`. When facts differ they are named in this order."""
+    facts = {"program": program(), **{name: plain(value) for name, value in others.items()}}
     for option in options:
         facts.update({f.name: plain(getattr(option, f.name)) for f in dataclasses.fields(option)})
-    facts.update({name: plain(value) for name, value in others.items()})
+    facts.update({knob.name: plain(knob.get()) for knob in _KNOBS})
     return facts
 
 
@@ -125,21 +124,21 @@ def ground_state_facts(problem, cap):
     """What the ground state of ``problem`` depends on. ``cap`` is the determinant cap as the user gave it: a cap that
     follows from the free memory is a matter of how, not what."""
     layout = problem.layout.spin_layout
-    facts = facts_of(
-        dataclasses.replace(problem.layout, spin_layout=None),
+    return facts_of(
         dataclasses.replace(problem.spec, truncation_threshold=cap),
+        dataclasses.replace(problem.layout, spin_layout=None),
+        Hamiltonian=_terms(problem.h),
         slater_weight_min=problem.slater_weight_min,
         # The pairing itself; the reasons it gives in words quote rounding errors.
-        spin_layout=None if layout is None else [layout.imp_pairs, layout.bath_pairs, layout.grade],
+        spin_pairs=None if layout is None else [layout.imp_pairs, layout.bath_pairs, layout.grade],
     )
-    facts["Hamiltonian"] = {term: [v.real, v.imag] for term, v in _terms(problem.h).items()}
-    return facts
 
 
 def _terms(operator):
-    """``operator`` as ``{term in words: complex}``, e.g. ``"c0 a3"``."""
+    """``operator`` as ``{term in words: [re, im]}``, e.g. ``"c0 a3"``."""
     return {
-        " ".join(f"{kind}{orbital}" for orbital, kind in term): complex(v) for term, v in operator.to_dict().items()
+        " ".join(f"{kind}{orbital}" for orbital, kind in term): [v.real, v.imag]
+        for term, v in operator.to_dict().items()
     }
 
 

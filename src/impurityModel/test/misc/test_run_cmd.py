@@ -278,8 +278,8 @@ def _stub_stages(monkeypatch, gs_module, gs_name, consumer_module, consumer_name
     calls = []
     ground_state = _FakeGroundState()
 
-    def solve(*args, **kwargs):
-        calls.append("ground state")
+    def solve(*args, restart, **kwargs):
+        calls.append(("ground state", restart))
         return ground_state
 
     def consume(gs, *args, release=False, **kwargs):
@@ -338,8 +338,8 @@ def test_run_calls_the_ground_state_stage_then_the_calculation_on_it(calculation
         spectra=[],
         extra={"cluster_label": "c", "auto_block_structure": True},
     )
-    target = run_cmd._dispatch(SimpleNamespace(calculation=calculation), built, None, 0, str(tmp_path))
-    assert calls == ["ground state", ("consumer", True)]
+    target = run_cmd._dispatch(SimpleNamespace(calculation=calculation), built, None, 0, str(tmp_path), "a folder")
+    assert calls == [("ground state", "a folder"), ("consumer", True)]
     if calculation == "selfenergy":
         assert saved == [_FakeGroundState().summary()]  # the archive records the ground state
     else:
@@ -370,6 +370,86 @@ def test_run_executes_an_input_file_end_to_end(tmp_path, monkeypatch):
         record = f["provenance/input_toml"][()]
         assert (record.decode() if isinstance(record, bytes) else record) == path.read_text()
         assert json.loads(f["provenance/resolved"][()])
+
+
+_ONE_ORBITAL = """
+[format]
+version = [1, 0]
+[units]
+energy = "eV"
+[hamiltonian.blocks]
+h_imp = { real = [[-1.0, 0.0], [0.0, -1.0]] }
+v = { real = [[0.5, 0.0], [0.0, 0.5]] }
+h_bath = { real = [[-0.3, 0.0], [0.0, -0.3]] }
+[[shell]]
+l = 0
+role = "valence"
+n_bath = 2
+n_valence_bath = 2
+nominal_occupation = 1
+[interaction.slater]
+F_vv = [5.0]
+[run]
+outdir = "out"
+"""
+_SELFENERGY = """
+[double_counting.fixed_occupation]
+occupation = 1.05
+[selfenergy.real_axis]
+mesh = {min = -5.0, max = 5.0, n = 41}
+broadening = 0.3
+"""
+
+
+@pytest.mark.mpi
+@pytest.mark.parametrize("calculation", ["selfenergy", "susceptibility", "spectroscopy"])
+def test_a_stopped_run_continues_where_it_was(calculation, tmp_path, monkeypatch):
+    """The double counting and the ground state are finished when the run stops, and the self-energy has a unit too.
+    The second run does none of it again, and leaves no folder behind."""
+    from mpi4py import MPI
+
+    from impurityModel.ed import greens_function, groundstate, susceptibility
+
+    comm = MPI.COMM_WORLD
+    tmp_path = comm.bcast(tmp_path, root=0)
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "in.toml"
+    if comm.rank == 0 and calculation == "spectroscopy":
+        _hubbard_i_input(tmp_path)
+    elif comm.rank == 0:
+        path.write_text(_ONE_ORBITAL + (_SELFENERGY if calculation == "selfenergy" else "[susceptibility]\n"))
+    comm.Barrier()
+
+    def stopped(*_args, **_kwargs):
+        raise TimeoutError("the time limit, say")
+
+    with monkeypatch.context() as patch:
+        if calculation == "selfenergy":
+            kernel_for = greens_function.lanczos_unit_kernel
+            done = []
+
+            def first_only(*args, **kwargs):
+                kernel = kernel_for(*args, **kwargs)
+                return lambda *unit: stopped() if done else done.append(kernel(*unit)) or done[0]
+
+            patch.setattr(greens_function, "lanczos_unit_kernel", first_only)
+        elif calculation == "susceptibility":
+            patch.setattr(susceptibility, "susceptibility_from_ground_state", stopped)
+        else:
+            patch.setattr("impurityModel.ed.spectroscopy.spectroscopy_from_ground_state", stopped)
+        with pytest.raises(Exception, match="the time limit"):
+            cli.main(["run", str(path)])
+    folder = tmp_path / "out" / f"restart-{calculation}-cluster"
+    kept = {name.name.split("-")[0] for name in folder.iterdir()}
+    assert kept == {"ground_state", "states"} | ({"double_counting", "unit"} if calculation == "selfenergy" else set())
+    comm.Barrier()
+
+    monkeypatch.setattr(groundstate, "find_ground_state_sector", stopped)
+    monkeypatch.setattr("impurityModel.ed.gs_ensemble.find_ground_state_sector", stopped)
+    assert cli.main(["run", str(path)]) == 0
+    comm.Barrier()
+    assert not folder.exists()
+    assert [f for f in (tmp_path / "out").iterdir() if f.suffix == ".h5"]
 
 
 @pytest.mark.parametrize("flag, expected", [("--check", "OK (spectroscopy"), ("--show-resolved", "spectroscopy")])

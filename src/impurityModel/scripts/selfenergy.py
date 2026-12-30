@@ -26,6 +26,7 @@ from impurityModel.ed.model import (
     load_model,
 )
 from impurityModel.ed.options import OPTION_SPECS
+from impurityModel.ed.restart import RestartFolder
 from impurityModel.scripts._cap import CAP_NOT_GIVEN, add_cap_argument, requested_cap
 from impurityModel.scripts._program import run_program
 from impurityModel.scripts._units import convert_energy_args
@@ -149,13 +150,17 @@ def _save_static(sigma_static, cluster_label, directory=None):
     print(f"Wrote static self-energy to {filename}")
 
 
-def solve_and_save(model, meshes, basis, solver, *, comm, verbosity, cluster_label, output, report_dir=None):
+def solve_and_save(
+    model, meshes, basis, solver, *, comm, verbosity, cluster_label, output, report_dir=None, restart=None
+):
     """The two stages, then the files: ground state, self-energy on it, and (rank 0) :func:`_save_results`.
 
     Collective on ``comm``. The ground state is solved and reported before any Green's function starts, so its
     report files exist even when the self-energy fails; each member is released once its self-energy is done.
     A self-energy that fails its causality check is saved apart, by the second stage, before that raises.
     ``report_dir`` is where the ground-state report and the ``.dat`` files go (``None``: the current directory).
+    ``restart`` (a :class:`~impurityModel.ed.restart.RestartFolder`) keeps the finished parts in case the run is
+    stopped, and supplies those an earlier, stopped run finished.
     """
     # Looked up on the modules at call time, so a test can stand in for either stage.
     from impurityModel.ed import gs_problem
@@ -169,10 +174,11 @@ def solve_and_save(model, meshes, basis, solver, *, comm, verbosity, cluster_lab
         verbosity=verbosity,
         cluster_label=cluster_label,
         report_dir=report_dir,
+        restart=restart,
     )
     summary = ground_state.summary()
     result = selfenergy_module.selfenergy_from_ground_state(
-        ground_state, meshes, solver, verbosity=verbosity, release=True
+        ground_state, meshes, solver, verbosity=verbosity, release=True, restart=restart
     )
     del ground_state
     if (comm is None or comm.rank == 0) and result is not None:
@@ -292,6 +298,7 @@ def run(args):
         solver = SolverOptions(sparse_green=args.sparse_green, **given_options(args, "solver"))
         cluster_label = args.clustername
 
+    restart = RestartFolder.beside(".", "selfenergy", cluster_label, comm)
     solve_and_save(
         model,
         meshes,
@@ -301,7 +308,9 @@ def run(args):
         verbosity=verbosity,
         cluster_label=cluster_label,
         output=args.output,
+        restart=restart,
     )
+    restart.finish()
 
 
 def main():

@@ -606,3 +606,40 @@ def test_load_spectroscopy_requests_returns_what_build_puts_in_built_spectra(wri
     built = build(load_input(path))
     assert [type(r) for r in requests] == [type(r) for r in built.spectra]
     assert np.array_equal(requests[-1].w_in, built.spectra[-1].w_in)
+
+
+def test_a_finished_search_is_not_repeated_when_the_run_is_started_again(tmp_path, monkeypatch):
+    """The search solves many ground states. Its result is kept for the same calculation only."""
+    from impurityModel.ed.dc_search import DoubleCountingUnreachable
+    from impurityModel.ed.restart import RestartFolder
+
+    calls = _stub_occupation_search(monkeypatch, lambda model: np.diag([0.7, 0.9]))
+    table = "[double_counting.fixed_occupation]\noccupation = 1.0\nguess = 0.3\ndamping = 0.5\n"
+
+    def run(text):
+        return build(load_input(_dc_input(tmp_path, text)), restart=RestartFolder(tmp_path / "restart", None))
+
+    first, again = run(table), run(table)
+    assert len(calls) == 1
+    np.testing.assert_allclose(_dense_impurity_dc(first.model), np.diag([0.5, 0.6]))
+    assert again.model.dc == first.model.dc and again.notes == first.notes and len(again.notes) >= 2
+
+    run(table.replace("occupation = 1.0", "occupation = 1.1"))
+    run(table.replace("guess = 0.3", "guess = 0.4"))
+    assert len(calls) == 3, "another target or another starting point is another calculation"
+    run(table + "\n[solver]\ngf_tol = 1e-5\n")
+    assert len(calls) == 4, "only the last search is kept"
+    run(table + "\n[solver]\ngf_tol = 1e-4\n")
+    assert len(calls) == 4, "the search does not depend on the Green's function's settings"
+    monkeypatch.setenv("DC_GAP_LEVER_MIN", "0")
+    run(table + "\n[solver]\ngf_tol = 1e-4\n")
+    assert len(calls) == 5, "this setting can turn a refused search into a result"
+
+    def unreachable(model):
+        raise DoubleCountingUnreachable("stub: plateau")
+
+    calls = _stub_occupation_search(monkeypatch, unreachable)
+    table += 'on_unreachable = "keep_guess"\n'
+    first, again = run(table), run(table)
+    assert len(calls) == 1 and again.notes == first.notes
+    np.testing.assert_allclose(_dense_impurity_dc(again.model), 0.3 * np.eye(2))

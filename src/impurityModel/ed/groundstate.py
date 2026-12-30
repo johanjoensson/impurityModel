@@ -1012,8 +1012,8 @@ def find_ground_state_sector(
     ``comm``), ``np.inf`` disables capping.
     """
     config.assert_uniform(comm)  # public entry (review H-GS3)
-    # Resolve here only a cap no driver has resolved yet: a bare number or None (calc_gs callers
-    # such as spectroscopy, library users). A CapPolicy arrives already resolved and announced --
+    # Resolve here only a cap no driver has resolved yet: a bare number or None (calc_gs callers,
+    # library users). A CapPolicy arrives already resolved and announced --
     # re-resolving it would reprint the cap line and restart the warning counts on every trial of
     # a double-counting search.
     if not isinstance(truncation_threshold, CapPolicy) or truncation_threshold.gs is None:
