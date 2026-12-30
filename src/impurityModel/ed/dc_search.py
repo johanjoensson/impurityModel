@@ -38,6 +38,7 @@ import numpy as np
 from mpi4py import MPI
 
 from impurityModel.ed import config, solver_trace
+from impurityModel.ed.mpi_root import collective_finally
 
 
 class DoubleCountingUnreachable(RuntimeError):
@@ -1141,7 +1142,7 @@ def _dc_search_trace(label, comm, rank, width_tol=0.0, report=None):
     The activation decision gates the collective inside :func:`_report_dc_trace`, so it is
     broadcast rather than read per rank: environment variables are uniform under ``mpiexec`` in
     every normal invocation, and "in every normal invocation" is how this repo's deadlocks got in.
-    Reporting happens in a ``finally`` -- a search that fails to reach its target is exactly the
+    A search that fails is reported too -- one that does not reach its target is exactly the
     one whose cost breakdown is worth having. ``width_tol`` must be the same value the caller
     passes to ``_solve_dc_shift`` for this search, or :func:`_dc_chi` filters against the wrong
     resolution.
@@ -1158,9 +1159,8 @@ def _dc_search_trace(label, comm, rank, width_tol=0.0, report=None):
         yield None
         return
     with solver_trace.tracing() as trace:
-        try:
-            yield trace
-        finally:
+
+        def account():
             # A caller that reruns the search at another resolution (the auto occupation fallback) records it
             # in the report as `width_tol`; the chi filter must use the resolution the answer came from.
             _report_dc_trace(
@@ -1171,3 +1171,6 @@ def _dc_search_trace(label, comm, rank, width_tol=0.0, report=None):
                 width_tol=width_tol if report is None else report.get("width_tol", width_tol),
                 at=None if report is None else report.get("mu"),
             )
+
+        with collective_finally(comm, account):
+            yield trace

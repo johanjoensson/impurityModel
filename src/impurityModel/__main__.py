@@ -1,6 +1,8 @@
 """``python -m impurityModel`` entry point; delegates to the umbrella CLI."""
 
-from impurityModel.scripts.cli import main
+import sys
+
+from impurityModel.scripts.cli import program
 
 if __name__ == "__main__":
-    main()
+    sys.exit(program())

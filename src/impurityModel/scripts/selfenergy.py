@@ -13,6 +13,7 @@ disk: the frequency-dependent self-energy and impurity Green's function in RSPt 
 import argparse
 import json
 import os
+import sys
 from dataclasses import replace
 
 import numpy as np
@@ -27,6 +28,7 @@ from impurityModel.ed.model import (
 )
 from impurityModel.ed.options import OPTION_SPECS
 from impurityModel.scripts._cap import CAP_NOT_GIVEN, add_cap_argument, requested_cap
+from impurityModel.scripts._program import run_program
 from impurityModel.scripts._units import convert_energy_args
 from impurityModel.scripts._verbosity import add_verbosity_argument, resolve_verbosity
 
@@ -330,4 +332,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(run_program(main, MPI.COMM_WORLD))

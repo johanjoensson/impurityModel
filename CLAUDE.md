@@ -109,6 +109,8 @@ import Python modules at runtime.
   swap `MPI.COMM_WORLD` for a sentinel that raises on any use.
 - Never gate an MPI collective on rank-local state (e.g. a `verbose` flag that is 0 on
   non-master ranks). If needed, broadcast the decision first.
+- No collective call in a plain `finally` or `except` (freeing a communicator is one): a rank that failed alone waits
+  there for the others, who never come, and its error is never printed. Use `mpi_root.collective_finally`.
 - No full state-vector gathers. Determinants are hash-distributed (`routing_hash() % size`; `IMPURITYMODEL_ROUTING_HASH=nibble|orbital`, process-wide and uniform across ranks — `nibble` is skewed 2.6x at 240 ranks on LMO-shaped bases, `orbital` is balanced),
   one owner per determinant); observables go apply-local → `redistribute_psis` →
   local inner product → `Allreduce`.

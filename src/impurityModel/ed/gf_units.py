@@ -11,6 +11,7 @@ color-split communicator with per-unit basis rebuild + seed redistribution
 
 import contextlib
 import time
+import traceback
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
@@ -42,6 +43,7 @@ from impurityModel.ed.memory_estimate import (
     shared_memory_accounting,
 )
 from impurityModel.ed.mpi_comm import gather_distributed_results
+from impurityModel.ed.mpi_root import collective_finally, everyone_is_here, raise_on_every_rank, ranks_text
 from impurityModel.ed.work_queue import UnitQueue, queue_order
 
 #: How Green's-function units are handed to the MPI colors. ``"queue"``: equal-width colors take the
@@ -391,8 +393,15 @@ def _refresh_unit_budgets(target, color_comm, node_ranks):
     return available, resident
 
 
-def _restore_gf_memory_guard(target, saved):
-    target.gf_memory_budget, target.gf_memory_policy, target.gf_csr_memory_budget = saved
+@contextlib.contextmanager
+def _restoring_gf_caps(basis, target, saved_guard):
+    """Give ``basis`` its cap and ``target`` its memory guard back when the block ends, also with an error."""
+    caller_cap = basis.truncation_threshold
+    try:
+        yield
+    finally:
+        basis.truncation_threshold = caller_cap
+        target.gf_memory_budget, target.gf_memory_policy, target.gf_csr_memory_budget = saved_guard
 
 
 def _may_lower_gf_cap(basis):
@@ -647,6 +656,9 @@ def run_units_distributed(
     an auto GF cap, has the memory model priced at this workload's own matvec fan-out
     (:func:`measure_gf_row_fanout`) instead of SrMnO3's.
 
+    A unit that fails on every rank of its color makes every rank raise, once the other colors have finished the
+    units they are in; a rank that fails alone raises within seconds, by itself (:func:`_run_group_units`).
+
     Returns
     -------
     list or None
@@ -672,9 +684,7 @@ def _run_units_distributed(basis, unit_seeds, unit_weights, kernel, verbose, red
         # ground-state basis, and kept in the scope's run state like the pinned cap.
         gf_run_state(basis).row_fanout = measure_gf_row_fanout(basis, hOp)
     if basis.comm is None or basis.comm.size <= 1:
-        # The kernels clone `basis`, so the GF cap has to be on it for the duration; restored in
-        # the `finally`, so the caller's (ground-state) cap survives this call on every path.
-        caller_cap = basis.truncation_threshold
+        # The kernels clone `basis`, so the GF cap has to be on it for the duration.
         saved_guard = (
             getattr(basis, "gf_memory_budget", None),
             getattr(basis, "gf_memory_policy", None),
@@ -682,7 +692,7 @@ def _run_units_distributed(basis, unit_seeds, unit_weights, kernel, verbose, red
         )
         resident = resident_set_bytes()
         width = max((len(s) for s in unit_seeds), default=1)
-        try:
+        with _restoring_gf_caps(basis, basis, saved_guard):
             basis.truncation_threshold = (
                 _pinned_auto_gf_cap(basis, [1], width, reort, resident) if _is_auto_gf(basis) else gf_cap(basis)
             )
@@ -706,9 +716,6 @@ def _run_units_distributed(basis, unit_seeds, unit_weights, kernel, verbose, red
                 else:
                     results.append(result)
             return True if reduce_fn is not None else results
-        finally:
-            basis.truncation_threshold = caller_cap
-            _restore_gf_memory_guard(basis, saved_guard)
 
     seed_offsets = np.concatenate(([0], np.cumsum([len(s) for s in unit_seeds]))).astype(int)
     scheduler = _SCHEDULER
@@ -825,8 +832,8 @@ def _run_units_distributed(basis, unit_seeds, unit_weights, kernel, verbose, red
     # unit cap onto it would therefore outlive this call and silently ratchet the caller's cap
     # down -- `spectroscopy.calc_spectroscopy` reuses ONE basis across IPS/PS/XAS/NIXS/RIXS, so each
     # such call would tighten the next spectrum's basis, an order-dependent accuracy loss with
-    # no opt-out. The cap is scoped to this GF phase instead: set below, restored in the
-    # `finally` at the end of the function, on every path including an exception.
+    # no opt-out. The cap is scoped to this GF phase instead: set below, restored by
+    # `_restoring_gf_caps` on every path including an exception.
     n_colors = len(units_per_color)
     # Replicated (n_colors comes from the verified-rank-invariant packing): one color has nothing to
     # balance, so it keeps the static loop and needs no counter.
@@ -850,7 +857,6 @@ def _run_units_distributed(basis, unit_seeds, unit_weights, kernel, verbose, red
         # per-color cap would truncate the same unit differently depending on where it landed. Every
         # color sizes for the narrowest one instead (replicated: unit_roots is rank-invariant).
         ranks_per_color = int(min(np.diff(unit_roots + [basis.comm.size])))
-    caller_cap = basis.truncation_threshold
     # What this rank already holds entering the GF phase (ground-state basis, eigenvectors,
     # stored Hamiltonian, the RSPt/Python floor). MAX over the communicator, because the cap
     # has to hold on the rank that is worst off. Sampled unconditionally, outside the
@@ -888,7 +894,15 @@ def _run_units_distributed(basis, unit_seeds, unit_weights, kernel, verbose, red
         _gf_memory_budget(available_bytes, resident_bytes),
         _gf_csr_memory_budget(available_bytes, resident_bytes),
     )
-    try:
+
+    def release():
+        """What only all ranks together can free; left to Python's garbage collector it would go rank by rank."""
+        if unit_queue is not None:
+            unit_queue.free()
+        if split_basis.comm != basis.comm:
+            split_basis.free_comm()
+
+    with _restoring_gf_caps(basis, split_basis, guard), collective_finally(basis.comm, release):
         # Every color starts from the GF cap, not from the cap `split_basis` inherited from the
         # ground-state basis (which the memory guard may have lowered for the ground state).
         if _is_auto_gf(basis):
@@ -947,11 +961,17 @@ def _run_units_distributed(basis, unit_seeds, unit_weights, kernel, verbose, red
         unit_times = []  # (unit, start, end, passes) seconds from t0, on every rank of the colour
         basis.comm.Barrier()  # a common origin: perf_counter is per process
         t0 = time.perf_counter()
+
+        def run_unit(u):
+            _refresh_unit_budgets(split_basis, split_basis.comm, node_ranks)
+            started = time.perf_counter() - t0
+            local_results.append(kernel(split_basis, u, split_seeds[seed_offsets[u] : seed_offsets[u + 1]]))
+            unit_times.append((u, started, time.perf_counter() - t0, _take_unit_passes()))
+            release_freed_heap()  # see release_freed_heap: the next unit starts from a clean RSS
+
         if use_queue:
             # Every color already holds every unit's seeds (the split routes all of them to all
-            # colors), so any color can run any unit. The color root takes the next position in
-            # the heaviest-first order and broadcasts it, so every rank of a color runs the same
-            # units and leaves the loop together. Rank 0 hosts the counter; its kernels call
+            # colors), so any color can run any unit. Rank 0 hosts the counter; its kernels call
             # work_queue.queue_progress once per block so other colors are not held up.
             dims = unit_sector_dimensions(unit_seeds, unit_windows, basis) if unit_windows is not None else None
             order = queue_order(unit_weights) if dims is None else queue_order(dims, tiebreak=unit_weights)
@@ -965,30 +985,11 @@ def _run_units_distributed(basis, unit_seeds, unit_weights, kernel, verbose, red
             # heaviest units -- depended on arrival order.
             n_first = min(n_colors, n_units)
             unit_queue = UnitQueue(basis.comm, n_units, is_client=sub_rank == 0, start=n_first)
-            unit_indices = []
-            position = np.zeros(1, dtype=np.int64)
-            first_round = unit_color < n_first
-            while True:
-                if first_round:
-                    position[0] = unit_color  # replicated on the color: no Bcast needed, but harmless
-                    first_round = False
-                elif sub_rank == 0:
-                    position[0] = unit_queue.fetch()
-                split_basis.comm.Bcast(position, root=0)
-                if position[0] == UnitQueue.ABORTED:
-                    raise RuntimeError("GF unit queue: rank 0's color failed, so this color stops too")
-                if position[0] >= n_units:
-                    break
-                u = int(order[position[0]])
-                unit_indices.append(u)
-                _refresh_unit_budgets(split_basis, split_basis.comm, node_ranks)
-                started = time.perf_counter() - t0
-                local_results.append(kernel(split_basis, u, split_seeds[seed_offsets[u] : seed_offsets[u + 1]]))
-                unit_times.append((u, started, time.perf_counter() - t0, _take_unit_passes()))
-                release_freed_heap()
-            # Rank 0 may run out of units while other colors are still mid-unit: it answers their
-            # remaining fetches here, before the collectives below, or they would wait forever.
-            unit_queue.finish()
+            unit_indices = _units_from_queue(
+                unit_queue, order, split_basis.comm, unit_color if unit_color < n_first else None
+            )
+        unit_indices = _run_group_units(unit_indices, run_unit, unit_queue, split_basis.comm, basis.comm)
+        if unit_queue is not None:
             counts = np.zeros(n_colors, dtype=np.int64)
             if sub_rank == 0:
                 counts[unit_color] = len(unit_indices)
@@ -1008,13 +1009,6 @@ def _run_units_distributed(basis, unit_seeds, unit_weights, kernel, verbose, red
                     ),
                     flush=True,
                 )
-        else:
-            for u in unit_indices:
-                _refresh_unit_budgets(split_basis, split_basis.comm, node_ranks)
-                started = time.perf_counter() - t0
-                local_results.append(kernel(split_basis, u, split_seeds[seed_offsets[u] : seed_offsets[u + 1]]))
-                unit_times.append((u, started, time.perf_counter() - t0, _take_unit_passes()))
-                release_freed_heap()  # see release_freed_heap: the next unit starts from a clean RSS
         unit_indices_per_color = gather_distributed_results(
             basis.comm, sub_rank, unit_roots, units_per_color, np.array(unit_indices, dtype=np.int64), is_array=True
         )
@@ -1059,21 +1053,61 @@ def _run_units_distributed(basis, unit_seeds, unit_weights, kernel, verbose, red
             # Root skips `count == 0` colors; an empty send would be taken by a later receive.
             basis.comm.send(local_results, dest=0)
             local_results = None
-    finally:
-        basis.truncation_threshold = caller_cap
-        _restore_gf_memory_guard(split_basis, guard)
-        # Collective on basis.comm, like the communicator free below: freed here, on every path.
-        if unit_queue is not None:
-            unit_queue.free()
-        # Free the split communicator collectively, on the error path too: a kernel that raised on
-        # every rank (a recoverable failure the caller may retry, e.g. the self-energy's thermal
-        # retry or the double-counting search) otherwise leaks one communicator per failure
-        # (review ledger M4). MPI_Comm_free is collective; an exception raised on only *some*
-        # ranks already leaves the others blocked in the kernel's own collectives, so this adds no
-        # new way to hang. Leaving it to Python's gc would free it non-collectively.
-        if split_basis is not None and split_basis.comm != basis.comm:
-            split_basis.free_comm()
     return results
+
+
+def _units_from_queue(queue, order, group, first):
+    """The units this group takes from the shared queue, one each time it goes idle (the same on every rank of it).
+
+    The group's root takes the next position of ``order`` and broadcasts it, so its ranks run the same units and leave
+    the loop together. ``first`` is the position the group starts from without asking (``None``: it asks at once).
+    """
+    position = np.zeros(1, dtype=np.int64)
+    while True:
+        if first is not None:
+            position[0], first = first, None  # replicated on the group: no Bcast needed, but harmless
+        elif group.rank == 0:
+            position[0] = queue.fetch()
+        group.Bcast(position, root=0)
+        if position[0] >= len(order):
+            return
+        yield int(order[position[0]])
+
+
+def _run_group_units(units, run_unit, queue, group, comm):
+    """Run this group's ``units`` one after the other. Returns them as a list once every group is done (collective).
+
+    An error ends the calculation on every rank. When a unit fails on its whole group (a factorisation that broke
+    down, the memory guard), the other groups finish the unit they are in, take no more from the ``queue``, and every
+    rank raises. A rank that fails alone raises within seconds and leaves the others behind: the rest of its group is
+    still inside the unit and cannot be told, so the program has to end the job.
+    """
+    done = []
+    error = None
+    try:
+        for u in units:
+            run_unit(u)
+            done.append(u)
+    except Exception as exc:
+        if queue is not None and group.rank == 0:
+            queue.stop()
+        if not everyone_is_here(group):
+            raise
+        error = exc
+        if group.rank == 0 and group.size < comm.size:
+            # At once: the other groups can take long over the units they are in.
+            print(
+                f"ERROR on {ranks_text(range(comm.rank, comm.rank + group.size))}: {type(exc).__name__}: {exc}\n"
+                "The other groups finish the work units they are in, then the calculation stops.\n"
+                + traceback.format_exc(),
+                flush=True,
+            )
+    if queue is not None:
+        # Rank 0 may run out of units while other groups are still mid-unit: it answers their remaining
+        # fetches here, before the collectives that follow, or they would wait forever.
+        queue.finish()
+    raise_on_every_rank(comm, error)
+    return done
 
 
 def _take_unit_passes():

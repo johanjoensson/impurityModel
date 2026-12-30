@@ -14,9 +14,12 @@ the sub-command ``run`` functions own all MPI work, keeping collectives uncondit
 import argparse
 import sys
 
+from mpi4py import MPI
+
 from impurityModel.scripts import run_cmd
 from impurityModel.scripts import selfenergy as selfenergy_cmd
 from impurityModel.scripts import susceptibility as susceptibility_cmd
+from impurityModel.scripts._program import run_program
 
 # name -> (add_arguments, run, one-line help)
 _SUBCOMMANDS = {
@@ -66,5 +69,10 @@ def main(argv=None):
     return args._run(args)
 
 
+def program():
+    """The installed ``impurityModel`` program: :func:`main`, and an error on any rank ends the job on all of them."""
+    return run_program(main, MPI.COMM_WORLD)
+
+
 if __name__ == "__main__":
-    main()
+    sys.exit(program())

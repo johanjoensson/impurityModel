@@ -8,6 +8,7 @@ calculation in its two stages (:func:`solve_and_save`): the ground state
 """
 
 import os
+import sys
 from dataclasses import replace
 
 import numpy as np
@@ -16,6 +17,7 @@ from mpi4py import MPI
 from impurityModel.ed.archive import load_selfenergy_archive
 from impurityModel.ed.model import BasisOptions, Meshes, SolverOptions, load_model
 from impurityModel.scripts._cap import CAP_NOT_GIVEN, add_cap_argument, requested_cap
+from impurityModel.scripts._program import run_program
 from impurityModel.scripts._units import convert_energy_args
 from impurityModel.scripts._verbosity import add_verbosity_argument, resolve_verbosity
 
@@ -208,4 +210,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(run_program(main, MPI.COMM_WORLD))

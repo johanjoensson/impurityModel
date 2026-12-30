@@ -40,6 +40,13 @@ own sub-communicator and its own clone of the `Basis`, and redistributes the see
 rebuilt per-color basis. `gf_units.run_units_distributed` drives this for every GF /
 spectra / RIXS run (see [`gf_solver_architecture.md`](gf_solver_architecture.md)).
 
+When a unit fails on every rank of its color, the other colors finish the unit they are in, take no more, and every
+rank raises; the ranks without an error of their own raise `mpi_root.FailedElsewhere`, which quotes the first one. A
+rank that fails **alone** cannot be recovered from: the rest of its color is inside a collective call it will never
+make. It notices within seconds (`mpi_root.everyone_is_here`), skips every collective cleanup and raises, and the
+program ends the job: the command line through `scripts/_program.run_program` (`MPI_Abort`), the RSPt interface in its
+own handler. A script of your own that calls the library under MPI should do the same.
+
 The pure packing math (which units go in which color) is `basis_split._pack_units`; it is unit
 tested in isolation (`test_pack_units.py`) precisely because getting it wrong only shows up at
 multi-rank scale.
@@ -54,6 +61,10 @@ These are load-bearing. Hold them when changing distributed code.
    collective, broadcast it first (`comm.bcast(decision, root=0)`), then branch on the
    broadcast value on every rank. See `_raise_together` in `selfenergy.py` for the canonical
    fix (turn a rank-0-only verdict into a collective raise).
+
+   The same holds for errors: **no collective call in a plain `finally` or `except`**. A rank that failed alone would
+   wait in it for the others, who never come, and its error would never be printed. Use
+   `mpi_root.collective_finally(comm, action)`, which runs `action` after an error only if every rank has one.
 
 2. **No full state-vector gathers.** Determinants are hash-distributed; there is one owner per
    determinant. Observables go apply-local → `redistribute_psis` → local-inner → `Allreduce`.

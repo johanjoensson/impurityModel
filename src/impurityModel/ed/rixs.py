@@ -31,6 +31,7 @@ from impurityModel.ed.basis_restrictions import (
 from impurityModel.ed.gf_solvers import _freeze_bicgstab_support, solve_shifted_block
 from impurityModel.ed.ManyBodyUtils import ManyBodyState
 from impurityModel.ed.ManyBodyUtils import applyOp as applyOp_test
+from impurityModel.ed.mpi_root import collective_finally
 from impurityModel.ed.rational_sampling import barycentric_eval, greedy_next_samples, set_valued_aaa
 from impurityModel.ed.symmetries import (
     conserved_subset_charges,
@@ -669,7 +670,9 @@ def _rixs_map_flat(
             verbose=False,
             comm=sub_comm.Clone() if sub_comm is not None else None,
         )
-        try:
+        # The clone is freed with the unit, on an error every rank of the color shares too (review ledger M4).
+        # green_basis's clone outlives the unit (per-color cache) and is freed after run_units_distributed.
+        with collective_finally(sub_comm, tmp_basis.free_comm):
             psi1_all = list(seeds)
             # width=1: this cold-start placeholder can reach redistribute_psis/from_states
             # alongside genuinely-populated psi1_all (see _R1SolverChain.solve's fallback
@@ -717,13 +720,6 @@ def _rixs_map_flat(
                     final_untracked = True
                 elif final_support is None or support > final_support:
                     final_support = int(support)
-        finally:
-            # Free the per-unit cloned sub-communicator collectively -- every rank of this color
-            # runs the same unit list in the same order -- on the error path too (review ledger
-            # M4). green_basis's clone outlives the unit (per-color cache) and is freed after
-            # run_units_distributed.
-            if sub_comm is not None:
-                tmp_basis.free_comm()
         if stats_before is not None:
             solver_stats.clear()
             solver_stats.update(stats_before)

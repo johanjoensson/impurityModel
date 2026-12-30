@@ -23,6 +23,7 @@ from impurityModel.ed.dc_sector_context import (
     _warn_if_a_neighbour_sector_is_thermal,
 )
 from impurityModel.ed.dc_static import with_bathless_shells_at_nominal_fll
+from impurityModel.ed.mpi_root import collective_finally
 
 #: Energy tolerance for the gap criterion, as a fraction of the *measured* gap width.
 #:
@@ -616,7 +617,28 @@ def fixed_gap_dc(
             dc_rec["tol"] = energy_tol
 
             mu = None
-            try:
+
+            def record_edges():
+                # Also after a search that failed: DoubleCountingUnreachable skips every line below, and a bath-like
+                # edge that does not respond to `mu` is a leading cause of it. And inside the trace, whose cross-rank
+                # witness counts sector solves: the centre sector is solved lazily (see `_gap_width_at`), so this
+                # *can* miss the cache and solve, collectively.
+                #
+                # `sectors_at` is insertion-ordered by evaluation, so its last key is the last
+                # shift actually evaluated -- the best available stand-in for `mu` when the search
+                # never returned one.
+                mu_seen = mu if mu is not None else (next(reversed(sectors_at)) if sectors_at else None)
+                # Unconditional, unlike the measurements below: a property of how the search *ran*, not of
+                # whether a diagnostic could be taken at some `mu`. A record key written on some paths only
+                # inherits stale values (`dc_record.recording` does `report.update(record)` and never clears).
+                dc_rec["de2_min"] = ctx.de2_min
+                dc_rec["e_pt2_tol"] = ctx.e_pt2_tol
+                if mu_seen is not None:
+                    delta_plus, delta_minus = _measure_edge_character(ctx, mu_seen, n_center_at[mu_seen])
+                    dc_rec["delta_plus"], dc_rec["delta_minus"] = delta_plus, delta_minus
+                    _warn_if_a_gap_edge_is_not_impurity_like(delta_plus, delta_minus, rank)
+
+            with collective_finally(comm, record_edges):
                 _refuse_an_ill_conditioned_gap(ctx, offset, energy_tol, _gap_centre_at_mu, dc_rec, search_report)
                 mu = _solve_dc_shift(
                     gap_observable,
@@ -651,36 +673,6 @@ def fixed_gap_dc(
                     # broadcast where the branch decisions are taken.
                     comm=comm,
                 )
-            finally:
-                # In a `finally`, and inside the trace, for two separate reasons.
-                #
-                # *Inside the trace*: `_report_dc_trace`'s cross-rank witness allreduces the
-                # sector-solve count precisely to catch ranks walking different collective paths,
-                # and it can only count what a trace is open for. The edge measurement is normally
-                # free -- every sector it reads was already solved at this `mu` -- but the centre
-                # sector is solved lazily (see `_gap_width_at`), so it *can* miss the cache and
-                # solve. A collective outside the witness is exactly what moving the
-                # tolerance-sizing evaluation inside it was meant to stop.
-                #
-                # *In a `finally`*: `DoubleCountingUnreachable` skips every line below, and a
-                # bath-like edge that does not respond to `mu` is a leading cause of
-                # unreachability. The diagnostic was absent from the record on precisely the runs
-                # that most needed it. The raise is rank-identical (the residual is broadcast), so
-                # every rank reaches this together and a collective here is safe.
-                #
-                # `sectors_at` is insertion-ordered by evaluation, so its last key is the last
-                # shift actually evaluated -- the best available stand-in for `mu` when the search
-                # never returned one.
-                mu_seen = mu if mu is not None else (next(reversed(sectors_at)) if sectors_at else None)
-                # Unconditional, unlike the measurements below: a property of how the search *ran*, not of
-                # whether a diagnostic could be taken at some `mu`. A record key written on some paths only
-                # inherits stale values (`dc_record.recording` does `report.update(record)` and never clears).
-                dc_rec["de2_min"] = ctx.de2_min
-                dc_rec["e_pt2_tol"] = ctx.e_pt2_tol
-                if mu_seen is not None:
-                    delta_plus, delta_minus = _measure_edge_character(ctx, mu_seen, n_center_at[mu_seen])
-                    dc_rec["delta_plus"], dc_rec["delta_minus"] = delta_plus, delta_minus
-                    _warn_if_a_gap_edge_is_not_impurity_like(delta_plus, delta_minus, rank)
 
         # mu is always a point _solve_dc_shift actually evaluated, so sectors_at holds it.
         n_center, _e_add, _e_rem = _gap_sectors_at(mu)

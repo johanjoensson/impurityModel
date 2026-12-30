@@ -22,6 +22,7 @@ from impurityModel.ed.ManyBodyUtils import (
     unpack_block_fused_cy,
     unpack_determinants_cy,
 )
+from impurityModel.ed.mpi_root import collective_finally
 
 # Cache of distributed-graph communicators for graph_alltoall_block. Building a dist_graph
 # is a collective with real setup cost, so we keep one per *topology* rather than one per
@@ -493,7 +494,7 @@ def routed_index_lookup(keys, chunks_per_state, resolve, comm):
     recv_buf = np.empty(int(r_cnt.sum()) * chunks_per_state, dtype=np.uint64)
 
     graph_comm = comm.Create_dist_graph_adjacent(neighbors, neighbors, reorder=False)
-    try:
+    with collective_finally(comm, graph_comm.Free):  # never from the garbage collector
         w = chunks_per_state * 8
         graph_comm.Neighbor_alltoallv(
             [send_buf, s_cnt * w, s_dsp * w, MPI.BYTE],
@@ -509,9 +510,6 @@ def routed_index_lookup(keys, chunks_per_state, resolve, comm):
             [answers, r_cnt * 8, r_dsp * 8, MPI.BYTE],
             [back, s_cnt * 8, s_dsp * 8, MPI.BYTE],
         )
-    finally:
-        # Collective, at a synchronized point -- never from the garbage collector.
-        graph_comm.Free()
 
     result = np.empty(n, dtype=np.int64)
     result[order] = back

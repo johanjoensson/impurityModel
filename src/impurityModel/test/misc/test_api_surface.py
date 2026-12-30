@@ -26,7 +26,9 @@ def test_python_dash_m_reaches_the_umbrella_cli(monkeypatch, capsys):
     # runpy warns (an error under filterwarnings = error) if the module is already imported.
     monkeypatch.delitem(sys.modules, "impurityModel.__main__", raising=False)
     monkeypatch.setattr(sys, "argv", ["impurityModel", "schema"])
-    runpy.run_module("impurityModel", run_name="__main__")
+    with pytest.raises(SystemExit) as stopped:
+        runpy.run_module("impurityModel", run_name="__main__")
+    assert not stopped.value.code  # the command's status is the program's
     assert "[many_body_basis]" in capsys.readouterr().out
 
 

@@ -210,7 +210,7 @@ def _report_what_exists(
                 shell_ls=shell_ls,
                 partial=header,
             )
-        else:
+        elif comm is None or comm.rank == 0:
             print(header, flush=True)
     except BaseException as printing:
         import sys

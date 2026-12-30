@@ -11,6 +11,7 @@ from impurityModel.ed import work_queue
 from impurityModel.ed.gf_units import run_units_distributed
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyState, SlaterDeterminant
+from impurityModel.ed.mpi_root import FailedElsewhere
 
 pytestmark = [
     pytest.mark.mpi,
@@ -190,25 +191,34 @@ def test_only_color_roots_are_counted_as_queue_clients():
         assert max(size for _, size in results) > 1, f"premise: a color wider than one rank, got {results}"
 
 
-def test_a_failing_host_color_stops_every_other_color():
-    """Rank 0's color raises on its first unit while the others run. The others must be told to
-    stop at their next fetch and raise too, not take further units and then wait in the
-    collectives after the loop for a rank 0 that has left."""
+@pytest.mark.parametrize("failing_root", [0, MPI.COMM_WORLD.size - 1], ids=["host", "client"])
+def test_a_failing_color_stops_every_other_color(failing_root, capfd):
+    """One color raises on its first unit while the others run. The others must finish the unit they are in, take no
+    more, and raise too. When it was not rank 0's color, rank 0 used to wait for it forever."""
+    comm = MPI.COMM_WORLD
     basis, psi = _basis_and_seed()
-    n_units = 3 * MPI.COMM_WORLD.size
+    n_units = 3 * comm.size
     started = []
+    failed = []
 
     def kernel(split_basis, u, seeds):
-        if split_basis.comm.bcast(MPI.COMM_WORLD.rank, root=0) == 0:
-            raise ValueError("the host's unit failed")
+        if split_basis.comm.allreduce(comm.rank == failing_root, op=MPI.LOR):
+            failed.append(u)
+            raise ValueError("this color's unit failed")
         started.append(u)
-        time.sleep(0.1)  # still mid-unit when the host fails
+        time.sleep(0.1)  # still mid-unit when the other color fails
+        work_queue.queue_progress()
         return u
 
-    with pytest.raises((ValueError, RuntimeError)):
+    with pytest.raises(ValueError if comm.rank == failing_root else (ValueError, FailedElsewhere)) as raised:
         run_units_distributed(basis, [[psi]] * n_units, np.ones(n_units), kernel)
-    assert len(started) <= 1, f"a color kept taking units after the host failed: {started}"
+    assert "this color's unit failed" in str(raised.value), "every rank must learn what went wrong"
+    assert len(started) <= 2, f"a color kept taking units after another one failed: {started}"
+    assert len(failed) <= 1
     assert not work_queue._hosted
+    if comm.rank == failing_root:
+        out = capfd.readouterr().out
+        assert f"ERROR on rank {comm.rank}: ValueError: this color's unit failed" in out, "not reported at once"
 
 
 def test_the_first_round_gives_color_c_the_cth_unit_of_the_order(monkeypatch):
