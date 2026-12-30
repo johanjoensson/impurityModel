@@ -49,7 +49,7 @@ class Violation:
 
     def describe(self, mesh, orbitals):
         """In words, for a block of ``orbitals`` on ``mesh``."""
-        ranges = [_mesh_text(mesh[a]) + ("" if a == b else f" to {_mesh_text(mesh[b])}") for a, b in self.ranges]
+        ranges = [mesh_text(mesh[a]) + ("" if a == b else f" to {mesh_text(mesh[b])}") for a, b in self.ranges]
         if len(ranges) > _MAX_RANGES:
             ranges = [ranges[0], f"... ({len(ranges) - 2} more) ...", ranges[-1]]
         n_points = sum(b - a + 1 for a, b in self.ranges)
@@ -63,7 +63,7 @@ class Violation:
             who = "its orbitals " + ", ".join(f"{orbitals[i]} ({self.shares[i]:.0%})" for i in named)
         text = (
             f"positive imaginary part {where}\n"
-            f"  worst at w = {_mesh_text(mesh[self.index])}: {self.value:.3g}, "
+            f"  worst at w = {mesh_text(mesh[self.index])}: {self.value:.3g}, "
             f"{self.ratio:.1e} of the largest imaginary part of {who}"
         )
         if self.diagonal_ratio <= 0.0:
@@ -75,10 +75,12 @@ class Violation:
         return text
 
 
-def _mesh_text(z):
+def mesh_text(z):
     """``0.25`` for a point of the real axis, ``0.25i`` for a Matsubara frequency."""
     z = complex(z)
-    return f"{z.real:.4g}" if z.imag == 0 else f"{z.imag:.4g}i"
+    if z.imag != 0:
+        return f"{z.imag:.4g}i"
+    return f"{z.real:.4g}" if abs(z.real) > 1e-12 else "0"  # the zero of a mesh is often a rounding error
 
 
 def _index_ranges(flags):

@@ -669,6 +669,7 @@ def run_units_distributed(
     # Collective on ``basis.comm`` the first time (cached on the communicator after): every rank enters here. The
     # whole calculation's ranks on the node, not a colour's: shared memory is one pool per node.
     node_ranks = 1 if basis.comm is None or basis.comm.size <= 1 else ranks_per_node(basis.comm)
+    release_freed_heap()  # what earlier steps have freed must not count as used when the units are sized
     with shared_memory_accounting(node_ranks):
         return _run_units_distributed(
             basis, unit_seeds, unit_weights, kernel, verbose, reduce_fn, reort, unit_windows, hOp

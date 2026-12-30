@@ -1094,13 +1094,23 @@ _TABLE_LIST += [
                 minimum=0.0,
             ),
             Key(
+                "sigma_method",
+                Kind.ENUM,
+                "dyson",
+                "How the self-energy is computed. dyson: G0^-1 - G^-1; blocks of orbitals where that is not causal "
+                "(see sigma_causality_tol) are computed again with the improved estimator. improved: the symmetric "
+                "improved estimator for all blocks. Its self-energy is causal whatever determinants are left out, "
+                "and less sensitive to errors, for a few times the work.",
+                choices=("dyson", "improved"),
+            ),
+            Key(
                 "sigma_causality_tol",
                 Kind.DIMENSIONLESS,
                 None,
-                "Relative tolerance of the self-energy causality check (Im Sigma_ii <= 0, per diagonal "
-                "orbital). A violation below it is reported as a warning and the run continues; above it "
-                "the run fails. Absent: 1e-3, above roundoff but below the lobes a real artifact gives. "
-                "0 always fails on a violation.",
+                "How large a positive imaginary part of the self-energy may be, relative to the largest imaginary "
+                "part of the orbitals it occurs in. It is judged by the eigenvalues of the anti-Hermitian part, so a "
+                "violation between orbitals counts too. A smaller one is reported as a warning and kept. With a "
+                "larger one the block is computed again with the improved estimator. Absent: 1e-3.",
                 minimum=0.0,
             ),
             Key("dense_cutoff", Kind.COUNT, 500, "Use a dense eigensolver below this matrix size.", minimum=1),

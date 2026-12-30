@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 from mpi4py import MPI
 
-from impurityModel.ed import atomic_physics, selfenergy
+from impurityModel.ed import atomic_physics, selfenergy, sigma_estimators
 from impurityModel.ed.gs_problem import solve_valence_ground_state
 from impurityModel.ed.gs_stage import ReleasedMemberError
 from impurityModel.ed.model import BasisOptions, SolverOptions
@@ -152,3 +152,55 @@ def test_every_member_starts_from_an_unmasked_hamiltonian(consumer, monkeypatch)
         susceptibility.susceptibility_from_ground_state(gs, _meshes(), n_matsubara=0)
     assert len(gs.members) == 3 and len(cleared) == 3
     assert all(h is gs.problem.h for h in cleared)
+
+
+@pytest.fixture
+def damaged(monkeypatch):
+    """``damaged(block)``: from now on Dyson's self-energy of this block has a large positive imaginary part at one
+    frequency of the real axis."""
+
+    def damage(block):
+        get_sigma = sigma_estimators.get_sigma
+
+        def acausal(*args, **kwargs):
+            sigma, terms = get_sigma(*args, **kwargs)
+            if not np.any(np.imag(kwargs["omega_mesh"])):
+                sigma[block][3] += 100j
+            return sigma, terms
+
+        monkeypatch.setattr(sigma_estimators, "get_sigma", acausal)
+
+    return damage
+
+
+@pytest.mark.mpi
+@pytest.mark.parametrize("block", [0, 1])
+def test_one_block_of_a_charge_sector_ensemble_is_repaired(block, damaged, capsys):
+    """Three sectors and two inequivalent spins. The model is solved exactly, so the repaired block must come out as it
+    was before the damage; the other block must not be touched."""
+    comm = MPI.COMM_WORLD
+    basis, solver = _options()
+    model = _siam_model()
+    model = replace(model, h0={**model.h0, ((0, "c"), (0, "a")): -0.6})
+
+    def solve():
+        return selfenergy.calc_selfenergy(model, _meshes(), basis, solver, comm=comm, cluster_label="stages")
+
+    whole = solve()
+    damaged(block)
+    capsys.readouterr()
+    repaired = solve()
+    said = comm.bcast(capsys.readouterr().out, root=0)
+    assert f"The improved self-energy of orbital {block} replaces" in said
+    assert f"The improved self-energy of orbital {1 - block} replaces" not in said
+    differences = [None]
+    if comm.rank == 0:
+        assert len(whole["gs_ensemble"]["members"]) == 3
+        differences = [
+            float(np.abs(repaired[key][:, o, o] - whole[key][:, o, o]).max())
+            for o in (block, 1 - block)
+            for key in ("sigma", "sigma_real", "gs_matsubara", "gs_realaxis")
+        ]
+    differences = comm.bcast(differences, root=0)
+    assert max(differences[:4]) < 1e-10 and max(differences[4:]) == 0.0, differences
+    assert comm.bcast(repaired["improved_blocks"], root=0) == [[block]]

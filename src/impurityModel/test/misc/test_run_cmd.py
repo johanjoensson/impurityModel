@@ -243,6 +243,7 @@ def test_a_selfenergy_run_writes_every_output_under_outdir(tmp_path, monkeypatch
         "sigma_moment_2": np.eye(n_orb, dtype=complex),
         "thermal_rho": np.eye(n_orb),
         "gs_energies": np.zeros(1),
+        "improved_blocks": [[1]],
     }
     monkeypatch.setattr(gs_problem, "solve_valence_ground_state", lambda *args, **kwargs: _FakeGroundState())
     monkeypatch.setattr(selfenergy_module, "selfenergy_from_ground_state", lambda *args, **kwargs: result)
@@ -262,6 +263,7 @@ def test_a_selfenergy_run_writes_every_output_under_outdir(tmp_path, monkeypatch
     assert "selfenergy-c.h5" in written
     with h5py.File(outdir / "selfenergy-c.h5", "r") as f:
         assert json.loads(f["c"].attrs["ground state"]) == _FakeGroundState().summary()
+        assert json.loads(f["c"].attrs["improved estimator"]) == [[1]]
     assert "sigma_static-c.dat" in written
     for label in ("Sigma", "Gimp"):
         for axis in ("", "-realaxis"):

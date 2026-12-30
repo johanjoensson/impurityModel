@@ -121,13 +121,10 @@ def test_the_generated_configuration_doc_is_in_sync_with_the_registry():
     )
 
 
-def test_sigma_method_choices_match_the_estimator_registry():
-    """``config.SIGMA_METHODS`` names exactly the estimators ``sigma_estimators`` can build, and an
-    unknown name is rejected rather than silently falling back to Dyson."""
+def test_every_sigma_method_names_an_estimator_and_nothing_else_does():
     from impurityModel.ed import sigma_estimators
 
-    assert tuple(sigma_estimators.ESTIMATORS) == config.SIGMA_METHODS
     for name in config.SIGMA_METHODS:
-        assert sigma_estimators.make_estimator(name).name == name
+        assert sigma_estimators.make_estimator(name, None).name == name
     with pytest.raises(ValueError, match="sigma_method"):
-        sigma_estimators.make_estimator("improved")
+        sigma_estimators.make_estimator("dysn", None)

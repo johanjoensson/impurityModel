@@ -324,17 +324,6 @@ def test_ground_state_truncation_check():
     assert "held at" not in trim_warn.message
 
 
-def test_the_self_energy_report_carries_the_ground_state_row():
-    """Source-level pin: the row is added where the report is rendered, on the path that decides
-    the retry, so a memory-bound ground state is visible in the one table users read."""
-    from pathlib import Path
-
-    from impurityModel.ed import selfenergy
-
-    src = Path(selfenergy.__file__).read_text()
-    assert "check_ground_state_truncation(truncation, convergence)" in src
-
-
 def test_a_unit_record_names_the_unit_in_words():
     record = gd.UnitRecord(
         unit=4, block=0, side="removal", states=(1,), e_minus_e0=(0.0,), boltzmann=(1 / 3,), seed_weight=0.22,

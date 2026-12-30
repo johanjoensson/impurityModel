@@ -84,6 +84,8 @@ class DiagnosticReport:
         self._by_block: dict[str, list[Diagnostic]] = {}
         #: Per-work-unit records (:class:`UnitRecord`), set by the Green's-function driver on the root rank.
         self.units: list[UnitRecord] = []
+        #: Per block the total weight of its Green's function (:func:`total_weight`), set there too.
+        self.weights: list[np.ndarray] = []
 
     def add(self, block_label: str, diagnostic: Diagnostic) -> None:
         """Record ``diagnostic`` under ``block_label`` (creating the group if needed)."""
@@ -169,6 +171,17 @@ def _seed_weight(r_e) -> float:
 def _thermal_seed_weight(r_list, es, e0, tau) -> float:
     r"""Boltzmann-weighted seed moment :math:`\sum_s e^{-(e_s-e_0)/\tau}\operatorname{tr}(r_s^\dagger r_s)`."""
     return float(sum(np.exp(-(e - e0) / tau) * _seed_weight(r_s) for e, r_s in zip(es, r_list)))
+
+
+def total_weight(r_add, r_rem, es, e0, tau):
+    r"""The matrix :math:`\langle\{X_a, X_b^\dagger\}\rangle` of a family ``X``: what :math:`z G(z)` tends to.
+
+    ``r_add`` and ``r_rem`` hold, for every thermal state, the QR factors of the seeds :math:`X_a^\dagger|s\rangle` and
+    :math:`X_a|s\rangle`.
+    """
+    boltzmann = np.exp(-(np.real(np.asarray(es)) - np.real(e0)) / tau)
+    parts = [np.conj(add).T @ add + (np.conj(rem).T @ rem).T for add, rem in zip(r_add, r_rem)]
+    return np.tensordot(boltzmann / boltzmann.sum(), np.asarray(parts), axes=1)
 
 
 # --------------------------------------------------------------------------- #

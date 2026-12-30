@@ -112,9 +112,9 @@ def _register(*knobs: Knob) -> dict[str, Knob]:
     return {knob.name: knob for knob in knobs}
 
 
-#: Accepted ``SolverOptions.sigma_method`` values: the self-energy estimators of
-#: :mod:`impurityModel.ed.sigma_estimators` (its ``ESTIMATORS`` registry has exactly these keys).
-SIGMA_METHODS = ("dyson",)
+#: Accepted ``SolverOptions.sigma_method`` values: the names of the estimators in
+#: :mod:`impurityModel.ed.sigma_estimators`.
+SIGMA_METHODS = ("dyson", "improved")
 
 
 def effective_ranking_cap(cap):

@@ -13,16 +13,17 @@ import pytest
 from mpi4py import MPI
 
 from impurityModel.ed import greens_function, gs_problem, restart, sigma_estimators
-from impurityModel.ed.causality import UnphysicalGreensFunctionError
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyState, SlaterDeterminant
 from impurityModel.ed.memory_estimate import CapPolicy, available_bytes_per_rank
 from impurityModel.ed.restart import FinishedUnits, RestartFolder
 from impurityModel.ed.selfenergy import selfenergy_from_ground_state
+from impurityModel.test.gf import test_selfenergy_stages
 from impurityModel.test.gf.test_selfenergy_end_to_end import _meshes, _siam_model
 from impurityModel.test.gf.test_selfenergy_stages import _ARRAYS, _options
 
 COMM = MPI.COMM_WORLD
+damaged = test_selfenergy_stages.damaged  # a fixture
 
 
 @pytest.fixture
@@ -38,7 +39,8 @@ class _Stopped(RuntimeError):
 @pytest.fixture
 def watch(monkeypatch):
     """Counts what is computed: ``watch.solves`` ground states, and ``watch.units()`` Green's-function units (of all
-    ranks). Once ``watch.stop_after`` is set, every group of ranks fails after it finished that many units."""
+    ranks). Once ``watch.stop_after`` is set, a group of ranks fails when one of them has finished that many units.
+    Which rank gets which unit differs from run to run, and the ranks of a group must fail together."""
     seen = SimpleNamespace(solves=0, roots=0, done=0, stop_after=None)
     solve, kernel_for = gs_problem.solve_ground_state_stage, greens_function.lanczos_unit_kernel
 
@@ -50,7 +52,8 @@ def watch(monkeypatch):
         kernel = kernel_for(*args, **kwargs)
 
         def counted(basis, u, seeds):
-            if seen.stop_after is not None and seen.done >= seen.stop_after:
+            done = seen.done if basis.comm is None else basis.comm.allreduce(seen.done, op=MPI.MAX)
+            if seen.stop_after is not None and done >= seen.stop_after:
                 raise _Stopped("the time limit, say")
             result = kernel(basis, u, seeds)
             seen.done += 1
@@ -268,24 +271,52 @@ def test_other_green_function_settings_keep_the_ground_state_only(change, folder
 
 
 @pytest.mark.mpi
-def test_an_acausal_result_can_be_accepted_without_computing_it_again(folder, watch, monkeypatch, tmp_path):
+def test_a_run_stopped_during_the_repair_continues(folder, watch, damaged, monkeypatch, capsys):
+    """The self-energy of one spin is acausal and computed a second time, with other operators. A stop in the middle of
+    that keeps the finished units of both calculations."""
+    model = _model(0.1)
+    _calculate(None, model=model)
+    n_undamaged = watch.units()
+    damaged(1)
+    whole = _calculate(None, model=model)
+    n_units = watch.units()
+    planned = sigma_estimators.ImprovedEstimator.operator_families
+
+    def stop_after_the_next(*args):  # each group of ranks finishes one unit of the second calculation
+        watch.done, watch.stop_after = 0, 1
+        return planned(*args)
+
+    with monkeypatch.context() as only_now:
+        only_now.setattr(sigma_estimators.ImprovedEstimator, "operator_families", stop_after_the_next)
+        with pytest.raises(Exception, match="the time limit"):
+            _calculate(folder, model=model)
+    finished = watch.units()
+    assert finished < n_units
+    watch.stop_after = None
+    capsys.readouterr()
+    _agree(_calculate(folder, model=model), whole)
+    assert watch.units() == n_units - finished, "a finished unit was computed again, or an unfinished one was not"
+    said = COMM.bcast(capsys.readouterr().out, root=0)
+    assert "The improved self-energy of orbital 1 replaces" in said
+
+    _agree(_calculate(folder, model=model), whole)  # now everything is there, also for the other way to ask for it
+    assert watch.units() == 0
+    improved = _calculate(folder, model=model, solver={"sigma_method": "improved"})
+    assert watch.units() == n_units - n_undamaged, "only the block that was not repaired is new, as large as the other"
+    _agree(improved, whole, tol=1e-9)
+
+
+@pytest.mark.mpi
+def test_an_acausal_result_can_be_accepted_without_computing_it_again(folder, watch, damaged, tmp_path, monkeypatch):
+    """Raising the tolerance keeps ``G0^-1 - G^-1``, whose Green's functions are all there."""
     monkeypatch.chdir(tmp_path)
-    get_sigma = sigma_estimators.get_sigma
-
-    def acausal(*args, **kwargs):
-        sigma, components = get_sigma(*args, **kwargs)
-        sigma[0][3] += 100j
-        return sigma, components
-
-    monkeypatch.setattr(sigma_estimators, "get_sigma", acausal)
-    with pytest.raises(UnphysicalGreensFunctionError) as refused:
-        _calculate(folder)
-    assert f"raise sigma_causality_tol and start the run again: the finished parts are in {folder}" in str(
-        refused.value
-    )
+    damaged(0)
+    repaired = _calculate(folder)
     watch.units()
-    assert _calculate(folder, solver={"sigma_causality_tol": 1.0}) is not None
+    accepted = _calculate(folder, solver={"sigma_causality_tol": 1.0})
     assert watch.solves == 1 and watch.units() == 0
+    if COMM.rank == 0:
+        assert accepted["sigma_real"][3, 0, 0].imag > 99 and repaired["sigma_real"][3, 0, 0].imag < 0
 
 
 def test_facts_agree_up_to_rounding_and_not_further():

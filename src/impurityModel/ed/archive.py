@@ -281,8 +281,9 @@ def write_selfenergy_result(path, cluster_label, result, meshes, *, ground_state
     ``result`` is :func:`~impurityModel.ed.selfenergy.selfenergy_from_ground_state`'s dict on ``meshes``; what is
     missing from it (a mesh that was not asked for, or the self-energy of an unphysical Green's function) is left
     out. ``ground_state`` (a :meth:`~impurityModel.ed.gs_stage.GroundStateResult.summary`) becomes the attribute
-    ``"ground state"`` of the group ``cluster_label``, as JSON. Results that did not pass their check carry its message
-    in the dataset ``"failed check"``. The file appears under its name only when it is complete.
+    ``"ground state"`` of the group ``cluster_label``, as JSON. The attribute ``"improved estimator"`` lists the
+    inequivalent blocks of orbitals whose self-energy was computed with it. Results that did not pass their check carry
+    its message in the dataset ``"failed check"``. The file appears under its name only when it is complete.
     """
     import h5py
 
@@ -306,6 +307,8 @@ def write_selfenergy_result(path, cluster_label, result, meshes, *, ground_state
         group = f.create_group(cluster_label)
         if ground_state is not None:
             group.attrs["ground state"] = json.dumps(ground_state)
+        if result.get("improved_blocks"):
+            group.attrs["improved estimator"] = json.dumps(result["improved_blocks"])
         for name, data in datasets.items():
             if data is not None:
                 group.create_dataset(name, data=data)

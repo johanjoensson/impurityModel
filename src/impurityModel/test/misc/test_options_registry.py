@@ -15,7 +15,7 @@ from impurityModel.ed.options import (
 )
 
 #: Fields the caller supplies; they are not options a user types.
-_NOT_OPTIONS = {"nominal_occ", "tau", "sigma_method"}
+_NOT_OPTIONS = {"nominal_occ", "tau"}
 
 
 def test_every_option_field_is_registered_once():
@@ -24,6 +24,13 @@ def test_every_option_field_is_registered_once():
     for group, cls in (("basis", BasisOptions), ("solver", SolverOptions)):
         fields = {f.name for f in dataclasses.fields(cls)} - _NOT_OPTIONS
         assert fields == {name for g, name in registered if g == group}
+
+
+def test_the_estimator_is_chosen_by_name():
+    assert SolverOptions().sigma_method == "dyson"
+    assert parse_option_tokens(["sigma_method", "Improved"])[1] == {"sigma_method": "improved"}
+    with pytest.raises(ValueError, match="sigma_method must be one of"):
+        SolverOptions(**parse_option_tokens(["sigma_method", "dysn"])[1])
 
 
 def test_words_are_unique():

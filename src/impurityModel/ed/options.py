@@ -203,13 +203,13 @@ class SolverOptions:
     gf_refine_swap : float or None
         The largest fraction of the cap one round swaps, in (0, 0.5]. ``None``: 0.1. Needs ``gf_refine_rounds``.
     sigma_causality_tol : float or None
-        Relative tolerance of the self-energy causality check (per diagonal orbital, ``Im Sigma_ii <= 0``).
-        A violation below it is printed as a warning and tolerated; above it the run fails. ``None``: 1e-3;
-        ``0`` always fails on a violation.
-    sigma_method : {"dyson"}
-        Self-energy estimator (:mod:`impurityModel.ed.sigma_estimators`): which operator family
-        the Green's-function engine resolves and how the self-energy is read off it. Only the
-        Dyson estimator exists today; the field is the extension point, not yet a user knob.
+        How large a positive imaginary part of the self-energy may be, relative to the largest imaginary part of the
+        orbitals it occurs in (:func:`impurityModel.ed.causality.find_violation`). A smaller one is printed as a
+        warning and kept; with a larger one the block is computed again with the improved estimator. ``None``: 1e-3.
+    sigma_method : {"dyson", "improved"}
+        How the self-energy is computed (:mod:`impurityModel.ed.sigma_estimators`). ``"dyson"``: ``G0^-1 - G^-1``.
+        ``"improved"``: the symmetric improved estimator for all blocks, whose self-energy is causal whatever
+        determinants are left out and less sensitive to errors, for a few times the work.
     """
 
     dense_cutoff: int = config.DEFAULT_DENSE_CUTOFF
@@ -241,6 +241,8 @@ class SolverOptions:
             )
         if self.sigma_causality_tol is not None and not self.sigma_causality_tol >= 0.0:
             raise ValueError(f"sigma_causality_tol must be >= 0 (got {self.sigma_causality_tol!r})")
+        if self.sigma_method not in config.SIGMA_METHODS:
+            raise ValueError(f"sigma_method must be one of {config.SIGMA_METHODS} (got {self.sigma_method!r})")
         for name in ("gf_prune_tol", "gf_first_shell_tol"):
             value = getattr(self, name)
             if value is None or (value == 0.0 and name == "gf_prune_tol"):
@@ -620,6 +622,14 @@ OPTION_SPECS = (
     _spec("gf_real_tol", "solver", "float", "GF real-axis tolerance", token="gf_real_tol", unset="default"),
     _spec("gf_min_weight", "solver", "float", "GF minimal thermal weight", token="gf_min_weight", unset="off"),
     _spec(
+        "sigma_method",
+        "solver",
+        "enum",
+        "Self-energy estimator",
+        token="sigma_method",
+        choices=config.SIGMA_METHODS,
+    ),
+    _spec(
         "sigma_causality_tol",
         "solver",
         "float",
@@ -726,9 +736,16 @@ _CLI = {
         "Drop thermal states (whole degenerate manifolds, never the ground one) whose normalised "
         "Boltzmann weight is below this from the Green's function and self-energy (default: keep all).",
     ),
+    "sigma_method": (
+        "--sigma-method",
+        "How the self-energy is computed: dyson (G0^-1 - G^-1, the default; blocks where it is not causal are computed "
+        "again with the improved estimator) or improved (the improved estimator for all blocks: always causal, for a "
+        "few times the work).",
+    ),
     "sigma_causality_tol": (
         "--sigma-causality-tol",
-        "Relative tolerance of the self-energy causality check; smaller violations only warn (default: 1e-3).",
+        "The positive imaginary part, relative to the largest imaginary part of its orbitals, up to which a "
+        "self-energy is accepted with a warning (default: 1e-3).",
     ),
 }
 OPTION_SPECS = tuple(

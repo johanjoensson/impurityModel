@@ -790,6 +790,7 @@ def _gf_assemble(plan, results, blocks, matsubara_mesh, omega_mesh, es, tau, del
                         memory_frozen=block_cap.get("memory_frozen", False),
                     )
                 )
+            report.weights.append(_gfd.total_weight(r_add, r_rem, es, e0, tau))
             # The sum rule holds for the plain c/c^dag part of a family: its leading len(block) columns.
             n_c = len(block)
             if widths[block_i] != n_c:
