@@ -1,8 +1,4 @@
-"""Shared NiO d-shell workload builder for the self-energy benchmarks / golden tests.
-
-Factored out of ``test_selfenergy_perf.py`` so the performance harness, the Phase 0
-golden-baseline regression, and the Phase 5 symmetric-vs-spherical benchmark all build
-the *same* ``calc_selfenergy`` inputs from the ``h0/h0_NiO_<n>bath.pickle`` files.
+"""The NiO d shell of ``h0/h0_NiO_<n>bath.pickle`` as a ``calc_selfenergy`` input, for benchmarks and tests.
 
 Not a test module (leading underscore): it exposes helpers only.
 """
@@ -21,8 +17,7 @@ def build_selfenergy_inputs(
     n0imp=8,
     n_omega=2000,
     dense_cutoff=100000,
-    # Explicit (not None): the golden baselines were generated at this cap; the
-    # RAM-derived default would make them machine-dependent.
+    # Explicit (not None): a cap sized from the free memory would make the results machine-dependent.
     truncation_threshold=1000,
     *,
     rank=0,
@@ -167,7 +162,7 @@ def as_calc_selfenergy_args(inputs):
 
     ``calc_selfenergy`` takes an :class:`~impurityModel.ed.model.ImpurityModel` plus the
     :class:`~impurityModel.ed.model.Meshes` / :class:`~impurityModel.ed.model.BasisOptions` /
-    :class:`~impurityModel.ed.model.SolverOptions` option groups; the benchmark/golden helper
+    :class:`~impurityModel.ed.model.SolverOptions` option groups; :func:`build_selfenergy_inputs`
     still produces the flat workload dict (its keys are also read individually elsewhere), so
     this adapter builds the grouped objects. Use as
     ``calc_selfenergy(**as_calc_selfenergy_args(inputs), comm=comm)``.

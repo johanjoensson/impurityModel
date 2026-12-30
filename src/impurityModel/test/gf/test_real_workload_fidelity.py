@@ -11,8 +11,10 @@ that an attribute the helper does not consume is reported instead of vanishing.
 
 import h5py
 import numpy as np
+import pytest
 
-from impurityModel.test.support.real_workload import build_options, load_workload
+from impurityModel.ed.archive import load_selfenergy_archive
+from impurityModel.test.support.real_workload import WORKLOADS, build_options, load_workload, store_workload
 
 N_IMP = 10
 
@@ -142,3 +144,43 @@ def test_the_archived_dc_cap_reaches_the_cap_ledger(tmp_path, monkeypatch):
     assert seen["cap_ledger"].ceiling == 4321
     real_workload.run_selfenergy(load_workload(_archive(tmp_path / "b.h5")), comm=None)
     assert seen["cap_ledger"].ceiling is None
+
+
+def _same(a, b):
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_same(a[k], b[k]) for k in a)
+    return np.array_equal(a, b) if isinstance(a, np.ndarray) else a == b
+
+
+def test_the_benchmarks_workloads_are_stored_here():
+    assert {"fcc_ni_4", "fcc_ni_15", "nio_5", "nio_10", "smo_3"} <= WORKLOADS.keys()
+    with pytest.raises(FileNotFoundError, match="nio_5"):  # says what there is
+        load_workload("no such workload")
+
+
+@pytest.mark.parametrize("name", WORKLOADS)
+def test_a_stored_workload_is_the_same_problem_to_both_readers(name):
+    workload = load_workload(name)
+    assert workload["ignored_attrs"] == workload["retired_attrs"] == []
+    model, meshes, basis, _solver = build_options(workload)
+    direct, direct_meshes, direct_basis, _solver, label = load_selfenergy_archive(WORKLOADS[name])
+    assert label == workload["label"]
+    assert _same(model.h0, direct.h0) and _same(model.u4, direct.u4) and _same(model.dc, direct.dc)
+    assert _same(meshes.iw, direct_meshes.iw) and _same(meshes.w, direct_meshes.w)
+    assert (basis.nominal_occ, basis.tau) == (direct_basis.nominal_occ, direct_basis.tau)
+
+
+def test_storing_a_workload_keeps_the_problem_and_drops_the_results(tmp_path):
+    path = _archive(tmp_path / "run.h5", e_pt2_tol=1e-9, truncation_threshold="None", excitation_budget=8)
+    with h5py.File(path, "a") as f:
+        f["Mn 1"]["Sigma real"] = np.ones((9, N_IMP, N_IMP))
+        f["Mn 1"].create_group("Operators").attrs.update({"source": "rspt", "frame": "crystal"})
+        f["Mn 1"]["Operators"]["Sz"] = np.eye(N_IMP)
+    stored = store_workload(path, "mn_0", source="a test", directory=tmp_path)
+    old, new = load_workload(path), load_workload(stored)
+    assert old.pop("retired_attrs") == ["excitation_budget"] and new.pop("retired_attrs") == []
+    assert _same(old, new) and new["e_pt2_tol"] == 1e-9
+    with h5py.File(stored) as f:
+        assert "Sigma real" not in f["Mn 1"] and "truncation_threshold" not in f["Mn 1"].attrs
+        np.testing.assert_array_equal(f["Mn 1"]["Operators"]["Sz"], np.eye(N_IMP))
+        assert f["Mn 1"]["Operators"].attrs["frame"] == "crystal"

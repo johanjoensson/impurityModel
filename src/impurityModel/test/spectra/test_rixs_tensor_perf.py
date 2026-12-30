@@ -11,7 +11,7 @@ Marked ``benchmark`` (skipped by default; run with ``pytest -m benchmark``),
 mirroring ``test_selfenergy_perf.py``. Use ``-s`` to see the
 printed tables::
 
-    pytest -s -m benchmark src/impurityModel/test/test_rixs_tensor_perf.py
+    pytest -s -m benchmark src/impurityModel/test/spectra/test_rixs_tensor_perf.py
 
 Findings this harness pins (vs a dense Kramers-Heisenberg ground truth):
 
@@ -190,6 +190,8 @@ def _run_perpol(op, psis, es, dets, in_comp, out_comp, epsIn, epsOut):
         basis=_basis(dets),
         verbose=False,
         slaterWeightMin=1e-12,
+        l_core=1,
+        l_valence=2,
     )
 
 
@@ -208,6 +210,8 @@ def _run_tensor(op, psis, es, dets, in_comp, out_comp, epsIn, epsOut):
         basis=_basis(dets),
         verbose=False,
         slaterWeightMin=1e-12,
+        l_core=1,
+        l_valence=2,
     )
     return polarization.contract_rixs_tensor(C, epsIn, epsOut)
 

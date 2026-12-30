@@ -23,9 +23,9 @@ reductions are MPI collectives (fixed bin edges on every rank, unconditional
 
 Run one workload per process (for an honest ``VmHWM``)::
 
-    python -m impurityModel.test.support.restriction_diagnostics fcc_ni_5
-    mpiexec -n 4 python -m impurityModel.test.support.restriction_diagnostics fcc_ni_5
-    python -m impurityModel.test.support.restriction_diagnostics fcc_ni_5 budget 8 4 2
+    python -m impurityModel.test.support.restriction_diagnostics fcc_ni_4
+    mpiexec -n 4 python -m impurityModel.test.support.restriction_diagnostics fcc_ni_4
+    python -m impurityModel.test.support.restriction_diagnostics fcc_ni_4 budget 8 4 2
 
 It is a script, not a test module: ``support/`` files never match ``test_*.py``, so pytest
 does not collect them (an opt-in pytest entry here was unreachable and has been removed).
@@ -34,39 +34,6 @@ does not collect them (an opt-in pytest entry here was unreachable and has been 
 import numpy as np
 
 from impurityModel.ed.symmetries import weighted_parts
-
-# Loadable ``impurityModel_data.h5`` workloads (metal / insulator / off-diagonal / cheap
-# exact-reference). AFM_NiO has no archive with an ``H solver`` group, so SMO stands in for
-# the off-diagonal tier; NiO-verify (nso=20) is the cheap synthetic-style exact reference.
-_IMPMOD_ROOT = "/home/johan/Programming/impmod_tests"
-WORKLOADS = {
-    "fcc_ni_5": f"{_IMPMOD_ROOT}/FCC_Ni/impmod/"
-    "5_BathStates_HaverGeometry_noneReorthonormalization/impurityModel_data.h5",
-    "fcc_ni_15": f"{_IMPMOD_ROOT}/FCC_Ni/impmod/"
-    "15_BathStates_HaverGeometry_partialReorthonormalization/impurityModel_data.h5",
-    "nio_20": f"{_IMPMOD_ROOT}/NiO/impmod/verify_fixes/impurityModel_data.h5",
-    # The 15-bath peeled-geometry NiO directory this key used to point at was removed on
-    # 2026-08-05 and replaced by the 5-bath run below; the key is kept (rather than deleted) so
-    # that benchmark output naming an older `nio_15` measurement stays traceable to a path.
-    "nio_15": f"{_IMPMOD_ROOT}/NiO/impmod/"
-    "15_BathStates_peeledGeometry_noneReorthonormalization_6_processors_/impurityModel_data.h5",
-    # The current NiO production run (58 spin-orbitals: 10 impurity + 48 bath). Unlike every
-    # other entry here this archive is *live* -- an RSPt run appends a group per CSC iteration
-    # while benchmarks read it -- so pin `iteration` and expect the group count to grow between
-    # runs. It is the first archive carrying `DC` / `DC damped` / `DC converged`, i.e. the first
-    # produced by the double-counting code these diagnostics exist to test.
-    "nio_5peeled": f"{_IMPMOD_ROOT}/NiO/impmod/"
-    "5_BathStates_peeledGeometry_noneReorthonormalization_6_processors_/impurityModel_data.h5",
-    "smo": f"{_IMPMOD_ROOT}/SMO/cubic/impmod/impurityModel_data.h5",
-}
-
-#: Which CSC iteration of an archive a benchmark loads. **Not** the loader's default, which is the
-#: *last* iteration -- the right choice for reproducing a production run, and the wrong one for a
-#: benchmark: the iterations of a single run can differ by several eV, and following the newest
-#: silently follows a diverging one. `nio_15`'s last iteration is a runaway whose DFT impurity
-#: level sits 0.25 Ry (~3.4 eV) above iteration 1's, giving a DFT reference occupation of 1.54
-#: against a nominal 8 where iteration 1 gives 8.6258. Benchmarks pin, and print what they pinned.
-DEFAULT_ITERATION = 1
 
 
 def _boltzmann_weights(es, tau):
@@ -83,7 +50,6 @@ def build_ground_state(
     truncation_threshold=np.inf,
     excitation_budget=None,
     slater_weight_min=None,
-    iteration=DEFAULT_ITERATION,
 ):
     """Run the production GS path for a workload; return the diagnostics inputs.
 
@@ -102,7 +68,7 @@ def build_ground_state(
     from impurityModel.test.support.ground_state import calc_gs
     from impurityModel.test.support.real_workload import load_workload
 
-    wl = load_workload(WORKLOADS[workload_key], iteration=iteration)
+    wl = load_workload(workload_key)
     if comm is None or comm.rank == 0:
         print(f"[workload] {workload_key} -> {wl['label']}", flush=True)
     dc = wl["dc"]
@@ -618,7 +584,7 @@ if __name__ == "__main__":
         comm = MPI.COMM_WORLD if MPI.COMM_WORLD.size > 1 else None
     except ImportError:
         comm = None
-    key = sys.argv[1] if len(sys.argv) > 1 else "nio_20"
+    key = sys.argv[1] if len(sys.argv) > 1 else "nio_5"
     if len(sys.argv) > 2 and sys.argv[2] == "windows":
         # windows ARCHIVE FIRST LAST [swm ...]
         _swms = [float(x) for x in sys.argv[6:]] or [1e-8, 1e-10]

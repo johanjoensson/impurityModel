@@ -72,7 +72,7 @@ mpiexec -n 2 python -m pytest --with-mpi
 ```
 (replace 2 with however many MPI ranks you want to use; CI runs the suite with 1, 2 and 3 ranks).
 
-Performance benchmarks (timing/profiling, not correctness) are marked `benchmark` and skipped by default. Run them explicitly with `pytest -m benchmark`.
+Performance benchmarks (timing/profiling, not correctness) are marked `benchmark` and skipped by default. Run them explicitly with `pytest -m benchmark`. The problems they solve are stored in this repository, those of real calculations in `src/impurityModel/test/workloads/`; `python -m impurityModel.test.support.real_workload` adds one from a run's `impurityModel_data.h5`.
 
 
 # First X-ray spectra simulations

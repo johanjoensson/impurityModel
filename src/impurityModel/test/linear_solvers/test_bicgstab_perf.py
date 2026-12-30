@@ -19,28 +19,13 @@ Two frequencies are measured because they bracket the conditioning the driver wi
 Marked ``benchmark`` (skipped by default),
 mirroring ``test_selfenergy_perf.py`` / ``test_rixs_tensor_perf.py``::
 
-    pytest -s -m benchmark src/impurityModel/test/test_bicgstab_perf.py
-    mpiexec -n 2 pytest -s -m benchmark --with-mpi \
-        src/impurityModel/test/test_bicgstab_perf.py
+    pytest -s -m benchmark src/impurityModel/test/linear_solvers/test_bicgstab_perf.py
+    mpiexec -n 2 python -m pytest -s -m benchmark --with-mpi \
+        src/impurityModel/test/linear_solvers/test_bicgstab_perf.py
 
-Set ``BICG_BENCH_PROFILE=1`` to also dump a ``cProfile`` table of the solve. On the baseline
-(50 bath, width 5, 3863 determinants, 5 iterations, 0.77 s) that profile reads:
+``--bench-opt BICG_BENCH_PROFILE=1`` also dumps a ``cProfile`` table of the solve.
 
-===========================================  ========  =====
-frame                                        tottime      %
-===========================================  ========  =====
-``cg.py:212 <genexpr>``  (``not in`` scan)     0.477 s    62
-``ManyBodyOperator.apply_block`` (12 calls)    0.223 s    29
-everything else                                0.067 s     9
-===========================================  ========  =====
-
-The top frame is ``state not in basis.local_basis`` -- a linear scan of a Python *list*, run
-once per determinant of the support, twice per iteration. It costs twice what all twelve
-matvecs cost together, and it grows quadratically with the basis. The ``seen_states`` hash set
-and the ``support_keys`` materialization, by contrast, are a few percent at this size: their
-case is memory, not time.
-
-Sizing knobs (environment):
+Sizing knobs (``--bench-opt KEY=VALUE``):
     BICG_NBATHS   which ``h0/h0_NiO_<n>bath.pickle`` to load (default 50)
     BICG_TRUNC    CIPSI basis-size cap (default 200000)
     BICG_DE2_MIN  CIPSI Epstein-Nesbet selection threshold (default 1e-12)
@@ -362,9 +347,9 @@ def test_block_bicgstab_bench(gf_workload, axis):
 
 
 def test_block_bicgstab_profile(gf_workload):
-    """Function-level attribution of one solve. Opt-in via ``BICG_BENCH_PROFILE=1``."""
+    """Function-level attribution of one solve. Opt-in via ``--bench-opt BICG_BENCH_PROFILE=1``."""
     if not PROFILE:
-        pytest.skip("Set BICG_BENCH_PROFILE=1 to profile the solve.")
+        pytest.skip("Give --bench-opt BICG_BENCH_PROFILE=1 to profile the solve.")
     comm = gf_workload["comm"]
     width = max(WIDTHS)
     z = 0.0 + 1j * DELTA

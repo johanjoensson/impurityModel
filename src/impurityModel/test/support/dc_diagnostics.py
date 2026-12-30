@@ -23,17 +23,16 @@ sign. See :func:`_mu_verdict`.
 
 The accounting comes from :mod:`impurityModel.ed.solver_trace`, which the production search
 writes into unconditionally -- so what is measured here is the production path, not a
-reimplementation of it. The workloads are the real archived RSPt runs shared with
-:mod:`restriction_diagnostics`.
+reimplementation of it. The workloads are the stored RSPt problems of :mod:`real_workload`.
 
 Run as an opt-in pytest module (one workload per process for honest timings)::
 
-    DC_DIAG_WORKLOAD=nio_15 DC_DIAG_CAPS=2000,8000,32000 \\
-        pytest -s -m benchmark src/impurityModel/test/support/dc_diagnostics.py
+    pytest -s -m benchmark src/impurityModel/test/support/dc_diagnostics.py \\
+        --bench-opt DC_DIAG_WORKLOAD=nio_10 --bench-opt DC_DIAG_CAPS=2000,8000,32000
 
 or directly::
 
-    python -m impurityModel.test.support.dc_diagnostics nio_15 2000 8000 32000
+    python -m impurityModel.test.support.dc_diagnostics nio_10 2000 8000 32000
 
 A second mode, ``occupation_convergence`` (B2), answers a different question: is the achieved
 occupation converged with respect to the ED's own variational truncation, at a FIXED mu -- not
@@ -41,13 +40,14 @@ whether the search's answer is stable across caps. It needs no search (`mu` is g
 for), so it is affordable across a full (cap, chain_restrict) grid where the
 search-based ladder above is not::
 
-    DC_DIAG_MODE=occupation_convergence DC_DIAG_WORKLOAD=nio_15 DC_DIAG_MU=0.41 \\
-        DC_DIAG_CAPS=2000,4000,8000,16000 pytest -s -m benchmark src/impurityModel/test/support/dc_diagnostics.py
+    pytest -s -m benchmark src/impurityModel/test/support/dc_diagnostics.py \\
+        --bench-opt DC_DIAG_MODE=occupation_convergence --bench-opt DC_DIAG_WORKLOAD=nio_10 \\
+        --bench-opt DC_DIAG_MU=0.41 --bench-opt DC_DIAG_CAPS=2000,4000,8000,16000
 
-or directly::
+or directly, where the settings are environment variables::
 
     DC_DIAG_MODE=occupation_convergence DC_DIAG_MU=0.41 \\
-        python -m impurityModel.test.support.dc_diagnostics nio_15 2000 4000 8000 16000
+        python -m impurityModel.test.support.dc_diagnostics nio_10 2000 4000 8000 16000
 """
 
 import os
@@ -64,7 +64,7 @@ from impurityModel.ed.dc_static import with_bathless_shells_at_nominal_fll
 from impurityModel.ed.memory_estimate import suggest_gs_truncation_threshold
 from impurityModel.ed.selfenergy import fixed_gap_dc, fixed_occupation_dc, fixed_peak_dc
 from impurityModel.test.support.bench_opts import bench_opt
-from impurityModel.test.support.restriction_diagnostics import DEFAULT_ITERATION, WORKLOADS
+from impurityModel.test.support.real_workload import WORKLOADS
 
 DEFAULT_CAPS = (2000, 4000, 8000)
 DEFAULT_CONVERGENCE_CAPS = (2000, 4000, 8000, 16000)
@@ -113,22 +113,15 @@ def run_dc_search(
     gap_report=None,
     comm=None,
     verbosity=0,
-    iteration=DEFAULT_ITERATION,
 ):
     """One double-counting search at one determinant cap; return its cost accounting.
 
     Parameters
     ----------
     workload_key : str
-        A key of :data:`restriction_diagnostics.WORKLOADS`.
+        A name in :data:`real_workload.WORKLOADS`.
     cap : int or float
         ``BasisOptions.truncation_threshold`` for this run. The scaling parameter.
-    iteration : int
-        Which CSC iteration of the archive to load. Pinned rather than left at the loader's
-        ``last`` default: the iterations of one run can differ by several eV, and ``nio_15``'s
-        last iteration is a runaway whose DFT reference occupation is 1.54 against a nominal 8
-        (iteration 1: 8.6258). Benchmarking the newest iterate silently benchmarks a diverging
-        one. The loaded label is reported in the table.
     criterion : {"occupation", "peak", "gap"}
         Which search to baseline. ``"occupation"`` runs self-consistently (target = the DFT
         reference filling), which is the production CSC path; ``"gap"`` is Karolak et al.'s
@@ -172,7 +165,7 @@ def run_dc_search(
             "seconds), or run the search directly to get the per-mu report."
         )
 
-    model, _meshes, basis, solver, label = load_selfenergy_archive(WORKLOADS[workload_key], iteration=iteration)
+    model, _meshes, basis, solver, label = load_selfenergy_archive(WORKLOADS[workload_key])
     basis = replace(basis, truncation_threshold=cap)
     dc_guess = model.dc
 
@@ -307,7 +300,7 @@ def run_dc_search(
         #
         # `criterion_chi` is the CRITERION's own slope, not the `chi` column above. The
         # difference that matters here is `in_sector`: the gap and occupation criteria pass the
-        # *same* `bracket_width_tol(tau)` this harness does (`dc_criteria.py:1542`, `:2129`) but a
+        # *same* `bracket_width_tol(tau)` this harness does but a
         # sector predicate, which the column above deliberately omits. So the column can pair
         # two points either side of a charge-sector boundary. That is not a vanishing-width
         # jump -- `_dc_chi` already drops pairs narrower than `width_tol` -- it is a finite-width
@@ -358,7 +351,6 @@ def cap_ladder(
     gap_report=None,
     comm=None,
     verbosity=0,
-    iteration=DEFAULT_ITERATION,
 ):
     """Baseline one workload across a ladder of determinant caps and print the table."""
     rank = comm.rank if comm is not None else 0
@@ -378,7 +370,6 @@ def cap_ladder(
             gap_report=gap_report,
             comm=comm,
             verbosity=verbosity,
-            iteration=iteration,
         )
         rows.append(row)
         if rank == 0:
@@ -444,7 +435,7 @@ def _row_resolution(row):
     **The fallback does not override a degenerate** ``mu_tol_effective``. An earlier version
     preferred a finite ``tol/|chi|`` when ``mu_tol_effective`` came back infinite, which looked
     like salvaging information and was two mistakes: it silently resolved a disagreement
-    ``dc_criteria`` deliberately *records* rather than resolves (``delta_sum_vs_chi``, "recorded
+    ``dc_gap`` deliberately *records* rather than resolves (``delta_sum_vs_chi``, "recorded
     rather than silently resolved in favour of one"), and it let that rung's ``mu`` back into the
     spread -- exactly what :func:`_mu_verdict`'s infinite-resolution drop exists to prevent. When
     the two estimators disagree about whether the slope is degenerate, the rung is reported as
@@ -496,7 +487,7 @@ def _mu_verdict(rows):
 
     The three degenerate rungs are handled differently, because they are different situations:
 
-    * **Infinite resolution** -- a measured zero slope, which ``dc_criteria`` records as ``inf``
+    * **Infinite resolution** -- a measured zero slope, which the criteria record as ``inf``
       rather than dividing by zero. Dropped from **both** the spread and the band, and dropped
       even when the *other* estimator would have given a finite band: see
       :func:`_row_resolution` on why that disagreement is reported rather than adjudicated. Its
@@ -594,8 +585,6 @@ def print_ladder(rows):
     if not rows:
         return
     head = rows[0]
-    # The label names the (cluster, iteration) actually loaded -- the one thing that made an
-    # earlier baseline meaningless, since the loader's default follows the newest iterate.
     print(f"\n=== double-counting baseline: {head['workload']} [{head['label']}], {head['criterion']} ===")
     print(" ".join(f"{name:>{width}}" for name, width, _ in _COLUMNS))
     for row in rows:
@@ -691,7 +680,6 @@ def run_occupation_at_fixed_mu(
     chain_restrict,
     comm=None,
     verbosity=0,
-    iteration=DEFAULT_ITERATION,
 ):
     """One (cap, chain_restrict) point of the B2 convergence grid at fixed mu.
 
@@ -700,7 +688,7 @@ def run_occupation_at_fixed_mu(
     ``n``, since a converged thermal occupation can still hide the walk landing on a different
     sector at a different cap.
     """
-    model, _meshes, basis, solver, label = load_selfenergy_archive(WORKLOADS[workload_key], iteration=iteration)
+    model, _meshes, basis, solver, label = load_selfenergy_archive(WORKLOADS[workload_key])
     trial_basis = replace(
         basis,
         truncation_threshold=cap,
@@ -743,7 +731,6 @@ def occupation_convergence_sweep(
     chain_restricts=DEFAULT_CHAIN_RESTRICTS,
     comm=None,
     verbosity=0,
-    iteration=DEFAULT_ITERATION,
     occ_tol=1e-2,
 ):
     """Evaluate ``n``/``E0`` at one fixed ``mu`` across a (cap, chain_restrict) grid.
@@ -766,7 +753,6 @@ def occupation_convergence_sweep(
                 chain_restrict,
                 comm=comm,
                 verbosity=verbosity,
-                iteration=iteration,
             )
             rows.append(row)
             if rank == 0:
@@ -825,10 +811,9 @@ def print_occupation_convergence(rows, occ_tol=1e-2):
 def test_dc_baseline():
     from mpi4py import MPI
 
-    key = bench_opt("DC_DIAG_WORKLOAD", "nio_20")
+    key = bench_opt("DC_DIAG_WORKLOAD", "nio_5")
     mode = bench_opt("DC_DIAG_MODE", "cap_ladder")
     verbosity = int(bench_opt("DC_DIAG_VERBOSITY", "0"))
-    iteration = int(bench_opt("DC_DIAG_ITERATION", DEFAULT_ITERATION))
 
     if mode == "occupation_convergence":
         mu_env = bench_opt("DC_DIAG_MU")
@@ -841,7 +826,6 @@ def test_dc_baseline():
             caps=caps,
             comm=MPI.COMM_WORLD,
             verbosity=verbosity,
-            iteration=iteration,
         )
         return
 
@@ -852,14 +836,13 @@ def test_dc_baseline():
         criterion=bench_opt("DC_DIAG_CRITERION", "occupation"),
         comm=MPI.COMM_WORLD,
         verbosity=verbosity,
-        iteration=iteration,
     )
 
 
 def main(argv, environ, comm=None):
     """Dispatch the direct ``python -m`` invocation. Separate so it can be tested without a run.
 
-    Every ``DC_DIAG_*`` variable the pytest entry point reads is read here too, except the two with
+    Every ``DC_DIAG_*`` setting the pytest entry point reads is read here from the environment, except the two with
     positional substitutes in this module's own usage text (``DC_DIAG_WORKLOAD`` is ``argv[1]``,
     ``DC_DIAG_CAPS`` is ``argv[2:]``). That parity is the point: ``criterion`` used to be missing,
     so the documented direct invocation ran the ``"occupation"`` default whatever
@@ -867,9 +850,8 @@ def main(argv, environ, comm=None):
     in output printed *after* the run -- which on SMO is half an hour. A wrong knob has to fail
     before the compute, not after it.
     """
-    key = argv[1] if len(argv) > 1 else "nio_20"
+    key = argv[1] if len(argv) > 1 else "nio_5"
     verbosity = int(environ.get("DC_DIAG_VERBOSITY", "0"))
-    iteration = int(environ.get("DC_DIAG_ITERATION", DEFAULT_ITERATION))
 
     if environ.get("DC_DIAG_MODE") == "occupation_convergence":
         mu_env = environ.get("DC_DIAG_MU")
@@ -882,7 +864,6 @@ def main(argv, environ, comm=None):
             caps=caps,
             comm=comm,
             verbosity=verbosity,
-            iteration=iteration,
         )
         return
 
@@ -893,7 +874,6 @@ def main(argv, environ, comm=None):
         criterion=environ.get("DC_DIAG_CRITERION", "occupation"),
         comm=comm,
         verbosity=verbosity,
-        iteration=iteration,
     )
 
 

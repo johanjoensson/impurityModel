@@ -252,7 +252,7 @@ callers) invoke with an `ImpurityModel` + option groups.
 
 - **Framework:** `pytest` + `pytest-mpi`. Serial run: `pytest`. MPI run: `mpiexec -n 2 python -m pytest --with-mpi` (CI runs 1, 2 and 3 ranks — a rank can only own zero local determinants at 3+ ranks for small hash-distributed test fixtures, so `-n 2` alone cannot catch an empty-rank MPI deadlock).
 - **MPI tests** are marked `@pytest.mark.mpi`; `conftest.py` redirects non-root-rank output to `.pytest_mpi_rank*.out`, adds a per-test watchdog, and synchronizes teardown. Never name a test subdirectory `mpi` (or any other registered marker name) — pytest folds every path component into `item.keywords`, and pytest-mpi's skip check (`MPIMarkerEnum.mpi in item.keywords`) then matches unmarked tests too; the MPI-comm-plumbing group lives in `mpi_infra/` for this reason.
-- **Benchmarks** are marked `benchmark` and skipped by default; run with `pytest -m benchmark`.
+- **Benchmarks** are marked `benchmark` and skipped by default; run with `pytest -m benchmark`. Their input is stored in the repository: `workloads/` holds the solver problem of real RSPt calculations, one iteration each, cut out of the run's archive with `python -m impurityModel.test.support.real_workload` (about 80 kB per file).
 - **Layout:** grouped by topic under subpackages, each with `__init__.py`: `lanczos/`
   (block-Lanczos recurrence, TRLM restart+locking, TSQR, reorthogonalization,
   Krylov storage, deflation), `linear_solvers/` (CG/BiCGSTAB/GMRES), `gf/` (Green's
@@ -265,7 +265,7 @@ callers) invoke with an `ImpurityModel` + option groups.
   (the `benchmark` marker is the cross-cutting view, via `pytest -m benchmark`).
   Shared fixtures/oracles live in `support/` (not itself a test module): `testtol.py`
   (derived numerical tolerances), `lanczos_fixtures.py`, `gf_oracles.py`,
-  `real_workload.py`/`_nio_workload.py` (realistic HDF5/pickle workload loaders),
+  `real_workload.py` (loads and replays `workloads/`), `_nio_workload.py` (NiO from `h0/`),
   `restriction_diagnostics.py` (a `python -m` measurement script; `support/` is never
   collected by pytest).
   `conftest.py` stays at the `test/` root; it applies suite-wide.

@@ -1,27 +1,31 @@
-"""Reconstruct a production ``calc_selfenergy`` call from an ``impurityModel_data.h5`` archive.
+"""The benchmarks' workloads, and the ``calc_selfenergy`` call each of them stands for.
 
-``impurityModel_interface.lib`` writes one group per (cluster, DMFT iteration) into
-``impurityModel_data.h5`` immediately before its ``calc_selfenergy`` call: the full
-one-particle solver Hamiltonian (``H solver``, impurity + fitted bath, CF basis), the
-Coulomb tensor ``U``, both frequency meshes, the orbital index splits, the
-``Rot to spherical`` matrix and every solver option as group attributes. That makes the
-archive self-contained for reproducing the exact solver run -- which is what this module
-does (see ``doc/plans/bicgstab_per_frequency_gf.md``, Phase 3a-quinquies: benchmarks must
-run on these real workloads, never on synthetic anchors whose Green's function is constant
-on the evaluation mesh).
+A workload is the solver problem of one iteration of a real RSPt calculation: the one-particle Hamiltonian of
+impurity and fitted bath, the Coulomb tensor, the frequency meshes, the orbital split and the solver options. It
+has the format of an ``impurityModel_data.h5`` archive, without the results. The workloads are stored in this
+repository, in ``test/workloads/``, and named after the material and the number of baths (:data:`WORKLOADS`)::
 
-Typical use (opt-in benchmarks, e.g. ``test_bicgstab_gf_real_workload.py``)::
-
-    wl = load_workload("impmod_tests/FCC_Ni/impmod/.../impurityModel_data.h5")
+    wl = load_workload("nio_5")
     result = run_selfenergy(wl, n_iw=64, n_w=0, comm=comm)
 
-The archives live outside this repository (``impmod_tests``); everything here fails with a
-clear message when the file is missing, so the callers can skip cleanly.
+A new one is cut out of a run's archive with :func:`store_workload`, from the command line::
+
+    python -m impurityModel.test.support.real_workload .../impurityModel_data.h5 nio_5 --iteration 1 \\
+        --source "NiO, 5 baths per orbital, linked chain"
+
+:func:`load_workload` also takes the path of an archive, for replaying a run that is not stored here.
 """
+
+import argparse
+from pathlib import Path
 
 import numpy as np
 
 from impurityModel.ed.selfenergy import calc_selfenergy
+
+WORKLOAD_DIR = Path(__file__).resolve().parents[1] / "workloads"
+#: The stored workloads: name -> file.
+WORKLOADS = {path.stem: str(path) for path in sorted(WORKLOAD_DIR.glob("*.h5"))}
 
 
 def _attr(attrs, key, default=None):
@@ -42,7 +46,6 @@ _CONSUMED_ATTRS = frozenset(
         "mv",
         "tau",
         "delta",
-        "reort",
         "dense_cutoff",
         "chain_restrict",
         "occ_cutoff",
@@ -74,6 +77,7 @@ _CONSUMED_ATTRS = frozenset(
 _RETIRED_ATTRS = frozenset(
     {
         "excitation_budget",
+        "reort",
         "spin_flip_dj",
         "u_densify",
         "gf_prune_rule",
@@ -84,6 +88,7 @@ _RETIRED_ATTRS = frozenset(
         "gf_admit_tol",
         "gf_settle",
         "gf_settle_ratio",
+        "gf_settle_retry",
     }
 )
 _BATH_FIT_ONLY = frozenset(
@@ -104,6 +109,14 @@ _BATH_FIT_ONLY = frozenset(
         # Which shells count as hybridizing: the interface decides it before the solver call, and the archive's
         # datasets already carry the result.
         "hyb_tol",
+        # The orbital basis the interface chose for the solver; the datasets are in it.
+        "alloc_tol",
+        "bath_alloc",
+        "ed_basis",
+        "ed_probe_dets",
+        "ed_switch_margin",
+        "u_ceiling",
+        "ground state",
         "DC damping alpha",
         "DC ground state sector",
         "DC guess fingerprint",
@@ -131,13 +144,68 @@ def _optional(attrs, key, cast):
     return None if value is None else cast(value)
 
 
-def load_workload(h5_path, cluster=None, iteration=None):
-    """Load one (cluster, iteration) group of an ``impurityModel_data.h5`` archive.
+#: What a replay reads besides the attributes; everything else in an archive is a result or describes the bath fit.
+_PROBLEM_DATASETS = (
+    "H solver",
+    "U",
+    "DC",
+    "Matsubara frequency mesh",
+    "Real frequency mesh",
+    "Rot to spherical",
+    "Impurity orbitals",
+    "Valence orbitals",
+    "Conduction orbitals",
+    "Spherical shell l",
+    "nominal occupation per shell",
+)
+
+
+def store_workload(archive, name, cluster=None, iteration=None, source="", directory=WORKLOAD_DIR):
+    """Cut the solver problem of one iteration out of ``archive`` and store it as the workload ``name``.
+
+    The determinant cap the run's double counting settled on is left out: it belongs to the memory of the machine it
+    ran on. Options an older version recorded as the text ``None`` are left out too, which is how the current format
+    says "not set". Returns the path of the file.
+    """
+    import h5py
+
+    from impurityModel.ed.archive import ARCHIVE_VERSION
+
+    target = Path(directory) / f"{name}.h5"
+    with h5py.File(archive, "r") as f, h5py.File(target, "w") as out:
+        iteration = int(f.attrs.get("last iteration", 1)) if iteration is None else iteration
+        cluster = sorted(f)[0].rsplit(" ", 1)[0] if cluster is None else cluster
+        old = f[f"{cluster} {iteration}"]
+        new = out.create_group(f"{cluster} {iteration}")
+        out.attrs["last iteration"] = iteration
+        out.attrs["source"] = source
+        for key in sorted(_CONSUMED_ATTRS - {"DC ground state cap"}):
+            if _attr(old.attrs, key) is not None:
+                new.attrs[key] = old.attrs[key]
+        new.attrs["archive version"] = ARCHIVE_VERSION
+
+        def put(group, key, data):
+            packed = dict(compression="gzip", compression_opts=9, shuffle=True) if data.size > 100 else {}
+            group.create_dataset(key, data=data, **packed)
+
+        for key in _PROBLEM_DATASETS:
+            if key in old:
+                put(new, key, old[key][()])
+        if "Operators" in old:
+            operators = new.create_group("Operators")
+            operators.attrs.update(old["Operators"].attrs)
+            for key, data in old["Operators"].items():
+                put(operators, key, data[()])
+    return target
+
+
+def load_workload(name, cluster=None, iteration=None):
+    """Load a stored workload, or one (cluster, iteration) group of an ``impurityModel_data.h5`` archive.
 
     Parameters
     ----------
-    h5_path : str or Path
-        Path to the archive.
+    name : str or Path
+        A name in :data:`WORKLOADS`, or the path of an archive.
     cluster : str, optional
         Cluster label (e.g. ``"Ni"``); defaults to the label of the first group.
     iteration : int, optional
@@ -155,6 +223,9 @@ def load_workload(h5_path, cluster=None, iteration=None):
     """
     import h5py
 
+    h5_path = WORKLOADS.get(str(name), name)
+    if not Path(h5_path).exists():
+        raise FileNotFoundError(f"{name} is neither a stored workload ({', '.join(WORKLOADS)}) nor an archive")
     with h5py.File(h5_path, "r") as f:
         last_iteration = int(f.attrs.get("last iteration", 1))
         if cluster is None or iteration is None:
@@ -165,10 +236,10 @@ def load_workload(h5_path, cluster=None, iteration=None):
             iteration = last_iteration
         if cluster is None:
             cluster = labels[0].rsplit(" ", 1)[0]
-        name = f"{cluster} {iteration}"
-        if name not in f:
-            raise ValueError(f"{h5_path}: no group {name!r}; available: {sorted(f.keys())}")
-        g = f[name]
+        label = f"{cluster} {iteration}"
+        if label not in f:
+            raise ValueError(f"{h5_path}: no group {label!r}; available: {sorted(f.keys())}")
+        g = f[label]
         attrs = dict(g.attrs)
 
         h_solver = np.asarray(g["H solver"])
@@ -211,7 +282,7 @@ def load_workload(h5_path, cluster=None, iteration=None):
 
     if MPI.COMM_WORLD.rank == 0:
         print(
-            f"load_workload: replaying {name!r} (archive's last iteration is {last_iteration}; "
+            f"load_workload: replaying {label!r} (archive's last iteration is {last_iteration}; "
             "pass iteration= for another)",
             flush=True,
         )
@@ -237,7 +308,7 @@ def load_workload(h5_path, cluster=None, iteration=None):
         "gf_refine_tol": _optional(attrs, "gf_refine_tol", float),
         "gf_refine_swap": _optional(attrs, "gf_refine_swap", float),
         "gf_min_weight": _optional(attrs, "gf_min_weight", float),
-        "label": name,
+        "label": label,
         "h0": h0,
         "dc": dc,
         "u4": u4,
@@ -447,3 +518,19 @@ def run_selfenergy(
         cluster_label=workload["label"],
         cap_ledger=CapLedger(ceiling=workload.get("dc_cap")),
     )
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Store one iteration of a run as a benchmark workload.")
+    parser.add_argument("archive", help="the run's impurityModel_data.h5")
+    parser.add_argument("name", help="name of the workload: material and number of baths, for example nio_5")
+    parser.add_argument("--cluster", help="cluster label (default: the first)")
+    parser.add_argument("--iteration", type=int, help="iteration (default: the last)")
+    parser.add_argument("--source", default="", help="one line that says which calculation this is")
+    args = parser.parse_args(argv)
+    path = store_workload(args.archive, args.name, args.cluster, args.iteration, args.source)
+    print(f"{path}: {path.stat().st_size / 1024:.0f} kB")
+
+
+if __name__ == "__main__":
+    main()

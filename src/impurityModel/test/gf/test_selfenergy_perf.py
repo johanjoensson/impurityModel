@@ -6,10 +6,7 @@ only runs when opted in (``-m benchmark``), so default CI skips it. When
 enabled it
 
 * builds the anchor workload (NiO d-shell, ``ls=2``, ``nBaths=100`` from
-  ``h0/h0_NiO_100bath.pickle``) the way ``selfenergy.get_selfenergy`` does internally,
-  then calls ``calc_selfenergy`` **directly** (``get_selfenergy`` currently mis-calls
-  ``get_noninteracting_hamiltonian_operator`` with a stale positional arg order, so it
-  cannot be reused as the driver);
+  ``h0/h0_NiO_100bath.pickle``) and calls ``calc_selfenergy``;
 * installs **non-invasive per-phase timers** by monkeypatching the phase entry points
   in the ``selfenergy`` namespace (``solve_valence_ground_state``, ``get_Greens_function``, ``get_sigma``,
   ``get_Sigma_static``) with pass-through wrappers that accumulate wall time — no edits
@@ -18,29 +15,25 @@ enabled it
 
 Run serially::
 
-    pytest -s src/impurityModel/test/test_selfenergy_perf.py
+    pytest -s -m benchmark src/impurityModel/test/gf/test_selfenergy_perf.py
 
 Strong-scaling sweep (fixed problem, more ranks)::
 
-    mpirun -n 2 pytest -s \
-        src/impurityModel/test/test_selfenergy_perf.py
+    mpiexec -n 2 python -m pytest -s -m benchmark --with-mpi \
+        src/impurityModel/test/gf/test_selfenergy_perf.py
 
 .. note::
 
-   The historical ``calc_gs`` truncation failures ("Block collapsed to zero rank" on the
-   IRLM/TRLM array Lanczos; ``IndexError`` in ``Basis.build_state`` from a ``size > 0`` /
-   empty-``local_basis`` desync after ``CIPSISolver.truncate``) were fixed in ``5c2b37e``
-   (``truncate`` now does the full ``Basis.clear()`` container reset — see the comment in
-   ``cipsi_solver.py``). The 20-bath workload is verified to complete on the production
-   Lanczos path (``dense_cutoff=500``); the 100-bath default is memory-bound rather than
-   correctness-bound — bound it with ``SELFENERGY_BENCH_TRUNC`` (see
+   The 20-bath workload is verified to complete on the production
+   Lanczos path (``dense_cutoff=500``); the 100-bath default is memory-bound — bound it with
+   ``SELFENERGY_BENCH_TRUNC`` (see
    ``memory_estimate.suggest_gs_truncation_threshold`` for sizing). The quick smoke config
    remains the small 10-bath workload::
 
-       SELFENERGY_BENCH_NBATH=10 SELFENERGY_BENCH_NVALBATH=10 \
-           pytest -s src/impurityModel/test/test_selfenergy_perf.py
+       pytest -s -m benchmark src/impurityModel/test/gf/test_selfenergy_perf.py \
+           --bench-opt SELFENERGY_BENCH_NBATH=10 --bench-opt SELFENERGY_BENCH_NVALBATH=10
 
-Tunables (env vars, defaults in parens): ``SELFENERGY_BENCH_NBATH`` (100),
+Settings (``--bench-opt KEY=VALUE``, defaults in parens): ``SELFENERGY_BENCH_NBATH`` (100),
 ``SELFENERGY_BENCH_NVALBATH`` (= nBath; the valence/conduction split is a physics
 choice not encoded in the pickle, defaulted to all-valence), ``SELFENERGY_BENCH_N0IMP``
 (8, NiO d8), ``SELFENERGY_BENCH_NW`` (2000 real-axis mesh points),
@@ -161,11 +154,8 @@ def test_calc_selfenergy_benchmark():
     nValBaths = _env_int("SELFENERGY_BENCH_NVALBATH", nBaths)
     n0imp = _env_int("SELFENERGY_BENCH_N0IMP", 8)
     n_omega = _env_int("SELFENERGY_BENCH_NW", 2000)
-    # Default dense_cutoff is large enough to keep calc_gs on the dense eigensolver: the
-    # IRLM/TRLM array path collapses on its seed block ("Block collapsed to zero rank")
-    # for the 100-bath workload (a known Lanczos-seed fragility, separate from the GF
-    # block-Lanczos). Set SELFENERGY_BENCH_DENSE_CUTOFF=500 to exercise the (currently
-    # failing) Lanczos eigensolver in calc_gs.
+    # The default dense_cutoff keeps the ground state on the dense eigensolver;
+    # SELFENERGY_BENCH_DENSE_CUTOFF=500 exercises the production Lanczos eigensolver.
     dense_cutoff = _env_int("SELFENERGY_BENCH_DENSE_CUTOFF", 100000)
     truncation_threshold = _env_int("SELFENERGY_BENCH_TRUNC", 1000)
     reps = _env_int("SELFENERGY_BENCH_REPS", 1)

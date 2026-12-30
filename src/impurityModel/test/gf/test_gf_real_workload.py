@@ -1,4 +1,4 @@
-"""Opt-in benchmark: ``calc_selfenergy`` on a real ``impurityModel_data.h5`` workload.
+"""Opt-in benchmark: ``calc_selfenergy`` on a stored workload, the problem of a real calculation.
 
 The measurement rig for the Green's-function memory question: one run = one
 (workload, cap, mesh subset) point, reporting wall time, peak RSS
@@ -9,16 +9,14 @@ in the same process would be hidden under the first one's peak.
 
 Usage::
 
-    WORKLOAD_H5=path/to/impurityModel_data.h5 \
-    N_IW=64 N_W=0 BENCH_OUT=/tmp/ni_lanczos.npz \
-    mpiexec -n 2 python -m pytest src/impurityModel/test/test_gf_real_workload.py \
-        -m benchmark --with-mpi -s
+    N_IW=64 N_W=0 mpiexec -n 2 python -m pytest \
+        src/impurityModel/test/gf/test_gf_real_workload.py -m benchmark --with-mpi -s \
+        --bench-opt WORKLOAD=fcc_ni_15 --bench-opt BENCH_OUT=/tmp/ni_lanczos.npz
 
-Environment knobs: ``WORKLOAD_H5`` (required),
-``REORT`` / ``CAP`` (default: the archive's production settings; ``CAP`` accepts a
-number or ``none``), ``N_IW`` / ``N_W`` (mesh subsampling; ``0`` drops the axis,
-unset keeps the full mesh), ``GF_MIN_WEIGHT`` (``SolverOptions.gf_min_weight``),
-``BENCH_OUT`` (``.npz`` dump path), ``VERBOSITY``, and
+Given with ``--bench-opt``: ``WORKLOAD`` (a name in ``real_workload.WORKLOADS``, default ``nio_5``) and ``BENCH_OUT``
+(``.npz`` dump path). Environment variables: ``CAP`` (a number or ``none``; default: the workload's setting),
+``N_IW`` / ``N_W`` (mesh subsampling; ``0`` drops the axis,
+unset keeps the full mesh), ``GF_MIN_WEIGHT`` (``SolverOptions.gf_min_weight``), ``VERBOSITY``, and
 ``PHASES=1``, which prints where the wall clock went (see :func:`_phase_timers`).
 """
 
@@ -133,16 +131,13 @@ def test_real_workload_selfenergy():
     from impurityModel.test.support.real_workload import load_workload, run_selfenergy
 
     comm = MPI.COMM_WORLD
-    h5_path = bench_opt("WORKLOAD_H5")
-    if not h5_path:
-        pytest.skip("WORKLOAD_H5 must point to an impurityModel_data.h5 archive (--bench-opt WORKLOAD_H5=...)")
-
     cap = os.environ.get("CAP", "archive")
     if cap != "archive":
         cap = None if cap.lower() == "none" else float(cap)
     verbosity = int(os.environ.get("VERBOSITY", "1"))
 
-    workload = load_workload(h5_path)
+    name = bench_opt("WORKLOAD", "nio_5")
+    workload = load_workload(name)
     phases = {}
     timers_on = os.environ.get("PHASES", "0") not in ("0", "")
     timers = _phase_timers(phases) if timers_on else _no_timers()
@@ -163,7 +158,7 @@ def test_real_workload_selfenergy():
     peaks = comm.gather(peak_rss_bytes(), root=0)
     if comm.rank == 0:
         print(
-            f"\n[real-workload] {workload['label']} ({os.path.basename(os.path.dirname(h5_path))}) "
+            f"\n[real-workload] {workload['label']} ({name}) "
             f"cap={cap} "
             f"N_IW={os.environ.get('N_IW', 'full')} N_W={os.environ.get('N_W', 'full')} "
             f"GF_MIN_WEIGHT={os.environ.get('GF_MIN_WEIGHT', 'off')}"

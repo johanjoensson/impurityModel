@@ -59,7 +59,9 @@ rank on only the assertions that happen to hold. `-n 1` is also the *first* MPI 
 so a failure there takes the `-n 2`, `-n 3`, coverage and rank-invariance steps down with it
 and you learn nothing about them.
 
-Benchmarks are opt-in: `pytest -m benchmark`.
+Benchmarks are opt-in: `pytest -m benchmark`. The data they need is stored in the repository, real workloads in
+`src/impurityModel/test/workloads/` (made with `python -m impurityModel.test.support.real_workload`); a benchmark
+never reads from a folder outside it.
 MPI tests are marked `@pytest.mark.mpi`; non-root rank output goes to `.pytest_mpi_rank*.out`.
 An empty rank (owns zero local determinants under `routing_hash() % comm.size`) only
 appears at `-n 3`+ for small hash-distributed test fixtures — `-n 2` never exercises it.
