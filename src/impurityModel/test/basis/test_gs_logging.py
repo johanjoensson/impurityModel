@@ -10,9 +10,10 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from impurityModel.ed import cipsi_solver, groundstate
+from impurityModel.ed import cipsi_solver
 from impurityModel.ed.utils import V_DEBUG, V_SUMMARY
 from impurityModel.test.basis.test_thermal_manifold_complete import BATHS, IMPURITY, TAU, _model
+from impurityModel.test.support.ground_state import solve_ground_state
 
 
 @pytest.mark.parametrize("verbose", [False, V_SUMMARY, V_DEBUG])
@@ -26,7 +27,7 @@ def test_the_kernels_are_quiet_at_every_driver_verbosity(monkeypatch, verbose):
             return _real(*args, **kwargs)
 
         monkeypatch.setattr(cipsi_solver, name, spy)
-    groundstate.solve_ground_state(
+    solve_ground_state(
         _model(), IMPURITY, BATHS, {0: 1}, tau=TAU, slaterWeightMin=1e-12, dense_cutoff=1, comm=None,
         truncation_threshold=np.inf, verbose=verbose,
     )  # fmt: skip

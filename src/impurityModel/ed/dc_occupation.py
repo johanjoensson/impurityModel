@@ -50,10 +50,9 @@ from impurityModel.ed.truncation_flags import cap_ever_hit
 @dataclass
 class _OccupationContext:
     """The mu-independent setup a fixed-occupation evaluation needs, shared between
-    :func:`fixed_occupation_dc`'s search and the single-mu diagnostic
-    :func:`occupation_and_energy_at_mu` (B2's convergence sweep,
-    ``test/support/dc_diagnostics.py``): the solver-basis layout, symmetry
-    generators, the derived determinant cap, and the weighted restrictions. Building this once
+    :func:`fixed_occupation_dc`'s search and the tests' evaluation at one ``mu``
+    (``test/support/dc_diagnostics.py``): the solver-basis layout, the derived determinant cap,
+    and the weighted restrictions. Building this once
     and evaluating many ``mu`` against it (the search) or one ``mu`` (the diagnostic) keeps both
     on the identical code path -- the diagnostic is not a reimplementation of the search's setup.
     """
@@ -96,9 +95,7 @@ class _OccupationContext:
     #: this holds a rank-replicated fact rather than one rank's view of its own solver -- the same
     #: contract :class:`_SectorContext` states for ``sector_at``.
     #:
-    #: Recorded on the context rather than returned, because the public
-    #: :func:`occupation_and_energy_at_mu` has a documented ``(n, E0, sector)`` return and this is
-    #: not part of the answer -- it qualifies it.
+    #: Recorded on the context rather than returned: it is not part of the answer, it qualifies it.
     #: The resolved ``mixed_valence``: off measures the winning charge sector alone, on the grand-canonical
     #: ensemble of the sectors inside the thermal window.
     mixed_valence: bool = False
@@ -144,11 +141,8 @@ class _OccupationContext:
 def _prepare_occupation_context(model, basis, solver, *, comm, verbosity=0, cap_ledger=None):
     """Build the :class:`_OccupationContext` for a fixed-occupation evaluation.
 
-    Verbatim extraction of the setup :func:`fixed_occupation_dc` used to build inline: the same
-    solver-basis derivation, symmetry-generator computation, and determinant-cap
-    derivation :func:`groundstate.calc_gs` uses, so a fixed-mu diagnostic built on this context
-    measures on exactly the variational space the production search would have used at that
-    ``mu`` -- not an approximation of it.
+    The solver basis and the determinant cap are derived as for the ground state of a self-energy, so an
+    evaluation at one ``mu`` runs on the variational space the search itself would use there.
 
     **Collective on** ``comm`` (required), as :func:`dc_sector_context._prepare_sector_context`: every
     evaluation against the returned context runs its collectives on ``ctx.comm``.
@@ -357,39 +351,6 @@ def _member_flip_collapse(ctx, bracket):
     return all(ctx.members_at[mu] >= 2 and mu not in ctx.refused_at for mu in ends)
 
 
-def occupation_and_energy_at_mu(model, basis, solver, mu, *, comm, verbosity=0):
-    """Evaluate the true occupation observable at **one fixed** ``mu`` -- no search.
-
-    This is the per-``mu`` core of :func:`fixed_occupation_dc`, exposed standalone for B2's
-    convergence diagnostic (``test/support/dc_diagnostics.py``'s ``occupation_convergence``
-    mode): does the achieved occupation and ground-state energy drift with
-    ``BasisOptions.truncation_threshold``/``chain_restrict`` at a fixed
-    ``mu``? If ``n`` is not converged with respect to the ED's own variational truncation, the
-    search absorbs that drift into ``dc`` rather than into physics -- a fixed-``mu`` sweep across
-    the cap ladder is the cheap way to check, since it needs no search at all (Haule 2015's
-    truncation-as-fitting-parameter pathology).
-
-    Parameters
-    ----------
-    mu : float
-        The fixed trial shift; ``H(mu) = H(0) - mu * N_imp``.
-    comm : MPI.Comm
-        The communicator every collective runs on (required: ``None`` would mean a serial solve on
-        every rank one layer down). Collective on ``comm``.
-
-    Returns
-    -------
-    (n, E0, sector) : tuple
-        Achieved thermal impurity occupation, the lowest eigenvalue, and the walk's winning
-        sector total at this ``mu`` (see :func:`_evaluate_occupation_and_energy_at_mu`).
-    """
-    config.assert_uniform(comm)  # collective: a rank-divergent env knob is an error, not a deadlock
-    # The search does not shift a bath-less shell: it takes FLL at the nominal occupations (rank-local).
-    model = with_bathless_shells_at_nominal_fll(model, basis.nominal_occ, rank=comm.rank)
-    ctx = _prepare_occupation_context(model, basis, solver, comm=comm, verbosity=verbosity)
-    return _evaluate_occupation_and_energy_at_mu(ctx, mu, verbosity > 0)
-
-
 def fixed_occupation_dc(
     model,
     basis,
@@ -439,25 +400,16 @@ def fixed_occupation_dc(
     target with no solution must be signalled as such to the caller, not merely narrated and
     silently approximated).
 
-    Unlike :func:`fixed_peak_dc`, the sector this search measures the occupation on is **not**
-    fixed at the input ``model.impurity_orbitals``/``model.bath_states``: at every trial ``mu``
-    it derives the same solver-basis layout :func:`calc_selfenergy` uses
-    (:func:`solver_basis.prepare_solver_basis` -- the impurity/bath grouping, the bath valence/
-    conduction split from ``model.bath_states`` (the filled-bath occupation rule when it is ``None``),
-    and any symmetry-adapted rotation), then determines the ground-state sector by calling
-    :func:`groundstate.find_ground_state_sector` itself -- the identical HF-seed-then-walk search
-    :func:`groundstate.calc_gs` uses for the selfenergy/spectra solve, not a cheaper
-    approximation of it. A dc measured on a sector different from the one calc_selfenergy later
-    finds would not just be imprecise: it would lock the downstream calculation onto the wrong
-    charge state, so this search pays the full per-trial cost of walking rather than caching a
-    single Hartree-Fock seed across mu. This is what makes the "fixed" occupation the same
-    quantity :func:`groundstate.find_ground_state_sector` finds for the selfenergy/spectra solve
-    at the returned ``dc`` -- the point of this whole search. The search follows wherever that
-    walk leads, including across a change in total electron number (matching
-    ``find_ground_state_sector``'s own grand-canonical-style sector search); the reachable
-    occupations are limited by the bath, and a tight
-    ``BasisOptions.chain_restrict`` can itself make a requested occupation
-    unreachable, or reachable only via a sector the un-walked search could never have found.
+    Unlike :func:`fixed_peak_dc`, the sector this search measures the occupation on is **not** fixed at the input
+    ``model.impurity_orbitals``/``model.bath_states``: at every trial ``mu`` the search derives the solver-basis layout
+    :func:`calc_selfenergy` uses (:func:`solver_basis.prepare_solver_basis`: the impurity/bath grouping and the bath
+    valence/conduction split, from ``model.bath_states`` or, when that is ``None``, the filled-bath occupation rule) and
+    finds the ground-state sector with :func:`groundstate.find_ground_state_sector`, the search the ground-state stage
+    uses, not a cheaper approximation of it. A ``dc`` measured on another sector than the one ``calc_selfenergy`` later
+    finds would put the calculation that follows into the wrong charge state, so this search pays for a walk per trial
+    shift instead of keeping one Hartree-Fock seed. It follows wherever the walk leads, also across a change of the
+    total electron number; the occupations it can reach are limited by the bath, and a tight
+    ``BasisOptions.chain_restrict`` can itself make a requested occupation unreachable.
 
     Parameters other than the following match :func:`fixed_peak_dc` (``model``, ``basis``,
     ``solver``, ``comm``, ``verbosity``); neither function requires ``model.bath_states`` (the
@@ -611,7 +563,7 @@ def fixed_occupation_dc(
                 )
                 # Cleared unconditionally, unlike the gap criterion's cache-reuse fix -- there is
                 # nothing here to keep. `_evaluate_occupation_and_energy_at_mu` holds no cache of
-                # its own (every call is a fresh `solve_ground_state`), and `occupation_at`/
+                # its own (every call solves the ground state afresh), and `occupation_at`/
                 # `sector_at` are written only by `occupation_observable`, which the ladder calls
                 # directly and bypasses. So the rung's ground state is already gone by the time
                 # this runs regardless of what these two dicts hold; left open deliberately

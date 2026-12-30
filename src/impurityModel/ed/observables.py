@@ -384,8 +384,8 @@ def impurity_shell_rhos(rho_imp, rot_to_spherical, impurity_orbitals=None, shell
     ----------
     rho_imp : np.ndarray
         Impurity block of the density matrix, in the computational basis, indexed by
-        position in ``sorted(impurity_indices)`` (the convention used throughout
-        ``groundstate.calc_gs``, e.g. ``rhos[full_impurity_ix]``).
+        position in ``sorted(impurity_indices)`` (the convention of the
+        ground-state report, e.g. ``rhos[full_impurity_ix]``).
     rot_to_spherical : np.ndarray or dict
         Spherical -> computational rotation. A dict (keyed by shell ``l``) splits
         ``rho_imp`` into one shell per key; a plain array treats the whole block as one
@@ -407,8 +407,8 @@ def impurity_shell_rhos(rho_imp, rot_to_spherical, impurity_orbitals=None, shell
         per-shell Casimir dict from :func:`make_impurity_casimir_operators`) must use
         ``partition``, not ``l``: two distinct shells can share the same inferred ``l``,
         and ``l`` alone would then merge them. Shells are yielded in ascending order of
-        their lowest global orbital index -- the same ordering ``groundstate.calc_gs``
-        uses to build ``rho_imp`` itself (``sorted(impurity_indices)``) -- *not* ascending
+        their lowest global orbital index -- the same ordering ``rho_imp``
+        itself has (``sorted(impurity_indices)``) -- *not* ascending
         ``l``; nothing requires the lower-``l`` shell to hold the lower orbital indices.
     """
     if not isinstance(rot_to_spherical, dict) and shell_ls is not None and len(shell_ls) > 1:

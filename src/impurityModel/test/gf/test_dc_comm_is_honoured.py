@@ -10,9 +10,10 @@ import pytest
 from mpi4py import MPI
 
 from impurityModel.ed.dc_gap import fixed_gap_dc
-from impurityModel.ed.dc_occupation import fixed_occupation_dc, occupation_and_energy_at_mu
+from impurityModel.ed.dc_occupation import fixed_occupation_dc
 from impurityModel.ed.dc_peak import fixed_peak_dc
 from impurityModel.test.gf.test_fixed_dc import common_kwargs
+from impurityModel.test.support.dc_diagnostics import occupation_and_energy_at_mu
 
 
 class _NoWorld:

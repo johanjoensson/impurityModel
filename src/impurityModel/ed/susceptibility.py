@@ -104,7 +104,7 @@ def build_susceptibility_operators(hOp, basis, rot_to_spherical, spin_layout=Non
 
     ``charge`` (:math:`N_\\mathrm{imp}`) always works. ``spin_z`` / ``orb_z`` use the
     many-body :math:`S_z` / :math:`L_z` from the Casimir build (same aggregate-and-retry
-    degrade path as ``calc_gs``); ``spin_z`` falls back to the spin layout's pairing
+    degrade path as the ground-state report); ``spin_z`` falls back to the spin layout's pairing
     when the shell is not spin-doubled. ``transverse`` (:math:`S_+, S_-`) is built from the
     layout's impurity pairs, which are exact for a collinear spin-polarized bath (only the bath
     pairing is a modelling choice, and ``S_+`` here is impurity-only).

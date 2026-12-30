@@ -134,7 +134,8 @@ def test_supplied_s_plus_is_the_first_impurity_candidate():
 
 
 def test_h0_header_roundtrip(tmp_path):
-    from impurityModel.ed.h0_format import read_h0_file, write_h0_file
+    from impurityModel.ed.h0_format import read_h0_file
+    from impurityModel.test.support.h0_writer import write_h0_file
 
     ops = LocalOperators.from_spherical(np.eye(6), (1,))
     d = np.random.default_rng(0).normal(size=(3, 6, 6)) + 0j
@@ -183,7 +184,8 @@ def test_a_transposed_s_plus_is_rejected_not_used_with_swapped_spin_labels():
 
 
 def test_operators_of_the_wrong_size_are_refused(tmp_path):
-    from impurityModel.ed.h0_format import H0FormatError, read_h0_file, write_h0_file
+    from impurityModel.ed.h0_format import H0FormatError, read_h0_file
+    from impurityModel.test.support.h0_writer import write_h0_file
 
     small = LocalOperators.from_spherical(np.eye(2), (0,))
     path = tmp_path / "x.h0"
@@ -199,7 +201,8 @@ def test_operators_of_the_wrong_size_are_refused(tmp_path):
 def test_a_malformed_operators_block_is_an_h0_format_error(tmp_path, block):
     import json
 
-    from impurityModel.ed.h0_format import H0FormatError, read_h0_file, write_h0_file
+    from impurityModel.ed.h0_format import H0FormatError, read_h0_file
+    from impurityModel.test.support.h0_writer import write_h0_file
 
     path = tmp_path / "x.h0"
     write_h0_file(path, np.eye(2), impurity_orbitals={0: [0, 1]})

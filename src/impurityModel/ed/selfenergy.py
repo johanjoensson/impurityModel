@@ -13,7 +13,7 @@ from impurityModel.ed.cipsi_solver import _degeneracy_tol
 # calc_selfenergy's calls and existing selfenergy.<name> callers (and their test patches) resolve
 # here unchanged.
 from impurityModel.ed.dc_gap import fixed_gap_dc  # noqa: F401
-from impurityModel.ed.dc_occupation import fixed_occupation_dc, occupation_and_energy_at_mu  # noqa: F401
+from impurityModel.ed.dc_occupation import fixed_occupation_dc  # noqa: F401
 from impurityModel.ed.dc_peak import fixed_peak_dc  # noqa: F401
 from impurityModel.ed.dc_reference import (  # noqa: F401
     discretized_impurity_occupation,

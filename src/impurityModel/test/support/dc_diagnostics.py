@@ -59,19 +59,29 @@ import pytest
 
 from impurityModel.ed import config, solver_trace
 from impurityModel.ed.archive import load_selfenergy_archive
+from impurityModel.ed.dc_occupation import _evaluate_occupation_and_energy_at_mu, _prepare_occupation_context
+from impurityModel.ed.dc_static import with_bathless_shells_at_nominal_fll
 from impurityModel.ed.memory_estimate import suggest_gs_truncation_threshold
-from impurityModel.ed.selfenergy import (
-    fixed_gap_dc,
-    fixed_occupation_dc,
-    fixed_peak_dc,
-    occupation_and_energy_at_mu,
-)
+from impurityModel.ed.selfenergy import fixed_gap_dc, fixed_occupation_dc, fixed_peak_dc
 from impurityModel.test.support.bench_opts import bench_opt
 from impurityModel.test.support.restriction_diagnostics import DEFAULT_ITERATION, WORKLOADS
 
 DEFAULT_CAPS = (2000, 4000, 8000)
 DEFAULT_CONVERGENCE_CAPS = (2000, 4000, 8000, 16000)
 DEFAULT_CHAIN_RESTRICTS = (True, False)
+
+
+def occupation_and_energy_at_mu(model, basis, solver, mu, *, comm, verbosity=0):
+    """``(n, E0, sector)`` at one fixed shift ``mu``: one step of :func:`fixed_occupation_dc`'s search, no search.
+
+    ``n`` is the thermal impurity occupation, ``E0`` the lowest energy and ``sector`` the electron count the walk
+    settled on. An ``n`` that still moves with the determinant cap would be absorbed into ``dc`` by the search
+    (Haule 2015). Collective on ``comm``.
+    """
+    # The search does not shift a bath-less shell: it takes FLL at the nominal occupations.
+    model = with_bathless_shells_at_nominal_fll(model, basis.nominal_occ, rank=comm.rank)
+    ctx = _prepare_occupation_context(model, basis, solver, comm=comm, verbosity=verbosity)
+    return _evaluate_occupation_and_energy_at_mu(ctx, mu, verbosity > 0)
 
 
 def _uniform_shift(dc_found, dc_guess):

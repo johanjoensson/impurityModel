@@ -567,8 +567,8 @@ def solve_spectroscopy_ground_state(
             frozen_occupations=frozen_occupations,
         ),
     )
-    # What decides which state is found, explicit (A1). Spectra solves at the calc_gs default Slater weight
-    # (0) but builds its restrictions at basis.slater_weight_min. dense_cutoff and the CIPSI tolerances take
+    # What decides which state is found, explicit. Spectra solves at a Slater weight of 0
+    # but builds its restrictions at basis.slater_weight_min. dense_cutoff and the CIPSI tolerances take
     # the values the self-energy takes (P2); chain_restrict stays False on purpose: the chain restriction
     # truncates the initial multiplet and spectra needs it complete (symmetry over energy).
     gs_spec = GroundStateSpec(

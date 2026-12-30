@@ -6,7 +6,7 @@ warnings.filterwarnings("ignore")
 
 
 def test_trlm_invariant_subspace_breakdown():
-    from impurityModel.ed.trlm import thick_restart_block_lanczos
+    from impurityModel.test.support.lanczos_fixtures import thick_restart_block_lanczos
 
     # Small 4x4 matrix
     H = np.diag([1.0, 2.0, 3.0, 4.0]).astype(complex)

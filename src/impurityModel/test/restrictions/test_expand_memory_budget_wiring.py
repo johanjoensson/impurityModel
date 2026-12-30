@@ -187,11 +187,9 @@ def test_the_production_solve_starts_from_the_resolved_cap_policy(monkeypatch):
     from impurityModel.ed.memory_estimate import CapPolicy
 
     policy = CapPolicy(gs=50_000, gf=50_000, from_memory=True)
-    monkeypatch.setattr(
-        groundstate,
-        "find_ground_state_sector",
-        lambda *a, **k: groundstate.SectorSearch({0: 1}, -1.0, None, policy),
-    )
+    winner = groundstate.SectorRecord({0: 1}, -1.0, 0.0, True, False, None)
+    search = groundstate.SectorSearch({0: 1}, -1.0, None, policy, solved=(winner,))
+    monkeypatch.setattr(gs_ensemble, "find_ground_state_sector", lambda *a, **k: search)
     seen = {}
 
     def fake_solve_sector(*args, **kwargs):
@@ -200,8 +198,15 @@ def test_the_production_solve_starts_from_the_resolved_cap_policy(monkeypatch):
 
     monkeypatch.setattr(groundstate, "solve_sector", fake_solve_sector)
     with pytest.raises(_StopAtRefine):
-        groundstate.solve_ground_state(
-            None, {0: [[0, 1]]}, ({0: [[2, 3]]}, {0: [[]]}), {0: 1}, tau=0.01, slaterWeightMin=0
+        gs_ensemble.solve_charge_sector_ensemble(
+            None,
+            {0: [[0, 1]]},
+            ({0: [[2, 3]]}, {0: [[]]}),
+            {0: 1},
+            mixed_valence=False,
+            visitor=None,
+            tau=0.01,
+            slaterWeightMin=0,
         )
     assert seen["truncation_threshold"] is policy
     assert seen["manifold"] == groundstate.Within.thermal(0.01)

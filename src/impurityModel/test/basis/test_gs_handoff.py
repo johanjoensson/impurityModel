@@ -8,15 +8,16 @@ certificate in a per-call :class:`GsHandoff`; the thermal solve of the same sect
 import numpy as np
 import pytest
 
-from impurityModel.ed import groundstate, sector_solver, solver_trace
+from impurityModel.ed import sector_solver, solver_trace
 from impurityModel.ed.sector_solver import GsHandoff, WindowCertificate
 from impurityModel.test.support.comms import COMMS
+from impurityModel.test.support.ground_state import solve_ground_state
 from impurityModel.test.symmetry.test_sector_certify import BATH_STATES, IMPURITY_ORBITALS, _hamiltonian
 
 
 def _ground_state(comm):
     """A sector of several symmetry classes, certified in the walk and solved for a window that holds two."""
-    return groundstate.solve_ground_state(
+    return solve_ground_state(
         _hamiltonian(), IMPURITY_ORBITALS, BATH_STATES, {0: 2}, tau=1e-3, slaterWeightMin=0, comm=comm,
         verbose=0, de2_min=0, e_pt2_tol=1e-12, use_hf_seed=False,
     )  # fmt: skip

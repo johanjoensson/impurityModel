@@ -42,9 +42,11 @@ except ImportError:  # pragma: no cover - mpi4py is a hard dependency in practic
 from impurityModel.ed.BlockLanczosCore import block_normalize
 from impurityModel.ed.greens_function import _trim_blocks
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant
-from impurityModel.ed.trlm import _thick_restart_block_lanczos_array, thick_restart_block_lanczos
 from impurityModel.ed.trlm import check_width_sync as _check_width_sync
-from impurityModel.test.support.lanczos_fixtures import deflating_start_block
+from impurityModel.test.support.lanczos_fixtures import (
+    deflating_start_block,
+    thick_restart_block_lanczos,
+)
 
 # A spectrum with three eigenvalues inside 2e-9 of each other. Under reort=NONE the
 # recurrence cannot keep them apart: the Krylov basis loses orthogonality entirely
@@ -150,7 +152,7 @@ def test_array_trlm_survives_a_rank_deficient_retained_ritz_block():
         size = n
 
     psi0 = np.linalg.qr(rng.standard_normal((n, _BLOCK_WIDTH)) + 0j)[0]
-    got, vecs = _thick_restart_block_lanczos_array(psi0, h, _Basis(), _NUM_WANTED, 40, 1e-13, 30, False, None)
+    got, vecs = thick_restart_block_lanczos(psi0, h, _Basis(), _NUM_WANTED, 40, 1e-13, 30)
 
     assert len(got) == _NUM_WANTED
     np.testing.assert_allclose(np.sort(got.real), evals[:_NUM_WANTED], atol=1e-9)
@@ -201,7 +203,7 @@ def test_trlm_rank_deficient_restart_is_collective(exchange, monkeypatch):
     psi0_full = np.linalg.qr(rng.standard_normal((n, _BLOCK_WIDTH)) + 0j)[0]
     psi0, _ = block_normalize(np.ascontiguousarray(psi0_full[c0:c1, :]), mpi=True, comm=comm)
 
-    got, _ = _thick_restart_block_lanczos_array(psi0, h_local, _Basis(comm), _NUM_WANTED, 40, 1e-13, 30, False, comm)
+    got, _ = thick_restart_block_lanczos(psi0, h_local, _Basis(comm), _NUM_WANTED, 40, 1e-13, 30)
 
     np.testing.assert_allclose(np.sort(got.real), evals[:_NUM_WANTED], atol=1e-8)
     # Every rank agrees on the answer (the Ritz values are broadcast from rank 0).

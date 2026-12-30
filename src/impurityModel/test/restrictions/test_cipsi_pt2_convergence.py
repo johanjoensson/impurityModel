@@ -14,6 +14,7 @@ from impurityModel.ed.cipsi_solver import DEFAULT_E_PT2_TOL, CIPSISolver
 from impurityModel.ed.eigensolvers import Lowest, Within
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator
+from impurityModel.test.support.ground_state import solve_ground_state
 
 N_VAL, N_CON = 5, 4
 _rng = np.random.default_rng(7)
@@ -172,7 +173,7 @@ def test_converged_energy_and_residual_are_rank_invariant(exact_e0):
 
 
 def _solve_ground_state():
-    return groundstate.solve_ground_state(
+    return solve_ground_state(
         _hamiltonian(),
         {0: [[0, 1]]},
         ({0: [VALENCE]}, {0: [CONDUCTION]}),

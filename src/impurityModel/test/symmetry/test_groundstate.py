@@ -1,17 +1,19 @@
+import inspect
+
 import numpy as np
 import pytest
 from mpi4py import MPI
 
 import impurityModel.ed.product_state_representation as psr
-from impurityModel.ed import groundstate, gs_calc, gs_stage
+from impurityModel.ed import groundstate, gs_ensemble, gs_stage
 from impurityModel.ed.block_structure import BlockStructure
 from impurityModel.ed.cipsi_solver import CIPSISolver
 from impurityModel.ed.density_matrices import build_density_matrices
 from impurityModel.ed.eigensolvers import Lowest
 from impurityModel.ed.groundstate import calc_energy, find_ground_state_sector, solve_sector
-from impurityModel.ed.gs_calc import calc_gs
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState
 from impurityModel.test.support.comms import COMMS
+from impurityModel.test.support.ground_state import calc_gs
 
 
 def ground_state_support(basis, h_op, dense_cutoff=10):
@@ -332,7 +334,7 @@ def test_calc_gs_options_serial():
     basis_setup = {
         "impurity_orbitals": {0: [[0, 1, 2, 3, 4]]},
         "bath_states": ({0: [[]]}, {0: [[]]}),
-        "nominal_impurity_occ": {0: 2},
+        "N0": {0: 2},
         "tau": 0.01,
         "chain_restrict": True,  # Enable chain restriction
         "dense_cutoff": 10,
@@ -378,7 +380,7 @@ def test_calc_gs_options_mpi():
     basis_setup = {
         "impurity_orbitals": {0: [[0, 1, 2, 3, 4]]},
         "bath_states": ({0: [[]]}, {0: [[]]}),
-        "nominal_impurity_occ": {0: 2},
+        "N0": {0: 2},
         "tau": 0.01,
         "chain_restrict": True,
         "dense_cutoff": 10,
@@ -417,76 +419,66 @@ class _Layout:
         return None
 
 
-def _capture_solve_kwargs(monkeypatch, **call):
+def test_the_stage_hands_every_setting_to_the_ground_state_solve(monkeypatch):
+    """What the specification, the layout and the problem say reaches the solve; a dropped name would silently
+    fall back to the solver's default."""
+    from impurityModel.ed.gs_ensemble import solve_charge_sector_ensemble
 
     seen = {}
 
-    def fake(h_op, **kwargs):
-        kwargs.pop("visitor")  # the report's own visitor object, new per call
-        seen.update(kwargs)
+    def capture(*args, **kwargs):
+        seen.update(inspect.signature(solve_charge_sector_ensemble).bind(*args, **kwargs).arguments)
         raise _Captured
 
-    monkeypatch.setattr(gs_stage, "solve_charge_sector_ensemble", fake)
+    monkeypatch.setattr(gs_stage, "solve_charge_sector_ensemble", capture)
+    settings = {
+        "tau": 0.01,
+        "chain_restrict": True,
+        "dense_cutoff": 77,
+        "truncation_threshold": 1234,
+        "e_pt2_tol": 1e-7,
+        "de2_min": 1e-9,
+        "use_hf_seed": False,
+        "mixed_valence": False,
+    }
+    layout = {
+        "impurity_orbitals": {0: [[0, 1]]},
+        "bath_states": ({}, {}),
+        "N0": {0: 1},
+        "spin_layout": _Layout(),
+        "frozen_occupations": {1},
+    }
+    problem = gs_stage.GroundStateProblem(
+        h="the Hamiltonian",
+        layout=gs_stage.OrbitalLayout(block_structure=None, rot_to_spherical=None, **layout),
+        spec=gs_stage.GroundStateSpec(**settings),
+        slater_weight_min=1e-5,
+        comm=None,
+    )
     with pytest.raises(_Captured):
-        gs_calc.calc_gs(None, call.pop("basis_setup"), None, None, 0, **call)
-    return seen
-
-
-def test_calc_gs_with_a_spec_hands_solve_ground_state_the_same_keywords_as_the_legacy_dict(monkeypatch):
-    """A1(a): plumbing only -- the spec's values reach the ground-state solve exactly as the dict keys did."""
-    from impurityModel.ed.gs_calc import GroundStateSpec
-
-    common = {"impurity_orbitals": {0: [[0, 1]]}, "bath_states": ({}, {}), "N0": {0: 1}, "spin_layout": _Layout()}
-    legacy = _capture_solve_kwargs(
-        monkeypatch,
-        basis_setup={
-            **common,
-            "tau": 0.01,
-            "chain_restrict": True,
-            "dense_cutoff": 77,
-            "truncation_threshold": 1234,
-            "e_pt2_tol": 1e-7,
-            "de2_min": 1e-9,
-            "use_hf_seed": False,
-            "weighted_restrictions": None,
-        },
-        slaterWeightMin=1e-5,
-    )
-    spec = GroundStateSpec(
-        tau=0.01,
-        chain_restrict=True,
-        dense_cutoff=77,
-        truncation_threshold=1234,
-        e_pt2_tol=1e-7,
-        de2_min=1e-9,
-        use_hf_seed=False,
-    )
-    via_spec = _capture_solve_kwargs(monkeypatch, basis_setup=dict(common), slaterWeightMin=1e-5, spec=spec)
-    assert via_spec == legacy
-
-
-def test_calc_gs_refuses_a_key_set_by_both_the_dict_and_the_spec(monkeypatch):
-    from impurityModel.ed.gs_calc import GroundStateSpec
-
-    common = {"impurity_orbitals": {0: [[0, 1]]}, "bath_states": ({}, {}), "N0": {0: 1}, "spin_layout": _Layout()}
-    with pytest.raises(ValueError, match="dense_cutoff"):
-        _capture_solve_kwargs(
-            monkeypatch, basis_setup={**common, "dense_cutoff": 5}, spec=GroundStateSpec(tau=0.01, dense_cutoff=7)
-        )
+        gs_stage.solve_ground_state_stage(problem, verbose=2)
+    seen.pop("visitor")
+    assert seen == {
+        **settings,
+        **layout,
+        "h_op": "the Hamiltonian",
+        "slaterWeightMin": 1e-5,
+        "weighted_restrictions": None,
+        "comm": None,
+        "verbose": 2,
+    }
 
 
 def test_every_dense_cutoff_default_has_one_owner():
     """P6: four places used to hold a literal. The user-facing default is ``config.DEFAULT_DENSE_CUTOFF`` (the
     input schema mirrors it as a leaf module), the library fallback is ``config.GS_DENSE_CUTOFF``."""
-    import inspect
-
     from impurityModel.ed import config, groundstate
     from impurityModel.ed.model import SolverOptions
 
     assert SolverOptions().dense_cutoff == config.DEFAULT_DENSE_CUTOFF == 500
     assert config.GS_DENSE_CUTOFF == 1000
-    assert gs_calc.GroundStateSpec(tau=0.01).dense_cutoff == config.GS_DENSE_CUTOFF
-    for fn in (groundstate.find_ground_state_sector, groundstate.solve_ground_state):
+    assert gs_stage.GroundStateSpec(tau=0.01).dense_cutoff == config.GS_DENSE_CUTOFF
+    for fn in (groundstate.find_ground_state_sector, gs_ensemble.solve_charge_sector_ensemble):
         assert inspect.signature(fn).parameters["dense_cutoff"].default == config.GS_DENSE_CUTOFF
     text = inspect.getsource(__import__("impurityModel.inputformat.schema", fromlist=["x"]))
     assert f'Key("dense_cutoff", Kind.COUNT, {config.DEFAULT_DENSE_CUTOFF},' in text
@@ -497,10 +489,9 @@ def test_the_spec_keywords_a_dc_call_site_hands_on_are_exactly_the_ones_its_call
     has no ``**kwargs``). Dropping a name silently reverts that keyword to the callee's default, so the subset
     is pinned to what the callee declares among the keywords the spec decides."""
     import ast
-    import inspect
 
     from impurityModel.ed import dc_gap, dc_occupation, dc_peak, dc_sector_context, groundstate
-    from impurityModel.ed.gs_calc import GroundStateSpec
+    from impurityModel.ed.gs_stage import GroundStateSpec
 
     decided = set(GroundStateSpec(tau=0.01).solve_kwargs())
     tree = ast.parse("".join(inspect.getsource(m) for m in (dc_sector_context, dc_peak, dc_gap, dc_occupation)))

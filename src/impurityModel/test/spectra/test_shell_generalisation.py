@@ -17,6 +17,7 @@ import pytest
 
 from impurityModel.ed import atomic_physics, hamiltonian_io
 from impurityModel.ed.operator_algebra import addOps, c2i
+from impurityModel.test.support.slater_condon import get2p3dSlaterCondonUop
 
 FDD = (7.5, 0.0, 9.9, 0.0, 6.6)
 FPP = (0.0, 0.0, 0.0)
@@ -29,7 +30,7 @@ N0IMPS = OrderedDict({1: 6, 2: 8})
 
 def _reference_2p3d_interacting_part():
     """The Coulomb + double-counting operator exactly as the 2p/3d-specific code built it."""
-    u_op = atomic_physics.get2p3dSlaterCondonUop(Fdd=FDD, Fpp=FPP, Fpd=FPD, Gpd=GPD)
+    u_op = get2p3dSlaterCondonUop(Fdd=FDD, Fpp=FPP, Fpd=FPD, Gpd=GPD)
 
     # The literal expressions dc_MLFT used to carry, before they became spherical averages.
     Udd = FDD[0] - 14.0 / 441 * (FDD[2] + FDD[4])

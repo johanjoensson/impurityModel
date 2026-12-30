@@ -11,8 +11,8 @@ import pytest
 from mpi4py import MPI
 
 from impurityModel.ed.block_structure import BlockStructure
-from impurityModel.ed.gs_calc import calc_gs
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator
+from impurityModel.test.support.ground_state import calc_gs
 
 #: old index -> new index
 PERMUTATIONS = {

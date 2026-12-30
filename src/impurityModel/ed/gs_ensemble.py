@@ -4,7 +4,8 @@
 :func:`~impurityModel.ed.groundstate.find_ground_state_sector`), plans the members, solves each,
 and hands every finished member to a visitor. The per-member state
 (:class:`MemberState`), the refusal rule (:func:`member_refusal`) and the
-truncation roll-up live here; :mod:`~impurityModel.ed.gs_calc` drives it for the selfenergy/spectra solve.
+truncation roll-up live here; the ground-state stage (:mod:`~impurityModel.ed.gs_stage`) and the double-counting
+criteria drive it.
 """
 
 import dataclasses
@@ -226,8 +227,8 @@ def solve_charge_sector_ensemble(
 ):
     """The thermal ground state: which charge sectors, then each member solved and visited, one at a time.
 
-    **The single definition of "the ground state of this model".** ``calc_gs`` and the double-counting criteria
-    both go through here, because a ``dc`` measured on a different state than the one ``calc_selfenergy`` later
+    **The single definition of "the ground state of this model".** The ground-state stage and the double-counting
+    criteria both go through here, because a ``dc`` measured on a different state than the one ``calc_selfenergy`` later
     finds locks the downstream calculation onto the wrong charge state. Anything that decides *which* state is
     found belongs in this signature so the callers cannot disagree about it.
 

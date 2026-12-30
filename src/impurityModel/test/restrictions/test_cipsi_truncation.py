@@ -9,7 +9,6 @@ from mpi4py import MPI
 from impurityModel.ed.block_structure import BlockStructure
 from impurityModel.ed.cipsi_solver import CIPSISolver
 from impurityModel.ed.eigensolvers import Within
-from impurityModel.ed.gs_calc import calc_gs
 from impurityModel.ed.manybody_basis import (
     Basis,
     collective_first_keys,
@@ -18,6 +17,7 @@ from impurityModel.ed.manybody_basis import (
 )
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant
 from impurityModel.ed.ManyBodyUtils import applyOp as applyOp_test
+from impurityModel.test.support.ground_state import calc_gs
 
 IMPURITY_ORBITALS = {0: [[0, 1]]}
 BATH_STATES = ({0: [[2, 3]]}, {0: [[4, 5]]})
@@ -660,7 +660,7 @@ def _calc_gs_kwargs(truncation_threshold):
     basis_setup = {
         "impurity_orbitals": IMPURITY_ORBITALS,
         "bath_states": BATH_STATES,
-        "nominal_impurity_occ": {0: 2},
+        "N0": {0: 2},
         "tau": 0.01,
         "dense_cutoff": 1000,
         "truncation_threshold": truncation_threshold,

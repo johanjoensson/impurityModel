@@ -129,6 +129,7 @@ from mpi4py import MPI  # noqa: E402
 from impurityModel.ed import groundstate, gs_ensemble  # noqa: E402
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator  # noqa: E402
 from impurityModel.test.support.comms import COMMS  # noqa: E402
+from impurityModel.test.support.ground_state import solve_ground_state  # noqa: E402
 
 IMPURITY = {0: [[0, 1]]}
 BATHS = ({0: [[2, 3]]}, {0: [[4, 5]]})
@@ -291,7 +292,7 @@ def test_the_switched_off_ensemble_is_solve_ground_states_state(comm, index):
     result = gs_ensemble.solve_charge_sector_ensemble(
         h_op, imp, bath, dict(N0), mixed_valence=False, visitor=Keep(), **kw
     )
-    reference = groundstate.solve_ground_state(h_op, imp, bath, dict(N0), **kw)
+    reference = solve_ground_state(h_op, imp, bath, dict(N0), **kw)
     assert len(result.members) == 1 and list(result.weights) == [1.0] and result.refused_reason is None
     assert len(seen) == 1 and seen[0] == pytest.approx(np.asarray(reference.es), abs=1e-9)
     assert result.visited == [sum(reference.occupation.values())]

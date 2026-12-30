@@ -3,7 +3,7 @@
 These exercise the (serial) statistics math directly: configuration bucketing,
 marginal occupation distributions, participation / entropy, natural-orbital
 occupations, top determinants, and the JSON round-trip. The MPI reduction path is a
-thin wrapper around the same partial results (see ``compute_gs_statistics``).
+thin wrapper around the same partial results.
 """
 
 import json
@@ -18,7 +18,12 @@ from impurityModel.ed.gs_statistics import (
     _marginal,
     _participation,
     _sorted_weight_rows,
-    compute_gs_statistics,
+    assemble_entanglement,
+    assemble_gs_statistics,
+    channel_indices_of,
+    compute_impurity_rdm,
+    entanglement_partials,
+    gs_statistics_partials,
     save_gs_statistics,
 )
 from impurityModel.ed.ManyBodyUtils import ManyBodyState, SlaterDeterminant
@@ -30,7 +35,7 @@ CONDUCTION = [4, 5]
 
 
 class _FakeBasis:
-    """Minimal stand-in for Basis exposing only what compute_gs_statistics needs."""
+    """Minimal stand-in for Basis exposing only what the statistics need."""
 
     num_spin_orbitals = N_ORBS
     impurity_spin_orbital_indices = IMPURITY
@@ -38,6 +43,22 @@ class _FakeBasis:
     conduction_spin_orbital_indices = CONDUCTION
     is_distributed = False
     comm = None
+
+
+def _statistics(basis, psis, es, tau, thermal_rho, impurity_indices, top_k=10, **options):
+    """The statistics of the states ``psis`` as one member (rank 0; ``None`` on the others)."""
+    partials = gs_statistics_partials(basis, psis, es, tau, top_k)
+    if partials is None:
+        return None
+    channels = channel_indices_of(basis)
+    options["top_k"] = top_k
+    return assemble_gs_statistics([partials], [1.0], es, tau, thermal_rho, impurity_indices, channels, **options)
+
+
+def _entanglement(basis, psis, es, tau, **options):
+    """The entanglement data of the states ``psis`` as one member."""
+    blocks = compute_impurity_rdm(basis, psis, **options)
+    return assemble_entanglement([entanglement_partials(blocks, es, tau)], [1.0], None, es, tau)
 
 
 def _det(occupied):
@@ -63,7 +84,7 @@ def _stats():
     # es equal -> Boltzmann weights 0.5 / 0.5, giving exact, hand-checkable numbers.
     thermal_rho = np.zeros((N_ORBS, N_ORBS), dtype=complex)
     thermal_rho[np.ix_(IMPURITY, IMPURITY)] = np.array([[0.7, 0.1], [0.1, 0.3]], dtype=complex)
-    return compute_gs_statistics(
+    return _statistics(
         _FakeBasis(),
         _make_psis(),
         es=np.array([0.0, 0.0]),
@@ -139,7 +160,7 @@ def test_one_body_entropy_and_natural_vectors():
     # Trivial occupations (0/1) -> zero one-body entropy.
     thermal_rho = np.zeros((N_ORBS, N_ORBS), dtype=complex)
     thermal_rho[0, 0] = 1.0
-    stats0 = compute_gs_statistics(
+    stats0 = _statistics(
         _FakeBasis(), _make_psis(), es=np.array([0.0, 0.0]), tau=1.0, thermal_rho=thermal_rho, impurity_indices=IMPURITY
     )
     assert stats0["one_body_entropy"] == pytest.approx(0.0, abs=1e-9)
@@ -200,61 +221,53 @@ def test_json_round_trip(tmp_path):
 
 def test_entanglement_entropy_analytic():
     """Impurity-bath entanglement: product state -> 0, Bell states -> ln 2."""
-    from impurityModel.ed.gs_statistics import compute_entanglement_entropy
-
     tau = 1e-3
     # Product state: one impurity electron, one bath electron -> no entanglement.
     product = ManyBodyState({_det([0, 2]): 1.0})
-    ent = compute_entanglement_entropy(_FakeBasis(), [product], np.array([0.0]), tau)
+    ent = _entanglement(_FakeBasis(), [product], np.array([0.0]), tau)
     assert ent["per_state_entropy"][0] == pytest.approx(0.0, abs=1e-12)
     assert ent["per_state_norm"][0] == pytest.approx(1.0)
     assert ent["n_imp_sectors"] == [1]
 
     # Bell state within one impurity sector: S = ln 2.
     bell = ManyBodyState({_det([1, 2]): math.sqrt(0.5), _det([0, 3]): -math.sqrt(0.5)})
-    ent = compute_entanglement_entropy(_FakeBasis(), [bell], np.array([0.0]), tau)
+    ent = _entanglement(_FakeBasis(), [bell], np.array([0.0]), tau)
     assert ent["per_state_entropy"][0] == pytest.approx(math.log(2))
     assert ent["spectrum_top"][0][:2] == pytest.approx([0.5, 0.5])
 
     # Bell state across impurity sectors (valence fluctuation): S = ln 2, two sectors.
     mixed_valence = ManyBodyState({_det([0, 1]): math.sqrt(0.5), _det([0, 2]): math.sqrt(0.5)})
-    ent = compute_entanglement_entropy(_FakeBasis(), [mixed_valence], np.array([0.0]), tau)
+    ent = _entanglement(_FakeBasis(), [mixed_valence], np.array([0.0]), tau)
     assert ent["per_state_entropy"][0] == pytest.approx(math.log(2))
     assert ent["n_imp_sectors"] == [1, 2]
     assert ent["sector_weights"][0] == {1: pytest.approx(0.5), 2: pytest.approx(0.5)}
 
     # Superposition on the impurity over the SAME bath configuration stays pure: S = 0.
     coherent = ManyBodyState({_det([0, 2]): math.sqrt(0.5), _det([1, 2]): math.sqrt(0.5)})
-    ent = compute_entanglement_entropy(_FakeBasis(), [coherent], np.array([0.0]), tau)
+    ent = _entanglement(_FakeBasis(), [coherent], np.array([0.0]), tau)
     assert ent["per_state_entropy"][0] == pytest.approx(0.0, abs=1e-12)
 
 
 def test_entanglement_thermal_vs_mixture():
     """Two orthogonal product eigenstates: thermal entropy = pure mixture entropy."""
-    from impurityModel.ed.gs_statistics import compute_entanglement_entropy
-
     psis = [ManyBodyState({_det([0, 2]): 1.0}), ManyBodyState({_det([1, 3]): 1.0})]
     es = np.array([0.0, 0.5])
     tau = 1.0
-    ent = compute_entanglement_entropy(_FakeBasis(), psis, es, tau)
+    ent = _entanglement(_FakeBasis(), psis, es, tau)
     assert ent["per_state_entropy"] == pytest.approx([0.0, 0.0], abs=1e-12)
     assert ent["thermal_entropy"] == pytest.approx(ent["mixture_entropy"])
 
 
 def test_entanglement_sector_weights_match_config_marginal():
     """Tr rho_imp[N] reproduces the per-state impurity-occupation weights."""
-    from impurityModel.ed.gs_statistics import compute_entanglement_entropy
-
-    ent = compute_entanglement_entropy(_FakeBasis(), _make_psis(), np.array([0.0, 0.0]), 1.0)
+    ent = _entanglement(_FakeBasis(), _make_psis(), np.array([0.0, 0.0]), 1.0)
     # psi0: config (2,1,1) with weight 0.6 and (1,2,2) with weight 0.4.
     assert ent["sector_weights"][0] == {1: pytest.approx(0.4), 2: pytest.approx(0.6)}
     assert ent["sector_weights"][1] == {1: pytest.approx(1.0), 2: pytest.approx(0.0)}
 
 
 def test_entanglement_memory_guard():
-    from impurityModel.ed.gs_statistics import compute_entanglement_entropy
-
-    ent = compute_entanglement_entropy(_FakeBasis(), _make_psis(), np.array([0.0, 0.0]), 1.0, max_bytes=1)
+    ent = _entanglement(_FakeBasis(), _make_psis(), np.array([0.0, 0.0]), 1.0, max_bytes=1)
     assert ent is None
 
 
@@ -268,7 +281,6 @@ def test_entanglement_entropy_distributed_matches_serial():
     """
     from mpi4py import MPI
 
-    from impurityModel.ed.gs_statistics import compute_entanglement_entropy
     from impurityModel.ed.manybody_basis import Basis
 
     comm = MPI.COMM_WORLD
@@ -294,7 +306,7 @@ def test_entanglement_entropy_distributed_matches_serial():
     blocks = [ManyBodyState.from_states([psi]) for psi in (bell, mixed_valence)]
     psis = [blk.to_states()[0] for blk in basis.redistribute_psis(*blocks)]
 
-    ent = compute_entanglement_entropy(basis, psis, np.array([0.0, 1.0]), tau=0.5)
+    ent = _entanglement(basis, psis, np.array([0.0, 1.0]), tau=0.5)
     assert ent["per_state_entropy"] == pytest.approx([math.log(2), math.log(2)])
     assert ent["per_state_norm"] == pytest.approx([1.0, 1.0])
     assert ent["n_imp_sectors"] == [1, 2]
@@ -531,18 +543,13 @@ def _member_split():
 
 
 def test_union_statistics_equal_the_scaled_member_partials():
-    from impurityModel.ed.gs_statistics import (
-        _boltzmann_weights,
-        assemble_gs_statistics,
-        channel_indices_of,
-        gs_statistics_partials,
-    )
+    from impurityModel.ed.gs_statistics import _boltzmann_weights
 
     a, ea, b, eb = _member_split()
     tau = 0.5
     es = np.concatenate([ea, eb])
     thermal_rho = np.zeros((N_ORBS, N_ORBS), dtype=complex)
-    union = compute_gs_statistics(_FakeBasis(), a + b, es, tau, thermal_rho, IMPURITY)
+    union = _statistics(_FakeBasis(), a + b, es, tau, thermal_rho, IMPURITY)
 
     w = _boltzmann_weights(es, tau)
     scales = [w[:1].sum(), w[1:].sum()]
@@ -576,30 +583,12 @@ def _numerically_equal(x, y, tol=1e-12):
     return x == y
 
 
-def test_a_lone_member_is_assembled_bit_identically():
-    from impurityModel.ed.gs_statistics import assemble_gs_statistics, channel_indices_of, gs_statistics_partials
-
-    a, _ea, b, _eb = _member_split()
-    psis, es, tau = a + b, np.array([-1.0, -0.7, -0.4]), 0.5
-    thermal_rho = np.zeros((N_ORBS, N_ORBS), dtype=complex)
-    one_shot = compute_gs_statistics(_FakeBasis(), psis, es, tau, thermal_rho, IMPURITY)
-    part = gs_statistics_partials(_FakeBasis(), psis, es, tau)
-    again = assemble_gs_statistics([part], [1.0], es, tau, thermal_rho, IMPURITY, channel_indices_of(_FakeBasis()))
-    assert json.dumps(one_shot, sort_keys=True, default=str) == json.dumps(again, sort_keys=True, default=str)
-
-
 def test_union_entanglement_equals_the_one_shot_entanglement():
-    from impurityModel.ed.gs_statistics import (
-        _boltzmann_weights,
-        assemble_entanglement,
-        compute_entanglement_entropy,
-        compute_impurity_rdm,
-        entanglement_partials,
-    )
+    from impurityModel.ed.gs_statistics import _boltzmann_weights
 
     a, ea, b, eb = _member_split()
     tau, es = 0.5, np.concatenate([ea, eb])
-    expected = compute_entanglement_entropy(_FakeBasis(), a + b, es, tau)
+    expected = _entanglement(_FakeBasis(), a + b, es, tau)
     parts = [entanglement_partials(compute_impurity_rdm(_FakeBasis(), m), e, tau) for m, e in ((a, ea), (b, eb))]
     w = _boltzmann_weights(es, tau)
     scales = [float(w[: len(ea)].sum()), float(w[len(ea) :].sum())]

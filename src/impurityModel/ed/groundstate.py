@@ -4,7 +4,6 @@ from typing import NamedTuple
 import numpy as np
 
 from impurityModel.ed import config, memory_estimate, solver_trace
-from impurityModel.ed.average import energy_cut
 from impurityModel.ed.basis_generation import SeedWindow
 from impurityModel.ed.basis_restrictions import (
     build_excited_restrictions,
@@ -31,7 +30,7 @@ from impurityModel.ed.memory_estimate import (
 from impurityModel.ed.mpi_root import on_root
 from impurityModel.ed.orbits import build_orbits
 from impurityModel.ed.sector_certify import WINDOW_OVERTAKE_WARN, certification_plan, describe_plan, window_overtake
-from impurityModel.ed.sector_solver import GsHandoff, SectorPlanStore, solve_certified
+from impurityModel.ed.sector_solver import solve_certified
 from impurityModel.ed.seed_sectors import _images as seed_images
 from impurityModel.ed.seed_sectors import gather_seed
 from impurityModel.ed.symmetries import PARITY_TERM_TOL
@@ -968,7 +967,7 @@ def find_ground_state_sector(
     but the order *is* the answer, and a looser expansion stalls in the wrong symmetry class: on the
     NiO 10-bath archive the d6 class that holds the ground state stopped 0.17 high at the walk's
     accuracy, which reorders the sectors. The thermal ground state is then solved from scratch at the
-    winner (:func:`solve_ground_state`).
+    winner (:func:`solve_member`).
 
     The cost is real on large sectors: on the SrMnO3 cubic archive the loose walk's sector solves
     stopped with a residual PT2 energy of 1.3e-3 to 6.1e-2 (3,464 to 144,555 determinants), so
@@ -1012,8 +1011,8 @@ def find_ground_state_sector(
     ``comm``), ``np.inf`` disables capping.
     """
     config.assert_uniform(comm)  # public entry (review H-GS3)
-    # Resolve here only a cap no driver has resolved yet: a bare number or None (calc_gs callers,
-    # library users). A CapPolicy arrives already resolved and announced --
+    # Resolve here only a cap no driver has resolved yet: a bare number or None (a library
+    # user's). A CapPolicy arrives already resolved and announced --
     # re-resolving it would reprint the cap line and restart the warning counts on every trial of
     # a double-counting search.
     if not isinstance(truncation_threshold, CapPolicy) or truncation_threshold.gs is None:
@@ -1350,7 +1349,7 @@ def find_ground_state_sector(
         # every split of the winning total generates the identical determinant set and the one
         # printed here is simply whichever the walk reached first. Printing it as a per-group
         # table invited reading it as orbital polarization, which it is not -- the actual per-group
-        # filling is the impurity density matrix calc_gs reports downstream.
+        # filling is the impurity density matrix of the ground-state report.
         total = sum(winning_impurity_occ.values())
         frozen_note = (
             "  (frozen: " + ", ".join(f"group {i} = {winning_impurity_occ[i]}" for i in frozen_keys) + ")"
@@ -1502,11 +1501,14 @@ def solve_member(
     warn_neighbours,
     handoff=None,
 ):
-    """The thermal manifold of the sector ``search.occupation`` (the second step of :func:`solve_ground_state`).
+    """The thermal manifold of the sector ``search.occupation``: one member of a charge-sector ensemble.
 
-    Shared by the single-sector path and by every member of a charge-sector ensemble, which passes the walk's
-    ``search`` with ``occupation`` (and ``truncation_report``) replaced by the member's. ``handoff`` holds the walk's
-    window certificates (:class:`~impurityModel.ed.sector_solver.GsHandoff`): the member's is taken, not redone.
+    The sector is solved afresh from its seed basis for :meth:`Within.thermal`: every state within
+    ``energy_cut(tau)`` of the lowest, certified complete (or reported not to be). The walk's own basis is not
+    continued: it was refined for the lowest level alone, so any other low-lying state is at seed quality in it.
+    For a member other than the walk's winner, ``search`` carries that member's ``occupation`` and
+    ``truncation_report``. ``handoff`` holds the walk's window certificates
+    (:class:`~impurityModel.ed.sector_solver.GsHandoff`): the member's is taken, not redone.
     """
     es, psis, basis, solver = solve_sector(
         h_op,
@@ -1623,119 +1625,6 @@ def _warn_near_neighbours(search, tau, comm, kept_totals=None, why=None):
         f"weight (> 1e-4) is not in the ground state: {why or _SINGLE_SECTOR_WHY}.",
         flush=True,
     )
-
-
-def solve_ground_state(
-    h_op,
-    impurity_orbitals,
-    bath_states,
-    N0,
-    *,
-    tau,
-    slaterWeightMin,
-    frozen_occupations=None,
-    chain_restrict=False,
-    dense_cutoff=config.GS_DENSE_CUTOFF,
-    comm=None,
-    verbose=False,
-    truncation_threshold=None,
-    weighted_restrictions=None,
-    use_hf_seed=True,
-    de2_min=GS_DE2_MIN,
-    e_pt2_tol=GS_E_PT2_TOL,
-    plan_store=None,
-    shift=0.0,
-    spin_layout=None,
-    warn_neighbours=True,
-):
-    """Find the thermal ground state: a sector walk, then one complete solve of the winning sector.
-
-    **The single-sector definition of "the ground state of this model".** ``calc_gs`` and the
-    double-counting criteria in :mod:`dc_criteria` go through :func:`solve_charge_sector_ensemble`,
-    which with ``mixed_valence`` off is exactly this function's state (the walk's winner, one
-    :func:`solve_member`); this function stays as that reference. A ``dc``
-    measured on a different state than the one ``calc_selfenergy`` later finds does not
-    approximate the requested physics -- it locks the downstream calculation onto the wrong
-    charge state. Anything that decides *which* state is found belongs in this signature so the
-    callers cannot disagree about it.
-
-    Two steps, with two different manifolds:
-
-    1. **Which sector** -- :func:`find_ground_state_sector`: every trial sector is solved for its
-       lowest energy only. Cheap, no completeness claim, and nothing from it is kept but the winning
-       occupation (and its truncation report).
-    2. **The thermal manifold** -- :func:`solve_sector` at the winner, built from the seed basis
-       and expanded for ``Within.thermal(tau)``, converged to a residual PT2 energy of
-       ``e_pt2_tol`` at the full ``slaterWeightMin``. Every state within ``energy_cut(tau)`` of the
-       lowest is returned, certified complete (or reported not to be). The walk's own basis is *not*
-       continued: it was refined for the ground level alone, so any low-lying state outside that
-       level sat at seed quality in it -- never a reference, its determinants never selected. Here
-       every symmetry partner and every low-lying state starts at equal quality. The NiO ground
-       state that motivated this is 3-fold quasi-degenerate, so a manifold short of one copy
-       misreports every thermal average taken from it.
-
-    ``plan_store`` (a :class:`~impurityModel.ed.sector_solver.SectorPlanStore`; a fresh one when
-    ``None``) is shared by the walk and the thermal solve, so the winning sector is certified once,
-    and by every ground state a caller sweeping ``H - shift * N_imp`` solves with it.
-
-    Returns
-    -------
-    GroundState
-        ``basis`` carries ``ground_state_occupation`` (the winning sector) and ``cap_policy``.
-    """
-    config.assert_uniform(comm)  # collective: a rank-divergent env knob is an error, not a deadlock
-    _warn_frozen_leak(h_op, impurity_orbitals, frozen_occupations, comm)
-    if plan_store is None:
-        plan_store = SectorPlanStore()
-    handoff = GsHandoff(energy_cut(tau))
-    search = find_ground_state_sector(
-        h_op,
-        impurity_orbitals,
-        bath_states,
-        N0,
-        frozen_occupations=frozen_occupations,
-        chain_restrict=chain_restrict,
-        dense_cutoff=dense_cutoff,
-        comm=comm,
-        verbose=verbose,
-        truncation_threshold=truncation_threshold,
-        slaterWeightMin=slaterWeightMin,
-        use_hf_seed=use_hf_seed,
-        weighted_restrictions=weighted_restrictions,
-        de2_min=de2_min,
-        e_pt2_tol=e_pt2_tol,
-        plan_store=plan_store,
-        shift=shift,
-        spin_layout=spin_layout,
-        prune_window=energy_cut(tau) if config.GS_SECTOR_PRUNE.get() else None,
-        handoff=handoff,
-    )
-    # One sector is solved for its window here: the neighbours' certificates are not used, so they go now rather
-    # than stay resident through the winner's thermal solve.
-    handoff.keep_only({sector_key(search.occupation, frozen_occupations)})
-    ground_state = solve_member(
-        search,
-        h_op,
-        impurity_orbitals,
-        bath_states,
-        tau=tau,
-        chain_restrict=chain_restrict,
-        dense_cutoff=dense_cutoff,
-        comm=comm,
-        verbose=verbose,
-        slaterWeightMin=slaterWeightMin,
-        weighted_restrictions=weighted_restrictions,
-        frozen_occupations=frozen_occupations,
-        de2_min=de2_min,
-        e_pt2_tol=e_pt2_tol,
-        plan_store=plan_store,
-        shift=shift,
-        spin_layout=spin_layout,
-        warn_neighbours=warn_neighbours,
-        handoff=handoff,
-    )
-    handoff.clear()  # per call: nothing certified here outlives it
-    return ground_state
 
 
 def sector_bounds(impurity_orbitals, frozen_occupations):

@@ -179,7 +179,8 @@ def test_the_queue_colour_count_is_bounded_by_sum_over_max_with_margin(monkeypat
 
 
 def test_a_queue_of_the_bounded_colour_count_beats_the_participation_count(monkeypatch):
-    from impurityModel.ed.work_queue import queue_makespan, queue_order
+    from impurityModel.ed.work_queue import queue_order
+    from impurityModel.test.mpi_infra.test_work_queue import queue_makespan
 
     w = _lmo_weights()
     # Cost in rank-seconds is the weight (scaled); linear rank scaling: a colour of r ranks takes cost / r.

@@ -10,7 +10,9 @@ import itertools
 
 import numpy as np
 
+from impurityModel.ed.BlockLanczosCore import DEFAULT_EIGEN_TOL
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant
+from impurityModel.ed.trlm import trlm
 
 
 class MockBasis:
@@ -127,3 +129,29 @@ def deflating_start_block(n=40, seed=7):
     psi0[1, 1] = 1.0
     psi0[:, 2] = v
     return h, psi0, _np.sort(d)
+
+
+def thick_restart_block_lanczos(
+    psi0,
+    h_op,
+    basis,
+    num_wanted,
+    max_subspace_blocks,
+    tol=DEFAULT_EIGEN_TOL,
+    max_restarts=100,
+    verbose=False,
+    **options,
+):
+    """The lowest ``num_wanted`` eigenpairs from :func:`~impurityModel.ed.trlm.trlm`, on ``basis``'s communicator."""
+    res = trlm(
+        psi0,
+        h_op,
+        getattr(basis, "comm", None),
+        num_wanted=num_wanted,
+        max_subspace_blocks=max_subspace_blocks,
+        tol=tol,
+        max_restarts=max_restarts,
+        verbose=verbose,
+        **options,
+    )
+    return res.eigvals, res.eigvecs

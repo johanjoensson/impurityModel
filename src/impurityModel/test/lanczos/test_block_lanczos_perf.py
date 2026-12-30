@@ -6,7 +6,7 @@ workload), both loops that can run it:
 
 * ``test_partial_trlm_array_bench`` — the path CIPSI actually takes today
   (``cipsi_solver.get_eigenvectors``): sparse CSR ``H_mat`` (column-sliced under
-  MPI) through the dispatching ``thick_restart_block_lanczos`` →
+  MPI) through ``thick_restart_block_lanczos`` →
   ``block_lanczos``.
 * ``test_partial_sparse_kernel_bench`` — the hash-distributed ``ManyBodyState``
   kernel ``block_lanczos`` (the memory-scalable alternative), with the
@@ -45,7 +45,6 @@ from impurityModel.ed.BlockLanczosCore import (
     block_normalize,
     eigh_block_tridiagonal,
 )
-from impurityModel.ed.groundstate import solve_ground_state
 from impurityModel.ed.lie_algebra import extract_tensors
 from impurityModel.ed.ManyBodyUtils import (
     ManyBodyOperator,
@@ -55,8 +54,9 @@ from impurityModel.ed.ManyBodyUtils import (
 )
 from impurityModel.ed.selfenergy import _per_group_occupation
 from impurityModel.ed.symmetries import classify_bath_occupation, group_orbitals_by_blocks, impurity_block_structure
-from impurityModel.ed.trlm import thick_restart_block_lanczos
 from impurityModel.test.support.bench_opts import bench_opt
+from impurityModel.test.support.ground_state import solve_ground_state
+from impurityModel.test.support.lanczos_fixtures import thick_restart_block_lanczos
 
 pytestmark = pytest.mark.benchmark
 
@@ -232,7 +232,6 @@ def test_partial_trlm_array_bench(nio_workload):
             tol=1e-8,
             max_restarts=100,
             verbose=False,
-            slaterWeightMin=SLATER_WEIGHT_MIN,
         )
         times.append(time.perf_counter() - t0)
     sampler.stop()
@@ -403,15 +402,12 @@ SWEEP_RESTARTS = 2
 
 def _sweep_solve(h, psi0, max_blocks, max_restarts):
     """One array-path TRLM solve that cannot converge, so it runs every restart it is given."""
-    from impurityModel.ed.trlm import _thick_restart_block_lanczos_array
 
     class _Basis:
         size = h.shape[0]
 
     t0 = time.perf_counter()
-    vals, _ = _thick_restart_block_lanczos_array(
-        psi0.copy(), h, _Basis(), 2 * SWEEP_P, max_blocks, 1e-300, max_restarts, False, None
-    )
+    vals, _ = thick_restart_block_lanczos(psi0.copy(), h, _Basis(), 2 * SWEEP_P, max_blocks, 1e-300, max_restarts)
     return time.perf_counter() - t0, vals
 
 

@@ -7,8 +7,8 @@ derived diagnostics (charge fluctuations, participation ratio / entropy, natural
 occupations).
 
 The density-matrix-based expectation values (``<N>``, ``<Lz>``, ``<L.S>``, ``<S^2>`` ...)
-live in :mod:`impurityModel.ed.observables`; this module is complementary and consumes the
-already-gathered eigenstates (``full_psis`` on rank 0 of :func:`calc_gs`).
+live in :mod:`impurityModel.ed.observables`; this module is complementary. Every rank makes one pass over its own
+rows of the eigenstates and only small partial results are gathered on rank 0, never a state.
 """
 
 import json
@@ -174,11 +174,12 @@ def _local_partials(basis, psis, weights):
 
 
 def gs_statistics_partials(basis, psis, es, tau, top_k=10):
-    """The merged (global) partial results of :func:`compute_gs_statistics`, before they are assembled.
+    """One member's occupation statistics before they are assembled: small partial results, merged on rank 0.
 
     Collective. Computed with the Boltzmann weights of *this* ``es`` (so for one charge-sector member, the
     member-normalised weights); :func:`assemble_gs_statistics` rescales members onto the weights of their union.
-    Returns the partials on rank 0 and ``None`` on the other ranks of a distributed basis.
+    ``top_k`` is the number of determinants kept. Returns the partials on rank 0 and ``None`` on the other ranks of
+    a distributed basis.
     """
     weights = _boltzmann_weights(es, tau)
     state_configs, thermal_config, local_det, local_det_info = _local_partials(basis, psis, weights)
@@ -256,11 +257,14 @@ def assemble_gs_statistics(
     ``partials[k]`` was computed with member ``k``'s own normalised weights and ``scales[k]`` is that member's
     share of the union's thermal weight, so the union's partials are the scaled sums: configuration weights add,
     determinants are owner-disjoint across members (different ``N``), ``sum_w`` scales by ``c``, ``sum_w2`` by
-    ``c**2`` and ``sum_wlogw`` by ``c (S + ln c * sum_w)``. A scale of exactly 1 (one member) multiplies nothing,
-    so the lone member's statistics are bit-identical to :func:`compute_gs_statistics`.
+    ``c**2`` and ``sum_wlogw`` by ``c (S + ln c * sum_w)``. A scale of exactly 1 (one member) multiplies nothing.
 
     ``es`` are the union's energies *sorted ascending* and ``order`` the permutation from the members' concatenated
     states to that order (``None``: the concatenation is already in order), which the per-state rows follow.
+    ``thermal_rho`` is the thermal single-particle density matrix, replicated, and ``impurity_indices`` the impurity
+    spin-orbitals in it. ``top_k`` rows are kept in the per-state and determinant tables; configurations below the
+    weight ``weight_cutoff`` are summed into a ``remaining`` row. The dict is JSON-serialisable
+    (:func:`save_gs_statistics`).
     """
     if len(partials) == 1 and scales[0] == 1.0:
         merged = partials[0]
@@ -300,69 +304,6 @@ def assemble_gs_statistics(
         top_k,
         weight_cutoff,
         channel_indices=channel_indices,
-    )
-
-
-def compute_gs_statistics(
-    basis,
-    psis,
-    es,
-    tau,
-    thermal_rho,
-    impurity_indices,
-    top_k=10,
-    weight_cutoff=1e-3,
-):
-    """Compute occupation-weight statistics for the thermal ground state.
-
-    Computed in a distributed fashion: each rank makes a single pass over its local
-    states and the small per-rank partial results are reduced/gathered on rank 0 (the
-    config space is tiny, and only each rank's top-``top_k`` determinant candidates plus
-    scalar participation partials are exchanged). The full state vectors are **not**
-    gathered. This is a collective call.
-
-    Parameters
-    ----------
-    basis : Basis
-        The ground-state basis (provides the flat orbital-index lists,
-        ``num_spin_orbitals``, ``comm`` and ``is_distributed``).
-    psis : ManyBodyState or list of ManyBodyState
-        The rank-local low-energy eigenstates (as redistributed onto ``basis``), one
-        column/element per state.
-    es : array_like
-        The corresponding eigen-energies.
-    tau : float
-        Thermal energy scale used for the Boltzmann weights.
-    thermal_rho : np.ndarray
-        Thermally-averaged single-particle density matrix (computational basis),
-        replicated on every rank.
-    impurity_indices : list of int
-        Flat list of impurity spin-orbital indices into ``thermal_rho``.
-    top_k : int, default 10
-        Number of rows to keep in the per-state and top-determinant tables.
-    weight_cutoff : float, default 1e-3
-        Fractional-weight threshold below which configurations are collapsed into a
-        ``remaining`` row in the thermal configuration table.
-
-    Returns
-    -------
-    stats : dict or None
-        Structured statistics on rank 0 (JSON-serialisable via
-        :func:`save_gs_statistics`); ``None`` on the other ranks.
-    """
-    partials = gs_statistics_partials(basis, psis, es, tau, top_k)
-    if partials is None:
-        return None
-    return assemble_gs_statistics(
-        [partials],
-        [1.0],
-        es,
-        tau,
-        thermal_rho,
-        impurity_indices,
-        channel_indices_of(basis),
-        top_k=top_k,
-        weight_cutoff=weight_cutoff,
     )
 
 
@@ -768,34 +709,6 @@ def compute_impurity_rdm(basis, psis, max_bytes=256 * 1024**2):
     return state_blocks
 
 
-def compute_entanglement_entropy(basis, psis, es, tau, max_bytes=256 * 1024**2, top_k=8):
-    r"""Impurity-bath entanglement from the many-body impurity RDM (collective call).
-
-    For each **pure** eigenstate the von Neumann entropy of
-    :math:`\rho_\mathrm{imp} = \mathrm{Tr}_\mathrm{bath}|\psi_n\rangle\langle\psi_n|`
-    is the genuine impurity-bath entanglement entropy
-    :math:`S_n = -\sum_i \lambda_i \ln\lambda_i` (0 for a product state,
-    :math:`\ln 2` for an impurity-bath Bell singlet). Additionally the entropy of the
-    *thermal* impurity RDM :math:`\sum_n w_n \rho^{(n)}_\mathrm{imp}` is reported — for
-    a mixed state this is the impurity entropy (entanglement + thermal mixing), not an
-    entanglement measure; the mixture entropy :math:`-\sum_n w_n \ln w_n` is included
-    for comparison.
-
-    Returns
-    -------
-    dict or None
-        ``None`` when the RDM memory guard tripped. Keys: ``per_state_entropy``,
-        ``per_state_norm`` (:math:`\sum\lambda`, should be 1), ``spectrum_top`` (largest
-        RDM eigenvalues per state), ``sector_weights`` (per state,
-        :math:`\mathrm{Tr}\,\rho[N]` — matches the impurity marginal),
-        ``thermal_entropy``, ``mixture_entropy``, ``n_imp_sectors``.
-    """
-    state_blocks = compute_impurity_rdm(basis, psis, max_bytes=max_bytes)
-    if state_blocks is None:
-        return None
-    return entanglement_from_blocks(state_blocks, es, tau, top_k=top_k)
-
-
 def entanglement_partials(state_blocks, es, tau, degeneracy_tol=None):
     """One member's entanglement data from its per-state RDM blocks: small, with no dense per-state block kept.
 
@@ -834,12 +747,29 @@ def entanglement_partials(state_blocks, es, tau, degeneracy_tol=None):
 
 
 def assemble_entanglement(partials, scales, order, es, tau, top_k=8):
-    """The :func:`compute_entanglement_entropy` result from the members' :func:`entanglement_partials`.
+    r"""Impurity-bath entanglement from the members' many-body impurity density matrices.
+
+    For each **pure** eigenstate the von Neumann entropy of
+    :math:`\rho_\mathrm{imp} = \mathrm{Tr}_\mathrm{bath}|\psi_n\rangle\langle\psi_n|` is the impurity-bath
+    entanglement entropy :math:`S_n = -\sum_i \lambda_i \ln\lambda_i`: 0 for a product state, :math:`\ln 2` for an
+    impurity-bath singlet. The entropy of the *thermal* density matrix :math:`\sum_n w_n \rho^{(n)}_\mathrm{imp}`
+    holds entanglement and thermal mixing together, so it is not a measure of entanglement; the mixture entropy
+    :math:`-\sum_n w_n \ln w_n` is there to compare it with.
+    ``partials`` are the members' :func:`entanglement_partials`.
 
     Per-state data are concatenated in member order and permuted by ``order`` (``None``: as is); ``es`` are the
     union's energies in that order and ``scales[k]`` is member ``k``'s share of the union weight. A sector a
     member never observed counts as a zero block of the dimension another member built, as one
-    :func:`compute_impurity_rdm` over the union would have produced. Any ``None`` partial gives ``None``.
+    :func:`compute_impurity_rdm` over the union would have produced. Any ``None`` partial (the memory guard tripped)
+    gives ``None``.
+
+    Returns
+    -------
+    dict or None
+        Keys: ``per_state_entropy``, ``manifold_entropy``, ``per_state_norm`` (:math:`\sum\lambda`, should be 1),
+        ``spectrum_top`` (the ``top_k`` largest eigenvalues per state), ``sector_weights`` (per state,
+        :math:`\mathrm{Tr}\,\rho[N]`, equal to the impurity marginal), ``thermal_entropy``, ``mixture_entropy``,
+        ``n_imp_sectors``.
     """
     partials = list(partials)
     if any(p is None for p in partials):
@@ -896,11 +826,6 @@ def assemble_entanglement(partials, scales, order, es, tau, top_k=8):
     }
 
 
-def entanglement_from_blocks(state_blocks, es, tau, top_k=8):
-    """The :func:`compute_entanglement_entropy` result from one list of per-state RDM blocks; no collective."""
-    return assemble_entanglement([entanglement_partials(state_blocks, es, tau)], [1.0], None, es, tau, top_k=top_k)
-
-
 def _print_config_table(rows, remaining, file, indent=""):
     """Print a weight-sorted (imp, val, con) configuration table."""
     print(
@@ -924,7 +849,7 @@ def _print_config_table(rows, remaining, file, indent=""):
 
 
 def print_gs_statistics(stats, file=None, verbose=1):
-    """Pretty-print the statistics returned by :func:`compute_gs_statistics`.
+    """Pretty-print the statistics returned by :func:`assemble_gs_statistics`.
 
     ``verbose >= 2`` prints the top Slater determinants with their full per-channel
     occupation lists; the default prints the compact hole/particle notation (valence

@@ -344,7 +344,7 @@ class SpinLayout:
         return "rejected: " + "; ".join(self.rejected) if self.rejected else None
 
     def provenance_note(self):
-        """The ``calc_gs`` log note, or ``None`` when the layout is the plain SU(2) index one."""
+        """The ground-state stage's log note, or ``None`` when the layout is the plain SU(2) index one."""
         if self.grade == "none":
             head = (
                 "spin layout: none -- no dn/up pairing of impurity and bath conserves S_z; <S_imp.S_bath>, "

@@ -61,7 +61,7 @@ def fixed_peak_dc(
 
     At every trial ``mu`` the *center* sector ``N`` is not the input ``model.impurity_orbitals``
     occupation: it is found by :func:`groundstate.find_ground_state_sector`, the identical
-    HF-seed-then-walk search :func:`groundstate.calc_gs` uses for the selfenergy/spectra solve.
+    HF-seed-then-walk search the ground-state stage uses.
     A peak measured relative to a different center than the one calc_selfenergy later finds would
     not approximate the requested peak position, it would misplace it -- the same reasoning that
     drives :func:`fixed_occupation_dc`'s sector determination. The ``N +- 1`` sectors are then
@@ -89,9 +89,8 @@ def fixed_peak_dc(
         spin-flip determinants,
         temperature and the determinant budget. ``truncation_threshold=None`` (the default)
         derives the cap from available per-rank memory (collective on ``comm``,
-        :func:`impurityModel.ed.memory_estimate.resolve_cap_policy`) at the same safety
-        fraction ``calc_gs`` uses -- the three sector solves are sequential, so the live peak is
-        the centre walk's own retained sector, which is the peak ``calc_gs`` has too; ``numpy.inf``
+        :func:`impurityModel.ed.memory_estimate.resolve_cap_policy`) at the safety
+        fraction of a whole ground state: the three sector solves run one after another. ``numpy.inf``
         disables capping.
     solver : impurityModel.ed.model.SolverOptions
         Provides the dense-eigensolver cutoff.

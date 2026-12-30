@@ -50,7 +50,6 @@ from impurityModel.ed.average import thermal_average_scale_indep
 from impurityModel.ed.dc_gap import GAP_ENERGY_TOLERANCE_FRACTION
 from impurityModel.ed.dc_search import bracket_width_tol
 from impurityModel.ed.density_matrices import build_density_matrices
-from impurityModel.ed.groundstate import solve_ground_state
 from impurityModel.ed.lie_algebra import tensors_to_operator
 from impurityModel.ed.model import BasisOptions, ImpurityModel, SolverOptions
 from impurityModel.ed.selfenergy import (
@@ -58,9 +57,10 @@ from impurityModel.ed.selfenergy import (
     fixed_gap_dc,
     fixed_occupation_dc,
     fixed_peak_dc,
-    occupation_and_energy_at_mu,
 )
 from impurityModel.ed.solver_basis import prepare_solver_basis
+from impurityModel.test.support.dc_diagnostics import occupation_and_energy_at_mu
+from impurityModel.test.support.ground_state import solve_ground_state
 
 from ..support.dc_records import parse_record
 

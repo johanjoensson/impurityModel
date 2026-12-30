@@ -6,8 +6,9 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from impurityModel.ed import h0_format, hamiltonian_io
+from impurityModel.ed import hamiltonian_io
 from impurityModel.ed.model import load_model
+from impurityModel.test.support.h0_writer import write_h0_file
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 NIO_PICKLE = REPO_ROOT / "h0" / "h0_NiO_10bath.pickle"
@@ -29,7 +30,7 @@ def _flat_matrix(n_imp=10, n_bath=4):
 def test_dispatches_the_h0_format(tmp_path):
     h = _flat_matrix()
     path = tmp_path / "model.h0"
-    h0_format.write_h0_file(path, h, impurity_orbitals={2: list(range(10))})
+    write_h0_file(path, h, impurity_orbitals={2: list(range(10))})
 
     model = load_model(path, l=2, slater=D_SHELL_SLATER)
     assert model.n_spin_orbitals == 14
@@ -51,7 +52,7 @@ def test_default_h_field_is_per_format(tmp_path):
     flat file that does not declare them still raises."""
     h = _flat_matrix()
     path = tmp_path / "model.h0"
-    h0_format.write_h0_file(path, h, impurity_orbitals={2: list(range(10))})
+    write_h0_file(path, h, impurity_orbitals={2: list(range(10))})
 
     assert load_model(path, l=2, slater=D_SHELL_SLATER).n_spin_orbitals == 14
     with pytest.raises(ValueError, match="basis"):
@@ -75,7 +76,7 @@ def test_labelled_format_without_its_required_arguments_raises(tmp_path):
 def test_read_h0_operator_refuses_a_flat_file_without_basis_guarantees(tmp_path):
     """Without basis/spin_ordering declared, the relabelling into (l, s, m) cannot be justified."""
     path = tmp_path / "model.h0"
-    h0_format.write_h0_file(path, _flat_matrix(), impurity_orbitals={2: list(range(10))}, impurity_l=2)
+    write_h0_file(path, _flat_matrix(), impurity_orbitals={2: list(range(10))}, impurity_l=2)
 
     with pytest.raises(RuntimeError, match="basis"):
         hamiltonian_io.read_h0_operator(str(path), {2: 4})
@@ -87,7 +88,7 @@ def test_read_h0_operator_reads_a_flat_file_with_the_guarantees(tmp_path):
     """
     path = tmp_path / "model.h0"
     h = _flat_matrix()
-    h0_format.write_h0_file(
+    write_h0_file(
         path,
         h,
         impurity_orbitals={2: list(range(10))},

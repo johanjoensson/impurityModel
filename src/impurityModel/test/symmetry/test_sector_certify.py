@@ -610,7 +610,7 @@ def test_the_ground_state_certifies_its_winning_sector_once(monkeypatch):
     """``solve_ground_state``'s walk and thermal solve share one store and one handoff: the thermal solve does not
     expand every class of the sector a second time."""
     from impurityModel.ed import sector_certify, sector_solver
-    from impurityModel.ed.groundstate import solve_ground_state
+    from impurityModel.test.support.ground_state import solve_ground_state
 
     calls = {"n": 0}
     real = sector_certify._expand_job
@@ -1156,8 +1156,8 @@ def test_a_degraded_manifold_is_not_reported_converged(check, why):
 @pytest.mark.parametrize("comm", COMMS)
 def test_an_uncertified_ground_state_sector_is_announced_once_at_every_verbosity(comm, monkeypatch, capsys):
     """B10: the walk names an uncertified sector only under verbose; the ground state built on it says so always."""
-    from impurityModel.ed.groundstate import solve_ground_state
     from impurityModel.ed.sector_solver import SectorPlanStore
+    from impurityModel.test.support.ground_state import solve_ground_state
 
     store = SectorPlanStore()
 

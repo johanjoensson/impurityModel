@@ -154,9 +154,9 @@ def test_weighted_restriction_in_basis_expand():
 def test_calc_gs_weighted_sz_restriction():
     """calc_gs with a weighted S_z restriction keeps the whole ground state in-sector."""
     from impurityModel.ed.block_structure import BlockStructure
-    from impurityModel.ed.gs_calc import calc_gs
     from impurityModel.ed.spin_pairs import bath_spin_pairs, impurity_spin_pairs
     from impurityModel.ed.symmetries import sz_weighted_restriction
+    from impurityModel.test.support.ground_state import calc_gs
 
     # SIAM 6 orbitals: 0,1=imp(dn,up); 2,3=val bath(dn,up); 4,5=cond bath(dn,up).
     ed, U, ev, ec, V = -2.0, 6.0, -4.0, 4.0, 1.0

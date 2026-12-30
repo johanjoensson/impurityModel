@@ -1,6 +1,6 @@
 # Interpreting the ground-state report
 
-When `calc_gs` (`impurityModel.ed.groundstate`) finishes, rank 0 prints a terse run
+When the ground-state stage finishes, rank 0 prints a terse run
 record (below). What follows depends on the verbosity (`impurityModel.ed.utils`):
 
 | verbosity | stdout |
@@ -13,8 +13,7 @@ The full report is also written to a file at **every** verbosity when the caller
 `report_files` (`gs_report.ReportFiles`, e.g. `ReportFiles.for_label("Ni")`): the text
 to `ground_state-<label>.txt` and the machine-readable record to
 `ground_state-<label>.json`, beside the `.dat` files of the same label. The default
-(`report_files=None`) writes nothing; the old `stats_path=` argument is a deprecated
-alias for a JSON-only `ReportFiles`. The `[run] verbosity` key of the input file is
+(`report_files=None`) writes nothing. The `[run] verbosity` key of the input file is
 honoured, with `-v` on the command line as an override. Convergence warnings print on
 stdout (so they reach the file a driver redirects) as well as on stderr.
 The report and its files are complete when the ground-state stage ends, before any Green's
@@ -505,7 +504,7 @@ z-parts (labelled `Sz_imp...Sz_b`), consistent with the flagged full value.
 ## Ground-state statistics block
 
 Everything between the `====` separators is produced by
-`gs_statistics.compute_gs_statistics` / `print_gs_statistics` from the determinant
+`gs_statistics.assemble_gs_statistics` / `print_gs_statistics` from the determinant
 amplitudes of the eigenstates (computed distributed; no state vectors are gathered).
 These statistics resolve *how the wavefunction is built out of Slater determinants* —
 complementary to the density-matrix observables above.
@@ -660,7 +659,7 @@ Impurity-bath entanglement (many-body impurity RDM):
   impurity RDM spectrum (state 0, largest): 0.9612  0.0269  0.0110  0.0009
 ```
 
-Produced by `gs_statistics.compute_entanglement_entropy` from the **many-body impurity
+Produced by `gs_statistics.assemble_entanglement` from the **many-body impurity
 reduced density matrix** $\rho_\mathrm{imp} = \mathrm{Tr}_\mathrm{bath}
 |\psi_n\rangle\langle\psi_n|$, built distributed (determinants regrouped by bath
 configuration; $\rho_\mathrm{imp}$ is block-diagonal in $N_\mathrm{imp}$, so even f

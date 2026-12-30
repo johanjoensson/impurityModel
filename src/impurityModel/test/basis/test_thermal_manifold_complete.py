@@ -26,6 +26,7 @@ from impurityModel.ed.basis_transcription import build_dense_matrix
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator
 from impurityModel.test.support.comms import COMMS
+from impurityModel.test.support.ground_state import solve_ground_state
 from impurityModel.test.support.testtol import ORACLE_E_PT2_TOL
 
 N_ORB = 6
@@ -55,7 +56,7 @@ def _sector_spectrum(h, n_electrons, comm):
 
 
 def _ground_state(h, comm, dense_cutoff):
-    return groundstate.solve_ground_state(
+    return solve_ground_state(
         h,
         IMPURITY,
         BATHS,

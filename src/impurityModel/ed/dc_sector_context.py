@@ -21,52 +21,18 @@ replaced three differently-shaped ``if verbose and rank == 0`` summaries and two
 per call; the dumps now live behind ``DC_DIAGNOSTICS`` (:func:`_dump_dc_matrices`), where they
 answer the one question the record's per-orbital level cannot: whether the matrix is uniform.
 
-At every trial shift all three determine the ground-state sector through the same *function*
-:func:`groundstate.calc_gs` uses -- :func:`groundstate.find_ground_state_sector`'s
-HF-seed-then-walk search, not a search pinned at the input occupation. That matters because a
-``dc`` measured on a different sector than the one ``calc_selfenergy`` later finds does not
-approximate the requested physics, it misdirects it: the downstream calculation is locked onto the
-wrong charge state, which is worse than not fixing anything at all.
+At every trial shift all three find the ground-state sector with the search the self-energy's ground state uses,
+:func:`groundstate.find_ground_state_sector` (a Hartree-Fock seed, then a walk over the sectors), not a search
+pinned at the input occupation. A ``dc`` measured on another sector than the one ``calc_selfenergy`` later finds
+puts the calculation that follows into the wrong charge state, which is worse than no search at all. So the search
+gets the inputs of the self-energy's ground state:
 
-.. warning::
-   Until this fix, it was the same function but **not the same call** -- an earlier version of
-   this docstring claimed otherwise. The differences below, all found by review, are now closed:
-
-   * ``calc_gs`` divides ``tau`` by 100 before the walk (``groundstate.py``, ``calc_gs``); both
-     criteria now do the same for their own ``find_ground_state_sector`` call, restoring the full
-     ``tau`` for everything computed afterward at the found sector (the thermal average, the
-     peak's sector-energy solves).
-   * The occupation walk runs at the full accuracy (``slaterWeightMin``, ``de2_min``,
-     ``e_pt2_tol``) everywhere -- ``calc_gs`` and both criteria. It used to run at
-     ``sqrt(slaterWeightMin)`` and a per-determinant ``de2`` floor, which let a sector stall in the
-     wrong symmetry class and reorder the sectors (NiO 10-bath: d6 0.17 high). The criteria's walk
-     now *is* their own cached sector solves, so at one shift the walk and ``N +- 1`` never
-     differ.
-   * The refinement runs on a basis whose ``tau`` has been restored to the full value, matching
-     ``calc_gs``; leaving the walk's ``tau/100`` in place made ``expand``'s
-     ``de0_max = energy_cut(basis.tau)`` a hundred times narrower than the window ``calc_gs``
-     expands into.
-   * Nothing is frozen (review J1/P1a). Both criteria used to freeze every bath-less group,
-     "exactly as spectroscopy pins it" -- but spectroscopy pins the *declared* X-ray core, and
-     ``calc_selfenergy`` freezes nothing, so with a bath-less shell the double counting was
-     measured on a different state than the self-energy then solved (E0 -8.97 frozen vs -9.34
-     unfrozen on the review's toy). Freezing exists for a shell with no orbital energies (the
-     X-ray core); a proper local Hamiltonian, which every DC input is, needs none.
-   * The determinant budget is derived at the **full** memory-safety fraction, as ``calc_gs``
-     derives its own. The peak and gap criteria used to halve it, to pay for two ``N +- 1`` bases
-     believed to be live alongside the centre search's -- they are not, the three solves are
-     sequential -- so the double counting was measured on half the space the self-energy run would
-     use at that same ``dc``.
-
-   * The PT2 threshold matches. Every DC sector energy now runs at
-     :data:`groundstate.GS_DE2_MIN` (``1e-8``), the value :func:`groundstate.solve_ground_state`
-     converges the production ground state to, rather than the ``1e-6`` that used to be a literal
-     inside :func:`groundstate.calc_energy`. The looser value was wrong for the fixed-sector
-     energies the peak and gap criteria **difference**, where it does not cancel and is then
-     amplified by ``1 / |chi|`` -- a factor of 9 on the workload this was measured on -- and it
-     is wrong for the walk too (see the walk bullet above).
-
-   No convention is now knowingly unshared between the two paths.
+* the same accuracy (``slaterWeightMin``, ``de2_min``, ``e_pt2_tol``). A looser walk can stall in the wrong symmetry
+  class and reorder the sectors (NiO with 10 bath orbitals: d6 0.17 too high), and the peak and gap criteria
+  *difference* sector energies, where an error does not cancel and is amplified by ``1 / |chi|``;
+* nothing frozen. Spectroscopy freezes the X-ray core, a shell without orbital energies; every double-counting input
+  is a proper local Hamiltonian and needs no freezing (review J1);
+* the determinant cap of a whole ground state: the sector solves run one after another, so they do not share it.
 
 Like :func:`selfenergy.calc_selfenergy` and :func:`groundstate.find_ground_state_sector`, both
 derive their determinant budget from available per-rank memory
@@ -189,12 +155,12 @@ def _active_shift(model, sb, n_imp):
 
 def _ctx_spec(ctx):
     # `mixed_valence` is passed explicitly to `solve_charge_sector_ensemble`, never through this spec.
-    """What decides which state a DC context's solves find, as a :class:`~groundstate.GroundStateSpec`.
+    """What decides which state a DC context's solves find, as a :class:`~impurityModel.ed.gs_stage.GroundStateSpec`.
 
     Built at each solve (like :func:`_ctx_cap_policy`, which it carries) because the cap ladder moves
     ``ctx.truncation_threshold``. The weighted restrictions are the context's built list, passed beside it.
     """
-    from impurityModel.ed.gs_calc import GroundStateSpec
+    from impurityModel.ed.gs_stage import GroundStateSpec
 
     return GroundStateSpec(
         tau=ctx.tau,
@@ -612,7 +578,7 @@ class _SectorContext:
     def centre_sector(self, h_op, mu):
         """The centre charge state at ``mu``, from the same walk ``calc_selfenergy`` will run.
 
-        Only the walk: the thermal solve that ``solve_ground_state`` adds does not change the
+        Only the walk: the thermal solve that follows it in a self-energy calculation does not change the
         winning occupation, and the sector is all a sector-energy criterion needs before solving
         ``N +- 1``. Its trials are :meth:`sector_solve`, so they are cached with, and are the same
         solves as, the criterion's own ``N +- 1``.
@@ -998,9 +964,9 @@ def _warn_if_a_neighbour_sector_is_thermal(excess, tau, rank, criterion):
     """Warn when the nearest N+-1 sector lies inside the thermal window of the sector the criterion measures.
 
     Peak/gap measure the winning sector alone, under every ``mixed_valence`` mode. When a neighbour sits within
-    ``energy_cut(tau)`` of it, ``calc_gs`` under ``auto`` forms an ensemble and the Sigma step then sees a different
-    state than the one this criterion placed on the Fermi level. ``excess`` is that neighbour's energy above the
-    measured sector (``None`` when it is unreachable: nothing to warn about).
+    ``energy_cut(tau)`` of it, the ground-state stage forms an ensemble (when it may) and the Sigma step then sees a
+    different state than the one this criterion placed on the Fermi level. ``excess`` is that neighbour's energy
+    above the measured sector (``None`` when it is unreachable: nothing to warn about).
     """
     if excess is not None and excess < float(energy_cut(tau)) and rank == 0:
         print(

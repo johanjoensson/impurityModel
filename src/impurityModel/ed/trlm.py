@@ -43,7 +43,7 @@ from impurityModel.ed.DistributedSparseMatrix import DistributedSparseMatrix
 from impurityModel.ed.solver_trace import note as _trace_note
 from impurityModel.ed.solver_trace import timed as _trace_timed
 
-__all__ = ["CollectiveDesync", "CorruptRitzVectors", "TRLMResult", "Window", "thick_restart_block_lanczos", "trlm"]
+__all__ = ["CollectiveDesync", "CorruptRitzVectors", "TRLMResult", "Window", "trlm"]
 
 #: Continuation blocks between mid-restart convergence checks. One check is a dense ``eigh`` of the
 #: current ``T``; one block is a matvec plus two CGS passes against the whole basis. Checking every
@@ -669,52 +669,3 @@ def trlm(
     if verbose and rank0:
         print(f"[TRLM] Final eigvals:\n{vals}", flush=True)
     return TRLMResult(vals, vecs, status, n_in)
-
-
-def thick_restart_block_lanczos(
-    psi0,
-    h_op,
-    basis,
-    num_wanted: int,
-    max_subspace_blocks: int,
-    tol: float = DEFAULT_EIGEN_TOL,
-    max_restarts: int = 100,
-    verbose: bool = False,
-    slaterWeightMin: float = 0,
-    num_converge=None,
-    locked=None,
-):
-    """Count-mode :func:`trlm` returning ``(eigvals, eigvecs)``; ``comm`` is read off ``basis``."""
-    comm = getattr(basis, "comm", None)
-    res = trlm(
-        psi0,
-        h_op,
-        comm,
-        num_wanted=num_wanted,
-        max_subspace_blocks=max_subspace_blocks,
-        tol=tol,
-        max_restarts=max_restarts,
-        verbose=verbose,
-        num_converge=num_converge,
-        locked=locked,
-    )
-    return res.eigvals, res.eigvecs
-
-
-def _thick_restart_block_lanczos_array(
-    psi0, h_op, basis, num_wanted, max_subspace_blocks, tol, max_restarts, verbose, comm, num_converge=None, locked=None
-):
-    """Count-mode :func:`trlm` with an explicit ``comm``, returning ``(eigvals, eigvecs)``."""
-    res = trlm(
-        psi0,
-        h_op,
-        comm,
-        num_wanted=num_wanted,
-        max_subspace_blocks=max_subspace_blocks,
-        tol=tol,
-        max_restarts=max_restarts,
-        verbose=verbose,
-        num_converge=num_converge,
-        locked=locked,
-    )
-    return res.eigvals, res.eigvecs

@@ -30,7 +30,7 @@ per-group and per-bath tolerances that bound how far the occupation may deviate.
   converge (an unconverged `d10` seed leaks electrons and collapses the basis; see below).
 - **CIPSI** — `cipsi_solver.CIPSISolver` grows the basis iteratively: score candidate
   determinants by their Epstein–Nesbet second-order energy contribution, add the top ones,
-  repeat. `groundstate.calc_gs` drives HF-seed → CIPSI → solve → observables.
+  repeat. `gs_stage.solve_ground_state_stage` drives HF-seed → CIPSI → solve → observables.
 
 ## Restrictions
 
@@ -115,7 +115,7 @@ A cap you set is **final**. If the run's measured memory reaches the budget
 `WARNING determinant cap: ...`, on stdout *and* stderr at any verbosity, and the job carries on
 -- it may then be killed by the kernel. Lower the cap, use `auto`, or run fewer ranks per node.
 
-An `auto` cap is sized the same way by every driver (`calc_selfenergy`, `calc_gs`, the
+An `auto` cap is sized the same way by every driver (`calc_selfenergy`, the
 double-counting search, spectra, susceptibility), from the ground-state path alone
 (`memory_estimate.suggest_gs_truncation_threshold`), so the double counting is found at the same
 determinant budget the self-energy then solves with. The Green's-function units never inherit a

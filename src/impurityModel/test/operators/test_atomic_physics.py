@@ -4,7 +4,6 @@ import pytest
 from impurityModel.ed.atomic_physics import (
     dc_MLFT,
     gauntC,
-    get2p3dSlaterCondonUop,
     get_spherical_2_cubic_matrix,
     getUop,
     getUop_from_rspt_u4,
@@ -15,6 +14,7 @@ from impurityModel.ed.atomic_physics import (
 )
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant, inner
 from impurityModel.ed.model import atomic_u4
+from impurityModel.test.support.slater_condon import get2p3dSlaterCondonUop
 
 
 def test_dc_MLFT():

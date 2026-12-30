@@ -5,9 +5,9 @@ import pytest
 from mpi4py import MPI
 
 from impurityModel.ed.block_structure import BlockStructure
-from impurityModel.ed.gs_calc import calc_gs
 from impurityModel.ed.gs_report import ReportFiles
 from impurityModel.test.support.comms import COMMS
+from impurityModel.test.support.ground_state import calc_gs
 from impurityModel.test.support.gs_oracle import exact_spectra, pinned_model
 
 TAU = 0.15

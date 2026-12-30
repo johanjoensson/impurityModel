@@ -7,11 +7,25 @@ import pytest
 from mpi4py import MPI
 
 from impurityModel.ed import work_queue
-from impurityModel.ed.work_queue import UnitQueue, queue_makespan, queue_order, queue_progress
+from impurityModel.ed.work_queue import UnitQueue, queue_order, queue_progress
 
 
 def test_queue_order_is_heaviest_first_with_stable_ties():
     assert queue_order([1.0, 5.0, 3.0, 5.0]).tolist() == [1, 3, 2, 0]
+
+
+def queue_makespan(walls, order, n_colors: int) -> float:
+    """Wall time of a pull queue that hands units out in ``order`` to ``n_colors`` identical colors.
+
+    Pure list scheduling: each unit goes to the color that frees up first. Used to judge an
+    ordering against measured per-unit walls without an MPI run.
+    """
+    walls = np.asarray(walls, dtype=float)
+    free_at = np.zeros(max(1, int(n_colors)))
+    for u in order:
+        c = int(np.argmin(free_at))
+        free_at[c] += walls[int(u)]
+    return float(free_at.max())
 
 
 def test_queue_makespan_is_list_scheduling():

@@ -43,8 +43,8 @@ except ImportError:  # pragma: no cover - mpi4py is a hard dependency in practic
 
 from impurityModel.ed.BlockLanczosCore import BREAKDOWN_TOL, block_normalize
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant
-from impurityModel.ed.trlm import _thick_restart_block_lanczos_array
 from impurityModel.ed.TSQR import EPS
+from impurityModel.test.support.lanczos_fixtures import thick_restart_block_lanczos
 
 _N = 400
 _N_ORB = 120  # the ManyBodyState path carries one determinant per orbital
@@ -150,7 +150,7 @@ def test_array_warm_start_is_refined_not_returned():
         size = _N
         comm = None
 
-    vals, vecs = _thick_restart_block_lanczos_array(q0.copy(), h, _Basis(), _P, 12, _TOL, 60, False, None)
+    vals, vecs = thick_restart_block_lanczos(q0.copy(), h, _Basis(), _P, 12, _TOL, 60)
 
     vals = np.asarray(vals).real
     r = float(np.max(_residuals(h, vals, np.asarray(vecs))))
@@ -203,7 +203,7 @@ def test_warm_start_refinement_is_collective():
             self.comm = comm
             self.size = n
 
-    vals, vecs = _thick_restart_block_lanczos_array(q0_local, h_local, _Basis(comm), _P, 12, _TOL, 60, False, comm)
+    vals, vecs = thick_restart_block_lanczos(q0_local, h_local, _Basis(comm), _P, 12, _TOL, 60)
 
     vals = np.asarray(vals).real
     k = len(vals)

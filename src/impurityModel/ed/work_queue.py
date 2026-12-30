@@ -66,20 +66,6 @@ def queue_order(weights, tiebreak=None) -> np.ndarray:
     return np.lexsort((-np.asarray(tiebreak, dtype=float), primary))
 
 
-def queue_makespan(walls, order, n_colors: int) -> float:
-    """Wall time of a pull queue that hands units out in ``order`` to ``n_colors`` identical colors.
-
-    Pure list scheduling: each unit goes to the color that frees up first. Used to judge an
-    ordering against measured per-unit walls without an MPI run.
-    """
-    walls = np.asarray(walls, dtype=float)
-    free_at = np.zeros(max(1, int(n_colors)))
-    for u in order:
-        c = int(np.argmin(free_at))
-        free_at[c] += walls[int(u)]
-    return float(free_at.max())
-
-
 class UnitQueue:
     """A shared counter handing out ``0, 1, 2, ...`` to whichever client asks next.
 

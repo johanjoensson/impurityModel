@@ -1,6 +1,6 @@
 """Ground-state observables and the printed report.
 
-Everything ``calc_gs`` computes *about* a ground state it has already found: single-particle density
+Everything the ground-state stage computes *about* a state it has already found: single-particle density
 matrices, thermal averages, occupation statistics, entanglement, spin/orbital Casimirs, correlation and
 screening diagnostics, static susceptibilities, and the report that prints them. Kept apart from
 :mod:`impurityModel.ed.groundstate`, which only decides *which* state is the ground state.
@@ -36,7 +36,6 @@ from impurityModel.ed.gs_statistics import (
     save_gs_statistics,
 )
 from impurityModel.ed.lie_algebra import extract_tensors
-from impurityModel.ed.ManyBodyUtils import ManyBodyState
 from impurityModel.ed.mpi_root import on_root
 from impurityModel.ed.observable_reports import (
     compute_correlation_diagnostics,
@@ -361,8 +360,8 @@ def sharpen_for_report(
 class _LiveSource:
     """Where :func:`_evaluate` gets its per-state results when the states are in hand.
 
-    With ``tape=None`` this is the one-shot path (:func:`report_ground_state`): every request is computed
-    and returned. With a ``tape`` dict it *records* one charge-sector member (:func:`measure_member`): the same
+    With ``tape=None`` every request is computed and returned (the tests' reference, which measures all states at
+    once). With a ``tape`` dict it *records* one charge-sector member (:func:`measure_member`): the same
     computations run, and each result -- or the exception it raised -- is stored under its key so that
     :class:`_ReplaySource` can hand it back after the states are gone. The keys are call-site names, never
     positions, so a member whose evaluation degraded part-way cannot shift the others' results.
@@ -1386,88 +1385,6 @@ def _info(R, gs_truncation_report, gs_convergence_report):
     }
 
 
-def report_ground_state(
-    Hop,
-    ground_state_basis,
-    es,
-    psis,
-    tau,
-    block_structure,
-    rot_to_spherical,
-    verbose,
-    stats_path,
-    gs_truncation_report,
-    gs_convergence_report,
-    spin_layout=None,
-    shell_ls=None,
-    ensemble=None,
-    slater_weight_min=None,
-):
-    """Observables of the thermal ground manifold ``(es, psis)``, and the report that prints them.
-
-    Collective on ``ground_state_basis.comm``. Returns ``(psis, es, ground_state_basis, thermal_rho,
-    gs_info)`` -- the tuple ``calc_gs`` returns, with ``psis`` redistributed onto the basis and
-    materialized as a list.
-
-    ``spin_layout`` is the :class:`~impurityModel.ed.spin_pairs.SpinLayout` of the solver basis
-    (``calc_gs`` passes the one it solved with); ``None`` resolves it here from ``Hop``.
-    ``shell_ls`` (``l`` of each column block of an ndarray ``rot_to_spherical``) makes every shell-aware
-    observable and the per-shell Casimirs treat a multi-shell impurity shell by shell; ``None`` is one shell.
-    ``ensemble`` (the charge-sector ensemble record of ``calc_gs``) is stored in the statistics as
-    ``charge_sector_ensemble``; its ``state_sector`` gives the sector of each state of ``(es, psis)``.
-    """
-    # Redistribute onto the basis as it stands; do not first collapse it onto the support of
-    # `psis`. The basis is also the seed space for the excited/Green's-function expansion
-    # downstream, and shrinking it to the thermal eigenvectors' support throws away exactly the
-    # determinants a transition operator is most likely to reach.
-    # `psis` is the block `get_eigenvectors` returns, so it redistributes as a block --
-    # `*psis` would unpack its determinant KEYS, and at 1 rank `redistribute_psis` no-ops and
-    # hands them straight back rather than raising. `prune_rows(0.0)` matches what
-    # `redistribute_psis` did per column (it pruned each slice, and the caller's `from_states`
-    # re-unioned), so the support is unchanged.
-    psis_blk = ground_state_basis.redistribute_block(
-        psis if isinstance(psis, ManyBodyState) else ManyBodyState.from_states(list(psis))
-    )
-    psis_blk.prune_rows(0.0)
-    psis_blk, manifold_basis = sharpen_for_report(
-        Hop, ground_state_basis, es, psis_blk, rot_to_spherical, spin_layout, shell_ls, slater_weight_min
-    )
-    # `calc_gs`'s documented return contract is `list[ManyBodyState]` (the spectra / GF / RIXS
-    # seed paths consume it as one), so the list is materialized here from the block.
-    psis = psis_blk.to_states()
-    src = _LiveSource(
-        ground_state_basis,
-        es,
-        psis_blk,
-        tau,
-        degeneracy_tol=manifold_tol(np.asarray(es), slater_weight_min),
-        manifold_basis=manifold_basis,
-    )
-    R = _evaluate(
-        src,
-        Hop,
-        block_structure,
-        rot_to_spherical,
-        gs_truncation_report,
-        gs_convergence_report,
-        spin_layout=spin_layout,
-        shell_ls=shell_ls,
-        ensemble=ensemble,
-    )
-    _present(
-        R,
-        src,
-        rot_to_spherical,
-        block_structure,
-        verbose,
-        stats_path,
-        gs_convergence_report,
-        shell_ls=shell_ls,
-        ensemble=ensemble,
-    )
-    return psis, es, ground_state_basis, R.thermal_rho, _info(R, gs_truncation_report, gs_convergence_report)
-
-
 def measure_member(
     Hop,
     ground_state_basis,
@@ -1530,9 +1447,10 @@ def finalize_members(
 ):
     """The ground-state report over the members' :class:`MemberMeasurement`, printed and saved.
 
-    Returns ``(None, es, basis, thermal_rho, gs_info)`` (the states are not held). Collective only through the
-    statistics save, which ``partial`` (a header naming the members that finished) turns off: a partial
-    report is rank-local pure combination and printing, so it cannot deadlock a run in which one rank failed.
+    Returns ``(es, thermal_rho, gs_info)``, ``es`` being the energies of all members' states in ascending order.
+    Collective only through the statistics save, which ``partial`` (a header naming the members that finished)
+    turns off: a partial report is rank-local pure combination and printing, so it cannot deadlock a run in which
+    one rank failed.
     """
     src = _ReplaySource(members, tau)
     R = _evaluate(
@@ -1558,4 +1476,4 @@ def finalize_members(
         ensemble=ensemble,
         partial=partial,
     )
-    return None, src.es, src.basis, R.thermal_rho, _info(R, gs_truncation_report, gs_convergence_report)
+    return src.es, R.thermal_rho, _info(R, gs_truncation_report, gs_convergence_report)

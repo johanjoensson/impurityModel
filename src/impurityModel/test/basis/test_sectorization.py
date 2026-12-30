@@ -133,6 +133,7 @@ def test_restrictions_from_charges_and_occupations():
 import impurityModel.ed.product_state_representation as psr  # noqa: E402
 from impurityModel.ed.basis_transcription import build_dense_matrix  # noqa: E402
 from impurityModel.ed.manybody_basis import Basis  # noqa: E402
+from impurityModel.test.support.ground_state import solve_ground_state  # noqa: E402
 
 _BASIS_KW = dict(impurity_orbitals={0: [[0, 1, 2, 3]]}, bath_states=({0: [[]]}, {0: [[]]}), verbose=False)
 
@@ -468,7 +469,7 @@ def test_a_frozen_shell_h_does_not_conserve_is_reported(mix, capsys):
     assert groundstate.frozen_shell_leak(h_op, impurity_orbitals, set()) == (0.0, 0.0)
 
     capsys.readouterr()
-    groundstate.solve_ground_state(
+    solve_ground_state(
         h_op,
         impurity_orbitals,
         bath_states,
@@ -503,7 +504,7 @@ def test_the_frozen_shell_leak_counts_two_body_terms_and_is_relative(capsys):
     h_op, impurity_orbitals, bath_states, N0 = _core_shell_toy(1e-12)
     assert groundstate.frozen_shell_leak(h_op, impurity_orbitals, {1})[0] == pytest.approx(1e-12)
     capsys.readouterr()
-    groundstate.solve_ground_state(
+    solve_ground_state(
         h_op,
         impurity_orbitals,
         bath_states,

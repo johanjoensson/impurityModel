@@ -14,12 +14,12 @@ except ImportError:
 
 from impurityModel.ed.BlockLanczosCore import block_normalize
 from impurityModel.ed.ManyBodyUtils import ManyBodyState, inner_multi
-from impurityModel.ed.trlm import thick_restart_block_lanczos
 from impurityModel.test.support.lanczos_fixtures import (
     MockBasis,
     _contiguous_counts_with_empty_last,
     build_dense_matrix_from_manybody,
     get_test_system,
+    thick_restart_block_lanczos,
 )
 
 

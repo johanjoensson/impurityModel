@@ -14,6 +14,7 @@ import pytest
 
 from impurityModel.ed import h0_format
 from impurityModel.ed.h0_format import H0FormatError
+from impurityModel.test.support.h0_writer import write_h0_file
 
 FIXTURES = Path(__file__).parent
 INDEX_FIXTURE = FIXTURES / "golden_h0_v1_index.h0"
@@ -93,7 +94,7 @@ def test_round_trip_is_exact(tmp_path):
     """
     original = h0_format.read_h0_file(INDEX_FIXTURE)
     out = tmp_path / "round_trip.h0"
-    h0_format.write_h0_file(out, original.to_matrix(), impurity_orbitals=original.impurity_orbitals)
+    write_h0_file(out, original.to_matrix(), impurity_orbitals=original.impurity_orbitals)
 
     reread = h0_format.read_h0_file(out)
     assert reread.h0 == original.h0
@@ -115,7 +116,7 @@ def test_round_trip_survives_awkward_magnitudes(tmp_path):
     h[2, 2] = 1234.5678901234567
 
     out = tmp_path / "small.h0"
-    h0_format.write_h0_file(out, h, impurity_orbitals={0: [0, 1]}, drop_tolerance=0.0)
+    write_h0_file(out, h, impurity_orbitals={0: [0, 1]}, drop_tolerance=0.0)
     np.testing.assert_array_equal(h0_format.read_h0_file(out).to_matrix(), h)
 
 
@@ -126,7 +127,7 @@ def test_default_drop_tolerance_is_scale_relative(tmp_path):
     h[2, 1] = 1e-10
 
     out = tmp_path / "rel.h0"
-    h0_format.write_h0_file(out, h, impurity_orbitals={0: [0]})
+    write_h0_file(out, h, impurity_orbitals={0: [0]})
     got = h0_format.read_h0_file(out).to_matrix()
     assert got[1, 2] == 0.0 and got[2, 1] == 0.0
     assert got[0, 0] == 1000.0
@@ -136,7 +137,7 @@ def test_writer_symmetrizes_and_drops_pairwise(tmp_path):
     """A non-Hermitian input is symmetrized, and negligible pairs leave with both halves."""
     h = np.array([[1.0, 3.0, 1e-18], [1.0, 2.0, 0.0], [0.0, 0.0, 4.0]], dtype=complex)
     out = tmp_path / "sym.h0"
-    h0_format.write_h0_file(out, h, impurity_orbitals={0: [0, 1]})
+    write_h0_file(out, h, impurity_orbitals={0: [0, 1]})
 
     got = h0_format.read_h0_file(out).to_matrix()
     assert got[0, 1] == 2.0 and got[1, 0] == 2.0
@@ -146,7 +147,7 @@ def test_writer_symmetrizes_and_drops_pairwise(tmp_path):
 
 def test_writer_rejects_non_finite(tmp_path):
     with pytest.raises(H0FormatError, match="non-finite"):
-        h0_format.write_h0_file(tmp_path / "nan.h0", np.array([[np.nan]]), impurity_orbitals={0: [0]})
+        write_h0_file(tmp_path / "nan.h0", np.array([[np.nan]]), impurity_orbitals={0: [0]})
 
 
 # --------------------------------------------------------------------------------------
