@@ -85,6 +85,11 @@ _MAX_READ_ROWS = 1 << 31
 _QUEUE_POKE_KETS = 4096
 
 
+def _no_columns(packed):
+    """``columns`` of :meth:`DistributedSparseMatrix._images` when there are none."""
+    return np.zeros(1, dtype=np.int64), packed, np.zeros(0, dtype=complex)
+
+
 def _is_identity(goff, ptab):
     """Whether ``ptab`` maps every K row to the P slot of the same number (nothing outside P, nothing dead):
     the translation is then skipped, which saves one random read per stored entry."""
@@ -426,21 +431,27 @@ class DistributedSparseMatrix:
     def _batches(self, kslots):
         """Apply the operator to each of the determinants at ``kslots`` and look the images up, a batch of about
         ``batch`` matrix elements at a time. Yields ``(batch_kslots, indptr, packed, values)``. **Collective**: every
-        rank runs the same number of batches (``allreduce(not exhausted, LOR)``), a rank with nothing left enters
-        each one empty."""
+        rank runs the same number of batches, a rank with nothing left enters each one empty, and every rank raises
+        when one has no memory left to apply the operator."""
         done, planned = 0, config.MATVEC_APPLY_PLAN.get()
         while True:
-            images = self._planned_images(kslots[done:]) if planned else None
-            planned = images is not None  # refused once: that will not change
-            n, keys, columns = images or self._images(kslots[done:])
+            error = None
+            try:
+                images = self._planned_images(kslots[done:]) if planned else None
+                planned = images is not None  # refused once: that will not change
+                n, keys, columns = images or self._images(kslots[done:])
+            except MemoryError as e:  # the other ranks are on their way to the exchange and hear of it after that
+                error, n, keys, columns = e, 0, np.empty(0, dtype=np.uint64), _no_columns
             self.n_applied += n
             packed = self._lookup(keys, append=self.keep_frontier)
             yield kslots[done : done + n], *columns(packed)
             done += n
-            if self.size == 1:
-                if done >= len(kslots):
-                    break
-            elif not self.comm.allreduce(done < len(kslots), op=MPI.LOR):
+            state = 2 if error is not None else int(done < len(kslots))  # no memory, or something left, or nothing
+            if self.size > 1:
+                state = self.comm.allreduce(state, op=MPI.MAX)
+            if state == 2:
+                raise error if error is not None else MemoryError("another rank has no memory left for its columns")
+            if not state:
                 break
 
     def grow(self, keys):

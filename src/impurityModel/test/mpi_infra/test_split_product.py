@@ -252,6 +252,28 @@ def test_a_rank_without_memory_for_its_plan_is_an_error_on_all_of_them(monkeypat
     _agree(_both(matrix, 2, monkeypatch))
 
 
+@pytest.mark.mpi
+@needs_two_ranks
+@pytest.mark.parametrize("plan", ["0", "1"])
+def test_a_rank_without_memory_for_its_columns_is_an_error_on_all_of_them(plan, monkeypatch):
+    comm = MPI.COMM_WORLD
+    monkeypatch.setenv("MATVEC_APPLY_PLAN", plan)
+    matrix = DistributedSparseMatrix(_operator(), 1, comm)
+    name = "_planned_images" if plan == "1" else "_images"
+    images, calls = getattr(matrix, name), []
+
+    def failing(kslots):
+        calls.append(len(kslots))
+        if comm.rank == comm.size - 1 and len(calls) == 2:
+            raise MemoryError("std::bad_alloc")
+        return images(kslots)
+
+    monkeypatch.setattr(matrix, name, failing)
+    matrix.grow(_determinants(150, comm))
+    with pytest.raises(MemoryError, match="bad_alloc" if comm.rank == comm.size - 1 else "another rank"):
+        matrix.grow(_determinants(200, comm))
+
+
 @pytest.mark.parametrize("comm", COMMS)
 def test_an_operator_that_no_longer_fits_the_columns_is_not_used(comm, monkeypatch):
     """The stored columns are what the operator did when they were made. If it now reaches a determinant they do not,
