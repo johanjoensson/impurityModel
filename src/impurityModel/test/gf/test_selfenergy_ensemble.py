@@ -175,8 +175,8 @@ def test_a_later_member_inherits_the_pinned_gf_caps_except_those_below_its_own_s
     """One cap per calculation, but never a cap below a member's ground-state basis (units would freeze at seeds)."""
     from impurityModel.ed.selfenergy import _inherit_gf_caps
 
-    shared = {"small": (100, 1), "large": (10_000, 2)}
-    assert _inherit_gf_caps(500, shared) == {"large": (10_000, 2)}
+    shared = {False: 100, True: 10_000}  # by kernel: with full reorthogonalization or without
+    assert _inherit_gf_caps(500, shared) == {True: 10_000}
     assert _inherit_gf_caps(500, None) == {}  # the first member sizes its own
 
 

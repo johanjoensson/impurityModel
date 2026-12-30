@@ -28,7 +28,8 @@ import numpy as np
 import pytest
 from mpi4py import MPI
 
-from impurityModel.ed.memory_estimate import format_bytes, peak_rss_bytes
+from impurityModel.ed.memory_estimate import format_bytes
+from impurityModel.ed.node_memory import peak_rss_bytes
 from impurityModel.test.support.bench_opts import bench_opt
 
 pytestmark = [
@@ -58,7 +59,7 @@ def _phase_timers(phases):
     them on exit, so production code is untouched.
     """
     from impurityModel.ed import gf_engine, gf_units, selfenergy, sigma_estimators, solver_trace
-    from impurityModel.ed.memory_estimate import current_rss_bytes, release_freed_heap
+    from impurityModel.ed.node_memory import current_rss_bytes, release_freed_heap
 
     unit_seconds = phases.setdefault("unit_seconds", [])
     peaks_after = phases.setdefault("peak_after", {})

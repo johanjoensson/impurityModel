@@ -138,8 +138,8 @@ CLIs sit strictly on top. **Physics/operator-algebra modules never import solver
 
 ```
 Layer 0: average, utils, config, polarization, product_state_representation, op_parser,
-         h0_format, mpi_comm, node_shared, split_product, solver_trace, stage_timer, dc_record,
-         ManyBodyUtils (Cython)
+         h0_format, mpi_comm, node_shared, node_memory, split_product, solver_trace, stage_timer,
+         dc_record, ManyBodyUtils (Cython)
 Layer 1: operator_algebra, dc_search
 Layer 2: atomic_physics, lie_algebra, symmetries, block_structure,
          transition_operators
@@ -170,6 +170,7 @@ and is what both the CLIs and embedded callers (the RSPt interface) build to pas
 - **`op_parser.py`** — parsing of operator files for the CLIs.
 - **`mpi_comm.py`** — the MPI communication primitives: sparse graph-alltoall of determinants and states; `MatvecExchangePlan`, the sparse reduce-scatter the array-path matvec kernels run under `GS_MATVEC_EXCHANGE=graph` (neighbourhood read from the CSR row pointers, one `Neighbor_alltoallv` per column round, fixed-order accumulation).
 - **`node_shared.py`** — one copy per node of a block vector whose rows are spread over the ranks (`NodeSharedVector`): every rank of the node maps the same memory (`/dev/shm`, freed with the last reference, no collective free), writes its own rows and reads the others'; rows from other nodes arrive once per node (`mpi_comm.NodeGroup`).
+- **`node_memory.py`** — how much memory a stage may use and what the ranks hold of it: `settle_memory_limit` reads what is free on each node when the stage starts and gives every rank the same part of it as a `MemoryLimit`, whose `room` and `fits` answer for all ranks alike (collective). A node's ranks are judged by their mean, shared memory is counted once for the node, and the node with the least left decides. What a calculation is *expected* to need is in `memory_estimate.py`.
 - **`solver_trace.py`** — opt-in accounting of where a solve spends its wall clock: `tracing()` opens a collection block, `timed(kind)` / `note(kind)` record events, `labelled(**fields)` tags everything recorded underneath (which is how a sector solve three frames deep knows which trial `mu` it belongs to). Imports nothing from the package, so any layer may write into it — `groundstate.solve_sector` records the build/expand/eigensolve split of one sector solve, the DC criteria record one `dc_evaluation` per trial shift. Every hook is a single `is None` test when no block is open, so the production path pays nothing. Kinds **nest**, so summing across them double-counts. Traces are rank-local and issue no collective; a caller wanting a cross-rank comparison reduces the count itself, having first broadcast the decision to trace.
 - **`polarization.py`** — numpy-only polarization vectors and tensor contractions (`contract_spectra_tensor`, `contract_rixs_tensor`, dichroism/isotropic helpers) that turn the tensor quantities `spectra.py` computes into polarization-resolved intensities; used both by `spectra.py`'s projector code paths and by the `plot_spectra`/`plot_RIXS` CLIs as a post-processing step, so no MPI or solver imports.
 - **`operator_algebra.py`** — algebra on second-quantized operator dicts (`addOps`, `daggerOp`, `combineOp`, …) and the `(l, s, m)` label ↔ flat-index conversions (`c2i`, `i2c`). These serve the *pre-conversion* path only: operators keyed by `(l, s, m)` labels cannot be `ManyBodyOperator`s, which need integer orbital indices. Once an operator is integer-indexed, use the `ManyBodyOperator` algebra instead. Note `combineOp` is a single-particle *matrix* product, not `ManyBodyOperator.__mul__`.

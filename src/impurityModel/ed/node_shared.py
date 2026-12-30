@@ -17,7 +17,6 @@ import tempfile
 import numpy as np
 from mpi4py import MPI
 
-from impurityModel.ed.memory_estimate import charge_once_per_node, peak_rss_bytes
 from impurityModel.ed.mpi_comm import _cached_dist_graph, node_group
 from impurityModel.ed.SparseScatter import memory_fence
 
@@ -33,15 +32,9 @@ class NodeSharedMemory:
         self._buffer = buffer
         self.n_bytes = int(n_bytes)
         self.ranks = int(ranks)
-        #: Bytes from the start that have been in use: what this rank's resident set can hold of the memory.
-        self.touched = 0
-        #: This rank's peak resident set before the memory existed.
-        self.peak_before = peak_rss_bytes()
-        charge_once_per_node(self)
 
     def block(self, rows, width):
         """The first ``rows * width`` complex numbers as a ``(rows, width)`` array."""
-        self.touched = max(self.touched, rows * width * _COMPLEX_BYTES)
         return np.frombuffer(self._buffer, dtype=complex, count=rows * width).reshape(rows, width)
 
 

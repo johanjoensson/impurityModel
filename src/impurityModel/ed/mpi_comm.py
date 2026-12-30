@@ -106,10 +106,11 @@ class NodeGroup:
     usual Green's-function group makes no new one. Between nodes the ranks are paired: this rank sends its rows to one
     rank on every other node (``destinations``) and receives, for its whole node, the rows of ``sources``. A row then
     crosses to a node once, not once per rank that reads it. ``smallest`` is the least number of ranks on any node;
-    it and ``one_node`` are the same on every rank.
+    it and ``one_node`` are the same on every rank. The nodes are numbered: this rank's is ``index`` with its
+    ``ranks_here`` ranks, and ``ranks_on`` holds the number on each.
     """
 
-    __slots__ = ("destinations", "node", "one_node", "smallest", "sources")
+    __slots__ = ("destinations", "index", "node", "one_node", "ranks_here", "ranks_on", "smallest", "sources")
 
     def __init__(self, comm):
         node = _split_by_node(comm)
@@ -119,6 +120,10 @@ class NodeGroup:
         sizes = {int(lead): int(size) for lead, _index, size in table}
         self.smallest = min(sizes.values())
         self.one_node = len(sizes) == 1
+        leads = sorted(sizes)
+        self.index = leads.index(int(mine[0]))
+        self.ranks_here = int(mine[2])
+        self.ranks_on = np.array([sizes[lead] for lead in leads], dtype=np.int64)
         if self.one_node:
             node.Free()
             node = comm
@@ -127,6 +132,16 @@ class NodeGroup:
         rank_at = {(int(other), int(i)): r for r, (other, i, _size) in enumerate(table)}
         self.destinations = [rank_at[other, index % n] for other, n in sorted(sizes.items()) if other != lead]
         self.sources = [r for r, (other, i, _size) in enumerate(table) if other != lead and i % size == index]
+
+    def means(self, comm, values):
+        """For each node the mean over its ranks of ``values`` (this rank's whole numbers): ``(nodes, len(values))``.
+
+        **Collective on** ``comm``, the communicator the group was made from. The sums are exact, so every rank gets the
+        same means to the last digit."""
+        sums = np.zeros((len(self.ranks_on), len(values)), dtype=np.int64)
+        sums[self.index] = values
+        comm.Allreduce(MPI.IN_PLACE, sums, op=MPI.SUM)
+        return sums / self.ranks_on[:, None]
 
 
 def _split_by_node(comm):

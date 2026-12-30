@@ -21,13 +21,7 @@ from impurityModel.ed.basis_transcription import (
 from impurityModel.ed.BlockLanczosCore import BETA_BLOWUP_FACTOR
 from impurityModel.ed.manybody_basis import collective_first_keys, collective_top_k_bounds
 from impurityModel.ed.ManyBodyUtils import ManyBodyState
-from impurityModel.ed.memory_estimate import (
-    emit_memory_warning,
-    format_bytes,
-    release_freed_heap,
-    resident_set_bytes,
-    resident_set_note,
-)
+from impurityModel.ed.memory_estimate import emit_memory_warning, format_bytes
 
 
 def build_qr(psi):
@@ -201,7 +195,7 @@ def calc_thermally_averaged_G(alphas, betas, r, mesh, es, e0, tau, delta):
 
 
 class SupportDecisions:
-    """The block-agnostic decisions of a capped support: counts, the cap, the memory guard, the boundary
+    """The block-agnostic decisions of a capped support: counts, the cap, the limit on the memory, the boundary
     ranking, and the log phrases.
 
     Everything here works on scalars, arrays and key bytes -- never on a ``ManyBodyState`` -- so the same
@@ -210,17 +204,17 @@ class SupportDecisions:
     :class:`SupportPolicy` holds one and forwards the attributes below.
 
     ``global_count`` is the replicated number of admitted determinants; ``frozen`` is whether the retained set
-    is final (replicated: derived only from allreduced data).
+    is final (replicated: derived only from allreduced data). ``memory`` is the
+    :class:`~impurityModel.ed.node_memory.MemoryLimit` the ranks of ``comm`` keep to, ``None`` for no check.
     """
 
-    def __init__(self, comm, cap, global_count, memory_budget=None, memory_policy="tighten"):
+    def __init__(self, comm, cap, global_count, memory=None):
         self.comm = comm
         self.cap = int(cap)
         self.global_count = int(global_count)
         self.frozen = self.global_count >= self.cap
         self.cap_hit = self.frozen
-        self.memory_budget = memory_budget
-        self.memory_policy = memory_policy
+        self.memory = memory
         self.memory_frozen = False
         self.memory_warned = False
         #: The support is closed under ``H``: every row the matvec reaches is already retained, so nothing can ever be
@@ -232,43 +226,35 @@ class SupportDecisions:
             return value
         return self.comm.allreduce(value, op=MPI.SUM)
 
-    def _worst_resident_set(self, to_come):
-        rss = resident_set_bytes() + int(to_come)
-        return rss if self.comm is None or self.comm.size == 1 else self.comm.allreduce(rss, op=MPI.MAX)
+    def out_of_memory(self, to_come=0):
+        """Whether the ranks hold as much as they may, ``to_come`` bytes (this rank's number) more counted as if they
+        were there: what this rank will hold more of when the growth is over.
 
-    def over_memory_budget(self, to_come=0):
-        """Collective (on the color's comm) when the guard is on: is the color's MAX RSS at budget?
+        A cap the user has set is final: the answer is then always no, with a warning the first time.
 
-        ``to_come`` counts as if it were there: what this rank will hold more of when the growth is over.
-        Memory that was freed but not handed back to the system counts in what is measured, though the next step would
-        use it again: before the answer is yes, every rank hands it back and is measured once more.
-
-        Called only on the pre-freeze path, right beside that path's own admission-count
-        allreduce, so every rank of the color reaches it equally often. The answer is replicated.
+        Called only while the support still grows, right beside that path's own reduction of the number admitted, so
+        every rank reaches it equally often. Collective when there is a limit; the answer is replicated.
         """
-        if self.memory_budget is None or self.memory_warned:
+        if self.memory is None or not self.memory.watched or self.memory_warned:
             return False
-        rss = self._worst_resident_set(to_come)
-        if rss >= self.memory_budget:
-            release_freed_heap()
-            rss = self._worst_resident_set(to_come)
-        if rss < self.memory_budget:
+        room = self.memory.room(self.comm, to_come)
+        if room.left > 0:
             return False
         root = self.comm is None or self.comm.rank == 0
-        if self.memory_policy == "tighten":
-            cap_text = f"GF cap {self.cap:,}" if self.cap < 2**62 else "no GF cap"
+        if self.memory.enforced:
+            cap_text = f"cap {self.cap:,}" if self.cap < 2**62 else "no cap"
             emit_memory_warning(
                 f"WARNING determinant cap: a Green's-function unit stopped growing at {self.global_count:,} "
-                f"determinants ({cap_text}): measured {format_bytes(rss)}/rank ({resident_set_note()}) reached the "
-                f"{format_bytes(self.memory_budget)} memory budget.",
+                f"determinants ({cap_text}), where each rank needs {format_bytes(room.held)} of memory and may use "
+                f"{format_bytes(room.limit)}.",
                 root=root,
                 kind="gf-memory",
             )
             return True
         self.memory_warned = True
         emit_memory_warning(
-            f"WARNING determinant cap: a Green's-function unit at {self.global_count:,} determinants uses "
-            f"{format_bytes(rss)}/rank >= the {format_bytes(self.memory_budget)} memory budget. Your "
+            f"WARNING determinant cap: with {self.global_count:,} determinants in a Green's-function unit each rank "
+            f"needs {format_bytes(room.held)} of memory, more than the {format_bytes(room.limit)} it should. Your "
             f"truncation_threshold={self.cap:,} is kept as set; if the job is killed, lower it, use 'auto', or "
             "run fewer ranks per node.",
             root=root,
@@ -277,7 +263,7 @@ class SupportDecisions:
         return False
 
     def freeze_on_memory(self):
-        """The memory guard tripped: freeze where the support stands. Nothing new is admitted from here on,
+        """The memory is used up: freeze where the support stands. Nothing new is admitted from here on,
         exactly as a cap hit at the current size (the recurrence continues as the exact PHP on what is
         retained)."""
         self.frozen = True
@@ -400,20 +386,15 @@ class SupportPolicy:
     #: applies through it so rows the projection would drop are never generated.
     apply_filter = None
 
-    def __init__(self, basis, cap, memory_budget=None, memory_policy="tighten"):
-        """``memory_budget`` (absolute per-rank bytes, ``None`` = off, the default) adds a measured
-        guard: before admitting a step's new rows, the color's MAX resident set is compared with
-        it, and at or over it the support freezes where it stands (``memory_policy="tighten"``,
-        for an auto cap; ``memory_frozen`` records it) or a warning is printed once
-        (``"warn"``, for a cap the user set, which is final). Must be replicated across the
-        communicator; it is computed once per color by ``gf_units.run_units_distributed``,
-        never probed here."""
+    def __init__(self, basis, cap):
+        """The support of a solve that starts on ``basis``, at most ``cap`` determinants. Before a step's new rows are
+        admitted, what the ranks hold is compared with ``basis.memory_limit``: where that is used up the support
+        freezes as it stands (``memory_frozen`` records it), or, for a cap the user has set, a warning is printed
+        once."""
         self._basis = basis
         self.comm = basis.comm
-        # The block-agnostic state and decisions (cap, counts, memory guard, log phrases).
-        self.decisions = SupportDecisions(
-            basis.comm, cap, int(basis.size), memory_budget=memory_budget, memory_policy=memory_policy
-        )
+        # The block-agnostic state and decisions (cap, counts, memory, log phrases).
+        self.decisions = SupportDecisions(basis.comm, cap, int(basis.size), memory=basis.memory_limit)
         # Width-0 key-only mask of the retained determinants on this rank; grown by
         # in-place C++ sorted merges only (no per-row Python objects in the hot path).
         # Straight to the width-0 key mask. The previous spelling went via a
@@ -437,20 +418,12 @@ class SupportPolicy:
         self.decisions.cap = value
 
     @property
-    def memory_budget(self):
-        return self.decisions.memory_budget
+    def memory(self):
+        return self.decisions.memory
 
-    @memory_budget.setter
-    def memory_budget(self, value):
-        self.decisions.memory_budget = value
-
-    @property
-    def memory_policy(self):
-        return self.decisions.memory_policy
-
-    @memory_policy.setter
-    def memory_policy(self, value):
-        self.decisions.memory_policy = value
+    @memory.setter
+    def memory(self, value):
+        self.decisions.memory = value
 
     @property
     def memory_frozen(self):
@@ -556,11 +529,6 @@ class SupportPolicy:
     def _allreduce_sum(self, value):
         return self.decisions.allreduce_sum(value)
 
-    def _over_memory_budget(self):
-        """Collective (on the color's comm) when the guard is on: is the color's MAX RSS at budget?
-        See :meth:`SupportDecisions.over_memory_budget`."""
-        return self.decisions.over_memory_budget()
-
     def redistribute_block(self, block):
         return self._admit(self._basis.redistribute_block(block))
 
@@ -622,16 +590,14 @@ class SupportPolicy:
         if self._frozen:
             block.keep_rows(self._mask)
             return block
-        if self._over_memory_budget():
+        if self.decisions.out_of_memory():
             return self._freeze_on_memory(block)
         if self._deferred:
             return block
         return self._admit_counted(block)
 
     def _freeze_on_memory(self, block):
-        """The memory guard tripped: freeze where the support stands. Nothing new is admitted from here on,
-        exactly as a cap hit at the current size (the recurrence continues as the exact PHP on what is
-        retained)."""
+        """The memory is used up: freeze where the support stands (:meth:`SupportDecisions.freeze_on_memory`)."""
         self.decisions.freeze_on_memory()
         block.keep_rows(self._mask)
         return block
@@ -695,21 +661,13 @@ def _allreduced_col_norms2(block, n_cols, comm):
 
 
 def guarded_proxy(basis, cap):
-    """``basis`` capped at ``cap`` and memory-guarded as the GF stage configured it.
+    """``basis`` with its growth held to ``cap`` determinants and to ``basis.memory_limit``.
 
-    The guard's budget and policy are the ones ``gf_units.run_units_distributed`` puts on the
-    split basis (``gf_memory_budget``/``gf_memory_policy``), which every clone carries. Returns a
-    :class:`SupportPolicy` when there is a finite cap *or* a budget (an ``unlimited`` GF unit
-    keeps its guard, with an effectively infinite count cap), else ``basis`` itself.
+    Returns a :class:`SupportPolicy` when there is a finite cap *or* a limit on the memory (without a cap the unit
+    still keeps to that), else ``basis`` itself.
     """
-    budget = getattr(basis, "gf_memory_budget", None)
-    if np.isfinite(cap) or budget is not None:
-        return SupportPolicy(
-            basis,
-            cap if np.isfinite(cap) else 2**62,
-            memory_budget=budget,
-            memory_policy=getattr(basis, "gf_memory_policy", None) or "tighten",
-        )
+    if np.isfinite(cap) or (basis.memory_limit is not None and basis.memory_limit.watched):
+        return SupportPolicy(basis, cap if np.isfinite(cap) else 2**62)
     return basis
 
 

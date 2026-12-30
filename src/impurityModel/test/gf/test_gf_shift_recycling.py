@@ -20,9 +20,18 @@ import numpy as np
 import pytest
 from mpi4py import MPI
 
-from impurityModel.ed import gf_shift_recycling, rixs
-from impurityModel.ed.gf_shift_recycling import _shifted_tridiag_solutions
-from impurityModel.ed.memory_estimate import available_bytes_per_rank
+from impurityModel.ed import node_memory, rixs
+from impurityModel.ed.gf_shift_recycling import (
+    KrylovShiftedResolvent,
+    SectorResolventCache,
+    _sector_dense_max,
+    _shifted_tridiag_solutions,
+)
+from impurityModel.ed.manybody_basis import Basis
+from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant
+from impurityModel.ed.node_memory import MemoryLimit
+
+GIB = 2**30
 
 
 def _hermitian_2x2(diag_a, diag_b, off):
@@ -114,74 +123,68 @@ def test_shifted_tridiag_solutions_would_catch_a_wrong_coupling_bug():
     assert not np.allclose(Y, Y_perturbed, atol=1e-6)
 
 
-# ---------------------------------------------------------------------------------------
-# The dense-sector bound must be sized against the caches that are actually alive
-# (doc/plans/dc_smo_memory.md, round 9)
-# ---------------------------------------------------------------------------------------
+# --- memory -----------------------------------------------------------------------------------------------------------
 
 
-def test_the_dense_bound_is_unchanged_for_a_single_cache(monkeypatch):
-    """The derivation callers already relied on: ~3 dense (N, N) arrays during one build, in a
-    quarter of the per-rank memory. Sizing for a live set must not move the single-cache case.
-
-    The budget is PINNED for the duration. This test used to sample
-    ``available_bytes_per_rank()`` for its own ``expected`` and let ``_sector_dense_max`` sample
-    it again, then require exact equality through a ``sqrt`` -- so under memory pressure the two
-    reads differ and the bound moves by one (observed: 7488 against an expected 7487, while the
-    same test passes three times out of three on an idle machine). The property under test is
-    the derivation, not the machine's free RAM at two instants.
-    """
-    pinned = 8 * 1024**3
-    monkeypatch.setattr(gf_shift_recycling, "available_bytes_per_rank", lambda *a, **k: pinned)
-    expected = int(np.sqrt(0.25 * pinned / (3 * 16)))
-    assert gf_shift_recycling._sector_dense_max() == expected
-    assert gf_shift_recycling._sector_dense_max(1) == expected
+def test_the_dense_bound_for_a_single_cache_is_three_matrices_in_a_quarter_of_what_was_free():
+    assert _sector_dense_max(8 * GIB) == int(np.sqrt(0.25 * 8 * GIB / (3 * 16)))
 
 
 def test_the_dense_bound_shrinks_as_more_caches_are_held_live():
     """A RIXS map keeps one `SectorResolventCache` per thermal eigenstate plus the R2
-    one, and never evicts. Each retains an (N, N) complex eigenvector matrix, so the budget the
-    bound was derived against is spent `n_live` times over -- with 10 eigenstates, ~3.5x.
-
-    The bound must fall with the live count. It is not a tuning preference: the alternative is a
-    live set that outgrows the memory the cap was chosen to respect.
-    """
-    caps = [gf_shift_recycling._sector_dense_max(n) for n in (1, 2, 5, 10, 20)]
-    assert caps == sorted(caps, reverse=True), caps
+    one, and never evicts. Each retains an (N, N) complex eigenvector matrix, so the memory the
+    bound was derived from is taken `n_live` times over -- with 10 eigenstates, ~3.5x."""
+    counts = (1, 2, 5, 10, 20)
+    caps = [_sector_dense_max(8 * GIB, n) for n in counts]
     assert all(a > b for a, b in pairwise(caps)), caps
-    # The retained bytes are what the bound exists to hold down: n_live * N^2 * 16 must stay
-    # inside the budget the single-cache derivation used for its own peak.
-    budget = 0.25 * available_bytes_per_rank()
-    for n, cap in zip((1, 2, 5, 10, 20), caps):
-        assert (n + 2) * cap**2 * 16 <= budget * 1.001, (n, cap)
+    for n, cap in zip(counts, caps):
+        assert (n + 2) * cap**2 * 16 <= 0.25 * 8 * GIB < (n + 2) * (cap + 1) ** 2 * 16, (n, cap)
 
 
-def test_an_explicit_override_still_wins():
+def test_an_explicit_override_still_wins(monkeypatch):
     """`GF_SECTOR_DENSE_MAX` is the user's, and the live-set derivation must not override it."""
-    import os
-
-    os.environ["GF_SECTOR_DENSE_MAX"] = "1234"
-    try:
-        assert gf_shift_recycling._sector_dense_max(50) == 1234
-    finally:
-        del os.environ["GF_SECTOR_DENSE_MAX"]
+    monkeypatch.setenv("GF_SECTOR_DENSE_MAX", "1234")
+    assert _sector_dense_max(8 * GIB, 50) == 1234
 
 
 def test_the_live_cache_count_is_one_per_eigenstate_plus_r2():
     assert rixs._n_live_sector_caches([object()] * 7) == 8
 
 
-@pytest.mark.mpi
-@pytest.mark.skipif(MPI.COMM_WORLD.size == 1, reason="needs two ranks to disagree")
-def test_the_recycle_bound_is_the_same_on_every_rank_even_with_a_rank_dependent_node_read(monkeypatch):
-    """M5: the bound used to come from a node-local read per rank, so one rank could decline the recurrence
-    while the others entered it. With a comm the probe is a min-reduction, whatever each rank reads."""
-    from impurityModel.ed import memory_estimate
+def _chain(comm, memory=None):
+    """Four electrons on a chain of eight orbitals, with an interaction at one end: 70 determinants."""
+    terms = {((i, "c"), (i, "a")): 0.3 * i - 1.0 for i in range(8)}
+    for i in range(7):
+        terms[((i, "c"), (i + 1, "a"))] = terms[((i + 1, "c"), (i, "a"))] = 0.7
+    terms[((0, "c"), (1, "c"), (1, "a"), (0, "a"))] = 2.0
+    seed = SlaterDeterminant.from_bytes(b"\xf0")
+    basis = Basis({0: [list(range(8))]}, ({0: [[]]}, {0: [[]]}), initial_basis=[seed], comm=comm, verbose=False)
+    basis.memory_limit = memory
+    rows = {seed: 1.0} if comm is None or comm.rank == 0 else {}
+    return basis, ManyBodyOperator(terms), [ManyBodyState(rows, width=1)]
 
+
+@pytest.mark.parametrize("n_max, solved", [(70, True), (69, False)])
+def test_a_sector_cache_goes_by_the_limit_of_its_basis_and_not_by_the_whole_node(n_max, solved, monkeypatch):
+    """A group of one rank has the node to itself as far as its own communicator knows: each rank of a node used to
+    size its cache for all of the node's memory."""
+    monkeypatch.setattr(node_memory, "node_available_bytes", lambda: 2**60)
+    memory = MemoryLimit(np.inf, free=4 * 3 * 16 * (n_max + 0.5) ** 2)
+    basis, op, seeds = _chain(None, memory)
+    assert (SectorResolventCache().try_eval(basis, op, seeds, np.array([0.3 + 0.2j])) is not None) == solved
+
+
+@pytest.mark.mpi
+@pytest.mark.parametrize("least, solved", [(2**40, True), (0, False)], ids=["room", "no room"])
+def test_a_shifted_solve_without_room_for_its_vectors_is_declined_by_every_rank(least, solved, monkeypatch, capfd):
+    """One rank reads that nothing is free, the others see plenty. Deciding each for itself, one rank left and the
+    others went on into the next recurrence."""
     comm = MPI.COMM_WORLD
     monkeypatch.delenv("GF_KRYLOV_RECYCLE_MAX_BYTES", raising=False)
-    monkeypatch.setattr(memory_estimate, "_node_available_bytes", lambda: (comm.rank + 1) * 4 * 1024**3)
-    bound = gf_shift_recycling._gf_krylov_recycle_max_bytes(comm)
-    assert len(set(comm.allgather(bound))) == 1
-    # ...and the old no-comm read really did differ, so this test can tell the two apart.
-    assert len(set(comm.allgather(gf_shift_recycling._gf_krylov_recycle_max_bytes()))) > 1
+    monkeypatch.setattr(node_memory, "node_available_bytes", lambda: least if comm.rank == comm.size - 1 else 2**50)
+    basis, op, seeds = _chain(comm)
+    solutions = KrylovShiftedResolvent().solve(basis, op, seeds, np.array([0.4 + 0.2j]), atol=1e-10)
+    assert comm.allgather(solutions is not None) == [solved] * comm.size
+    comm.Barrier()
+    if comm.rank == 0:
+        assert ("there is not memory for that" in capfd.readouterr().out) == (not solved)

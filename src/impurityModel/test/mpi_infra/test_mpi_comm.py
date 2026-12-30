@@ -750,7 +750,7 @@ def test_unpack_block_fused_does_not_copy_the_amplitudes_out_of_the_receive_buff
     allocation, which no Python-level instrument can see.
     """
     from impurityModel.ed.ManyBodyUtils import unpack_block_fused_cy
-    from impurityModel.ed.memory_estimate import current_rss_bytes, peak_rss_bytes, reset_peak_rss
+    from impurityModel.ed.node_memory import current_rss_bytes, peak_rss_bytes, reset_peak_rss
 
     total, width, n_unique, sources = 40000, 64, 30000, 4
     recv, _, _, chunks = _fused_recv_buffer(total, width, n_unique, seed=7)

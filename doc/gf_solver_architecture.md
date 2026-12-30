@@ -115,7 +115,7 @@ Orthogonal switches on the default Lanczos path:
 | word | mechanism | lossy? | where it shows |
 |---|---|---|---|
 | **frozen at the cap** | `truncation_threshold` reached | yes | `basis_cap` WARN, `-- frozen at the cap` |
-| **held by the memory guard** | measured RSS reached the GF budget | yes | `GF basis held at N ... by the measured-memory guard` |
+| **held by the memory guard** | the ranks hold as much as they may (`node_memory.MemoryLimit`) | yes | `GF basis held at N ... by the measured-memory guard` |
 | **deep zone** | chain-window site beyond `a < slater_min**0.5` capped at one excitation | restricts the basis a priori | `Chain windows:` line at `-v` |
 
 ## Convergence monitoring

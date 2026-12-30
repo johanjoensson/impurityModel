@@ -210,7 +210,7 @@ def _inherit_gf_caps(basis_size, shared):
     """
     if shared is None:
         return {}
-    return {key: pin for key, pin in shared.items() if pin[0] >= int(basis_size)}
+    return {kernel: cap for kernel, cap in shared.items() if cap >= int(basis_size)}
 
 
 def calc_selfenergy(

@@ -20,6 +20,7 @@ from impurityModel.ed import cipsi_solver
 from impurityModel.ed.basis_transcription import build_sparse_matrix
 from impurityModel.ed.DistributedSparseMatrix import DistributedSparseMatrix
 from impurityModel.ed.eigensolvers import Lowest
+from impurityModel.ed.node_memory import MemoryLimit
 from impurityModel.test.basis.test_sparse_matrix_build import _all_dets, _basis, _operator
 from impurityModel.test.support.comms import COMMS
 
@@ -133,8 +134,8 @@ def test_the_expansion_reuses_its_matrix_and_keeps_the_rebuilt_energy(comm, monk
     assert any(calls), "no cycle reused its matrix: every cycle built a new one"
 
     calls.clear()
-    monkeypatch.setattr(cipsi_solver, "_SNAPSHOT_BUDGET_FRACTION", 0.0)  # the matrix never fits: dropped each cycle
-    e_full, n_full = solve(memory_budget_bytes=10**12)
+    monkeypatch.setattr(cipsi_solver, "_KEPT_MATRIX_SHARE", 1e-15)  # the matrix never fits: dropped each cycle
+    e_full, n_full = solve(memory=MemoryLimit(10**12))
     assert not any(calls)
     assert n_kept == n_full
     assert abs(e_kept - e_full) < 1e-10

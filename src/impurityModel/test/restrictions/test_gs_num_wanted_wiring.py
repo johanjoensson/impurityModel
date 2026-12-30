@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from impurityModel.ed import config, dc_gap, dc_occupation, dc_peak, dc_sector_context, memory_estimate
+from impurityModel.ed.node_memory import MemoryLimit
 
 
 @pytest.fixture(autouse=True)
@@ -22,7 +23,7 @@ def _no_inherited_knob(monkeypatch):
 
 
 def _gs_cap(num_wanted):
-    """The auto ground-state cap at production's rank count (256) and budget (0.5 x 5 GiB)."""
+    """The auto ground-state cap at production's rank count (256) and room (half of 5 GiB)."""
     return memory_estimate._largest_fitting(
         lambda n: memory_estimate.estimate_gs_peak_bytes(n, 58, 5, 256, 100, num_wanted=num_wanted) <= 0.5 * 5.0 * 2**30
     )
@@ -44,7 +45,8 @@ def test_every_driver_honours_it_through_the_one_resolver(monkeypatch):
     which reads the knob itself -- so setting it must change the cap they all get."""
     src = "".join(Path(m.__file__).read_text() for m in (dc_sector_context, dc_peak, dc_gap, dc_occupation))
     assert src.count("resolve_cap_policy(") == 2
-    monkeypatch.setattr(memory_estimate, "available_bytes_per_rank", lambda c: 5 * 2**30)
+    room = MemoryLimit(1, free=5 * 2**30, growth=5 * 2**29)
+    monkeypatch.setattr(memory_estimate, "settle_memory_limit", lambda comm: room)
     monkeypatch.setenv("GS_MAX_BLOCK_WIDTH", "5")
     unset, _ = memory_estimate.resolve_cap_policy(None, 58, log="never")
     monkeypatch.setenv("GS_NUM_WANTED", "105")
@@ -53,7 +55,7 @@ def test_every_driver_honours_it_through_the_one_resolver(monkeypatch):
 
 
 def test_supplying_it_shrinks_the_suggested_cap():
-    """The measured effect on the current tree, at production's rank count and budget.
+    """The measured effect on the current tree, at production's rank count and room.
 
     Note what this does **not** claim. An earlier version of this test asserted that supplying
     ``gs_num_wanted`` flips the verdict on ``truncation_threshold=119,555,328`` from fits to
@@ -69,7 +71,7 @@ def test_supplying_it_shrinks_the_suggested_cap():
 
 
 def test_it_does_not_by_itself_make_the_cap_safe():
-    """Honesty guard, and the reason the measured-RSS trip-wire is the primary mitigation.
+    """Honesty guard, and the reason the measurements while a basis grows are the primary mitigation.
 
     Even with the manifold supplied, the suggested cap stays far above the 949,834 determinants that
     actually exhausted memory, because ``estimate_gs_peak_bytes`` under-predicts the per-rank peak by

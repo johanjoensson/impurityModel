@@ -22,18 +22,27 @@ from impurityModel.ed.basis_transcription import build_sparse_matrix, build_stat
 from impurityModel.ed.BlockLanczosCore import block_lanczos
 from impurityModel.ed.gf_primitives import _distributed_seed_qr, _trim_blocks, guarded_proxy
 from impurityModel.ed.ManyBodyUtils import ManyBodyState
-from impurityModel.ed.memory_estimate import available_bytes_per_rank, format_bytes
+from impurityModel.ed.memory_estimate import format_bytes
+from impurityModel.ed.node_memory import settle_memory_limit
 from impurityModel.ed.SparseScatter import shifted_update, shifted_update_many
 from impurityModel.ed.TSQR import DEFLATE_TOL_SEEDS
 from impurityModel.ed.work_queue import queue_progress
 
 
-def _sector_dense_max(n_live_caches=1, comm=None):
+def _memory_limit(basis):
+    """The limit that solves on ``basis`` keep to; for a basis that carries none, one settled now (collective on its
+    communicator)."""
+    return settle_memory_limit(basis.comm) if basis.memory_limit is None else basis.memory_limit
+
+
+def _sector_dense_max(free, n_live_caches=1):
     """Largest sector size the spectral cache may densify (:data:`config.GF_SECTOR_DENSE_MAX`).
 
     Building one cache holds ~3 dense ``(N, N)`` complex arrays (H, the eigenvector matrix and
     LAPACK workspace); afterwards only the eigenvector matrix is retained. Unset, the cap is
-    derived so the whole live set fits in a quarter of the available per-rank memory.
+    derived so the whole live set fits in a quarter of ``free``, what was free for each rank when the
+    calculation started (:attr:`~impurityModel.ed.node_memory.MemoryLimit.free`): the time of the
+    eigendecomposition, which grows with ``N^3``, is the other reason to stop somewhere.
 
     ``n_live_caches`` is how many caches will be **alive at once**, which is not always one:
     :func:`rixs.calc_tensor_map` keeps one ``SectorResolventCache`` per thermal eigenstate in
@@ -41,7 +50,7 @@ def _sector_dense_max(n_live_caches=1, comm=None):
     single cache existed would under-count the live total by that factor. The peak is
     ``(n_live - 1)`` retained eigenvector matrices plus the 3 arrays of the build in progress:
 
-        N = sqrt(0.25 * available / ((n_live + 2) * 16))
+        N = sqrt(0.25 * free / ((n_live + 2) * 16))
 
     which reduces to the previous expression at ``n_live = 1``, so the single-cache callers are
     unchanged. A smaller ``N`` means more sectors are *declined* and fall back to the per-seed
@@ -50,14 +59,11 @@ def _sector_dense_max(n_live_caches=1, comm=None):
 
     See ``doc/plans/dc_smo_memory.md``, round 9.
     """
-    # Probed before the override is consulted: with a ``comm`` the probe is collective, and a knob read
-    # from each rank's own environment must never decide whether a rank joins it.
-    available = available_bytes_per_rank(comm)
     override = config.GF_SECTOR_DENSE_MAX.get()
     if override is not None:
         return override
     n_live = max(1, int(n_live_caches))
-    return int(np.sqrt(0.25 * available / ((n_live + 2) * 16)))
+    return int(np.sqrt(0.25 * free / ((n_live + 2) * 16)))
 
 
 def _sector_cache_dir():
@@ -142,7 +148,8 @@ class SectorResolventCache:
             return False
         if self._covers(seeds):
             return True
-        bound = _sector_dense_max(self._n_live_caches, basis.comm)
+        # One rank alone here, but the limit knows the others on the node.
+        bound = _sector_dense_max(_memory_limit(basis).free, self._n_live_caches)
         self._expand_to_closure(basis, hOp, seeds, slaterWeightMin, size_bound=bound)
         if len(basis) > bound:
             self._declined = True
@@ -265,25 +272,6 @@ class SectorResolventCache:
             # element of the returned list is expected width 1.
             out.append(ManyBodyState({states[i]: x[i, k] for i in np.nonzero(keep)[0]}, width=1))
         return out
-
-
-def _gf_krylov_recycle_max_bytes(comm=None):
-    """Per-rank byte cap on a recycled Krylov store (:data:`config.GF_KRYLOV_RECYCLE_MAX_BYTES`).
-
-    The retained Krylov basis is :class:`KrylovShiftedResolvent`'s dominant allocation;
-    unset, it is capped at a quarter of the available per-rank memory, mirroring
-    :func:`_sector_dense_max`'s budget for the dense spectral cache.
-
-    **Collective on** ``comm`` when it has several ranks (:func:`available_bytes_per_rank` splits a
-    shared-memory communicator and min-reduces), so every rank gets the same bound -- a node-local
-    read gave each rank its own, and a rank that declined left the others inside the recurrence.
-    Pass the *parent* communicator, not a colour's: a sub-communicator undercounts the ranks per node.
-    """
-    available = available_bytes_per_rank(comm)
-    override = config.GF_KRYLOV_RECYCLE_MAX_BYTES.get()
-    if override is not None:
-        return override
-    return available // 4
 
 
 def _shifted_tridiag_solutions(alphas, betas, block_widths, b0, zs):
@@ -607,9 +595,9 @@ class KrylovShiftedResolvent:
     the converged solutions are those of the frozen ``P H P``.
 
     Memory: the solutions are RECONSTRUCTED from the retained Krylov store, so
-    tail-only retention and complex64 storage are both off the table; the store is
-    bounded by :func:`_gf_krylov_recycle_max_bytes` per rank instead, and a resume
-    round that would exceed the bound before convergence declines the whole solve
+    tail-only retention and complex64 storage are both off the table. A resume round for whose
+    vectors there is no room (``basis.memory_limit``, or a lower bound that the user has set:
+    :data:`config.GF_KRYLOV_RECYCLE_MAX_BYTES`) declines the whole solve
     (``solve`` returns ``None``, the caller falls back to its per-point solver).
 
     ``reort`` defaults to ``True`` (full reorthogonalization): the reconstruction multiplies the shifted
@@ -625,10 +613,10 @@ class KrylovShiftedResolvent:
     def __init__(self, reort=True):
         self._reort = bool(reort)
 
-    def solve(self, basis, hOp, rhs, zs, slaterWeightMin=0, atol=1e-6, verbose=False, cap_info=None, max_bytes=None):
+    def solve(self, basis, hOp, rhs, zs, slaterWeightMin=0, atol=1e-6, verbose=False, cap_info=None):
         """Solutions ``[x_k(z) for k] for z in zs`` as ``ManyBodyState`` lists, or ``None``.
 
-        ``None`` means declined -- the memory bound would be exceeded before the shifted
+        ``None`` means declined -- the memory would run out before the shifted
         residuals reach ``atol * ||rhs||`` (or the recurrence diverged) -- and the caller
         should fall back to its per-point solver. MPI-collective on ``basis.comm``; every
         branch decision derives from replicated data, so all ranks agree. ``basis`` is
@@ -643,10 +631,6 @@ class KrylovShiftedResolvent:
         ``SupportPolicy`` only under a finite cap, and only the proxy counts the
         determinants the matvec discovers -- ``basis.size`` is left at the right-hand side's
         support, so reading it back would report the seed, not the Krylov space.
-
-        ``max_bytes`` is the per-rank cap on the retained store, identical on every rank. When ``None`` it is
-        probed on ``basis.comm``; a caller whose ``basis.comm`` is a colour of a larger communicator passes
-        the bound it computed on the parent (see :func:`_gf_krylov_recycle_max_bytes`).
         """
         if cap_info is not None:
             # Every key present on every return path, including the early declines below.
@@ -657,10 +641,10 @@ class KrylovShiftedResolvent:
         rank = comm.rank if mpi else 0
         n_rhs = len(rhs)
         zs = np.asarray(zs, dtype=complex)
-        if max_bytes is None:
-            max_bytes = _gf_krylov_recycle_max_bytes(comm)
+        max_bytes = config.GF_KRYLOV_RECYCLE_MAX_BYTES.get()  # the same on every rank (config.assert_uniform)
         if max_bytes == 0:
             return None
+        memory = _memory_limit(basis)
         if n_rhs == 0 or len(zs) == 0:
             return [[ManyBodyState(width=1) for _ in range(n_rhs)] for _ in zs]
 
@@ -729,17 +713,17 @@ class KrylovShiftedResolvent:
                         flush=True,
                     )
                 return None
-            # Memory guard before growing: the next round roughly doubles the store.
+            # The next round roughly doubles the store.
             q_bytes = int(Q.memory_bytes())
-            if mpi:
-                q_bytes = comm.allreduce(q_bytes, op=MPI.MAX)
-            if 2 * q_bytes > max_bytes:
+            fits = memory.fits(comm, q_bytes)
+            q_bytes = comm.allreduce(q_bytes, op=MPI.MAX) if mpi else q_bytes
+            if not fits or (max_bytes is not None and 2 * q_bytes > max_bytes):
                 if rank == 0:
+                    why = "memory for that" if not fits else f"that under GF_KRYLOV_RECYCLE_MAX_BYTES={max_bytes}"
                     print(
-                        f"Shift-recycled Krylov resolvent declined: store at {format_bytes(q_bytes)} "
-                        f"per rank would exceed the {format_bytes(max_bytes)} bound "
-                        f"(GF_KRYLOV_RECYCLE_MAX_BYTES) before reaching {atol:.1e} "
-                        f"(residual {np.max(res) / scale:.2e}); falling back to the per-point solver.",
+                        f"Shift-recycled Krylov resolvent declined: to come from {np.max(res) / scale:.2e} to "
+                        f"{atol:.1e} it needs more than the {format_bytes(q_bytes)} of vectors each rank holds, and "
+                        f"there is not {why}; falling back to the per-point solver.",
                         flush=True,
                     )
                 return None

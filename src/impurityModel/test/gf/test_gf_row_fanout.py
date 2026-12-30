@@ -23,11 +23,9 @@ def test_the_estimate_prices_the_given_fanout_and_defaults_to_the_srmno3_one():
     assert me.estimate_gf_peak_bytes(*args, ranks=4, row_fanout=4.0) < default
 
 
-def test_a_larger_fanout_lowers_the_auto_cap_and_a_smaller_one_raises_it(monkeypatch):
-    monkeypatch.setattr(me, "available_bytes_per_rank", lambda comm: 4 * 2**30)
-
+def test_a_larger_fanout_lowers_the_auto_cap_and_a_smaller_one_raises_it():
     def cap(fanout):
-        return me.max_unit_dets_within_budget(48, 4, False, 4, None, resident_bytes=2**30, row_fanout=fanout)
+        return me.max_unit_dets(2 * 2**30, 48, 4, False, 4, row_fanout=fanout)
 
     assert cap(20.0) < cap(None) < cap(4.0)
 

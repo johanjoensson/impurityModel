@@ -9,11 +9,14 @@ import numpy as np
 import pytest
 from mpi4py import MPI
 
+from impurityModel.ed import node_memory
 from impurityModel.ed.basis_transcription import build_dense_matrix
+from impurityModel.ed.gf_primitives import SupportDecisions
 from impurityModel.ed.gf_solvers import block_Green_sparse
 from impurityModel.ed.greens_function import SupportPolicy, calc_G
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant
+from impurityModel.ed.node_memory import MemoryLimit
 from impurityModel.test.support.gf_switches import set_gf_switches
 
 DELTA = 0.1
@@ -24,7 +27,7 @@ OMEGA = np.linspace(-8.0, 8.0, 41)
 def _shipped_defaults(monkeypatch):
     """The knobs these tests set per case are read lazily from the environment: start each test
     from the shipped defaults, whatever the shell exports."""
-    for knob in ("GF_FROZEN_CSR", "APPLY_ROW_CHUNKS", "GF_SHARED_MEMORY_PER_NODE"):
+    for knob in ("GF_FROZEN_CSR", "APPLY_ROW_CHUNKS"):
         monkeypatch.delenv(knob, raising=False)
 
 
@@ -96,10 +99,9 @@ def _redistribute_as_width1(basis, states, n):
     return [blk.to_states()[0] for blk in basis.redistribute_psis(*blocks)]
 
 
-def _run_capped(cap, reort=None, comm=None, basis_attrs=None, **kwargs):
+def _run_capped(cap, reort=None, comm=None, memory=None, **kwargs):
     basis = _excited_basis(cap, comm=comm)
-    for name, value in (basis_attrs or {}).items():
-        setattr(basis, name, value)
+    basis.memory_limit = memory
     # redistribute_psis SUMS per-rank contributions (production seeds are partial per
     # rank), so only rank 0 may provide the full amplitudes here.
     seeds_full = _seeds()
@@ -198,7 +200,7 @@ def test_admission_prefers_large_amplitude_rows():
     """Unit test of the overflow bisection on a hand-built proxy (no MPI)."""
 
     class _FakeBasis:
-        comm = None
+        comm = memory_limit = None
         is_distributed = False
 
         def __init__(self, local):
@@ -246,7 +248,7 @@ def test_a_tied_slot_at_the_cap_goes_to_the_smaller_key(order):
     made larger."""
 
     class _FakeBasis:
-        comm = None
+        comm = memory_limit = None
         is_distributed = False
 
         def __init__(self, local):
@@ -289,7 +291,7 @@ def test_the_cap_crossing_step_is_decided_on_full_amplitudes_whatever_the_chunki
     """
 
     class _FakeBasis:
-        comm = None
+        comm = memory_limit = None
         is_distributed = False
 
         def __init__(self, local):
@@ -476,19 +478,17 @@ def test_frozen_csr_under_importance_pruning(monkeypatch):
     _assert_php_oracle(g, info)
 
 
-def test_a_memory_guard_freeze_without_room_for_the_matrix_applies_the_operator_every_block():
-    """RSS is at budget when the guard freezes; with no looser frozen-CSR budget no matrix fits on top of it, and
-    the unit is priced matrix-free."""
-    g, info = _run_capped(1000, memory_budget=1)
+def test_a_unit_that_memory_froze_without_room_for_the_matrix_applies_the_operator_every_block():
+    g, info = _run_capped(1000, memory=MemoryLimit(1))
     assert info["cap_hit"] and info["memory_frozen"]
     assert info["engine"] == "none"
     _assert_php_oracle(g, info)
 
 
-def test_a_memory_guard_freeze_runs_the_frozen_matrix_when_it_fits():
-    """The guard froze the unit, but the frozen-CSR budget has room for the matrix on top of the
-    current RSS: the restart runs, and is exact on the retained set."""
-    g, info = _run_capped(1000, memory_budget=1, basis_attrs={"gf_csr_memory_budget": 2**62})
+def test_a_unit_that_memory_froze_runs_on_the_frozen_matrix_when_it_fits(monkeypatch):
+    """What the growth took and has given back since may be enough for it: what is left is measured again."""
+    monkeypatch.setattr(SupportDecisions, "out_of_memory", lambda self, to_come=0: True)
+    g, info = _run_capped(1000, memory=MemoryLimit(2**62))
     assert info["cap_hit"] and info["memory_frozen"]
     assert info["engine"] == "retained"
     _assert_php_oracle(g, info)
@@ -496,20 +496,19 @@ def test_a_memory_guard_freeze_runs_the_frozen_matrix_when_it_fits():
 
 @pytest.mark.parametrize("cap", [6, 12])
 def test_a_matrix_that_does_not_fit_leaves_the_operator_applied_every_block(cap):
-    """When no matrix fits the budget the unit runs matrix-free and the result is still exact on P."""
-    g, info = _run_capped(cap, reort=True, memory_budget=1)
+    """When no matrix fits the unit runs matrix-free and the result is still exact on P."""
+    g, info = _run_capped(cap, reort=True, memory=MemoryLimit(1))
     assert info["cap_hit"] and info["engine"] == "none"
     _assert_php_oracle(g, info)
 
 
 def test_a_retained_unit_whose_matrix_no_longer_fits_at_the_freeze_continues_matrix_free(monkeypatch):
-    """The mode is priced before the first step; the freeze re-measures the worst rank's actual ``P`` and the
-    resident set then (a memory-guard freeze arrives with it at the guard's budget), and a matrix that does not fit
-    is not built: the unit keeps its answer and reports the mode it ran."""
+    """The mode is priced before the first step; the freeze prices the actual ``P`` against what is left then, and a
+    matrix that does not fit is not built: the unit keeps its answer and reports the mode it ran."""
     set_gf_switches(monkeypatch, matrix_mode="retained")
-    _g, info = _run_capped(12, memory_budget=10**12)
+    _g, info = _run_capped(12, memory=MemoryLimit(10**12))
     assert info["engine"] == "retained" and info["csr_fallback"]
-    g_tight, info_tight = _run_capped(1000, memory_budget=1)
+    g_tight, info_tight = _run_capped(1000, memory=MemoryLimit(1))
     assert info_tight["memory_frozen"] and info_tight["engine"] == "none" and not info_tight["csr_fallback"]
     _assert_php_oracle(g_tight, info_tight)
 
@@ -525,32 +524,22 @@ def test_csr_fallback_means_the_frozen_recurrence_ran_on_a_stored_matrix(monkeyp
     assert info["closed"] and not info["cap_hit"] and info["csr_fallback"]
 
 
-def test_the_csr_fit_check_compares_the_estimate_with_the_budget(monkeypatch):
+@pytest.fixture
+def empty_node(monkeypatch):
+    """The process holds nothing and the node has all the memory there is: a limit is then what is left of it."""
+    monkeypatch.setattr(MemoryLimit, "held", lambda self: 0)
+    monkeypatch.setattr(node_memory, "node_available_bytes", lambda: 2**60)
+
+
+def test_the_frozen_matrix_is_compared_with_what_is_left(empty_node):
     from impurityModel.ed import gf_solvers
 
-    basis = _excited_basis(np.inf)
-    assert gf_solvers._frozen_csr_fits(basis, _siam_6(), None, None)
-    monkeypatch.setattr(gf_solvers, "resident_set_bytes", lambda: 10**9)
-    assert gf_solvers._frozen_csr_fits(basis, _siam_6(), 2 * 10**9, None)
-    assert not gf_solvers._frozen_csr_fits(basis, _siam_6(), 10**9 + 1, None)
-
-
-def test_the_csr_fit_check_reports_what_it_decided_on(monkeypatch):
-    from impurityModel.ed import gf_solvers
-
-    basis = _excited_basis(np.inf)
-    monkeypatch.setattr(gf_solvers, "resident_set_bytes", lambda: 10**9)
-    report = {}
-    assert gf_solvers._frozen_csr_fits(basis, _siam_6(), 10**10, None, report=report)
-    assert report["n_local"] == len(basis.local_basis)
-    assert report["rss"] == 10**9 and report["budget"] == 10**10
-    assert report["fanout"] > 0.0
-    expected = gf_solvers._frozen_matrix_need(report["n_local"], report["fanout"], basis.size, 1, 1)
-    assert report["need"] == pytest.approx(expected)
-    # The guard off decides nothing, so there is nothing to report.
-    empty = {}
-    assert gf_solvers._frozen_csr_fits(basis, _siam_6(), None, None, report=empty)
-    assert empty == {}
+    basis, op = _excited_basis(np.inf), _siam_6()
+    assert gf_solvers._frozen_matrix_fits(basis, op), "no limit"
+    need = gf_solvers._frozen_matrix_need(len(basis.local_basis), gf_solvers.mean_fanout(basis, op), basis.size, 1, 1)
+    for left, fits in ((need, True), (need - 1, False)):
+        basis.memory_limit = MemoryLimit(left)
+        assert gf_solvers._frozen_matrix_fits(basis, op) == fits
 
 
 def test_the_frozen_matrix_need_counts_the_exchange_buffers_on_more_than_one_rank():
@@ -567,40 +556,32 @@ def test_the_frozen_matrix_need_counts_the_exchange_buffers_on_more_than_one_ran
 
 
 @pytest.mark.mpi
-def test_the_csr_fit_check_runs_on_every_rank_including_empty_ones(monkeypatch):
-    """A rank that owns no determinant still enters both reductions, and all ranks agree."""
+def test_the_frozen_matrix_fits_on_all_ranks_or_none_including_empty_ones(empty_node):
+    """A rank that owns no determinant still enters every reduction, and all ranks agree: the fan-out is the mean over
+    all of them, and the need the mean on a node."""
     from impurityModel.ed import gf_solvers
 
     comm = MPI.COMM_WORLD
-    basis = _excited_basis(np.inf, comm=comm)
-    monkeypatch.setattr(gf_solvers, "resident_set_bytes", lambda: 10**9)
-    for budget in (10**10, 10**9 + 1):
-        report = {}
-        fits = gf_solvers._frozen_csr_fits(basis, _siam_6(), budget, comm, report=report)
-        assert len(set(comm.allgather(fits))) == 1, "the decision must be the same on every rank"
-        reports = comm.allgather(report)
-        assert all(r == reports[0] for r in reports), "the report is the reduced worst case, identical everywhere"
-        assert reports[0]["n_local"] == max(comm.allgather(len(basis.local_basis)))
-    assert fits is False and reports[0]["need"] > 1
+    basis, op = _excited_basis(np.inf, comm=comm), _siam_6()
+    fanout = gf_solvers.mean_fanout(basis, op)
+    assert len(set(comm.allgather(fanout))) == 1 and fanout > 1
+    need = gf_solvers._frozen_matrix_need(len(basis.local_basis), fanout, basis.size, comm.size, 1)
+    mean = sum(comm.allgather(int(need))) / comm.size
+    for left, fits in ((mean + 1, True), (mean - 1, False)):
+        basis.memory_limit = MemoryLimit(left, node_ranks=comm.size)
+        assert comm.allgather(gf_solvers._frozen_matrix_fits(basis, op)) == [fits] * comm.size
 
 
 @pytest.mark.mpi
-def test_a_decision_line_is_printed_on_accept_and_decline(monkeypatch, capsys):
-    from impurityModel.ed import memory_estimate
-
+@pytest.mark.parametrize("left, mode", [(2**40, "discovered"), (1, "retained")])
+def test_the_choice_of_the_matrix_is_printed_with_its_numbers(left, mode, empty_node, capsys):
     comm = MPI.COMM_WORLD
-    monkeypatch.setattr(memory_estimate, "current_rss_bytes", lambda: 10**9)
-    # Auto never pre-commits to "none" from the cap-priced estimate: both budgets are announced as "retained".
-    # (This tiny P may or may not fit at the freeze (it does at -n 1, the freeze declines it at -n 2); the decline
-    # is pinned by test_the_decision_uses_the_csr_budget_the_gf_stage_put_on_the_basis, the freeze fallback by
-    # test_auto_prices_retained_and_the_freeze_falls_back_to_matrix_free_when_p_does_not_fit.)
-    for budget, announced, ran in ((10**10, "retained", ("retained",)), (10**9 + 1, "retained", ("retained", "none"))):
-        capsys.readouterr()
-        _g, info = _run_capped(12, comm=comm, memory_budget=budget, verbose=True)
-        out = capsys.readouterr().out
-        assert info["engine"] in ran
-        if comm.rank == 0:
-            assert f"GF matvec mode {announced}" in out and "fan-out" in out and "need" in out
+    capsys.readouterr()
+    _run_capped(11, comm=comm, memory=MemoryLimit(left, node_ranks=comm.size), prune_tol=1e-3, verbose=True)
+    out = capsys.readouterr().out
+    if comm.rank == 0:
+        assert f"GF matvec mode {mode}: with the matrix of 11 determinants (the cap)" in out
+        assert "elements each, a rank would hold" in out and "and may hold" in out
 
 
 @pytest.mark.mpi

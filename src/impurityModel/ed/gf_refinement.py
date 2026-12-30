@@ -116,6 +116,9 @@ REFINE_TOL = 1e-3
 #: missing and the self-energy still off by 0.04 against 5e-11 at 1e-4. On SMO unit 7, 1e-4 -> 2e-5 takes the error of G
 #: at the bath resonance (-0.28) from 1.6e-4 to 2.0e-5 for 512 more rows (of 337k) and the same refinement time (392 s).
 GROW_TOL = 2e-5
+#: Why grow mode ended before it was settled, as the record and the log have it (``record["stopped"]``).
+STOPPED_AT_THE_CAP = "no room under the cap"
+STOPPED_BY_MEMORY = "the next admission would not fit in the memory"
 REFINE_SWAP = 0.10
 #: The residual the recurrence-fed scoring solutions must reach, and whether the shifts are weighted by ``|G_0^-1|^2``.
 #: Harness switches (``freeze_replay`` sets them identically on every rank), not user options, until measured: a
@@ -435,9 +438,10 @@ def _select_grow(matrix, scores, budget, k_cap, fits=None):
     nothing is admitted (the unit is settled). Otherwise the rows above :func:`collective_mass_cutoff` at ``budget`` are
     admitted, so what is left out sums to at most ``budget``: many rows that each score too little to matter alone but
     together carry the resonance go in together, which a per-row threshold would drop. ``k_cap`` (the room left under
-    the cap) and ``fits(k)`` (the memory budget, replicated and collective) bound the number; when they bind, the ``k``
-    best rows go in (:func:`collective_top_k_mask`, rank-count-invariant), ``k`` halved until it fits. ``stopped`` names
-    why nothing was admitted when it was not settled (``None`` otherwise). **Collective.**"""
+    the cap) and ``fits(k)`` (the memory that is left, replicated and collective) bound the number; when they bind, the
+    ``k`` best rows go in (:func:`collective_top_k_mask`, rank-count-invariant), ``k`` halved until it fits. ``stopped``
+    is why nothing was admitted when it was not settled (:data:`STOPPED_AT_THE_CAP`, :data:`STOPPED_BY_MEMORY`), else
+    ``None``. **Collective.**"""
     from impurityModel.ed.manybody_basis import collective_mass_cutoff, collective_top_k_mask
 
     comm = matrix.comm
@@ -457,7 +461,7 @@ def _select_grow(matrix, scores, budget, k_cap, fits=None):
     while k > 0 and fits is not None and not fits(k):
         k //= 2
     if k <= 0:
-        return [], remaining, "room" if k_cap <= 0 else "memory"
+        return [], remaining, STOPPED_AT_THE_CAP if k_cap <= 0 else STOPPED_BY_MEMORY
     take = above if k == n_above else collective_top_k_mask(cand, _LazyKeys(matrix, f_slots), k, comm) & (cand > 0.0)
     return matrix.keys_of(f_slots[take]), remaining, None
 
@@ -598,8 +602,8 @@ def refine_frozen_unit(
     ``room`` (``None``: swap mode) is the number of determinants the unit may still add, for a pruned unit the cap
     did not freeze: a round then only *admits* discovered determinants and retires nothing. It admits by the cumulative
     cut of :func:`_select_grow` (everything above the score mass ``GROW_TOL * scale_gain`` that may be left out), at
-    most ``room`` in all and as many as ``fits(k)`` (replicated, collective: ``k`` more determinants stay inside the
-    memory budget) allows; the unit stops when the mass left out is within the budget, or on room or memory
+    most ``room`` in all and as many as ``fits(k)`` allows (replicated, collective: there is memory for ``k`` more
+    determinants); the unit stops when the mass left out is within the cut's budget, or on room or memory
     (``record["stopped"]``). ``spec.swap`` is not used in grow mode.
 
     Round ``n`` scores the retained and discovered determinants from the accumulator's solutions
@@ -667,10 +671,7 @@ def refine_frozen_unit(
             retire = np.zeros(0, dtype=np.int64)
             admit, gain, why = _select_grow(matrix, scores, grow_tol * scale_gain, room - swapped_total, fits)
             if why is not None:
-                record["stopped"] = {
-                    "room": "no room under the cap",
-                    "memory": "the next admission would exceed the memory budget",
-                }[why]
+                record["stopped"] = why
         else:
             retire, admit, gain = _select_swap(matrix, scores, exempt, k_max)
         record["gain"].append(gain)

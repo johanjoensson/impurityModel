@@ -32,25 +32,28 @@ basis inherits the same numeric ``truncation_threshold``, so each rank's share o
 unit basis is ``threshold / (ranks / n_colors)`` — parallel units multiply per-rank
 memory accordingly. The split site enforces this: ``gf_units._colors_affording`` cuts the
 color count until every color's real rank count affords the unit cap
-(:func:`max_unit_dets_within_budget`).
+(:func:`max_unit_dets`).
 
-The available-memory probe respects the enforced cgroup memory limit (SLURM ``--mem``
-and shared-node allocations), taking the minimum of ``MemAvailable`` and the cgroup
-headroom. Unmodeled at-scale overheads (MPI library buffers, transient redistribution
-buffers) are absorbed by ``DEFAULT_MEMORY_SAFETY``.
+What memory there is, and what the ranks hold of it, is measured in :mod:`~impurityModel.ed.node_memory`; this module
+only predicts. What a prediction misses is caught by those measurements while a basis grows.
 """
 
 import math
-import os
-import weakref
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import pairwise
 from math import ceil, exp, log, log2
 
 from mpi4py import MPI
 
 from impurityModel.ed import config
+from impurityModel.ed.node_memory import (
+    MemoryLimit,
+    current_rss_bytes,
+    peak_rss_bytes,
+    reset_peak_rss,
+    settle_memory_limit,
+)
 
 # sizeof(pair<SlaterDeterminant, complex<double>>) in the flat_map entry array:
 # a std::vector<uint64_t> header (24 B) + complex<double> (16 B).
@@ -111,7 +114,7 @@ _UNMEASURED_NNZ_PER_STATE = 100
 #
 # monotone decreasing, log-log slope -0.167. Production caps are >= 100x the largest basis
 # measured, so extrapolating would put this near 3.7 -- but this module does not extrapolate past
-# its measured range (see `_routing_skew_factor`, which clamps for the same reason), and clamping
+# its measured range, and clamping
 # at the largest measured anchor OVER-predicts relative to the trend, which is the safe direction.
 # 8.1 is that anchor, rounded up.
 #
@@ -189,20 +192,10 @@ _SELECTION_BYTES_PER_PAIR = 50
 # throwaway ``dict.fromkeys`` -- which is why ``ManyBodyState.from_keys`` exists.
 #
 # Direction of risk, stated because it is the unsafe direction: lowering this constant makes
-# ``suggest_gs_truncation_threshold`` return *larger* caps. The measured-RSS trip-wire
-# (``GS_MEMORY_BUDGET_SAFETY``) and ``DEFAULT_MEMORY_SAFETY`` are what stand between a wrong
-# value here and an OOM; this constant is not a safety margin and should not be used as one.
+# ``suggest_gs_truncation_threshold`` return *larger* caps. The measurements taken while a basis
+# grows (``node_memory.MemoryLimit``) are what stands between a wrong value here and an OOM; this
+# constant is not a safety margin and should not be used as one.
 _PY_BASIS_OVERHEAD_BYTES = 161
-
-#: Fraction of the available per-rank RAM the sizing helpers budget by default; the rest
-#: absorbs transient matvec fanout, allocator slack, unmodeled overheads (MPI buffers), and
-#: hash-partition skew: ``estimate_gs_peak_bytes``'s ``replicated_bytes`` term approximates
-#: the Phase 1 chunked matvec transient's true bound, ``max(counts)`` over *all* ranks, with
-#: *this* rank's own ``local`` share (``doc/plans/dc_smo_performance.md``) -- exact only for a
-#: perfectly balanced hash partition. A rank computing its own estimate cannot see another
-#: rank's share, so no closed-form correction is possible without measuring the real partition
-#: at plan time; this margin is what stands in for it.
-DEFAULT_MEMORY_SAFETY = 0.5
 
 #: Certify every sector solve (:mod:`impurityModel.ed.sector_solver`): split the seed by the hard
 #: symmetry labels ``H`` conserves, expand every symmetry class inside the seed window, keep the lowest.
@@ -211,48 +204,6 @@ DEFAULT_MEMORY_SAFETY = 0.5
 #: excited level, up to 0.17 high). False restores the single expansion. Read here (it prices the
 #: ranking cap) and by :mod:`impurityModel.ed.groundstate`. Tests patch it.
 SECTOR_CERTIFY = True
-
-
-def backstop_fraction(safety):
-    """The share of the free memory the RSS backstop allows: halfway between the cap model's ``safety`` and all of it.
-
-    The cap is sized so that the model's predicted growth fits ``safety * available``. The backstop has to sit above
-    that, or the guard trips on a basis the model sized as fitting (UO2, 2026-12: the guard's old
-    ``safety * (available + resident)`` gave half the model's growth room and cut the cap from 258k to 170k), and
-    below all of ``available``, which is the kernel's limit. Halfway leaves the model a 1/safety - 1 (100% at the
-    default) under-prediction margin before the backstop fires, and the rest of the free memory still unused.
-    """
-    return 0.5 * (1.0 + float(safety))
-
-
-@dataclass(frozen=True)
-class MemoryBudget:
-    """One collective memory sample, taken when a calculation's cap is resolved: per rank, in bytes.
-
-    ``available`` is the free memory (MIN over ranks), ``resident`` this process's resident set (MAX over ranks, with
-    shared memory charged per node as the guard does). ``growth`` is what the cap model sizes the ground state to;
-    ``backstop(safety)`` is the absolute RSS ceiling of the ground state's guard, an emergency stop above it.
-    Replicated.
-    """
-
-    available: float
-    resident: float
-    safety: float = DEFAULT_MEMORY_SAFETY
-
-    @property
-    def growth(self):
-        return self.safety * self.available
-
-    def backstop(self, safety=None):
-        return self.resident + backstop_fraction(self.safety if safety is None else safety) * self.available
-
-
-def sample_memory_budget(comm, safety=DEFAULT_MEMORY_SAFETY):
-    """A :class:`MemoryBudget` of this moment. Collective on ``comm``: every rank, unconditionally."""
-    with shared_memory_accounting(ranks_per_node(comm)):
-        available = available_bytes_per_rank(comm)
-        resident = resident_bytes_per_rank(comm)
-    return MemoryBudget(float(available), float(resident), float(safety))
 
 
 @dataclass(frozen=True)
@@ -274,16 +225,16 @@ class CapPolicy:
     from_memory : bool
         ``False`` only for a finite cap the user set. Everything else -- auto, and
         ``unlimited`` -- lets the memory guards hold a basis below its cap.
-    budget : MemoryBudget or None
-        The memory sample the cap was resolved against (:func:`resolve_cap_policy`), which the
-        ground state's RSS guard reads its backstop from (``groundstate.expand_memory_budget``), so the
-        cap and the guard price one and the same memory. ``None`` until resolved. Not compared.
+    memory : MemoryLimit or None
+        The limit the cap was sized to (:func:`resolve_cap_policy`), which the solves under this policy check
+        themselves against (:meth:`watch`), so that the cap and the checks go by one and the same memory. ``None``
+        until resolved. Not compared.
     """
 
     gs: object = None
     gf: object = None
     from_memory: bool = True
-    budget: object = field(default=None, compare=False)
+    memory: MemoryLimit | None = field(default=None, compare=False)
 
     @classmethod
     def coerce(cls, value):
@@ -309,6 +260,15 @@ class CapPolicy:
         if self.gs is not None and not self.gs < float("inf"):
             return "unlimited"
         return "auto"
+
+    def watch(self, comm):
+        """The :class:`~impurityModel.ed.node_memory.MemoryLimit` a solve under this policy checks itself against as
+        its basis grows; ``None`` when the checks are switched off. Only a warning when the user has set the cap.
+
+        **Collective on** ``comm``: a policy whose cap was never resolved (a plain number passed down) has no limit
+        yet, and one is settled here."""
+        memory = settle_memory_limit(comm) if self.memory is None else self.memory
+        return replace(memory, enforced=self.from_memory) if memory.watched else None
 
 
 class CapLedger:
@@ -375,28 +335,6 @@ def cap_value(value):
     return value.gs if isinstance(value, CapPolicy) else value
 
 
-# cgroup v1 reports "no limit" as a huge number (PAGE_COUNTER_MAX); anything this large
-# is unlimited in practice.
-_CGROUP_UNLIMITED = 1 << 60
-
-#: Communicator attribute holding this communicator's ranks-per-node count.
-#:
-#: Not a module-level ``dict`` keyed by ``comm.py2f()``: that handle is an MPI *Fortran handle*, and MPI
-#: is free to **reuse it once the communicator is freed** -- which this stack does in several places
-#: (``manybody_basis.Basis.free_comm``, ``mpi_comm``'s evictions, and ``available_bytes_per_rank``'s own
-#: ``shared.Free()``). A recycled handle would read back the previous communicator's count, scaling every
-#: memory budget derived from it by the ratio of their ranks-per-node.
-#:
-#: An MPI attribute is destroyed with the communicator it is attached to, so staleness is
-#: impossible by construction. No copy function is registered, so a ``Dup`` re-derives its own
-#: value rather than inheriting one -- correct either way here, and the cheaper assumption to
-#: defend.
-try:
-    _RANKS_PER_NODE_KEYVAL = MPI.Comm.Create_keyval()
-except Exception:  # pragma: no cover - an MPI without attribute caching
-    _RANKS_PER_NODE_KEYVAL = None
-
-
 def _retains_krylov(reort):
     """Whether a reort setting (``True``/``False``; ``None`` counts as ``False``) retains the Krylov store."""
     return bool(reort)
@@ -454,77 +392,12 @@ def bytes_per_determinant(n_spin_orbitals):
     return _FLAT_MAP_ENTRY_BYTES + _key_heap_bytes(n_spin_orbitals)
 
 
-# `SlaterDeterminant::routing_hash` is deliberately locality-preserving, not dispersing (see
-# its own comment): a fixed-electron-number charge sector lives on a restricted popcount
-# lattice, so `hash % ranks` is not uniform and the skew GROWS with rank count. Measured
-# directly (not fitted) on 20,000 real determinants from the SrMnO3 workload against a
-# uniform-null Monte-Carlo baseline, cross-validated against two independent GS solves'
-# reported `local[min,max]` (doc/plans/dc_smo_memory.md, "routing_hash is deliberately
-# non-uniform"): the busiest rank's share over the mean share, at rank count:
-_ROUTING_SKEW_ANCHORS = (
-    (2, 1.002),
-    (4, 1.077),
-    (8, 1.092),
-    (16, 1.378),
-    (64, 1.808),
-    (128, 1.901),
-    (256, 2.790),
-)
-
-# The same measurement for ``IMPURITYMODEL_ROUTING_HASH=orbital`` (one weight per orbital), made on a
-# synthetic LMO-shaped basis (10 impurity + 22 bath orbitals, <= 4 valence holes, 439,275 determinants;
-# `test_routing_hash.py`): measured 1.0 / 1.002 / 1.003 / 1.003 / 1.006 / 1.031 / 1.044. The upper ranks
-# carry margin for the Poisson noise of a smaller per-rank count, so they are rounded up, not copied.
-_ROUTING_SKEW_ANCHORS_ORBITAL = (
-    (2, 1.005),
-    (4, 1.01),
-    (8, 1.01),
-    (16, 1.02),
-    (64, 1.03),
-    (128, 1.05),
-    (256, 1.08),
-)
-
-
-def _routing_skew_factor(ranks):
-    """Measured max/mean local-determinant-count ratio at ``ranks`` (:data:`_ROUTING_SKEW_ANCHORS`).
-
-    Mode-aware: under ``IMPURITYMODEL_ROUTING_HASH=orbital`` the anchors are
-    :data:`_ROUTING_SKEW_ANCHORS_ORBITAL` (balanced hash, <= 1.08), so the automatic caps rise accordingly.
-
-    Log-log interpolated between the measured anchors (the skew is a measurement at each
-    rank count, not a fitted curve -- ``doc/plans/dc_smo_memory.md`` explicitly found no
-    power law that survives extrapolation for the *related* local-count-response exponent,
-    so this deliberately does not extrapolate either): outside ``[2, 256]`` it clamps to the
-    nearest anchor rather than guess beyond the measured range. ``ranks <= 1`` is not a
-    partition at all, so the ratio is exactly 1 by definition.
-    """
-    ranks = int(ranks)
-    if ranks <= 1:
-        return 1.0
-    anchors = _ROUTING_SKEW_ANCHORS_ORBITAL if config.ROUTING_HASH.get() == "orbital" else _ROUTING_SKEW_ANCHORS
-    lo_r, lo_s = anchors[0]
-    hi_r, hi_s = anchors[-1]
-    if ranks <= lo_r:
-        return lo_s
-    if ranks >= hi_r:
-        return hi_s
-    x = log2(ranks)
-    for (r0, s0), (r1, s1) in pairwise(anchors):
-        x0, x1 = log2(r0), log2(r1)
-        if x0 <= x <= x1:
-            t = (x - x0) / (x1 - x0)
-            return exp(log(s0) + t * (log(s1) - log(s0)))
-    return hi_s  # unreachable given the clamps above
-
-
 def _gf_chunk_divisor(n_chunks):
     """Measured bound the row-chunked apply puts on the matvec fanout transient at
     ``n_chunks`` chunks (:data:`_GF_CHUNK_DIVISOR_ANCHORS`).
 
-    Same anchor-and-clamp shape as :func:`_routing_skew_factor`, and for the same reason: these
-    are measurements at each chunk count, not a fitted curve, so outside the measured ``[1, 8]``
-    this clamps to the nearest anchor rather than guess. ``None`` or ``<= 1`` means the one-shot
+    These are measurements at each chunk count, not a fitted curve, so outside the measured ``[1, 8]``
+    the nearest one is taken rather than a guess. ``None`` or ``<= 1`` means the one-shot
     path (``APPLY_ROW_CHUNKS=1``), which bounds nothing, so the divisor is exactly 1.
     """
     if n_chunks is None:
@@ -598,22 +471,9 @@ def estimate_gf_peak_bytes(
     reort : bool
         Whether the run fully reorthogonalizes; ``True`` retains the Krylov store.
     ranks : int
-        MPI ranks sharing this basis (the unit's sub-communicator size under
-        ``run_units_distributed``). Peak bytes scale with the *binding* rank, not the
-        mean: ``local_rows`` is the mean local determinant count times
-        :func:`_routing_skew_factor`, ``routing_hash``'s measured max/mean skew at this
-        rank count -- the OOM killer fires on the heaviest rank's share of a hash-
-        distributed basis, not the average one. This is why a color split into few ranks
-        (a small unit under ``run_units_distributed``) is not simply "mean x safety
-        margin": the skew is small at few ranks (1.08x at 4) and large at many (2.79x at
-        256), so it must be evaluated at the unit's own rank count, not the job's.
-        :func:`estimate_gs_peak_bytes` deliberately does **not** apply this factor: the
-        ground-state solve spans the full communicator, its measured skew there (1.62x
-        on the SrMnO3 archive's own final cycle) sits inside ``DEFAULT_MEMORY_SAFETY``,
-        and the cap it produces is what the whole double-counting search is calibrated
-        against -- moving it would change ``dc_search.resolve_cap_at_max``'s behaviour on
-        every DC iteration, a much larger change than this function's docstring should
-        decide by itself.
+        MPI ranks sharing this basis (the unit's sub-communicator size under ``run_units_distributed``). The price
+        is a rank's mean share: what the ranks of a node hold is compared with their limit together
+        (:meth:`node_memory.MemoryLimit.room`), so an uneven spread over them does not count.
     n_blocks : int, optional
         Krylov blocks retained at ``reort on``. Defaults to the invariant-subspace
         bound ``ceil(n_dets / block_width)`` (worst case).
@@ -631,7 +491,7 @@ def estimate_gf_peak_bytes(
     int
         Predicted per-rank peak bytes.
     """
-    local_rows = ceil(n_dets / max(1, ranks) * _routing_skew_factor(ranks))
+    local_rows = ceil(n_dets / max(1, ranks))
     key_heap = _key_heap_bytes(n_spin_orbitals)
     basis_bytes = local_rows * (bytes_per_determinant(n_spin_orbitals) + _PY_BASIS_OVERHEAD_BYTES)
     row_bytes = _COMPLEX_BYTES * block_width + key_heap + _SD_STRUCT_BYTES
@@ -773,9 +633,7 @@ def estimate_gs_peak_bytes(
     distributed, ~1/ranks per rank), the array kernel's chunked reduce-scatter matvec
     transient (``_block_ops.pxi``'s ``block_apply``, post row-chunking: bounded by
     ``max(counts)`` -- the largest single rank's local row/column count under the hash
-    partition, approximated here as ``local`` since a materially skewed partition, not
-    ``global_N``, is now the risk this term misses -- see :data:`DEFAULT_MEMORY_SAFETY`,
-    which is what absorbs it: this function has no way to see another rank's share), the
+    partition, approximated here by the mean ``local``), the
     retained dense Krylov blocks at the ground-state default ``reort=True``, and the
     CIPSI selection round's own transient (``selection_bytes`` below).
 
@@ -869,7 +727,7 @@ def estimate_gs_peak_bytes(
     # `_candidates_of` / `_score_candidates`.
     # Calibrated against the one-shot apply; the row-chunked default (APPLY_ROW_CHUNKS=4)
     # holds ~1/2.8 of that on the step that set the constant, so this is now an upper bound
-    # (deliberately: the model's failure mode was optimism, see GS_MEMORY_BUDGET_SAFETY).
+    # (deliberately: the model's failure mode was optimism).
     selection_bytes = local * selection_fanout * block_width * _SELECTION_BYTES_PER_PAIR
     class_phase = basis_bytes + csr_bytes + replicated_bytes + krylov_bytes + selection_bytes
     if window_states <= 0:
@@ -893,289 +751,15 @@ def estimate_gs_peak_bytes(
     return max(class_phase, window_phase)
 
 
-def _read_cgroup_int(path):
-    """Integer content of a cgroup file; ``None`` on missing file or non-numeric (``max``)."""
-    try:
-        with open(path) as f:
-            text = f.read().strip()
-    except OSError:
-        return None
-    return int(text) if text.isdigit() else None
-
-
-def _cgroup_available_bytes(proc_path="/proc/self/cgroup", v2_root="/sys/fs/cgroup", v1_root="/sys/fs/cgroup/memory"):
-    """Tightest memory headroom (limit - current usage) over this process's cgroup ancestors.
-
-    Job schedulers (SLURM) enforce ``--mem`` through cgroup limits, which can sit far
-    below the node's ``MemAvailable`` on shared allocations. Handles cgroup v2
-    (``memory.max``/``memory.current``) and v1 (``memory.limit_in_bytes``/
-    ``memory.usage_in_bytes``); returns ``None`` when no limit applies (unlimited,
-    non-Linux, or unreadable hierarchy).
-    """
-    try:
-        with open(proc_path) as f:
-            lines = f.read().splitlines()
-    except OSError:
-        return None
-    headroom = None
-    for line in lines:
-        parts = line.split(":", 2)
-        if len(parts) != 3:
-            continue
-        hierarchy_id, controllers, cgroup_path = parts
-        if hierarchy_id == "0" and not controllers:
-            base, limit_name, usage_name = v2_root, "memory.max", "memory.current"
-        elif "memory" in controllers.split(","):
-            base, limit_name, usage_name = v1_root, "memory.limit_in_bytes", "memory.usage_in_bytes"
-        else:
-            continue
-        stop = os.path.normpath(base)
-        node = os.path.normpath(os.path.join(base, cgroup_path.lstrip("/")))
-        while node.startswith(stop):
-            limit = _read_cgroup_int(os.path.join(node, limit_name))
-            if limit is not None and limit < _CGROUP_UNLIMITED:
-                usage = _read_cgroup_int(os.path.join(node, usage_name)) or 0
-                headroom = min(headroom, max(0, limit - usage)) if headroom is not None else max(0, limit - usage)
-            if node == stop:
-                break
-            node = os.path.dirname(node)
-    return headroom
-
-
-def _node_available_bytes():
-    """Available bytes on this node, respecting the enforced cgroup limit.
-
-    The minimum of ``MemAvailable`` from /proc/meminfo (sysconf fallback) and the
-    cgroup memory headroom (:func:`_cgroup_available_bytes`) — the latter is what the
-    kernel OOM-kills against under a scheduler-constrained allocation.
-    """
-    available = None
-    try:
-        with open("/proc/meminfo") as f:
-            for line in f:
-                if line.startswith("MemAvailable:"):
-                    available = int(line.split()[1]) * 1024
-                    break
-    except OSError:
-        pass
-    if available is None:
-        available = os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
-    cgroup = _cgroup_available_bytes()
-    return available if cgroup is None else min(available, cgroup)
-
-
-def available_bytes_per_rank(comm=None):
-    """Available RAM per MPI rank, consistent across the communicator.
-
-    .. warning:: **Collective on** ``comm``: every rank must call this (it splits a
-       shared-memory sub-communicator to count ranks per node and min-reduces the
-       result). Never gate the call on rank-local state.
-
-    The node's ``MemAvailable`` is divided by the number of ranks on that node
-    (``MPI.COMM_TYPE_SHARED`` split, freed immediately at this synchronized point; the
-    ranks-per-node count is cached **on the communicator**, as an MPI attribute, so it cannot
-    outlive it -- see :data:`_RANKS_PER_NODE_KEYVAL`). The global minimum is returned so all ranks
-    agree on one budget.
-
-    Parameters
-    ----------
-    comm : MPI communicator, optional
-        ``None`` means serial: the node's available bytes are returned directly.
-
-    Returns
-    -------
-    int
-        Available bytes per rank (communicator-wide minimum).
-    """
-    node_bytes = _node_available_bytes()
-    if comm is None or comm.size == 1:
-        return node_bytes
-    return comm.allreduce(node_bytes // max(1, ranks_per_node(comm)), op=MPI.MIN)
-
-
-def ranks_per_node(comm):
-    """Ranks of ``comm`` sharing this rank's node (1 for ``None``), cached on the communicator.
-
-    .. warning:: **Collective on** ``comm`` the first time (a ``COMM_TYPE_SHARED`` split, freed at
-       once); afterwards it reads the cached attribute. A sub-communicator counts only its own
-       ranks on the node -- a GF colour's count is not the node's -- so callers that divide the
-       node's memory take it from the full communicator.
-    """
-    if comm is None or comm.size == 1:
-        return 1
-    ranks_on_node = None if _RANKS_PER_NODE_KEYVAL is None else comm.Get_attr(_RANKS_PER_NODE_KEYVAL)
-    if ranks_on_node is None:
-        shared = comm.Split_type(MPI.COMM_TYPE_SHARED)
-        ranks_on_node = shared.size
-        shared.Free()
-        if _RANKS_PER_NODE_KEYVAL is not None:
-            comm.Set_attr(_RANKS_PER_NODE_KEYVAL, ranks_on_node)
-    return int(ranks_on_node)
-
-
-def absolute_rss_budget(safety, available, resident_bytes):
-    """The rank's share of node RAM as an **absolute** RSS ceiling: ``safety * (available +
-    resident)``.
-
-    ``available_bytes_per_rank`` is ``MemAvailable / ranks_on_node`` -- memory that is *free*,
-    already net of what this process holds. ``safety * available`` is therefore an *increment*
-    allowance, and comparing it against a process's *absolute* RSS mixes two quantities. Adding
-    ``resident`` back before applying ``safety`` recovers the rank's whole share, which is what
-    an absolute RSS reading may be measured against.
-
-    That confusion is not hypothetical: it pinned the SrMnO3 cubic gap-DC search at its seed
-    basis in every sector after the first, because the process sat at 2.5 GiB resident against a
-    ``0.5 * 4.9 = 2.45 GiB`` budget and the guard read negative headroom before doing any work
-    (``doc/plans/dc_smo_memory.md``, round 9).
-
-    ``resident_bytes`` of ``None`` or ``0`` degrades to ``safety * available``, the pre-2026-09
-    behaviour, so a caller that cannot measure its own RSS is no worse off than before.
-
-    **On the reduction directions**: production callers pass a MIN-reduced ``available``
-    (:func:`available_bytes_per_rank`) and a MAX-reduced ``resident``
-    (:func:`resident_bytes_per_rank`). That is deliberately the worst case on both terms, and it
-    means the sum is *not* any single rank's quantity -- do not reason about it as one.
-    """
-    resident = 0.0 if resident_bytes is None else max(0.0, float(resident_bytes))
-    return safety * (float(available) + resident)
-
-
-def _resident_adjusted_budget(safety, available, resident_bytes):
-    """The head*room* form of :func:`absolute_rss_budget`: how much more this process may add.
-
-    ``safety * available`` by default, tightened to ``absolute_rss_budget(...) - resident`` when
-    ``resident_bytes`` is given (see :func:`max_unit_dets_within_budget`'s ``resident_bytes``
-    parameter for the derivation), and floored at ``(1 - safety) * safety * available``.
-
-    **The floor, and why not the old fallback.** The headroom ``safety * available - (1 - safety)
-    * resident`` falls linearly with the resident set and reaches zero at ``resident =
-    safety * available / (1 - safety)``. It used to fall back to the full ``safety * available``
-    past that point, so a process that was *heavier* got the *loosest* budget -- a 40x jump
-    across the zero crossing, and the regime a ground-state guard event leaves behind. It also
-    must not shrink to zero: that caps a Green's-function unit at one determinant, which is
-    garbage physics rather than safety, and the resident reading counts MPI shared memory that
-    is over-counted per rank. The floor is the part of the free-memory allowance the resident
-    set cannot have consumed; the budget is continuous and never increases with ``resident``.
-    What is actually allocated is policed at run time by the measured guards, not by this.
-
-    Callers that compare against an *absolute* RSS reading want :func:`absolute_rss_budget`
-    instead; the two differ by exactly ``resident``, and picking the wrong one is the defect
-    described there.
-    """
-    budget = safety * available
-    if resident_bytes is not None and resident_bytes > 0:
-        headroom = absolute_rss_budget(safety, available, resident_bytes) - float(resident_bytes)
-        budget = max(headroom, max(0.0, 1.0 - safety) * safety * available)
-    return budget
-
-
-def resident_bytes_per_rank(comm=None):
-    """This process's resident set (:func:`resident_set_bytes`), MAX-reduced over ``comm``.
-
-    .. warning:: **Collective on** ``comm``. Every rank must reach it; never gate the call on
-       rank-local state (CLAUDE.md's MPI rules). The lowercase ``allreduce`` is safe here only
-       because the payload is a plain Python ``int`` -- an ndarray payload deadlocks
-       (see the ``mpi4py`` lowercase-allreduce note).
-
-    MAX rather than mean: the budget has to hold on the heaviest rank, and ``routing_hash`` is
-    deliberately locality-preserving, so the busiest rank owns ~2.79x the mean at 256 ranks.
-    """
-    resident = resident_set_bytes()
-    if comm is None or comm.size == 1:
-        return resident
-    return comm.allreduce(resident, op=MPI.MAX)
-
-
-def max_unit_dets_within_budget(
-    n_spin_orbitals,
-    block_width,
-    reort,
-    ranks,
-    comm,
-    safety=DEFAULT_MEMORY_SAFETY,
-    krylov_dtype=None,
-    resident_bytes=None,
-    row_fanout=None,
-):
-    """Largest per-unit ``truncation_threshold`` whose predicted GF peak fits ``ranks`` ranks.
-
-    .. warning:: **Collective on** ``comm`` (calls :func:`available_bytes_per_rank`).
-
-    The unit-level inversion of :func:`estimate_gf_peak_bytes` (which is where
-    :func:`_routing_skew_factor` lives): given the rank count of the color a unit actually
-    landed on, the largest cap that basis can fill. ``gf_units`` uses it both ways round -- to
-    size an auto GF cap for the colors it has, and to cut the color count until every color can
-    afford a given cap (``_colors_affording``).
-
-    ``resident_bytes`` is what the process already holds at GF entry; with it the budget is the
-    resident-adjusted headroom (:func:`_resident_adjusted_budget`), the one the GF memory guard
-    then polices.
-
-    Exponential search then bisection (:func:`_largest_fitting`).
-
-    Parameters
-    ----------
-    n_spin_orbitals : int
-        Determinant bit width.
-    block_width : int
-        Widest unit's seed count (GF block width) about to run on this color.
-    reort : bool or None
-        GF reorthogonalization mode.
-    ranks : int
-        Ranks in this unit's color -- the color's own ``split_basis.comm.size`` at the split
-        site, **not** ``comm.size`` and **not** the mean ``comm.size // n_colors``
-        (``_pack_units`` apportions ranks proportionally to bin mass, so colors differ).
-    comm : MPI communicator
-        The full communicator (``available_bytes_per_rank`` reads the per-node memory
-        budget from it; the search itself is rank-local once the budget is known).
-    safety : float
-        Fraction of available RAM to budget (default ``DEFAULT_MEMORY_SAFETY``).
-    krylov_dtype : optional
-        Krylov store dtype; ``complex64`` halves the store and so raises the cap.
-    row_fanout : float, optional
-        See :func:`estimate_gf_peak_bytes`.
-    resident_bytes : int, optional
-        What this rank already holds when the GF phase starts (``current_rss_bytes()``,
-        MAX-reduced over the communicator by the caller). ``None`` (default) reproduces the
-        pre-2026-09-14 budget, ``safety * available``, and with it this function cannot bind
-        (see above).
-
-        Given it, the budget becomes ``safety * (available + resident) - resident``: the
-        process may occupy at most ``safety`` of its total per-rank share, it already holds
-        ``resident``, so the GF phase may *add* only the difference. This is a strictly
-        tighter bound than ``safety * available`` (by ``resident * (1 - safety)``) and it is
-        the constraint the color inversion structurally cannot express -- that inversion runs
-        against *remaining* headroom, which is a snapshot taken before every rank on the node
-        grows its unit basis at once.
-
-        ``available`` is node ``MemAvailable`` divided by ranks-per-node, so it is already
-        net of what this process holds; adding ``resident`` back reconstructs the rank's total
-        share before applying ``safety`` to it. If the process is already over its safety
-        share the difference is non-positive, which would cap the GF at the 1-determinant
-        floor and silently destroy the physics; the headroom is therefore floored at
-        ``(1 - safety) * safety * available`` (see :func:`_resident_adjusted_budget`).
-
-    Returns
-    -------
-    int
-        Largest determinant count (at least 1) whose predicted per-rank GF peak, at
-        ``ranks``, fits the budget described above.
-    """
-    budget = _resident_adjusted_budget(safety, available_bytes_per_rank(comm), resident_bytes)
+def max_unit_dets(room, n_spin_orbitals, block_width, reort, ranks, krylov_dtype=None, row_fanout=None):
+    """The largest basis of a Green's-function unit on ``ranks`` ranks that is expected to need at most ``room`` bytes
+    on each of them: the inverse of :func:`estimate_gf_peak_bytes`, whose other arguments it takes. At least 1."""
 
     def fits(n):
-        return (
-            estimate_gf_peak_bytes(
-                n,
-                n_spin_orbitals,
-                block_width,
-                reort,
-                ranks=ranks,
-                krylov_dtype=krylov_dtype,
-                row_fanout=row_fanout,
-            )
-            <= budget
+        peak = estimate_gf_peak_bytes(
+            n, n_spin_orbitals, block_width, reort, ranks=ranks, krylov_dtype=krylov_dtype, row_fanout=row_fanout
         )
+        return peak <= room
 
     return _largest_fitting(fits)
 
@@ -1209,10 +793,11 @@ def log_memory_budget(
     gs_num_wanted=None,
     warn_if_over=True,
     connectivity=None,
+    memory=None,
 ):
     """Predict the ground-state peak for a cap, print it on rank 0, warn if it will not fit.
 
-    .. warning:: **Collective on** ``comm`` (calls :func:`available_bytes_per_rank`).
+    .. warning:: **Collective on** ``comm`` (without ``memory`` it asks what is free now).
        Call it unconditionally on every rank; only the printing is gated on
        ``verbose``/rank 0, so per-rank verbosity flags are safe.
 
@@ -1242,6 +827,8 @@ def log_memory_budget(
     warn_if_over : bool
         Print (at any verbosity) when the predicted peak exceeds the memory available -- for a
         cap the user set; an auto cap fits by construction.
+    memory : MemoryLimit, optional
+        The limit the cap was sized to; ``None`` settles one now.
 
     Returns
     -------
@@ -1256,7 +843,7 @@ def log_memory_budget(
     nnz_per_state, selection_fanout, window_states = _connectivity_inputs(connectivity, nnz_per_state)
     ranks = comm.size if comm is not None else 1
     rank = comm.rank if comm is not None else 0
-    available = available_bytes_per_rank(comm)
+    available = (settle_memory_limit(comm) if memory is None else memory).free
     uncapped = truncation_threshold is None or not (truncation_threshold < float("inf"))
     gs = None
     fits = False
@@ -1325,16 +912,13 @@ def suggest_gs_truncation_threshold(
     block_width=None,
     gs_num_wanted=None,
     nnz_per_state=None,
-    safety=DEFAULT_MEMORY_SAFETY,
     connectivity=None,
-    available=None,
+    room=None,
 ):
-    """Largest ground-state cap whose predicted peak (:func:`estimate_gs_peak_bytes`) fits in RAM.
+    """Largest ground-state cap whose predicted peak (:func:`estimate_gs_peak_bytes`) is at most ``room``.
 
-    ``available`` (bytes per rank, replicated) is a sample already taken (:class:`MemoryBudget`); ``None`` samples
-    one here.
-
-    .. warning:: **Collective on** ``comm`` (calls :func:`available_bytes_per_rank`).
+    ``room`` is in bytes per rank and the same on all of them (:attr:`node_memory.MemoryLimit.growth`); ``None`` takes
+    what is free now, which is **collective on** ``comm``.
 
     Sized on the ground-state path alone. The Green's-function units are sized separately, at GF
     entry, from the memory actually available then (``gf_units.run_units_distributed``), so their
@@ -1356,7 +940,8 @@ def suggest_gs_truncation_threshold(
     nnz_per_state, selection_fanout, window_states = _connectivity_inputs(
         _connectivity_or_unmeasured(connectivity), nnz_per_state
     )
-    budget = safety * (available_bytes_per_rank(comm) if available is None else float(available))
+    if room is None:
+        room = settle_memory_limit(comm).growth
     ranks = comm.size if comm is not None else 1
     return _largest_fitting(
         lambda n: (
@@ -1370,7 +955,7 @@ def suggest_gs_truncation_threshold(
                 selection_fanout=selection_fanout,
                 window_states=window_states,
             )
-            <= budget
+            <= room
         )
     )
 
@@ -1452,7 +1037,6 @@ def resolve_cap_policy(
     verbose=True,
     label="",
     log="always",
-    safety=DEFAULT_MEMORY_SAFETY,
     connectivity=None,
     ledger=None,
 ):
@@ -1481,8 +1065,6 @@ def resolve_cap_policy(
     log : {"always", "derived", "never"}
         When to run :func:`log_memory_budget`: always, only when the cap was derived here, or
         never.
-    safety : float
-        Fraction of available RAM an auto cap is sized to.
     connectivity : GsConnectivity or callable, optional
         The model's measured connectivity (:func:`~impurityModel.ed.gs_connectivity.measure_gs_connectivity`;
         a zero-argument callable is called, collectively, only if the cap is sized or logged here),
@@ -1505,12 +1087,11 @@ def resolve_cap_policy(
     if comm is not None:
         unresolved, from_memory = comm.bcast((unresolved, from_memory), root=0)
     gs = policy.gs
-    # One memory sample for the cap and the ground state's RSS guard (D1): the guard's backstop is priced from the
-    # memory the cap was sized against, not re-sampled per sector. A policy that already carries one keeps it.
-    sampled = policy.budget is not None
+    # One limit for sizing the cap and for the checks while the basis grows. A policy that carries one keeps it.
+    settled = policy.memory is not None
     if comm is not None:
-        sampled = comm.bcast(sampled, root=0)
-    budget_sample = policy.budget if sampled else sample_memory_budget(comm, safety)
+        settled = comm.bcast(settled, root=0)
+    memory = policy.memory if settled else settle_memory_limit(comm)
     if callable(connectivity) and (unresolved or log == "always"):
         # Lazily, and after the broadcast above: only a cap that is sized or reported needs the model's
         # numbers, and the measurement is collective, so every rank reaches it together.
@@ -1519,9 +1100,7 @@ def resolve_cap_policy(
         connectivity = None
     held_by_ceiling = None
     if unresolved:
-        gs = suggest_gs_truncation_threshold(
-            n_spin_orbitals, comm=comm, safety=safety, connectivity=connectivity, available=budget_sample.available
-        )
+        gs = suggest_gs_truncation_threshold(n_spin_orbitals, comm=comm, connectivity=connectivity, room=memory.growth)
         if ledger is not None:
             ceiling = ledger.ceiling if comm is None else comm.bcast(ledger.ceiling, root=0)
             if ceiling is not None:
@@ -1539,10 +1118,11 @@ def resolve_cap_policy(
             label=label,
             warn_if_over=not from_memory,
             connectivity=connectivity,
+            memory=memory,
         )
     # An auto policy leaves the GF cap unset: the Green's-function stage sizes it from its own
     # path's memory at GF entry (gf_units), independently of the ground state's.
-    resolved = CapPolicy(gs=gs, gf=policy.gf, from_memory=from_memory, budget=budget_sample)
+    resolved = CapPolicy(gs=gs, gf=policy.gf, from_memory=from_memory, memory=memory)
     if log != "never" and (comm is None or comm.rank == 0):
         # Whatever the verbosity: the one line that says which cap governs and who set it.
         prefix = f"{label}: " if label else ""
@@ -1590,199 +1170,6 @@ def describe_gs_cap(policy, held_by_ceiling=None):
         f"GS {int(policy.gs):,} (auto, sized from available memory for the ground state alone{held}; "
         f"the measured-memory guard may hold it lower){ranking}"
     )
-
-
-def _proc_status_bytes(key):
-    try:
-        with open("/proc/self/status") as f:
-            for line in f:
-                if line.startswith(key):
-                    return int(line.split()[1]) * 1024
-    except OSError:
-        pass
-    return 0
-
-
-def release_freed_heap():
-    """Return freed heap to the OS (glibc ``malloc_trim(0)``); rank-local, a no-op elsewhere.
-
-    Called between Green's-function units. The GF memory guard compares *absolute* RSS against its
-    budget, and glibc keeps a finished unit's freed arenas mapped (measured ~230 MiB per Lanczos
-    solve at 4 ranks), so without this one unit that ran near the budget would leave the next unit
-    on the same color over it from its first step -- frozen at its seeds by memory it never used.
-    Returns whether a trim was attempted.
-    """
-    try:
-        import ctypes
-
-        return bool(ctypes.CDLL("libc.so.6").malloc_trim(0) >= 0)
-    except (OSError, AttributeError):
-        return False
-
-
-def peak_rss_bytes():
-    """This process's high-water-mark RSS (``VmHWM`` from /proc/self/status); 0 if unreadable."""
-    return _proc_status_bytes("VmHWM:")
-
-
-def current_rss_bytes():
-    """This process's resident set right now (``VmRSS`` from /proc/self/status); 0 if unreadable."""
-    return _proc_status_bytes("VmRSS:")
-
-
-def rss_breakdown():
-    """This process's resident set split into ``anon``, ``file`` and ``shmem`` bytes.
-
-    ``VmRSS`` -- what :func:`current_rss_bytes` returns, and what both CIPSI memory guards measure
-    -- is the **sum** of these three, and they behave completely differently under MPI:
-
-    ``anon``
-        ``RssAnon``: this process's own heap and stacks. What a determinant basis, a Krylov store
-        or a selection round's temporaries actually cost, and the only part a code change moves.
-    ``shmem``
-        ``RssShmem``: pages of shared-memory segments this rank has *touched*. Under an MPI that
-        uses shared memory for intra-node transport these are one node-wide pool, so every rank
-        counts the same physical pages and a per-rank sum over-reports the node by the
-        ranks-per-node factor -- measured at 19.0 GiB summed against 0.39 GiB physically present
-        (``doc/plans/dc_smo_memory.md``, round 6). They also do not move ``MemAvailable``.
-    ``file``
-        ``RssFile``: mapped executables and libraries. Effectively a constant floor.
-
-    Conflating them is how round 5 concluded the ratchet was the solver's own allocations and
-    round 9 initially called the crashed run's 2.5 GiB "retained heap": it was largely ``shmem``,
-    which no allocator tuning can return (``malloc_trim`` measured 0% at 256 ranks). Any
-    attribution of a memory cost to a *site* has to look at ``anon``.
-
-    Returns a dict; values are 0 where ``/proc/self/status`` cannot be read.
-    """
-    return {
-        "anon": _proc_status_bytes("RssAnon:"),
-        "file": _proc_status_bytes("RssFile:"),
-        "shmem": _proc_status_bytes("RssShmem:"),
-    }
-
-
-def node_shmem_bytes():
-    """The node's shared memory in use (``Shmem`` from /proc/meminfo: tmpfs and shared-memory segments, each page
-    once); 0 if unreadable."""
-    try:
-        with open("/proc/meminfo") as f:
-            for line in f:
-                if line.startswith("Shmem:"):
-                    return int(line.split()[1]) * 1024
-    except OSError:
-        pass
-    return 0
-
-
-#: ``[n]``: the ranks of the whole calculation on this rank's node while a ground-state sector solve or a
-#: Green's-function stage charges shared memory per node (:func:`shared_memory_accounting`); ``[None]``: the guards
-#: measure ``VmRSS``. A one-element holder, set and restored only by that context manager.
-_SHARED_MEMORY_RANKS = [None]
-
-
-#: The live :class:`~impurityModel.ed.node_shared.NodeSharedMemory` of this process.
-_NODE_SHARED: weakref.WeakSet = weakref.WeakSet()
-
-
-def charge_once_per_node(memory):
-    """Have the memory guards charge this rank its share of ``memory`` (``touched`` bytes over ``ranks`` ranks) from now
-    until it is freed. Every rank of the node maps all of it, so ``VmRSS`` holds the whole of it on each of them."""
-    _NODE_SHARED.add(memory)
-
-
-def _others_share_bytes():
-    """The part of this rank's ``VmRSS`` that is the other ranks' share of our own node-shared memory."""
-    excess = sum(memory.touched - memory.touched // memory.ranks for memory in _NODE_SHARED)
-    return min(excess, _proc_status_bytes("RssShmem:")) if excess else 0
-
-
-def resident_set_bytes():
-    """The resident set the memory guards measure: the ground-state (CIPSI) guards and the Green's-function guard
-    and fit checks. Rank-local; no collective.
-
-    ``VmRSS`` (:func:`current_rss_bytes`) with our own node-shared memory charged once per node
-    (:func:`charge_once_per_node`), unless a :func:`shared_memory_accounting` block is active
-    (``GF_SHARED_MEMORY_PER_NODE``): then ``RssAnon + RssFile`` plus the node's ``Shmem`` over the ranks on the node,
-    so the node's ranks together are charged its shared pool once instead of once each. Falls back to ``VmRSS``
-    where ``/proc/self/status`` has no breakdown.
-    """
-    ranks = _SHARED_MEMORY_RANKS[0]
-    if ranks is None:
-        return current_rss_bytes() - _others_share_bytes()
-    parts = rss_breakdown()
-    if not (parts["anon"] or parts["file"] or parts["shmem"]):
-        return current_rss_bytes()
-    return parts["anon"] + parts["file"] + node_shmem_bytes() // max(1, int(ranks))
-
-
-def peak_resident_set_bytes():
-    """The high-water mark in the measure of :func:`resident_set_bytes`. Rank-local; no collective.
-
-    ``VmHWM`` (:func:`peak_rss_bytes`) outside a :func:`shared_memory_accounting` block, less the other ranks' share
-    of our own node-shared memory while it is alive (never below the peak from before it existed). Inside one,
-    ``VmHWM`` has no anon/shmem split, so the shared pages this rank holds *now* (``RssShmem``) are taken out of it
-    and the node's share put back: ``VmHWM - RssShmem + Shmem / ranks``, and never below :func:`resident_set_bytes`.
-    Shared pages are not handed back while the MPI library keeps its transport pool mapped, so ``RssShmem`` now is
-    at least what the peak held; where it grew after the peak, the estimate is low by that growth, and the floor
-    at the current resident set bounds the error.
-    """
-    ranks = _SHARED_MEMORY_RANKS[0]
-    if ranks is None:
-        excess = _others_share_bytes()
-        if not excess:
-            return peak_rss_bytes()
-        before = max((memory.peak_before for memory in _NODE_SHARED), default=0)
-        return max(peak_rss_bytes() - excess, before, resident_set_bytes())
-    parts = rss_breakdown()
-    if not (parts["anon"] or parts["file"] or parts["shmem"]):
-        return peak_rss_bytes()
-    own_peak = max(0, peak_rss_bytes() - parts["shmem"])
-    return max(own_peak + node_shmem_bytes() // max(1, int(ranks)), resident_set_bytes())
-
-
-def resident_set_note():
-    """How :func:`resident_set_bytes` measures right now, in words for a memory warning."""
-    ranks = _SHARED_MEMORY_RANKS[0]
-    if ranks is None:
-        return "VmRSS, which counts the node's shared memory once per rank"
-    return f"own memory plus the node's shared memory divided over its {ranks} ranks"
-
-
-@contextmanager
-def shared_memory_accounting(node_ranks):
-    """Within the block, :func:`resident_set_bytes` and :func:`peak_resident_set_bytes` charge shared memory per
-    node (``node_ranks``: the whole calculation's ranks on this node, :func:`ranks_per_node` of the full
-    communicator; a smaller count only over-charges), when
-    ``GF_SHARED_MEMORY_PER_NODE`` is on; otherwise it is a no-op. Rank-local; the knob is uniform (``assert_uniform``),
-    so every rank measures the same way. Restores the previous setting on exit."""
-    previous = _SHARED_MEMORY_RANKS[0]
-    if config.GF_SHARED_MEMORY_PER_NODE.get():
-        _SHARED_MEMORY_RANKS[0] = max(1, int(node_ranks))
-    try:
-        yield
-    finally:
-        _SHARED_MEMORY_RANKS[0] = previous
-
-
-def reset_peak_rss():
-    """Reset this process's ``VmHWM`` to its current RSS, so the next :func:`peak_rss_bytes` reads
-    the peak of what runs *after* this call rather than of the whole process lifetime.
-
-    Writes ``5`` to ``/proc/self/clear_refs`` (Linux >= 4.0; needs no privilege). Returns whether
-    it worked -- a caller that cannot reset must treat the peak as cumulative, not as its own.
-
-    Why it exists: ``VmHWM`` never decreases, so once one solve has set a high mark every later
-    step's own peak is invisible behind it. The SrMnO3 double-counting crash log shows exactly
-    that -- three CIPSI cycles whose selection rounds grew 10x each all reported the previous
-    sector's "2.0 GiB" (``doc/plans/dc_smo_memory.md``, round 6).
-    """
-    try:
-        with open("/proc/self/clear_refs", "w") as f:
-            f.write("5")
-        return True
-    except OSError:
-        return False
 
 
 class PhaseMemory:
@@ -1909,18 +1296,19 @@ def _main():
     """Interactive sizing probe: ``[mpiexec -n R] python -m impurityModel.ed.memory_estimate``."""
     import argparse
 
-    parser = argparse.ArgumentParser(description="Probe per-rank memory and suggest an auto ground-state cap.")
+    parser = argparse.ArgumentParser(description="Show what memory each rank may take and the cap it allows.")
     parser.add_argument("--n-spin-orbitals", type=int, default=120, help="determinant bit width (default 120)")
-    parser.add_argument("--safety", type=float, default=DEFAULT_MEMORY_SAFETY, help="fraction of available RAM")
     args = parser.parse_args()
 
     comm = MPI.COMM_WORLD if MPI.COMM_WORLD.size > 1 else None
-    suggestion = suggest_gs_truncation_threshold(args.n_spin_orbitals, comm=comm, safety=args.safety)
+    memory = settle_memory_limit(comm)
     if comm is None or comm.rank == 0:
-        cgroup = _cgroup_available_bytes()
-        print(f"node available (min of MemAvailable and cgroup headroom): {format_bytes(_node_available_bytes())}")
-        print(f"cgroup memory headroom: {format_bytes(cgroup) if cgroup is not None else 'unlimited'}")
-    log_memory_budget(suggestion, args.n_spin_orbitals, comm=comm, label=f"auto (safety {args.safety})")
+        print(
+            f"{format_bytes(memory.free)} free for each rank ({memory.node_ranks} on this node); "
+            f"it may take {format_bytes(memory.growth)} of it"
+        )
+    cap = suggest_gs_truncation_threshold(args.n_spin_orbitals, comm=comm, room=memory.growth)
+    log_memory_budget(cap, args.n_spin_orbitals, comm=comm, label="auto", memory=memory)
 
 
 if __name__ == "__main__":

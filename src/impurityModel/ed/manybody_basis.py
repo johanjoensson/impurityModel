@@ -553,11 +553,14 @@ class Basis:
         new._refresh_partition()
         return new
 
-    #: Attributes a solve hangs on a basis that describe *who may cap it and how memory is
-    #: guarded* (the resolved ``CapPolicy``; the Green's-function guard's budget and policy, and the
-    #: frozen-CSR decision's budget),
-    #: carried to every clone and copy so a kernel sees them whichever basis it was handed.
-    _CAP_SETTINGS = ("cap_policy", "gf_memory_budget", "gf_memory_policy", "gf_csr_memory_budget")
+    #: The :class:`~impurityModel.ed.memory_estimate.CapPolicy` of the ground state this basis came from, which says who
+    #: has set the cap. ``None`` for a basis built directly.
+    cap_policy = None
+    #: The :class:`~impurityModel.ed.node_memory.MemoryLimit` that solves which grow a copy of this basis keep to;
+    #: ``None``: they check nothing.
+    memory_limit = None
+    #: What a clone or a copy takes over, so that a kernel sees it whichever basis it was handed.
+    _CAP_SETTINGS = ("cap_policy", "memory_limit")
 
     def _carry_cap_settings(self, new):
         for name in self._CAP_SETTINGS:

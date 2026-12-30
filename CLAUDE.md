@@ -50,10 +50,7 @@ not a gate step. CI runs `-n 1`, `-n 2`, and `-n 3` (and a bare `pytest` under A
 Coverage counts library code only (`[tool.coverage.run] omit` excludes `test/`), so adding an
 opt-in test cannot lower it. `-n 1` is in the gate because it is a CI leg and
 it is the one rank count a multi-rank precondition cannot satisfy: a `@pytest.mark.mpi` test
-that needs `comm.size > 1` goes green at `-n 2`/`-n 3` and is born red in CI. That is how
-`test_the_ranks_per_node_count_is_attached_to_the_communicator_not_to_its_handle` shipped —
-`available_bytes_per_rank` returns from its `comm.size == 1` early return before it reaches
-the cache the test asserts on. Such a test needs
+that needs `comm.size > 1` goes green at `-n 2`/`-n 3` and is born red in CI. Such a test needs
 `@pytest.mark.skipif(MPI.COMM_WORLD.size == 1, reason=...)`, not a version that runs at one
 rank on only the assertions that happen to hold. `-n 1` is also the *first* MPI step in CI,
 so a failure there takes the `-n 2`, `-n 3`, coverage and rank-invariance steps down with it
@@ -130,7 +127,7 @@ import Python modules at runtime.
   collectives. Every public entry calls `config.assert_uniform(comm)` on the comm its collectives run on
   (it raises on every rank, naming the knob); a new entry must too, and a knob that may legitimately differ
   per rank is declared `uniform=False`. Never let a rank-local knob or probe decide whether a rank joins a
-  collective (`expand_memory_budget` broadcasts its fraction; memory probes take a comm).
+  collective (`settle_memory_limit` broadcasts its fraction; every memory check takes a comm).
 - Empty-rank edge cases (a rank owning zero determinants) have bitten before — keep
   collective calls unconditional and buffer dtypes fixed.
 

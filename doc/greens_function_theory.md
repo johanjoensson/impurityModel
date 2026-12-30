@@ -545,10 +545,10 @@ $$
 $C$ = determinant cap, $s_{\mathrm{live}} \approx 450\text{–}550$ B/determinant (basis
 bookkeeping + the recurrence's three live blocks); the Krylov-store term $16\,m\,p$ only with
 full reorthogonalization, and on top the transient images of one application of $H$.
-`max_unit_dets_within_budget` inverts this against
-available RAM (cgroup-aware) to size an auto GF cap at GF entry (`gf_units`), and the unit split
-is cut to fewer, larger colours until every unit can afford at least the ground-state basis
-size. See `doc/basis_and_restrictions.md`, "How the determinant cap is decided".
+`max_unit_dets` inverts this against
+the memory each rank may take (`node_memory.settle_memory_limit`) to size an auto GF cap at GF entry
+(`gf_units`), and the unit split is cut to fewer, larger colours until every unit can afford at least
+the ground-state basis size. See `doc/basis_and_restrictions.md`, "How the determinant cap is decided".
 
 ## 7. Use case B — core-level spectroscopy (`spectroscopy.py` / `spectra_techniques.py`)
 

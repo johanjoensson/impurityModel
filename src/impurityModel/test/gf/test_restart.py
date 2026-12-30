@@ -15,7 +15,8 @@ from mpi4py import MPI
 from impurityModel.ed import greens_function, gs_problem, restart, sigma_estimators
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyState, SlaterDeterminant
-from impurityModel.ed.memory_estimate import CapPolicy, available_bytes_per_rank
+from impurityModel.ed.memory_estimate import CapPolicy
+from impurityModel.ed.node_memory import settle_memory_limit
 from impurityModel.ed.restart import FinishedUnits, RestartFolder
 from impurityModel.ed.selfenergy import selfenergy_from_ground_state
 from impurityModel.test.gf import test_selfenergy_stages
@@ -382,7 +383,7 @@ def test_a_ground_state_cut_short_is_solved_again_with_more_memory(
 ):
     monkeypatch.setattr(restart, "is_cap_bound", lambda report: True)
     _calculate(folder, basis={"truncation_threshold": None})
-    free = COMM.size * available_bytes_per_rank(COMM)
+    free = COMM.size * settle_memory_limit(COMM).free
     if COMM.rank == 0:
         first_line, payload = (folder / "ground_state").read_bytes().split(b"\n", 1)
         head = json.loads(first_line)

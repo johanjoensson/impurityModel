@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 from mpi4py import MPI
 
+from impurityModel.ed.node_memory import MemoryLimit
 from impurityModel.test.support.aim_fixtures import build_two_channel_siam
 from impurityModel.test.support.basis_size_harness import Mesh, run_cell
 
@@ -135,27 +136,23 @@ def test_the_resonance_score_ranks_the_rows_it_admits(model, monkeypatch):
     assert inverse > 0.9 * plain
 
 
-def test_grow_mode_stops_when_the_next_admission_would_not_fit_the_memory_budget(model, monkeypatch):
-    """The growth is checked against the memory budget before every admission: with the budget exhausted by the
-    resident set after the unit's own growth, the refinement admits nothing and the pole stays lost."""
-    import impurityModel.ed.gf_recurrence as recurrence
+def test_grow_mode_stops_when_the_next_admission_would_not_fit_in_the_memory(model, monkeypatch):
+    """What is left is asked for before every admission: where the unit's own growth has used it up, the refinement
+    admits nothing and the pole stays lost."""
+    from impurityModel.ed.gf_refinement import STOPPED_BY_MEMORY
 
     aim, mesh = model
-    grown = _refined(aim, mesh, monkeypatch, 0.1, rounds=8, swap=0.5)["dSigma_real"]
-    assert grown < 1e-6
-    make_basis = aim.basis
-
-    def budgeted(*args, **kwargs):
-        basis = make_basis(*args, **kwargs)
-        basis.gf_memory_budget = 10**12
-        return basis
-
-    monkeypatch.setattr(aim, "basis", budgeted, raising=False)
-    monkeypatch.setattr(recurrence, "resident_set_bytes", lambda: 2 * 10**12)
-    starved = _refined(aim, mesh, monkeypatch, 0.1, rounds=8, swap=0.5)["dSigma_real"]
-    assert starved > 0.1
-    # ... and it is the memory guard that stopped it, not a refinement that never ran
-    assert _RECORDS and all(r["stopped"] == "the next admission would exceed the memory budget" for r, _, _ in _RECORDS)
+    grown = _refined(aim, mesh, monkeypatch, 0.1, rounds=8, swap=0.5)
+    assert grown["dSigma_real"] < 1e-6 and not grown["cap_hit"]
+    asked = []
+    monkeypatch.setattr(MemoryLimit, "fits", lambda self, comm, need: asked.append(need))
+    starved = _refined(aim, mesh, monkeypatch, 0.1, rounds=8, swap=0.5)
+    # Half as many are tried each time, and fewer need less.
+    assert len(asked) > 1 and 0 < asked[1] < asked[0]
+    # It is the memory that stopped it, not a refinement that never ran, and the unit's report has it ...
+    assert _RECORDS and all(r["stopped"] == STOPPED_BY_MEMORY for r, _, _ in _RECORDS)
+    assert starved["cap_hit"] and starved["size"] < grown["size"] < starved["cap"]
+    assert starved["dSigma_real"] > 0.1
 
 
 def test_a_coarser_cut_still_recovers_the_pole_when_the_frontier_regrows(model, monkeypatch):

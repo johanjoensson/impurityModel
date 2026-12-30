@@ -2,8 +2,8 @@
 
 :class:`SupportPolicy` holds one and forwards its state under the old names; the recurrence on a
 discovered-key matrix uses the same object on dense frontier rows. Pinned: the forwarding is two-way,
-the boundary ranking admits exactly the free slots, and the memory guard counts no memory that is only waiting to be
-handed back to the system.
+the boundary ranking admits exactly the free slots, and a support stops growing where the memory runs out unless the
+user has set its cap.
 """
 
 from types import SimpleNamespace
@@ -11,11 +11,11 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from impurityModel.ed import gf_primitives
 from impurityModel.ed.gf_primitives import SupportDecisions, SupportPolicy
 from impurityModel.ed.gf_recurrence import _Admission
+from impurityModel.ed.memory_estimate import reset_memory_warnings
+from impurityModel.ed.node_memory import Room
 from impurityModel.test.gf.test_gf_lanczos_pruning import _seed_basis
-from impurityModel.test.support.comms import COMMS
 
 
 def test_the_policy_forwards_its_state_both_ways():
@@ -39,26 +39,42 @@ def test_the_boundary_ranking_fills_exactly_the_free_slots():
     assert d.stop_phrase() == "GF basis frozen at the cap at"
 
 
-@pytest.mark.parametrize("comm", COMMS)
-@pytest.mark.parametrize("freed, full", [(30, False), (5, True)], ids=["enough was freed", "too little was freed"])
-def test_the_guard_hands_freed_memory_back_before_it_calls_a_unit_full(comm, freed, full, monkeypatch):
-    """One rank is over the budget of 100, with ``freed`` of it free already. All ranks give the same answer, and all
-    measure again (a rank that did not would leave the others in the reduction)."""
-    rank, size = (0, 1) if comm is None else (comm.rank, comm.size)
-    held, calls = [115 if rank == size - 1 else 50], []
+@pytest.fixture
+def warnings_start_anew():
+    """Each warning is printed once in a calculation, and the tests of a process are one calculation."""
+    reset_memory_warnings()
+    yield
+    reset_memory_warnings()
 
-    def release():
-        calls.append(held[0])
-        held[0] -= freed if rank == size - 1 else 0
 
-    monkeypatch.setattr(gf_primitives, "resident_set_bytes", lambda: held[0])
-    monkeypatch.setattr(gf_primitives, "release_freed_heap", release)
-    d = SupportDecisions(comm, cap=10**6, global_count=7, memory_budget=100)
-    assert d.over_memory_budget() is full
-    assert len(calls) == 1
-    held[0] = 99
-    assert d.over_memory_budget() is False and len(calls) == 1, "under the budget nothing has to be handed back"
-    assert d.over_memory_budget(to_come=freed + 1 if rank == 0 else 0) is True, "what is to come counts"
+def _limit(left, enforced=True):
+    """A limit of 100 bytes with ``left`` of them left, which counts how often it is asked."""
+    asked = []
+
+    def room(comm, to_come=0):
+        asked.append(to_come)
+        return Room(left - to_come, 100 - left + to_come)
+
+    return SimpleNamespace(watched=True, enforced=enforced, room=room, asked=asked)
+
+
+@pytest.mark.parametrize("left, to_come, stops", [(1, 0, False), (0, 0, True), (40, 39, False), (40, 40, True)])
+def test_a_unit_is_out_of_memory_when_nothing_is_left_beside_what_is_to_come(
+    left, to_come, stops, warnings_start_anew, capfd
+):
+    memory = _limit(left)
+    d = SupportDecisions(None, cap=10**6, global_count=7, memory=memory)
+    assert d.out_of_memory(to_come) is stops and memory.asked == [to_come]
+    assert ("stopped growing at 7 determinants" in capfd.readouterr().err) == stops
+
+
+def test_a_cap_the_user_set_is_kept_with_one_warning(warnings_start_anew, capfd):
+    memory = _limit(-20, enforced=False)
+    d = SupportDecisions(None, cap=10**6, global_count=7, memory=memory)
+    assert [d.out_of_memory() for _ in range(3)] == [False] * 3
+    err = capfd.readouterr().err
+    assert err.count("WARNING") == 1 and "needs 120.0 B of memory, more than the 100.0 B it should" in err
+    assert len(memory.asked) == 1, "nothing depends on the answer any more"
 
 
 @pytest.mark.parametrize("scorer, to_come", [(None, 70), (30, 40), (90, 0)], ids=["alone", "goes first", "is larger"])
@@ -66,7 +82,7 @@ def test_a_growing_unit_counts_the_columns_it_has_yet_to_store(scorer, to_come):
     """Less the accumulator of the second-order rule, which is gone before they come."""
     asked = []
     decisions = SimpleNamespace(
-        over_memory_budget=lambda more: asked.append(more) or True, freeze_on_memory=lambda: asked.append("frozen")
+        out_of_memory=lambda more: asked.append(more) or True, freeze_on_memory=lambda: asked.append("frozen")
     )
     support = SimpleNamespace(
         decisions=decisions,

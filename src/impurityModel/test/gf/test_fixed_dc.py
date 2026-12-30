@@ -61,6 +61,7 @@ from impurityModel.ed.selfenergy import (
 from impurityModel.ed.solver_basis import prepare_solver_basis
 from impurityModel.test.support.dc_diagnostics import occupation_and_energy_at_mu
 from impurityModel.test.support.ground_state import solve_ground_state
+from impurityModel.test.support.memory import stage_may_take
 
 from ..support.dc_records import parse_record
 
@@ -1494,14 +1495,11 @@ def test_fixed_occupation_dc_derives_cap_when_threshold_is_none(monkeypatch):
 
 
 def test_fixed_peak_dc_derives_cap_when_threshold_is_none(monkeypatch):
-    """And derives it at the **full** safety fraction, like every other driver.
+    """And derives it from all the memory a rank may take, like every other driver.
 
-    This used to halve it, on the grounds that the two N+-1 solves were live alongside the centre
-    search's basis. They are not -- `centre_sector` and `sector_energy` each discard their basis
-    before the next solve starts, so exactly one is live at a time and the peak is the centre
-    walk's own SectorCache, which is the peak `calc_gs` has too. The halving measured the double
-    counting on half the determinant budget the self-energy run would use at that same dc: a
-    DC<->GS parity break, in the module whose whole purpose is closing those.
+    Half of it would do only if the two N+-1 solves were live alongside the centre search's basis. They are
+    not: `centre_sector` and `sector_energy` each discard their basis before the next solve starts. The double
+    counting would be measured on half the determinants the self-energy run uses at that same dc.
     """
 
     calls = []
@@ -1512,6 +1510,7 @@ def test_fixed_peak_dc_derives_cap_when_threshold_is_none(monkeypatch):
 
     monkeypatch.setattr(_memory_estimate, "suggest_gs_truncation_threshold", fake_suggest)
     monkeypatch.setattr(_memory_estimate, "log_memory_budget", lambda *a, **kw: None)
+    stage_may_take(monkeypatch, 2**30, module=_memory_estimate)
     captured = _capture_prepared_bases(monkeypatch)
 
     kwargs, _ = common_kwargs(v=0.01, tau=1e-3)
@@ -1522,7 +1521,7 @@ def test_fixed_peak_dc_derives_cap_when_threshold_is_none(monkeypatch):
     # explicitly into every find_ground_state_sector/calc_energy call the walk makes), and every
     # trial basis carries its cap.
     assert len(calls) == 1
-    assert calls[0]["safety"] == pytest.approx(_memory_estimate.DEFAULT_MEMORY_SAFETY)
+    assert calls[0]["room"] == 2**30
     assert captured
     assert all(b.truncation_threshold == 50 for b in captured)
 
@@ -2615,12 +2614,12 @@ def test_a_memory_bound_search_raises_on_every_rank(monkeypatch):
     per-rank-verbose rule exist for. `_any_memory_bound` reduces over facts that are broadcast
     where they are stored, so the verdict should be rank-invariant; this asserts that it is.
 
-    A near-zero safety fraction makes the guard trip on the first cycle of every sector, which is
+    With next to no memory the first cycle of every sector uses it up, which is
     the production failure in miniature. The cap is left to memory (``None``): a cap the user set is
-    final and the guard only warns about it, so only an auto cap can become memory-bound -- see
+    final and too much memory in use only a warning, so only an auto cap can become memory-bound -- see
     ``test_a_user_cap_is_never_memory_bound`` below.
     """
-    monkeypatch.setenv("GS_MEMORY_BUDGET_SAFETY", "1e-9")
+    monkeypatch.setenv("MEMORY_FRACTION", "1e-9")
     # A hybridization that leaves candidates to admit: at v = 0.01 every seed is already complete, the guard then
     # withholds nothing, and (since the M4 fix) a guard that withheld nothing is not "memory-bound".
     kwargs, _ = common_kwargs(v=0.5, tau=1e-3, dc_scale=0.0)
@@ -2638,10 +2637,10 @@ def test_a_memory_bound_search_raises_on_every_rank(monkeypatch):
 
 @pytest.mark.mpi
 def test_a_user_cap_is_never_memory_bound(monkeypatch, capfd):
-    """The other half of the policy: at the same near-zero budget, a cap the user set is kept, so
+    """The other half of the policy: with as little memory, a cap the user set is kept, so
     no sector is memory-bound and the search is not rejected -- it warns instead, on every rank's
     behalf from rank 0, and the verdict is rank-invariant."""
-    monkeypatch.setenv("GS_MEMORY_BUDGET_SAFETY", "1e-9")
+    monkeypatch.setenv("MEMORY_FRACTION", "1e-9")
     kwargs, _ = common_kwargs(v=0.01, tau=1e-3, dc_scale=0.0)
     raised = False
     try:

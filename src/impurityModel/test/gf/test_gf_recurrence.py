@@ -12,7 +12,6 @@ import functools
 import numpy as np
 import pytest
 
-from impurityModel.ed import config
 from impurityModel.ed.gf_recurrence import block_Green_discovered as _block_Green_discovered
 from impurityModel.test.gf.test_gf_support_freeze import _exact_sector_g, _g
 from impurityModel.test.support.comms import COMMS
@@ -165,75 +164,10 @@ def test_the_stage_table_names_the_recurrences_stages(comm, mode, monkeypatch):
     assert all(calls > 0 and sec >= 0.0 for sec, calls, _rss in stage_timer._STAGES.values())
 
 
-@pytest.fixture
-def pinned_rss(monkeypatch):
-    """Hold the resident set still. The budget tests below derive a budget from the RSS one ``choose_matrix_mode``
-    call reports and assert on a later call, which samples RSS again; the slack between the modes is a few KiB on
-    this fixture, so any allocator drift in between flips the answer (it did, under ASan, whose heap only grows).
-    ``choose_matrix_mode`` imports ``resident_set_bytes`` inside its body, so the source module is the one patched."""
-    from impurityModel.ed import gf_recurrence, memory_estimate
-
-    monkeypatch.setattr(memory_estimate, "resident_set_bytes", lambda: 10**9)
-    monkeypatch.setattr(gf_recurrence, "resident_set_bytes", lambda: 10**9)
-
-
-@pytest.mark.parametrize("comm", COMMS)
-def test_the_mode_follows_the_memory_budget(comm, pinned_rss):
-    """No budget: the matrix. A budget the matrix does not fit but the ``P H P`` matrix does: retained. Neither:
-    the operator on every block. Replicated on every rank."""
-    from impurityModel.ed.gf_recurrence import MATRIX_MEMORY_SAFETY, choose_matrix_mode
-    from impurityModel.test.basis.test_sparse_matrix_build import _basis
-    from impurityModel.test.support.gf_chain_fixtures import N_ORB, chain_operator, chain_seeds
-
-    basis = _basis(sorted({d for s in chain_seeds() for d in s}), comm, n_orb=N_ORB)
-    op = chain_operator()
-    assert choose_matrix_mode(basis, op, 3000, 2, None) == "discovered"
-    report = {}
-    assert choose_matrix_mode(basis, op, 3000, 2, 10**12, report) == "discovered"
-    scale = MATRIX_MEMORY_SAFETY / config.GF_CSR_MEMORY_SAFETY.get()
-    rss = report["rss"]
-    assert report["need_discovered"] > report["need_retained"]  # the matrix holds the frontier rows too
-    # The retained matrix fits (rss + need_retained <= budget) while the discovered one, held to a smaller share
-    # of the same budget, does not.
-    budget = rss + report["need_retained"] * 1.01
-    assert rss + report["need_discovered"] > budget * scale
-    assert choose_matrix_mode(basis, op, 3000, 2, budget) == "retained"
-    # Never "none" from the cap-priced estimate: the freeze re-prices against the real P and falls back there.
-    assert choose_matrix_mode(basis, op, 3000, 2, 1) == "retained"
-    # Without a consumer of the frontier rows the discovered matrix is never chosen: it costs more memory and a
-    # slower frozen matvec for nothing.
-    assert choose_matrix_mode(basis, op, 3000, 2, None, want_discovered=False) == "retained"
-    assert choose_matrix_mode(basis, op, 3000, 2, 10**12, want_discovered=False) == "retained"
-    assert choose_matrix_mode(basis, op, 3000, 2, 1, want_discovered=False) == "retained"
-    if comm is not None:
-        assert len(set(comm.allgather(choose_matrix_mode(basis, op, 3000, 2, budget)))) == 1
-
-
-@pytest.mark.parametrize("comm", COMMS)
-def test_the_scoring_accumulator_is_priced_and_a_unit_that_cannot_hold_it_runs_retained(comm, pinned_rss):
-    from impurityModel.ed.gf_recurrence import MATRIX_MEMORY_SAFETY, REFINE_SKEW, choose_matrix_mode
-    from impurityModel.test.basis.test_sparse_matrix_build import _basis
-    from impurityModel.test.support.gf_chain_fixtures import N_ORB, chain_operator, chain_seeds
-
-    basis = _basis(sorted({d for s in chain_seeds() for d in s}), comm, n_orb=N_ORB)
-    op = chain_operator()
-    plain, priced = {}, {}
-    choose_matrix_mode(basis, op, 3000, 2, 10**12, plain)
-    choose_matrix_mode(basis, op, 3000, 2, 10**12, priced, True, 16)
-    assert plain["need_accumulator"] == 0
-    assert priced["need_accumulator"] == int(REFINE_SKEW * 2 * 16 * plain["n_p_local"] * 2 * 16)  # x and p, complex
-    assert priced["need_discovered"] == plain["need_discovered"] + priced["need_accumulator"]
-    # A budget that holds the matrix but not the matrix plus the accumulator: retained, with the accumulator priced.
-    scale = MATRIX_MEMORY_SAFETY / config.GF_CSR_MEMORY_SAFETY.get()
-    budget = (plain["rss"] + plain["need_discovered"] + priced["need_accumulator"] / 2) / scale
-    assert choose_matrix_mode(basis, op, 3000, 2, budget) == "discovered"
-    assert choose_matrix_mode(basis, op, 3000, 2, budget, None, True, 16) == "retained"
-
-
 @pytest.mark.parametrize("comm", COMMS)
 def test_the_retained_mode_stores_p_rows_only(comm, monkeypatch):
-    """``"retained"`` is priced at ``need_CSR`` because its matrix has no frontier rows; one that kept them would
-    overrun the budget it was chosen for and still give the same G, so only the matrix itself can show it."""
+    """``"retained"`` is what runs when a matrix with frontier rows does not fit; one that kept them all the same would
+    take more memory than there is and still give the same G, so only the matrix itself can show it."""
     from impurityModel.ed import gf_recurrence
 
     made = []
@@ -370,27 +304,3 @@ def _plateau_monitor_factory(delta, slater_weight_min, eval_meshes=None):
     conv.plateau_hit = hit
     conv.arm_plateau = lambda: None
     return conv, flag, 1e-9, [None]
-
-
-@pytest.mark.parametrize("comm", COMMS)
-def test_a_cap_far_above_the_unit_does_not_price_the_matrix_out(comm):
-    """The harness's 1e9 cap priced the discovered matrix at 4.7e12 B, so a pruned unit with room silently ran
-    ``retained`` and never refined. The price is the cap or ``GROWTH_PRICE_FACTOR`` times the starting basis."""
-    from impurityModel.ed.gf_recurrence import GROWTH_PRICE_FACTOR, choose_matrix_mode
-    from impurityModel.test.basis.test_sparse_matrix_build import _basis
-    from impurityModel.test.support.gf_chain_fixtures import N_ORB, chain_operator, chain_seeds
-
-    basis = _basis(sorted({d for s in chain_seeds() for d in s}), comm, n_orb=N_ORB)
-    op = chain_operator()
-    report = {}
-    assert choose_matrix_mode(basis, op, 3000, 2, 10**12, report) == "discovered"
-    huge = {}
-    budget = 10**12
-    assert choose_matrix_mode(basis, op, 10**9, 2, budget, huge) == "discovered"
-    assert huge["need_discovered"] < 1e-3 * budget
-    # The price is the starting basis times the factor when that is below the cap, and the cap when it is lower.
-    n_ranks = comm.size if comm is not None else 1
-    assert huge["n_p_local"] == max(len(basis.local_basis), int(GROWTH_PRICE_FACTOR * basis.size / n_ranks))
-    assert report["n_p_local"] == max(
-        len(basis.local_basis), int(min(3000, GROWTH_PRICE_FACTOR * basis.size) / n_ranks)
-    )

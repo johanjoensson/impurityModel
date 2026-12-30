@@ -192,64 +192,34 @@ ROUTING_HASH = Knob(
     every rank must agree (:func:`assert_uniform`). Any other value aborts the process.""",
 )
 
-GF_SHARED_MEMORY_PER_NODE = Knob(
-    name="GF_SHARED_MEMORY_PER_NODE",
-    kind="bool",
-    default=False,
-    group="units",
-    doc="""Charge shared memory once per node, not once per rank, in the memory guards: the ground-state
-    (CIPSI) guards of every sector solve and their budget, the Green's-function units' memory guard and every
-    GF fit check that reads the resident set (the discovered/retained matrix mode, the second-order scoring
-    accumulator, grow mode, the frozen CSR, the colour count and the per-unit budgets). The name is kept from
-    when it covered the GF stage only.
-    Off, a rank's resident set is ``VmRSS``, which counts every shared-memory page the rank has touched;
-    under an MPI whose intra-node transport is a node-wide shared pool every rank counts the same pages, so
-    the guard over-reads each rank by up to the whole pool (the LMO ground state: 1.6 GiB of a 2.3 GiB
-    ``VmRSS`` was shared memory). On, a rank is charged ``RssAnon + RssFile`` plus the node's ``Shmem``
-    (``/proc/meminfo``) divided by the ranks on the node: the sum over the node's ranks is then the node's
-    real use, which is what the OOM killer and ``MemAvailable`` (the budgets' source) measure. It is
-    conservative where the node holds shared memory of other processes (tmpfs), and per-rank ``RssFile``
-    still counts the shared libraries once per rank. The peak (``VmHWM``) has no split; it is charged as
-    ``VmHWM - RssShmem + Shmem / ranks`` (:func:`memory_estimate.peak_resident_set_bytes`). The cycle
-    reports still print the raw ``VmHWM``.""",
-)
+# --- memory ---------------------------------------------------------------------------------
 
-GF_CSR_MEMORY_SAFETY = Knob(
-    name="GF_CSR_MEMORY_SAFETY",
+MEMORY_FRACTION = Knob(
+    name="MEMORY_FRACTION",
     kind="float",
-    default=0.9,
+    default=0.5,
     minimum=0.0,
-    group="units",
-    doc="""Fraction of the rank's whole share of node RAM (``safety * (available + resident)``, the
-    form ``GS_MEMORY_BUDGET_SAFETY`` uses) the frozen ``P H P`` recurrence may
-    reach. Separate from, and looser than, the guard's fraction that sizes the auto cap: the auto cap
-    fills memory on the sparse path, and the frozen matrix then needs more than that path's half
-    of the share, so at the guard's 0.5 every capped unit was declined (SrMnO3, auto cap 18.6M: 20
-    of 20, GF 39 ks instead of ~1.4 ks). 0.9, not 0.75: on SrMnO3 at 128 one-rank colours (2026-10-23,
-    auto cap 6.96M) every first capped unit fit, but a rank's resident set stays ~1.5 GiB higher after
-    a frozen unit and the share, re-sampled per unit from the node's free memory, falls as every rank
-    on it does the same, so 30 of the 166 capped units were declined at 0.75 -- all of them within
-    0.90 of the share -- and ran the sparse kernel at 47 s a block against 0.74 s on the matrix,
-    ~9 h a unit instead of ~10 min, past the job's limit. The fit check's estimate over-predicts the
-    measured peak (measured/predicted 0.71-0.91 over the 76 frozen units of the 2026-10 runs,
-    0.78-0.83 on the 36 first units of that job), so 0.9 of the share is ~0.72 of it in practice,
-    the margin 0.75 was meant to give. Ignored when the guard is off (``GS_MEMORY_BUDGET_SAFETY=0``).""",
+    group="memory",
+    doc="""How much of the memory that is free when a stage of the calculation starts it may fill, as a fraction. A
+    stage is the ground state, the double-counting search or the Green's functions. The memory is divided evenly over
+    the ranks on a node. With it an automatic `truncation_threshold` is chosen, and while a basis grows the memory in
+    use is measured: the basis stops growing where the next step would go over. A `truncation_threshold` that you have
+    set is kept, and only a warning says that the memory runs short. Lower the fraction if other programs on the
+    machine need memory as well. `0` switches the checks off: a basis then grows until the system ends the job.""",
 )
-
-# --- Green's function: block-Lanczos convergence monitor ------------------------------------
 
 # --- RIXS: shift-recycling solver tiers -----------------------------------------------------
 
 GF_SECTOR_DENSE_MAX = Knob(
     name="GF_SECTOR_DENSE_MAX",
     kind="int",
-    default=None,  # derived: sqrt(0.25 * available_bytes_per_rank / (3 * 16))
+    default=None,  # derived: sqrt(0.25 * free per rank / (3 * 16))
     minimum=0,
     group="rixs-solvers",
     doc="""Largest sector the RIXS R1 spectral cache (SectorResolventCache) may densify and
     eigendecompose. The eigendecomposition holds ~3 dense (N, N) complex arrays (H, the
     eigenvector matrix, LAPACK workspace); unset, the cap is derived so that fits in a quarter
-    of the available per-rank memory. 0 disables the tier.""",
+    of the memory that is free for each rank. 0 disables the tier.""",
 )
 
 GF_SECTOR_CACHE_DIR = Knob(
@@ -279,13 +249,12 @@ IMPMOD_MATVEC_PROF = Knob(
 GF_KRYLOV_RECYCLE_MAX_BYTES = Knob(
     name="GF_KRYLOV_RECYCLE_MAX_BYTES",
     kind="int",
-    default=None,  # derived: available_bytes_per_rank // 4
+    default=None,  # only the memory that is left bounds it
     minimum=0,
     group="rixs-solvers",
-    doc="""Per-rank byte cap on a recycled Krylov store (KrylovShiftedResolvent: one
-    block-Lanczos recurrence serving every shift of a fixed right-hand side). The retained
-    Krylov basis is that tier's dominant allocation; unset, it is capped at a quarter of the
-    available per-rank memory, mirroring GF_SECTOR_DENSE_MAX's budget. 0 disables the tier.""",
+    doc="""Most bytes a rank may use for the vectors of one block-Lanczos run that serves all incoming energies
+    of a RIXS map at once (KrylovShiftedResolvent). Unset, only the memory that is left bounds them. Where they do not
+    fit, each energy is solved by itself, which is slower. `0` does that always.""",
 )
 
 # --- RIXS: incoming-energy sampling ---------------------------------------------------------
@@ -425,70 +394,6 @@ GS_SELECTION_CHUNK = Knob(
 )
 
 
-GS_MEMORY_BUDGET_SAFETY = Knob(
-    name="GS_MEMORY_BUDGET_SAFETY",
-    kind="float",
-    # Derived from `memory_estimate.DEFAULT_MEMORY_SAFETY` rather than repeating 0.5: one source of
-    # truth for "what fraction of available RAM is it safe to be holding" (see the no-duplicated-
-    # tolerance-literals convention). 0 disables the trip-wire.
-    default=None,
-    minimum=0.0,
-    group="groundstate",
-    doc="""Fraction of the rank's **whole share** of node RAM at which a CIPSI ground-state
-    expansion stops growing its basis, measured against its own peak RSS rather than against a
-    predicted one (`CIPSISolver.expand`'s `memory_budget_bytes`). This applies when the cap was
-    derived from memory (`auto`) or there is none (`unlimited`). A `truncation_threshold` the user
-    set is final: the guard then only warns, on stdout and stderr, when the budget is reached.
-    The same fraction budgets the Green's-function units' measured guard and sizes their auto cap
-    (`gf_units`); `0` switches both guards off. Unset uses
-    `memory_estimate.DEFAULT_MEMORY_SAFETY`; `0` disables the guard and restores the pre-2026-09
-    behaviour, in which an uncapped expansion grows until the kernel OOM-kills the rank.
-
-    Unset, the **ground state's** guard is instead the backstop of the memory sample its auto cap was
-    sized against: `resident + (1 + safety)/2 * available` (`memory_estimate.MemoryBudget`), above the
-    growth the cap model allows (`safety * available` on top of `resident`). The share below sits under
-    that growth whenever anything is resident, so it tripped on every basis the model sized as fitting
-    and cut UO2's auto cap from 258k to 170k (2026-12). Set, the knob gives the share below, as documented.
-
-    The share is `memory_estimate.absolute_rss_budget` = `safety * (available + resident)`, not
-    `safety * available_bytes_per_rank`. `available` is `MemAvailable / ranks_on_node`, i.e.
-    memory that is *free* and already net of what this process holds, so a fraction of it is an
-    **increment** allowance -- and both guards below measure **absolute** RSS. Budgeting one
-    against the other pinned every SrMnO3 gap-DC sector after the first at its seed basis
-    (`doc/plans/dc_smo_memory.md`, round 9). `GS_MEMORY_BUDGET_INCLUDE_RESIDENT=0` rolls that
-    arithmetic back without switching the guard off.
-
-    This exists because the *predictive* path cannot be trusted at scale. Measured on the SrMnO3
-    double-counting search that was OOM-killed (`doc/plans/dc_smo_memory.md`):
-    `estimate_gs_peak_bytes` under-predicted the per-rank peak by 4-5x on a laptop-sized basis and
-    by **372-1028x** at 256 ranks, because the dominant term is not proportional to a rank's own
-    determinant count -- a 14.5x spread in local determinants moves per-rank RSS by ~10%. A
-    trip-wire on measured RSS is indifferent to every one of those modelling errors, which is why
-    it is the default rather than a tuning option.
-
-    Two guards share the budget, both on measured RSS. The **look-ahead** one
-    (`cipsi_solver._memory_growth_bound`) resets the process high-water mark before every CIPSI
-    selection round, measures that round's own transient, and caps the admission so the *next*
-    round -- whose cost scales with the basis this admission creates and with the reference-block
-    width -- is predicted to fit; when it binds, the affordable size becomes the fixed budget. It
-    also keeps the next eigensolve inside, going by the most that one of the sector's has taken per
-    determinant (`cipsi_budget.SolveMemory`): that limits how far one round grows the basis, never to
-    less than a tenth, and does not become the fixed budget, since the next solve measures it. The look-ahead
-    exists because the after-the-fact trip-wire cannot catch an expansion that admits everything:
-    the basis grows 5-10x per cycle, so the crashed SrMnO3 run read 2.4 GiB against a 2.5 GiB
-    budget and was killed at 5.8 GiB one cycle later. The **after-the-fact** trip-wire stays as a
-    backstop: the first cycle whose measured peak reaches the budget tightens the cap to the current
-    basis size. The two overlap by construction -- the look-ahead reports a `"budget"`-reason zero
-    only when the round's starting RSS is already over budget, and the trip-wire's `peak_rss` is
-    never below that -- so in that case the backstop has always fired first. Both only ever
-    *tighten* a memory-derived cap, never loosen it and never touch a cap the user set. Until one of
-    them binds, the run is the one it would be without the guard. The look-ahead can bind below the
-    budget: it goes by an estimate, and prices the next round for every state the solve may return,
-    spare ones included. A symmetry class that memory stops while the classes are ranked is bounded
-    like one at the ranking cap (`GS_RANKING_CAP`), and if it can still win, improved at the size it has.""",
-)
-
-
 GS_MATVEC_EXCHANGE_BYTES = Knob(
     name="GS_MATVEC_EXCHANGE_BYTES",
     kind="int",
@@ -556,30 +461,11 @@ GS_NUM_WANTED = Knob(
     default=None,
     minimum=1,
     group="groundstate",
-    doc="""Eigenstates the ground-state solve is expected to keep, used *only* to size memory
-    estimates (`memory_estimate.estimate_gs_peak_bytes`'s `num_wanted`). It does not change what the
-    solver computes: `CIPSISolver.expand` derives that from the thermal window.
-
-    Unset, `estimate_gs_peak_bytes` assumes `2 * block_width` (~10 at the production
-    `GS_MAX_BLOCK_WIDTH=5`), and `log_memory_budget` warns that it is guessing. That guess approved
-    the cap behind the SrMnO3 double-counting OOM: the pre-`selection_bytes` model predicted
-    2.51 GiB/rank at `truncation_threshold=119,555,328` against 5.0 GiB available, where the
-    manifold the run actually reached (222) predicts 8.43 GiB.
-
-    **What it buys now, measured.** With `selection_bytes` in the model that particular cap is
-    already refused on every path, so the remaining effect is on the cap the search *chooses*: at
-    256 ranks and a 2.5 GiB budget, `suggest_truncation_threshold` returns 43,570,432 unset against
-    31,447,552 at 105 and 23,396,096 at 222 -- a 1.4-1.9x reduction. **It does not make the cap
-    safe**: all of those remain 24-46x above the 949,834 determinants that actually exhausted
-    memory, because the estimate is structurally low by 372-1028x at that rank count. The
-    measured-RSS trip-wire (`GS_MEMORY_BUDGET_SAFETY`) is the mitigation that does not depend on the
-    model being right; this one narrows the gap it has to cover (`doc/plans/dc_smo_memory.md`).
-
-    Supply the value measured by the same width sweep that sets `GS_MAX_BLOCK_WIDTH`, in the same
-    place (`job.rspt`). For SrMnO3 the kept manifold grows with basis size and saturates near 105
-    (44 at cap 20,000, 87 at 100,000, ~105 at 949,834), so it is a per-workload number and
-    deliberately has no default: a wrong default here silently resizes every cap, and the existing
-    warning is a better failure mode than a confident guess.""",
+    doc="""How many eigenstates the ground-state solve is expected to keep. It only helps to choose an automatic
+    `truncation_threshold`, since the eigensolver needs memory for each of them; what is computed does not depend on
+    it. Unset, the number found on the starting basis is taken. That can be too small: for SrMnO3 the solve kept 44
+    states with 20,000 determinants, 87 with 100,000 and about 105 with 950,000. If the cap then turns out too large for
+    the memory, the basis stops growing before it reaches the cap, and the log says so.""",
 )
 
 
@@ -625,14 +511,10 @@ DC_GAP_LEVER_MIN = Knob(
     and the search ran 22 evaluations without converging. `0` searches anyway.""",
 )
 
-# --- Self-energy: causality tolerance --------------------------------------------------------
-
-
 KNOBS: dict[str, Knob] = _register(
     GF_GMRES_RESTART,
     ROUTING_HASH,
-    GF_CSR_MEMORY_SAFETY,
-    GF_SHARED_MEMORY_PER_NODE,
+    MEMORY_FRACTION,
     GF_SECTOR_DENSE_MAX,
     GF_SECTOR_CACHE_DIR,
     IMPMOD_MATVEC_PROF,
@@ -650,20 +532,18 @@ KNOBS: dict[str, Knob] = _register(
     MATVEC_APPLY_PLAN,
     APPLY_ROW_CHUNKS,
     GS_NUM_WANTED,
-    GS_MEMORY_BUDGET_SAFETY,
     DC_GAP_LEVER_MIN,
     DC_DIAGNOSTICS,
 )
 
 GROUP_TITLES = {
+    "memory": "Memory",
     "bicgstab": "Shifted linear solvers (BiCGSTAB with GMRES fallback; RIXS)",
     "units": "Green's-function work-unit decomposition",
-    "convergence": "Block-Lanczos convergence monitor",
     "rixs-solvers": "RIXS shift-recycling solver tiers",
     "rixs-sampling": "RIXS incoming-energy sampling",
     "groundstate": "Ground-state block-Lanczos width, matvec exchange and CIPSI selection sizing",
     "double-counting": "Double-counting search",
-    "sigma": "Self-energy causality tolerance",
 }
 
 

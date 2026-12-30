@@ -44,7 +44,6 @@ from impurityModel.ed.gf_primitives import (
 )
 from impurityModel.ed.GMRES import block_gmres
 from impurityModel.ed.ManyBodyUtils import ManyBodyState
-from impurityModel.ed.memory_estimate import resident_set_bytes
 from impurityModel.ed.mpi_comm import matvec_column_chunk_width
 from impurityModel.ed.TSQR import DEFLATE_TOL_SEEDS
 
@@ -279,7 +278,7 @@ def _array_operator(basis, hOp, dense):
     # Only this rank's columns are ever built, and kept as the build's column blocks
     # (DistributedSparseMatrix): ~20 B per element instead of a CSR's ~50 at its peak, and no N + 1
     # row pointer on every rank. The kernel multiplies by scattering columns (see
-    # DistributedSparseMatrix.py); _frozen_csr_fits budgets exactly this.
+    # DistributedSparseMatrix.py); _frozen_matrix_need budgets exactly this.
     return build_sparse_matrix(basis, hOp), basis.comm
 
 
@@ -470,45 +469,34 @@ def _frozen_matrix_need(n_local, fanout, n_global, n_ranks, width, work_blocks=_
     return matrix + max(batch, working)
 
 
-def _frozen_csr_fits(frozen_basis, hOp, memory_budget, comm, report=None, width=1, work_blocks=_CSR_KERNEL_VECTORS):
-    """Collective: does the frozen ``P H P`` CSR fit the GF memory budget on every rank?
-
-    No budget (the guard is off) always fits. Otherwise the per-rank cost
-    (:func:`_frozen_matrix_need`, for a seed block ``width`` wide) is estimated from the mean ``H``
-    image size of a strided sample of local determinants -- an upper bound on the in-``P``
-    nonzeros -- and compared with the budget left above the current RSS. Every rank enters the
-    reductions whatever its own count (an empty rank estimates 0).
-
-    ``report``, if a dict, is filled with the numbers the decision used, reduced over ``comm`` (the
-    maxima: the decision is taken on the worst rank): ``n_local``, ``fanout``, ``need``, ``rss``
-    and ``budget``. It adds one reduction, so it is passed or not identically on every rank.
+def mean_fanout(basis, hOp):
+    """How many determinants ``hOp`` reaches from one of ``basis`` on average: an upper bound on the elements of a
+    column of ``P H P``. From a strided sample of every rank's determinants (not its first ones: those share the
+    occupation of their leading orbitals). Replicated; **collective** on a distributed basis, whose ranks may be empty.
     """
-    if memory_budget is None:
-        return True
-    n_local = len(frozen_basis.local_basis)
-    # A stride over the sorted local basis, not its first states: those share their leading-orbital
-    # occupation, so their fan-out is not the basis's.
+    n_local = len(basis.local_basis)
     positions = ()
     if n_local:
         positions = np.unique(np.linspace(0, n_local - 1, min(_CSR_FANOUT_SAMPLE, n_local)).astype(np.int64))
-    sampled = elements = 0
-    for image in iter_local_operator_images(frozen_basis, hOp, 0, indices=positions):
-        sampled += 1
-        elements += len(image)
-    fanout = elements / sampled if sampled else 0.0
-    n_ranks = comm.size if comm is not None else 1
-    need = _frozen_matrix_need(n_local, fanout, frozen_basis.size, n_ranks, width, work_blocks)
-    rss = resident_set_bytes()
-    over = rss + need > memory_budget
-    if comm is not None and comm.size > 1:
-        over = comm.allreduce(bool(over), op=MPI.LOR)
-        if report is not None:
-            worst = np.array([n_local, fanout, need, rss], dtype=np.float64)
-            comm.Allreduce(MPI.IN_PLACE, worst, op=MPI.MAX)
-            n_local, fanout, need, rss = int(worst[0]), float(worst[1]), float(worst[2]), float(worst[3])
-    if report is not None:
-        report.update(n_local=n_local, fanout=fanout, need=need, rss=rss, budget=memory_budget)
-    return not over
+    counts = np.zeros(2, dtype=np.int64)
+    for image in iter_local_operator_images(basis, hOp, 0, indices=positions):
+        counts += (len(image), 1)
+    if basis.is_distributed:
+        basis.comm.Allreduce(MPI.IN_PLACE, counts, op=MPI.SUM)
+    return float(counts[0]) / max(int(counts[1]), 1)
+
+
+def _frozen_matrix_fits(frozen_basis, hOp, width=1, work_blocks=_CSR_KERNEL_VECTORS):
+    """Whether the ``P H P`` matrix of ``frozen_basis`` and a solve with a block ``width`` wide on it
+    (:func:`_frozen_matrix_need`) fit in the memory that is left (``frozen_basis.memory_limit``; without one it always
+    fits). Replicated; **collective** when there is a limit."""
+    memory = frozen_basis.memory_limit
+    if memory is None:
+        return True
+    comm = frozen_basis.comm if frozen_basis.is_distributed else None
+    n_ranks = 1 if comm is None else comm.size
+    n_local, fanout = len(frozen_basis.local_basis), mean_fanout(frozen_basis, hOp)
+    return memory.fits(comm, _frozen_matrix_need(n_local, fanout, frozen_basis.size, n_ranks, width, work_blocks))
 
 
 def _csr_continue_budget(start):
@@ -528,8 +516,6 @@ def block_Green_sparse(
     cap_info=None,
     eval_meshes=None,
     info=None,
-    memory_budget=None,
-    memory_policy="tighten",
     prune_tol=None,
     first_shell_tol=None,
     pt2_tol=None,
@@ -540,11 +526,8 @@ def block_Green_sparse(
     reach, grown step by step (:func:`gf_recurrence.block_Green_discovered`, which this forwards to with the
     matvec mode ``_MATRIX_MODE`` -- ``"auto"`` prices it per unit; a test forces one).
 
-    ``memory_budget``/``memory_policy`` switch on the measured memory guard (off by default; only meaningful
-    with a finite cap).
-
-    When the cap or the memory guard freezes the support, the recurrence carries on on the frozen ``P H P``
-    (the array kernel over its matrix in the ``"retained"`` mode) -- exact on ``P``.
+    When the cap, or the memory the unit keeps to (``basis.memory_limit``), freezes the support, the recurrence carries
+    on on the frozen ``P H P`` (the array kernel over its matrix in the ``"retained"`` mode) -- exact on ``P``.
 
     ``basis.truncation_threshold`` caps the number of Slater determinants the recurrence may touch; ``np.inf``
     (the ``Basis`` default) leaves the growth bounded only by ``slaterWeightMin`` and the restrictions. Pass a
@@ -582,8 +565,6 @@ def block_Green_sparse(
         cap_info=cap_info,
         eval_meshes=eval_meshes,
         info=info,
-        memory_budget=memory_budget,
-        memory_policy=memory_policy,
         matrix_mode=_MATRIX_MODE,
         prune_tol=prune_tol,
         first_shell_tol=first_shell_tol,
@@ -781,13 +762,7 @@ def _freeze_bicgstab_support(tmp_basis, hOp, seeds, n_cols, verbose):
     comm = tmp_basis.comm
     frozen_basis = tmp_basis.clone_from_keys(tmp_basis._keys)
     tmp_basis.clear()
-    budget = getattr(tmp_basis, "gf_csr_memory_budget", None)
-    if budget is None:
-        budget = getattr(tmp_basis, "gf_memory_budget", None)
-    report = {}
-    fits = _frozen_csr_fits(
-        frozen_basis, hOp, budget, comm, report=report, width=n_cols, work_blocks=_bicgstab_work_blocks()
-    )
+    fits = _frozen_matrix_fits(frozen_basis, hOp, width=n_cols, work_blocks=_bicgstab_work_blocks())
     if verbose and (comm is None or comm.rank == 0):
         verdict = "fits" if fits else "would not fit; the solves stay sparse"
         print(

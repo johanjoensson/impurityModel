@@ -6,12 +6,12 @@ import numpy as np
 import pytest
 from mpi4py import MPI
 
-from impurityModel.ed import memory_estimate as me
 from impurityModel.ed import work_queue
 from impurityModel.ed.gf_units import run_units_distributed
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyState, SlaterDeterminant
 from impurityModel.ed.mpi_root import FailedElsewhere
+from impurityModel.test.support.memory import stage_may_take
 
 pytestmark = [
     pytest.mark.mpi,
@@ -22,7 +22,7 @@ pytestmark = [
 @pytest.fixture(autouse=True)
 def _queue_scheduler(monkeypatch):
     monkeypatch.setattr("impurityModel.ed.gf_units._SCHEDULER", "queue")
-    monkeypatch.setattr(me, "available_bytes_per_rank", lambda c: 2**60)  # memory never cuts colors
+    stage_may_take(monkeypatch, 2**60)  # memory never cuts colors
 
 
 def _basis_and_seed():
@@ -124,9 +124,9 @@ def test_unit_sector_dimensions_reads_the_electron_count_from_any_rank():
 @pytest.mark.parametrize("scheduler, same_cap", [("queue", True), ("static", False)])
 def test_queued_units_get_one_cap_whatever_color_ran_them(monkeypatch, scheduler, same_cap):
     """Under the queue, colors differ in width by up to one rank and a unit lands on any of them; a
-    user cap lowered per color width would truncate the same unit differently from run to run.
-    Two units at -n 3 give colors of 2 and 1 ranks. The per-color memory bound is made to depend on
-    the width (500 determinants per rank); static keeps the per-color bound (the premise), the
+    cap lowered per color width would truncate the same unit differently from run to run.
+    Two units at -n 3 give colors of 2 and 1 ranks. What a color affords is made to depend on
+    the width (500 determinants per rank); static keeps to that (the premise), the
     queue sizes every color for the narrowest."""
     from impurityModel.ed import gf_units
 
@@ -134,10 +134,8 @@ def test_queued_units_get_one_cap_whatever_color_ran_them(monkeypatch, scheduler
     # two equal units: the default margin keeps one colour
     monkeypatch.setattr("impurityModel.ed.basis_split._QUEUE_COLOR_MARGIN", 1.0)
 
-    def budget(n_orb, width, reort, ranks, comm, safety=None, **kwargs):
-        return 10**9 if safety is not None else 500 * int(ranks)  # color count unbounded; unit cap per width
-
-    monkeypatch.setattr(gf_units, "max_unit_dets_within_budget", budget)
+    monkeypatch.setattr(gf_units, "_colors_affording", lambda *args, **kwargs: None)  # memory never cuts colors
+    monkeypatch.setattr(gf_units, "_affordable_dets", lambda basis, room, width, reort, ranks: 500 * int(ranks))
     basis, psi = _basis_and_seed()
     basis.truncation_threshold = 10**6
 

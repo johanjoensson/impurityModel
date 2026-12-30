@@ -1,0 +1,206 @@
+"""One memory limit sizes the ground state's cap, and every expansion of every sector goes by the same one.
+
+What ``expand`` does when the limit is reached is covered by ``test_cipsi_memory_budget_guard.py`` and
+``test_cipsi_memory_lookahead.py``. Tested here is what comes before that, and has failed in production:
+
+* the limit reaches the expansions at all. The guard once shipped implemented, tested and unwired, so an uncapped
+  production expansion grew until the kernel killed the rank (``doc/plans/dc_smo_memory.md``).
+* the cap and the guard agree. On UO2 the cap was sized to about twice the growth that the guard then allowed: every
+  class ended at the guard, at unequal sizes.
+"""
+
+from types import SimpleNamespace
+
+import pytest
+from mpi4py import MPI
+
+from impurityModel.ed import groundstate, gs_ensemble, node_memory
+from impurityModel.ed import memory_estimate as me
+from impurityModel.ed.cipsi_budget import SolveMemory
+from impurityModel.ed.cipsi_solver import CIPSISolver, _memory_growth_bound
+from impurityModel.ed.eigensolvers import Within
+from impurityModel.ed.node_memory import MemoryLimit, settle_memory_limit
+from impurityModel.test.support.comms import COMMS
+from impurityModel.test.support.cubic_d_shell import cubic_d_shell
+
+GIB = 2**30
+MIB = 2**20
+N_SPIN_ORBITALS = 44  # UO2: 14 f + 30 bath
+
+
+def _pretend_node(monkeypatch, free, held):
+    monkeypatch.setattr(node_memory, "node_available_bytes", lambda: int(free))
+    monkeypatch.setattr(MemoryLimit, "held", lambda self: int(held))
+
+
+@pytest.fixture
+def settled(monkeypatch):
+    """Counts how often a limit is settled."""
+    calls, real = [], me.settle_memory_limit
+    monkeypatch.setattr(me, "settle_memory_limit", lambda *args: calls.append(args) or real(*args))
+    return calls
+
+
+# --- the cap and the limit --------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("held_gib", [0.0, 0.75, 3.0])
+@pytest.mark.parametrize("fraction", ["0.3", "0.5", "0.8"])
+def test_a_basis_at_the_cap_is_expected_to_stay_inside_the_limit(monkeypatch, fraction, held_gib):
+    """Whatever the process holds already: that is no part of what a basis takes."""
+    monkeypatch.setenv("MEMORY_FRACTION", fraction)
+    _pretend_node(monkeypatch, 1.3 * GIB, held_gib * GIB)
+    policy, _ = me.resolve_cap_policy(None, N_SPIN_ORBITALS, log="never")
+    memory, width = policy.watch(None), me.resolve_gs_block_width()
+    assert memory.held() + me.estimate_gs_peak_bytes(policy.gs, N_SPIN_ORBITALS, width) <= memory.limit
+    assert memory.held() + me.estimate_gs_peak_bytes(policy.gs + 1, N_SPIN_ORBITALS, width) > memory.limit
+    assert memory.limit < (held_gib + 1.3) * GIB, "the kernel's limit"
+
+
+def test_the_cap_and_the_solves_go_by_one_limit(settled):
+    policy, _ = me.resolve_cap_policy(None, N_SPIN_ORBITALS, log="never")
+    assert len(settled) == 1
+    assert policy.gs == me.suggest_gs_truncation_threshold(N_SPIN_ORBITALS, room=policy.memory.growth)
+    assert policy.watch(None) == policy.memory and policy.watch(None).enforced
+    # Passed down resolved, it keeps its limit.
+    again, _ = me.resolve_cap_policy(policy, N_SPIN_ORBITALS, log="never")
+    assert len(settled) == 1 and again.memory is policy.memory and again == policy
+
+
+def test_a_limit_is_settled_for_a_cap_that_never_was_resolved(settled):
+    """A plain number handed to a solve. A cap the user has set is final: too much memory in use is worth a warning."""
+    assert me.CapPolicy.coerce(float("inf")).watch(None).enforced
+    assert not me.CapPolicy.coerce(5000).watch(None).enforced
+    assert len(settled) == 2
+
+
+def test_nothing_is_watched_when_the_checks_are_off(monkeypatch):
+    monkeypatch.setenv("MEMORY_FRACTION", "0")
+    policy, _ = me.resolve_cap_policy(None, N_SPIN_ORBITALS, log="never")
+    assert policy.watch(None) is None and policy.gs > 1
+
+
+def test_a_double_counting_search_hands_its_limit_to_every_sector_solve():
+    from impurityModel.ed.dc_sector_context import _ctx_cap_policy
+
+    memory = MemoryLimit(3 * GIB, growth=GIB)
+    ctx = SimpleNamespace(truncation_threshold=5000, cap_from_memory=True, memory=memory)
+    assert _ctx_cap_policy(ctx).memory is memory
+
+
+# --- what a process holds is no part of what it may take --------------------------------------------------------------
+
+
+def test_a_kilobyte_selection_round_can_still_grow_a_seed_basis(monkeypatch):
+    """The SrMnO3 cubic gap double counting, as its log shows it (``impurityModel-Mn-dc.out:509``, 4.9 GiB per rank free
+    and 2.5 GiB held): a 120-determinant basis with 86 references, whose selection round took 8 KiB, was told it could
+    afford none of 4,032 candidates. The limit was half of what was *free*, and was compared with all that was *held*:
+    every sector after the first was pinned at its seed basis."""
+    _pretend_node(monkeypatch, 4900 * MIB, 2500 * MIB)
+    memory = settle_memory_limit()
+    room = memory.room_beside(None, memory.held())
+    assert room.left > 0
+    cap, reason = _memory_growth_bound(basis_size=120, p_now=86, p_next=96)(8 * 1024, room.left)
+    assert cap > 4032 and reason == "transient"
+    # The next sector, with nothing free any more. Little was left when the limit was settled for this one.
+    _pretend_node(monkeypatch, 0, 8192 * MIB)
+    memory = settle_memory_limit()
+    room = memory.room_beside(None, memory.held())
+    assert _memory_growth_bound(basis_size=120, p_now=86, p_next=96)(8 * 1024, room.left) == (0, "full")
+
+
+# --- the expansions ---------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("comm", COMMS)
+@pytest.mark.parametrize("cap", [None, 400], ids=["auto", "user"])
+def test_the_expansions_of_a_sector_share_one_limit_and_one_record_of_their_eigensolves(comm, cap, monkeypatch):
+    """Each has few solves of its own to go by. Another sector is another operator, and gets a record of its own."""
+    records, real = [], CIPSISolver.expand
+
+    def spy(self, *args, **kwargs):
+        records[-1].append((kwargs.get("solve_memory"), kwargs.get("memory")))
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(CIPSISolver, "expand", spy)
+    _h, h_op, impurity, baths = cubic_d_shell(n_bath_sets=1)
+    policy, _ = me.resolve_cap_policy(cap, 20, comm, log="never")
+    for _ in range(2):
+        records.append([])
+        groundstate.solve_sector(
+            h_op, impurity, baths, {0: 8}, tau=0, chain_restrict=False, dense_cutoff=1000, manifold=Within(1e-3),
+            comm=comm, verbose=False, truncation_threshold=policy,
+        )  # fmt: skip
+    assert min(map(len, records)) > 2, "the classes and the thermal window"
+    first, second = ({id(solves) for solves, _memory in of_sector} for of_sector in records)
+    assert isinstance(records[0][0][0], SolveMemory) and len(first) == len(second) == 1 and first != second
+    limits = [memory for of_sector in records for _solves, memory in of_sector]
+    assert all(memory.limit == policy.memory.limit for memory in limits)
+    assert all(memory.enforced == (cap is None) for memory in limits)
+
+
+@pytest.mark.mpi
+@pytest.mark.parametrize("cap, enforced", [(float("inf"), True), (10**6, False)], ids=["no cap", "the user's cap"])
+def test_a_sector_solve_given_a_plain_number_settles_a_limit_of_its_own(cap, enforced, monkeypatch, settled):
+    seen, real = [], CIPSISolver.expand
+
+    def spy(self, *args, **kwargs):
+        seen.append(kwargs.get("memory"))
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(CIPSISolver, "expand", spy)
+    _h, h_op, impurity, baths = cubic_d_shell(n_bath_sets=1)
+    groundstate.solve_sector(
+        h_op, impurity, baths, {0: 9}, tau=0, chain_restrict=False, dense_cutoff=1000, manifold=Within(1e-3),
+        comm=MPI.COMM_WORLD, verbose=False, truncation_threshold=cap,
+    )  # fmt: skip
+    assert len(settled) == 1 and seen and all(memory is seen[0] for memory in seen)
+    assert seen[0].enforced == enforced and seen[0].watched
+
+
+# --- the ensemble -----------------------------------------------------------------------------------------------------
+
+
+class _StopAtRefine(Exception):
+    pass
+
+
+def test_the_production_solve_starts_from_the_resolved_cap_policy(monkeypatch):
+    """The walk keeps no basis, so there is no lowered cap to inherit: the thermal solve is handed the
+    resolved policy the walk announced, and builds its own basis (and its own guard) from it."""
+    policy = me.CapPolicy(gs=50_000, gf=50_000, from_memory=True)
+    winner = groundstate.SectorRecord({0: 1}, -1.0, 0.0, True, False, None)
+    search = groundstate.SectorSearch({0: 1}, -1.0, None, policy, solved=(winner,))
+    monkeypatch.setattr(gs_ensemble, "find_ground_state_sector", lambda *a, **k: search)
+    seen = {}
+
+    def fake_solve_sector(*args, **kwargs):
+        seen.update(kwargs)
+        raise _StopAtRefine
+
+    monkeypatch.setattr(groundstate, "solve_sector", fake_solve_sector)
+    with pytest.raises(_StopAtRefine):
+        gs_ensemble.solve_charge_sector_ensemble(
+            None,
+            {0: [[0, 1]]},
+            ({0: [[2, 3]]}, {0: [[]]}),
+            {0: 1},
+            mixed_valence=False,
+            visitor=None,
+            tau=0.01,
+            slaterWeightMin=0,
+        )
+    assert seen["truncation_threshold"] is policy
+    assert seen["manifold"] == groundstate.Within.thermal(0.01)
+
+
+def test_a_walk_that_memory_held_is_not_reported_memory_bound_after_the_refinement():
+    """The refinement restarts from the resolved cap, so the walk's memory verdict no longer
+    describes the ground state: carrying it would raise a false gs_memory warning and a spurious
+    double-counting refusal. The cap verdict and the walk's own flag are kept."""
+    walk = {"cap_hit": True, "memory_bound": True, "retained": 120}
+    report = gs_ensemble.refined_truncation_report(SimpleNamespace(truncation_report=None), walk)
+    assert report["memory_bound"] is False and report["walk_memory_bound"] is True
+    assert report["cap_hit"] is True
+    refined = {"cap_hit": True, "memory_bound": True}
+    assert gs_ensemble.refined_truncation_report(SimpleNamespace(truncation_report=refined), walk) is refined

@@ -196,19 +196,15 @@ def test_distributed_vanishing_threshold_reaches_the_serial_closure(monkeypatch)
     assert _retained(info, comm) == _retained(serial)
 
 
-def test_a_tripped_memory_guard_is_checked_once_per_admission_and_freezes(monkeypatch):
-    """The guard is collective and warns: the proxy must ask it once per admission, not twice (which warned
+def test_the_memory_is_measured_once_per_admission_and_freezes_the_support(monkeypatch):
+    """The measurement is collective and warns: the proxy must ask once per admission, not twice (which warned
     twice, and could fall through to plain cap admission if the second answer differed)."""
     from impurityModel.ed.gf_primitives import SupportPolicy
 
     proxy = SupportPolicy(_seed_basis(), 10**9)
     calls = []
 
-    def tripped(self=proxy):
-        calls.append(1)
-        return True
-
-    monkeypatch.setattr(proxy, "_over_memory_budget", tripped)
+    monkeypatch.setattr(proxy.decisions, "out_of_memory", lambda to_come=0: calls.append(to_come) or True)
     block = ManyBodyState.from_states(_seeds())
     out = proxy._admit(block)
     assert len(calls) == 1

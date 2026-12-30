@@ -16,7 +16,7 @@ import pytest
 from mpi4py import MPI
 
 from impurityModel.ed import DistributedSparseMatrix as matrix_module
-from impurityModel.ed import memory_estimate, mpi_comm, node_shared
+from impurityModel.ed import mpi_comm, node_memory, node_shared
 from impurityModel.ed.DistributedSparseMatrix import DistributedSparseMatrix
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator
 from impurityModel.test.basis.test_discovered_matrix import _admitted, _owned
@@ -290,8 +290,8 @@ def test_a_width_that_differs_between_ranks_is_an_error_on_all_of_them(world, mo
 
 @pytest.mark.mpi
 def test_the_shared_copy_is_charged_once_per_node_and_leaves_no_file(world):
-    n_bytes = 64 << 20
-    before, raw_before = memory_estimate.resident_set_bytes(), memory_estimate.current_rss_bytes()
+    n_bytes, limit = 64 << 20, node_memory.MemoryLimit(np.inf, node_ranks=world.size)
+    before, raw_before = limit.held(), node_memory.current_rss_bytes()
     memory = node_shared.node_shared_memory(world, n_bytes)
     if memory is None:  # the same on every rank
         pytest.skip(f"no room for {n_bytes >> 20} MiB in {node_shared._SHM_DIR}")
@@ -303,15 +303,13 @@ def test_the_shared_copy_is_charged_once_per_node_and_leaves_no_file(world):
     assert block.sum().real == 2 * part * sum(range(1, world.size + 1))  # every page read by every rank
     world.Barrier()
     slack = 12 << 20
-    assert abs(memory_estimate.current_rss_bytes() - raw_before - n_bytes) < slack
-    assert abs(memory_estimate.resident_set_bytes() - before - n_bytes // world.size) < slack
-    assert memory_estimate.peak_resident_set_bytes() >= memory_estimate.resident_set_bytes()
+    assert abs(node_memory.current_rss_bytes() - raw_before - n_bytes) < slack
+    assert abs(limit.held() - before - n_bytes // world.size) < slack
     with open("/proc/self/maps") as maps:
         ours = [line for line in maps if "/impurityModel-" in line]
     assert ours and all(line.rstrip().endswith("(deleted)") for line in ours)
     del block, memory
-    assert not memory_estimate._NODE_SHARED or all(m.n_bytes != n_bytes for m in memory_estimate._NODE_SHARED)
-    assert abs(memory_estimate.current_rss_bytes() - raw_before) < slack
+    assert abs(node_memory.current_rss_bytes() - raw_before) < slack
     world.Barrier()
 
 

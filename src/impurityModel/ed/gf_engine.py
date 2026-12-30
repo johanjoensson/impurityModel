@@ -21,7 +21,8 @@ import numpy as np
 from mpi4py import MPI
 
 from impurityModel.ed.gf_solvers import block_Green, block_Green_sparse
-from impurityModel.ed.memory_estimate import format_bytes, peak_rss_bytes, reset_peak_rss
+from impurityModel.ed.memory_estimate import format_bytes
+from impurityModel.ed.node_memory import peak_rss_bytes, reset_peak_rss
 from impurityModel.ed.solver_trace import note as _trace_note
 from impurityModel.ed.symmetries import weighted_parts
 
@@ -79,15 +80,8 @@ def _block_green_group(
     string or index, not interpreted otherwise.
 
     Every call -- one per work unit, this being the per-unit body ``run_units_distributed``
-    calls into -- reports its own peak: the GS phase prints ``VmHWM`` on every CIPSI cycle,
-    but before this the GF phase printed only the two split-time *predictions* and then
-    nothing until it finished or was OOM-killed (the SrMnO3 crash this closes needed
-    arithmetic to reconstruct, instead of a log line -- see ``doc/plans/dc_smo_memory.md``,
-    "GF unit memory"). ``peak_rss_bytes()`` is reset on entry (this call's own transient,
-    not a run-wide high-water mark that never resets) and MAX-allreduced over
-    ``split_basis.comm`` -- the color this unit ran on, not the job -- so the binding rank's
-    peak is what gets reported, matching how the memory model itself is sized (see
-    :func:`memory_estimate._routing_skew_factor`). Collective, called unconditionally
+    calls into -- reports its own peak, the largest of the color's ranks: ``peak_rss_bytes()`` is reset on entry, so
+    it is this unit's and not the run's. Collective, called unconditionally
     whether or not the print fires; the note is recorded even with no active
     :func:`solver_trace.tracing` block (a no-op then).
     """
@@ -136,10 +130,6 @@ def _block_green_group(
             cap_info=cap_info,
             eval_meshes=eval_meshes,
             info=info,
-            # Set per color by gf_units.run_units_distributed (the GF memory guard); absent on a
-            # basis that did not come through it, which leaves the guard off.
-            memory_budget=getattr(split_basis, "gf_memory_budget", None),
-            memory_policy=getattr(split_basis, "gf_memory_policy", "tighten"),
             prune_tol=prune_tol,
             first_shell_tol=first_shell_tol,
             pt2_tol=pt2_tol,

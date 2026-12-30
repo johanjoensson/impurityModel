@@ -8,6 +8,7 @@ from mpi4py import MPI
 from impurityModel.ed import memory_estimate as me
 from impurityModel.ed.gs_connectivity import GsConnectivity, measure_gs_connectivity
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator
+from impurityModel.ed.node_memory import MemoryLimit
 from impurityModel.test.support.comms import COMMS
 from impurityModel.test.symmetry.test_seed_sectors import BATH_STATES, IMPURITY_ORBITALS, _hamiltonian
 
@@ -49,7 +50,7 @@ def test_every_rank_gets_the_same_numbers():
 
 
 def test_the_measured_connectivity_sizes_the_cap_and_the_log_says_so(monkeypatch, capsys):
-    monkeypatch.setattr(me, "available_bytes_per_rank", lambda comm: 5 * 2**30)
+    monkeypatch.setattr(me, "settle_memory_limit", lambda comm: MemoryLimit(1, free=5 * 2**30, growth=5 * 2**29))
     monkeypatch.delenv("GS_MAX_BLOCK_WIDTH", raising=False)
     measured = GsConnectivity(nnz_per_state=12.0, selection_fanout=4.0, probe_dets=15_000, seed_dets=100, seconds=0.5)
     called = []
@@ -66,9 +67,8 @@ def test_the_measured_connectivity_sizes_the_cap_and_the_log_says_so(monkeypatch
     assert "measured on this model" in out and "UNMEASURED" in out
 
 
-def test_a_cap_the_user_set_is_not_measured(monkeypatch):
+def test_a_cap_the_user_set_is_not_measured():
     """The probe is only worth its seconds when a cap is sized or reported from it."""
-    monkeypatch.setattr(me, "available_bytes_per_rank", lambda comm: 5 * 2**30)
     called = []
     me.resolve_cap_policy(50_000, 100, verbose=False, log="derived", connectivity=lambda: called.append(1))
     assert called == []

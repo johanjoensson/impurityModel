@@ -203,7 +203,7 @@ class RestartFolder:
         """
         policy = problem.spec.truncation_threshold
         self.cap_from_memory = policy.from_memory
-        self.memory = 0.0 if policy.budget is None else policy.budget.available * self.size
+        self.memory = 0.0 if policy.memory is None else policy.memory.free * self.size
         facts = self._facts(lambda: ground_state_facts(problem, cap))
         result = self._stored_ground_state(problem, facts)
         if result is None:

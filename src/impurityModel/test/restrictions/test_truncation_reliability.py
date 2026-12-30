@@ -49,7 +49,7 @@ def _env(name, default):
 
 def _peak_rss_bytes():
     """Process high-water-mark RSS (VmHWM) in bytes."""
-    from impurityModel.ed.memory_estimate import peak_rss_bytes
+    from impurityModel.ed.node_memory import peak_rss_bytes
 
     return peak_rss_bytes()
 

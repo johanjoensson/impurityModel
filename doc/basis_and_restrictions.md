@@ -108,10 +108,15 @@ fixed-budget (refine to a budget, then top-K amplitude truncate); the GF excited
 | `auto` (the default) | sized from available memory for the ground state alone | one cap per calculation and GF method, sized at the first GF stage for the Green's-function path (the largest unit basis the smallest color can afford) and reused by later stages; units are grouped onto fewer colors -- more of them run in series -- until every unit can afford at least the ground-state basis's size | may hold a ground-state expansion or a Green's-function unit lower |
 | `unlimited` (or `inf`) | no cap | no cap | may hold a ground-state expansion or a Green's-function unit lower |
 
-The measured-memory guards use one budget: `GS_MEMORY_BUDGET_SAFETY` (default 0.5) of the rank's share of node RAM; `0` switches them off. The Green's-function guard runs in every sparse GF solver (Lanczos and the shift-recycled resolvent RIXS uses); only the dense-array `block_Green` (the `dense_green` option, and RIXS's out-transition solves) is sized but not guarded.
+The memory guard compares what the ranks hold with one limit (`node_memory.MemoryLimit`). It is settled when a stage
+starts, from what is free on each node at that moment: each rank may take the part `MEMORY_FRACTION` of its equal share
+(default 0.5; `0` switches the guard off). What the ranks of a node hold is measured, with shared memory counted once
+for the node, and judged by their mean. All units of a Green's-function stage keep to the limit it started with,
+whichever ranks run them and whenever. The guard runs in every sparse GF solver (Lanczos and the shift-recycled
+resolvent RIXS uses); only the dense-array `block_Green` (the `dense_green` option, and RIXS's out-transition solves) is
+sized but not guarded.
 
-A cap you set is **final**. If the run's measured memory reaches the budget
-(`GS_MEMORY_BUDGET_SAFETY` of the rank's share of node RAM) you get one line,
+A cap you set is **final**. If the ranks hold more than the limit you get one line,
 `WARNING determinant cap: ...`, on stdout *and* stderr at any verbosity, and the job carries on
 -- it may then be killed by the kernel. Lower the cap, use `auto`, or run fewer ranks per node.
 

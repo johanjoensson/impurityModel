@@ -18,7 +18,6 @@ from typing import Callable, Optional
 import numpy as np
 from mpi4py import MPI
 
-from impurityModel.ed import config
 from impurityModel.ed.basis_restrictions import union_windows, window_dimension
 from impurityModel.ed.basis_split import (
     _SEED_BATCH_BYTES,
@@ -29,21 +28,10 @@ from impurityModel.ed.basis_split import (
 from impurityModel.ed.BlockLanczosCore import apply_and_redistribute, matvec_cut_after_sum
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState
-from impurityModel.ed.memory_estimate import (
-    DEFAULT_MEMORY_SAFETY,
-    _node_available_bytes,
-    _resident_adjusted_budget,
-    available_bytes_per_rank,
-    estimate_gf_peak_bytes,
-    format_bytes,
-    max_unit_dets_within_budget,
-    ranks_per_node,
-    release_freed_heap,
-    resident_set_bytes,
-    shared_memory_accounting,
-)
+from impurityModel.ed.memory_estimate import format_bytes, max_unit_dets
 from impurityModel.ed.mpi_comm import gather_distributed_results
 from impurityModel.ed.mpi_root import collective_finally, everyone_is_here, raise_on_every_rank, ranks_text
+from impurityModel.ed.node_memory import release_freed_heap, settle_memory_limit
 from impurityModel.ed.work_queue import UnitQueue, queue_order
 
 #: How Green's-function units are handed to the MPI colors. ``"queue"``: equal-width colors take the
@@ -73,7 +61,7 @@ def gf_cap(basis):
     """
     policy = getattr(basis, "cap_policy", None)
     if policy is not None:
-        # `gf is None` is an auto GF cap, sized at GF entry (`_auto_gf_cap`); until then, none.
+        # `gf is None` is an auto GF cap, sized at GF entry (`_pinned_auto_gf_cap`); until then, none.
         return np.inf if policy.gf is None else policy.gf
     return getattr(basis, "truncation_threshold", np.inf)
 
@@ -101,7 +89,7 @@ def _describe_gf_cap(basis, cap, layout):
 class GfRunState:
     """What one consumer of a ground state learns about its Green's-function path, kept for that consumer alone.
 
-    ``pins`` are the auto GF caps, one per kernel (:func:`_pinned_auto_gf_cap`); ``row_fanout`` the matvec's
+    ``pins`` are the auto GF caps by kernel (:func:`_pinned_auto_gf_cap`); ``row_fanout`` the matvec's
     measured row fan-out on the ground-state basis (:func:`measure_gf_row_fanout`), ``None`` until measured.
     Replicated: both come from collective, rank-invariant sizing.
 
@@ -142,8 +130,15 @@ def gf_run_scope(basis, state=None):
             basis._gf_run_state = previous
 
 
-def _colors_affording(basis, unit_weights, width, reort, floor=None, equal_widths=False):
-    """How many colors a GF stage may run so that every unit can afford ``floor`` determinants.
+def _affordable_dets(basis, room, width, reort, ranks):
+    """The largest unit basis expected to fit in ``room`` bytes on each of ``ranks`` ranks, at this workload's row
+    fan-out."""
+    return max_unit_dets(room, basis.num_spin_orbitals, width, reort, ranks, row_fanout=_row_fanout(basis))
+
+
+def _colors_affording(basis, unit_weights, width, reort, room, floor=None, equal_widths=False):
+    """How many colors a GF stage may run so that every unit can afford ``floor`` determinants with ``room`` bytes on
+    each rank.
 
     ``floor`` is the unit cap for a cap the user set (or a basis without a policy); for an auto
     cap it defaults as described below.
@@ -156,42 +151,20 @@ def _colors_affording(basis, unit_weights, width, reort, floor=None, equal_width
     tens of millions against a ground state of ~1M determinants would force two or three colors
     where the support needs no such restriction. The largest color count whose *real* packing
     (``_pack_units``, the same call the split makes) affords the floor on every color wins;
-    ``None`` leaves the packing alone.
-
-    Collective on ``basis.comm`` (memory probe, resident MAX); every input is replicated. The
-    resident set is sampled before the split, while the cap is sized after it (the split
-    replicates the ground-state basis into each color), so the floor is a target, not a guarantee.
+    ``None`` leaves the packing alone. Every input is replicated.
     """
     if floor is None:
-        pinned = gf_run_state(basis).pins.get(_pin_key(reort))
-        floor = pinned[0] if pinned is not None else int(basis.size)
+        floor = gf_run_state(basis).pins.get(_pin_key(reort), int(basis.size))
     candidates = min(basis.comm.size, len(unit_weights))
     if candidates <= 1:
         return None
-    resident = basis.comm.allreduce(resident_set_bytes(), op=MPI.MAX)
-    affordable = {}
-
-    def afford(ranks):
-        if ranks not in affordable:
-            affordable[ranks] = max_unit_dets_within_budget(
-                basis.num_spin_orbitals,
-                width,
-                reort,
-                ranks,
-                basis.comm,
-                safety=_gf_sizing_safety(),
-                resident_bytes=resident,
-                row_fanout=_row_fanout(basis),
-            )
-        return affordable[ranks]
-
     for n_colors in range(candidates, 1, -1):
         _subgroups, procs = _pack_units(
             unit_weights, basis.comm.size, basis.split_threshold, n_colors, equal_widths=equal_widths
         )
         if procs is None:
             return 1
-        if min(afford(int(p)) for p in procs) >= floor:
+        if _affordable_dets(basis, room, width, reort, int(min(procs))) >= floor:
             return n_colors
     return 1
 
@@ -269,139 +242,38 @@ def _pin_key(reort):
     return bool(reort)
 
 
-def _pinned_auto_gf_cap(basis, rank_counts, width, reort, resident_bytes):
+def _pinned_auto_gf_cap(basis, fewest_ranks, width, reort, room):
     """The calculation's auto GF cap for this kernel: sized by its first GF stage, reused after.
 
+    It is the largest unit basis that ``fewest_ranks`` ranks, the smallest color, can afford with ``room`` bytes on
+    each. It applies to every unit of a stage: equal treatment of equivalent blocks does not depend on which color a
+    unit landed on, and the ground-state cap -- sized for a different path -- plays no part.
+
     A spectra or RIXS calculation runs several GF stages on one ground-state basis (IPS, PS, XAS,
-    each adaptive incoming-energy round), and the resident set grows between them as caches are
+    each adaptive incoming-energy round), and what is free moves between them as caches are
     kept -- sizing each stage afresh would run parts of one spectrum at different caps. So the
     first stage of each kernel (reort on or off) pins its number in the basis's :class:`GfRunState` (one per
     consumer of the ground state, see :func:`gf_run_scope`), and later stages of that kernel reuse it. A later
-    stage with wider units may not afford the pinned number even on one color spanning every
-    rank; it is clamped to what that affords rather than trusted to a guard it may not have.
-    Replicated: the sizing is collective and identical on every rank.
+    stage with wider units may not afford the pinned number even on one color spanning every rank; it is then lowered
+    to what that affords. Every input is replicated.
     """
     pins = gf_run_state(basis).pins
-    key = _pin_key(reort)
-    if key not in pins:
-        pins[key] = (_auto_gf_cap(basis, rank_counts, width, reort, resident_bytes), resident_bytes)
-    cap, pinned_resident = pins[key]
-    # The clamp is for width, not for memory drift: it is evaluated against the resident set the
-    # pin was taken with, so a grown resident set does not move the calculation's cap.
+    cap = pins.setdefault(_pin_key(reort), _affordable_dets(basis, room, width, reort, fewest_ranks))
     all_ranks = basis.comm.size if basis.comm is not None else 1
-    return min(cap, _auto_gf_cap(basis, [all_ranks], width, reort, pinned_resident))
-
-
-def _auto_gf_cap(basis, rank_counts, width, reort, resident_bytes):
-    """The largest unit basis the smallest of ``rank_counts`` can afford, with what is resident.
-
-    Applied to every unit of a stage: equal treatment of equivalent blocks does not depend on
-    which color a unit landed on, and the ground-state cap -- sized for a different path -- plays
-    no part. Collective on ``basis.comm`` (the memory probe); ``rank_counts`` is replicated.
-    """
-    return min(
-        max_unit_dets_within_budget(
-            basis.num_spin_orbitals,
-            width,
-            reort,
-            ranks,
-            basis.comm,
-            safety=_gf_sizing_safety(),
-            resident_bytes=resident_bytes,
-            row_fanout=_row_fanout(basis),
-        )
-        for ranks in sorted({int(r) for r in rank_counts})
-    )
-
-
-def _guard_safety():
-    """``GS_MEMORY_BUDGET_SAFETY`` (default :data:`DEFAULT_MEMORY_SAFETY`); ``<= 0`` disables."""
-    safety = config.GS_MEMORY_BUDGET_SAFETY.get()
-    return DEFAULT_MEMORY_SAFETY if safety is None else safety
-
-
-def _gf_sizing_safety():
-    """The safety fraction an auto GF cap is sized with: the guard's, so the cap and the guard
-    that polices it agree; the default when the guard is switched off."""
-    safety = _guard_safety()
-    return safety if safety > 0.0 else DEFAULT_MEMORY_SAFETY
-
-
-def _gf_memory_budget(available, resident, safety=None):
-    """Absolute per-rank RSS budget for the GF units' measured guard, or ``None`` when disabled.
-
-    ``resident + _resident_adjusted_budget(safety, available, resident)``: the very headroom the
-    auto GF cap was sized against (floor included), on top of what is resident at GF entry. A
-    guard budget of ``safety * (available + resident)`` instead has no floor, so after a heavy
-    ground state (``resident >= available`` at the default safety) it would sit at or below the
-    resident set and freeze every auto unit at its seeds -- the round-9 failure, on the GF side.
-    Pure; the caller samples ``available``/``resident`` collectively. ``safety`` overrides the
-    guard's fraction (the frozen-CSR decision's :func:`_gf_csr_memory_budget`); the guard switched
-    off returns ``None`` whatever it is.
-    """
-    guard = _guard_safety()
-    if guard <= 0.0:
-        return None
-    return int(resident + _resident_adjusted_budget(guard if safety is None else safety, available, resident))
-
-
-def _gf_csr_memory_budget(available, resident):
-    """Absolute per-rank RSS budget for the frozen-CSR decision (``GF_CSR_MEMORY_SAFETY``), or
-    ``None`` with the guard off. Never below the guard's own budget."""
-    guard = _gf_memory_budget(available, resident)
-    if guard is None:
-        return None
-    return max(guard, _gf_memory_budget(available, resident, safety=config.GF_CSR_MEMORY_SAFETY.get()))
-
-
-def _set_gf_memory_guard(target, basis, budget, csr_budget=None):
-    """Put the guard's budget and policy, and the frozen-CSR decision's budget, on ``target`` for
-    the kernels; returns what to restore."""
-    saved = (
-        getattr(target, "gf_memory_budget", None),
-        getattr(target, "gf_memory_policy", None),
-        getattr(target, "gf_csr_memory_budget", None),
-    )
-    target.gf_memory_budget = budget
-    target.gf_memory_policy = "tighten" if _may_lower_gf_cap(basis) else "warn"
-    target.gf_csr_memory_budget = csr_budget
-    return saved
-
-
-def _refresh_unit_budgets(target, color_comm, node_ranks):
-    """Re-derive the guard's and the frozen-CSR decision's budgets on ``target`` from memory as it
-    is now, before the next unit.
-
-    The stage sizes both once, at GF entry. Between units the resident set ratchets (measured
-    +0.3-0.7 GiB per frozen-matrix unit on one SrMnO3 colour, heap ``release_freed_heap`` cannot
-    return), and under the queue a colour runs any number of units; the node's free memory moves with
-    every other colour on it too. The budgets are absolute shares, ``safety * (available +
-    resident)``, so re-sampled they follow the node: a colour whose neighbours grew gets less.
-
-    ``node_ranks`` is the ranks-per-node count of the *full* communicator (a colour counts only its
-    own ranks on the node). Collective on ``color_comm`` (one reduction); the cap is untouched.
-    Returns ``(available, resident)`` as used.
-    """
-    available = _node_available_bytes() // max(1, node_ranks)
-    resident = resident_set_bytes()
-    if color_comm is not None and color_comm.size > 1:
-        both = np.array([available, -resident], dtype=np.int64)
-        color_comm.Allreduce(MPI.IN_PLACE, both, op=MPI.MIN)
-        available, resident = int(both[0]), int(-both[1])
-    target.gf_memory_budget = _gf_memory_budget(available, resident)
-    target.gf_csr_memory_budget = _gf_csr_memory_budget(available, resident)
-    return available, resident
+    return min(cap, _affordable_dets(basis, room, width, reort, all_ranks))
 
 
 @contextlib.contextmanager
-def _restoring_gf_caps(basis, target, saved_guard):
-    """Give ``basis`` its cap and ``target`` its memory guard back when the block ends, also with an error."""
-    caller_cap = basis.truncation_threshold
+def _gf_settings(target, cap, memory):
+    """The units run on ``target`` with the cap ``cap`` and the limit ``memory`` in this block. When it ends, also with
+    an error, ``target`` has its own back, which matters when it is the caller's ``basis`` itself: a GF cap left there
+    would lower the cap of the next spectrum computed from it."""
+    before = target.truncation_threshold, target.memory_limit
+    target.truncation_threshold, target.memory_limit = cap, memory
     try:
         yield
     finally:
-        basis.truncation_threshold = caller_cap
-        target.gf_memory_budget, target.gf_memory_policy, target.gf_csr_memory_budget = saved_guard
+        target.truncation_threshold, target.memory_limit = before
 
 
 def _may_lower_gf_cap(basis):
@@ -609,7 +481,7 @@ def enumerate_gf_units(
 #: transit figure :data:`~impurityModel.ed.basis_split._SEED_TRANSIT_BYTES_PER_ROW`, 220 B, which the batched
 #: split pays only for one batch at a time).
 _SEED_HELD_BYTES_PER_ROW = 25
-#: The share of the per-rank GF headroom the queue's replicated seeds may take (held, plus one batch in
+#: The share of the memory a rank may take that the queue's replicated seeds may use (held, plus one batch in
 #: transit) before the split falls back to the static assignment, whose colors each receive only their own units' seeds.
 _QUEUE_SEED_HEADROOM_SHARE = 0.25
 
@@ -646,8 +518,8 @@ def run_units_distributed(
     Which color runs a unit then varies from run to run; with unequal color widths that can move a
     result by rounding. Given ``unit_windows`` (the excited window per unit), the order is by
     :func:`unit_sector_dimensions` first and ``unit_weights`` among equal sectors. The queue sends
-    every color every seed; when that would take more than :data:`_QUEUE_SEED_HEADROOM_SHARE` of the
-    per-rank headroom, the run takes the static assignment instead (printed), where each seed goes
+    every color every seed; when that would take more than :data:`_QUEUE_SEED_HEADROOM_SHARE` of what
+    each rank may take, the run takes the static assignment instead (printed), where each seed goes
     only to the color that runs its unit.
 
     ``reort`` is the GF reorthogonalization mode the kernel will run with; it only feeds the memory model
@@ -666,50 +538,24 @@ def run_units_distributed(
         for unit ``u``, or ``True`` when ``reduce_fn`` consumed the results. ``None`` on other
         ranks. The split communicator is freed collectively before returning.
     """
-    # Collective on ``basis.comm`` the first time (cached on the communicator after): every rank enters here. The
-    # whole calculation's ranks on the node, not a colour's: shared memory is one pool per node.
-    node_ranks = 1 if basis.comm is None or basis.comm.size <= 1 else ranks_per_node(basis.comm)
-    release_freed_heap()  # what earlier steps have freed must not count as used when the units are sized
-    with shared_memory_accounting(node_ranks):
-        return _run_units_distributed(
-            basis, unit_seeds, unit_weights, kernel, verbose, reduce_fn, reort, unit_windows, hOp
-        )
-
-
-def _run_units_distributed(basis, unit_seeds, unit_weights, kernel, verbose, reduce_fn, reort, unit_windows, hOp):
-    """The body of :func:`run_units_distributed`, inside its shared-memory accounting block."""
     n_units = len(unit_seeds)
     if hOp is not None and _is_auto_gf(basis) and _row_fanout(basis) is None:
         # The auto cap is sized below from the sparse path's per-determinant cost, whose largest
         # workload-dependent term is the matvec's fan-out: measured once per GF scope, here, on the
         # ground-state basis, and kept in the scope's run state like the pinned cap.
         gf_run_state(basis).row_fanout = measure_gf_row_fanout(basis, hOp)
+    # One limit for the whole stage, settled by all ranks before they split up: a unit has the same memory whichever
+    # color runs it and whenever.
+    memory = settle_memory_limit(basis.comm, enforced=_may_lower_gf_cap(basis))
+    width = max((len(s) for s in unit_seeds), default=1)
     if basis.comm is None or basis.comm.size <= 1:
-        # The kernels clone `basis`, so the GF cap has to be on it for the duration.
-        saved_guard = (
-            getattr(basis, "gf_memory_budget", None),
-            getattr(basis, "gf_memory_policy", None),
-            getattr(basis, "gf_csr_memory_budget", None),
-        )
-        resident = resident_set_bytes()
-        width = max((len(s) for s in unit_seeds), default=1)
-        with _restoring_gf_caps(basis, basis, saved_guard):
-            basis.truncation_threshold = (
-                _pinned_auto_gf_cap(basis, [1], width, reort, resident) if _is_auto_gf(basis) else gf_cap(basis)
-            )
-            available = available_bytes_per_rank(basis.comm)
-            _set_gf_memory_guard(
-                basis,
-                basis,
-                _gf_memory_budget(available, resident),
-                _gf_csr_memory_budget(available, resident),
-            )
-            line = _describe_gf_cap(basis, basis.truncation_threshold, f"{n_units} units, serial")
+        cap = _pinned_auto_gf_cap(basis, 1, width, reort, memory.growth) if _is_auto_gf(basis) else gf_cap(basis)
+        with _gf_settings(basis, cap, memory):  # the kernels clone `basis`
+            line = _describe_gf_cap(basis, cap, f"{n_units} units, serial")
             if line is not None:
                 print(line, flush=True)
             results = []
             for u in range(n_units):
-                _refresh_unit_budgets(basis, None, 1)
                 result = kernel(basis, u, unit_seeds[u])
                 release_freed_heap()  # see release_freed_heap: the next unit starts from a clean RSS
                 if reduce_fn is not None:
@@ -725,20 +571,19 @@ def _run_units_distributed(basis, unit_seeds, unit_weights, kernel, verbose, red
     equal_widths = scheduler == "queue"
     # Every color's unit basis inherits the same truncation_threshold, so colors multiply
     # per-rank memory: each rank's share of a capped unit basis is threshold/(ranks/n_colors).
-    # Cap the concurrency so a cap-filling unit basis still fits the per-rank budget. The
-    # probe is collective on basis.comm; the gates (cap finiteness, unit/rank counts) are
-    # replicated, so every rank computes the identical max_colors.
+    # Cap the concurrency so a cap-filling unit basis still fits. Every input is replicated, so
+    # every rank computes the identical max_colors.
     cap = gf_cap(basis)
-    width = max((len(s) for s in unit_seeds), default=1)
 
     def colors_affording(equal_widths):
         # One rule for every cap: the most colors whose real packing lets each unit afford its floor
         # (the user's cap exactly; for auto, the GS basis size or this kernel's pinned cap).
-        if _is_auto_gf(basis):
-            return _colors_affording(basis, unit_weights, width, reort, equal_widths=equal_widths)
-        if np.isfinite(cap):
-            return _colors_affording(basis, unit_weights, width, reort, floor=int(cap), equal_widths=equal_widths)
-        return None
+        if not _is_auto_gf(basis) and not np.isfinite(cap):
+            return None
+        floor = None if _is_auto_gf(basis) else int(cap)
+        return _colors_affording(
+            basis, unit_weights, width, reort, memory.growth, floor=floor, equal_widths=equal_widths
+        )
 
     max_colors = colors_affording(equal_widths)
     # The queue lets any color run any unit, so the split sends every color every seed: each rank
@@ -754,8 +599,6 @@ def _run_units_distributed(basis, unit_seeds, unit_weights, kernel, verbose, red
     basis.comm.Allreduce(local_psi_rows, psi_rows, op=MPI.SUM)
     seed_rows = int(psi_rows.sum())
     max_psi_rows = int(psi_rows.max()) if psi_rows.size else 0
-    entry_rss = basis.comm.allreduce(resident_set_bytes(), op=MPI.MAX)
-    headroom = _resident_adjusted_budget(_gf_sizing_safety(), available_bytes_per_rank(basis.comm), entry_rss)
     _subgroups, procs = _pack_units(
         unit_weights, basis.comm.size, basis.split_threshold, max_colors, equal_widths=equal_widths
     )
@@ -773,7 +616,7 @@ def _run_units_distributed(basis, unit_seeds, unit_weights, kernel, verbose, red
             _SEED_TRANSIT_BYTES_PER_ROW * seed_rows / narrowest,
         )
         seed_cost_queue = seed_held_queue + seed_batch_queue
-        equal_widths = bool(basis.comm.bcast(seed_cost_queue <= _QUEUE_SEED_HEADROOM_SHARE * headroom, root=0))
+        equal_widths = bool(basis.comm.bcast(seed_cost_queue <= _QUEUE_SEED_HEADROOM_SHARE * memory.growth, root=0))
         if equal_widths:
             seed_transit = seed_batch_queue
         else:
@@ -786,7 +629,7 @@ def _run_units_distributed(basis, unit_seeds, unit_weights, kernel, verbose, red
                     f"{seed_rows:,} seed rows: {format_bytes(seed_held_queue)}/rank held plus "
                     f"{format_bytes(seed_batch_queue)} in transit per batch on its narrowest color of "
                     f"{narrowest} rank(s), {format_bytes(seed_cost_queue)} in all, more than "
-                    f"{_QUEUE_SEED_HEADROOM_SHARE:g} x the {format_bytes(headroom)} headroom.",
+                    f"{_QUEUE_SEED_HEADROOM_SHARE:g} x the {format_bytes(memory.growth)} a rank may take.",
                     flush=True,
                 )
     # Printed every time and flushed before the split, so a run killed inside it still leaves these
@@ -797,8 +640,7 @@ def _run_units_distributed(basis, unit_seeds, unit_weights, kernel, verbose, red
             f"{1 if procs is None else len(procs)} color(s), {'queue' if equal_widths else 'static'}; "
             f"seeds ~{format_bytes(seed_transit)}/rank in transit"
             + (f", ~{format_bytes(seed_held_queue)}/rank held" if equal_widths and copies > 1 else "")
-            + f"; resident {format_bytes(entry_rss)}, "
-            f"headroom {format_bytes(headroom)}/rank.",
+            + f"; each rank may take {format_bytes(memory.growth)} of memory.",
             flush=True,
         )
     # Under the static assignment a color runs only its own units, so each seed goes to that color only.
@@ -818,83 +660,28 @@ def _run_units_distributed(basis, unit_seeds, unit_weights, kernel, verbose, red
         equal_widths=equal_widths,
         psi_items=psi_items,
     )
-    # `split_basis` inherited the job-wide `cap` verbatim (sized for basis.comm.size ranks),
-    # but this color runs on only its own share of them -- the mismatch that let a unit basis
-    # grow ~n_colors x too large before the previous round's fix (doc/plans/dc_smo_memory.md,
-    # "GF unit memory"). Re-derive the cap this color's own rank count can actually afford and
-    # tighten (never loosen) `split_basis`'s cap to it. `max_unit_dets_within_budget` is
-    # collective on `basis.comm` (it probes available memory); every input up to here is
-    # replicated, so every rank of every color computes the identical bound and calls it
-    # unconditionally, whether or not the print below fires.
-    #
-    # `split_basis` IS `basis` whenever the split collapses to a single color
-    # (`basis_split._pack_units` returns `None` subgroups at `n_colors <= 1`, and
-    # `split_basis_and_redistribute_psi` then hands the caller's own object back). Writing the
-    # unit cap onto it would therefore outlive this call and silently ratchet the caller's cap
-    # down -- `spectroscopy.calc_spectroscopy` reuses ONE basis across IPS/PS/XAS/NIXS/RIXS, so each
-    # such call would tighten the next spectrum's basis, an order-dependent accuracy loss with
-    # no opt-out. The cap is scoped to this GF phase instead: set below, restored by
-    # `_restoring_gf_caps` on every path including an exception.
     n_colors = len(units_per_color)
     # Replicated (n_colors comes from the verified-rank-invariant packing): one color has nothing to
     # balance, so it keeps the static loop and needs no counter.
     use_queue = equal_widths and n_colors > 1
     unit_queue = None
-    # `_pack_units` apportions ranks to colors proportionally to bin mass with a floor of 1
-    # (basis_split.py's largest-remainder step), NOT evenly -- colors genuinely differ in rank
-    # count. `split_basis.comm.size` is THIS color's real count (identical across every rank of
-    # the color, since `split_basis_and_redistribute_psi` verified the packing is rank-invariant
-    # before splitting); using the job-wide mean `basis.comm.size // n_colors` here (as a round-7
-    # version of this function did) under-caps the larger colors and over-caps the smaller ones --
-    # a round-8 SrMnO3 archive had two colors on 4 ranks while the mean said 5, a 25% miss. The
-    # collective memory probe itself stays on `basis.comm` (`available_bytes_per_rank` splits a
-    # shared-memory sub-communicator internally; calling it on `split_basis.comm` would blind the
-    # ranks-per-node count to the OTHER colors sharing this node, which run simultaneously, and
-    # over-estimate the per-rank budget) -- only the `ranks` argument fed to the pure bisection
-    # after that probe varies per color.
-    ranks_per_color = split_basis.comm.size if split_basis.comm is not None else 1
-    if use_queue:
-        # Under the queue any color may run any unit, and widths differ by up to one rank, so a
-        # per-color cap would truncate the same unit differently depending on where it landed. Every
-        # color sizes for the narrowest one instead (replicated: unit_roots is rank-invariant).
-        ranks_per_color = int(min(np.diff(unit_roots + [basis.comm.size])))
-    # What this rank already holds entering the GF phase (ground-state basis, eigenvectors,
-    # stored Hamiltonian, the RSPt/Python floor). MAX over the communicator, because the cap
-    # has to hold on the rank that is worst off. Sampled unconditionally, outside the
-    # `np.isfinite(cap)` gate: it is the only collective here, and keeping it off a
-    # conditional keeps the gate's rank-invariance from mattering (CLAUDE.md -- never gate a
-    # collective on state that could differ). Without this the per-unit cap below cannot bind
-    # at all; see `max_unit_dets_within_budget`'s `resident_bytes`.
-    resident_bytes = basis.comm.allreduce(resident_set_bytes(), op=MPI.MAX)
-    # Collective on basis.comm (same function max_unit_dets_within_budget calls below); sampled
-    # here, unconditionally, purely to report it -- reconstructing this crash needed inverting
-    # the color-count bound to recover a number the process had in hand the whole
-    # time (doc/plans/dc_smo_memory.md, "GF unit memory", item 4). Printed once, before any unit
-    # runs, alongside the block width and the rank-count spread across colors -- none of which
-    # the split print recorded before this round, and round 7's own per-unit reporting never
-    # fires when the kill lands inside the first unit.
-    available_bytes = available_bytes_per_rank(basis.comm)
-    node_ranks = ranks_per_node(basis.comm)  # cached by the call above; per-unit budgets divide by it
+    # The ranks of each color, which `_pack_units` gives out by predicted cost: they differ. Replicated.
+    color_ranks = [int(d) for d in np.diff(unit_roots + [basis.comm.size])]
     if verbose and basis.comm.rank == 0:
-        # Derived from `unit_roots` (already rank-invariant, verified in
-        # split_basis_and_redistribute_psi) rather than a fresh collective -- the same
-        # arithmetic (`np.diff(unit_roots + [comm.size])`) this round used to reconstruct the
-        # crash's rank apportionment from the log alone.
-        color_rank_counts = [int(d) for d in np.diff(unit_roots + [basis.comm.size])]
         print(f"New unit roots: {unit_roots}")
         print(f"Units per color: {'taken from a shared queue' if use_queue else units_per_color}")
-        print(
-            f"Ranks per color: {color_rank_counts} (block width={width}, "
-            f"resident={format_bytes(resident_bytes)}, available={format_bytes(available_bytes)}/rank).",
-            flush=True,
-        )
+        print(f"Ranks per color: {color_ranks} (block width={width}).", flush=True)
         print("=" * 80, flush=True)
-    guard = _set_gf_memory_guard(
-        split_basis,
-        basis,
-        _gf_memory_budget(available_bytes, resident_bytes),
-        _gf_csr_memory_budget(available_bytes, resident_bytes),
-    )
+
+    # Every color starts from the GF cap, not from the cap `split_basis` inherited from the
+    # ground-state basis (which the memory guard may have lowered for the ground state).
+    if _is_auto_gf(basis):
+        cap = _pinned_auto_gf_cap(basis, min(color_ranks), width, reort, memory.growth)
+    elif np.isfinite(cap) and _may_lower_gf_cap(basis):
+        # The cap is that of a basis without a policy, sized for all ranks, and a unit has only its color's. Under the
+        # queue any color may run any unit, so all of them go by the narrowest.
+        ranks = min(color_ranks) if use_queue else color_ranks[unit_color]
+        cap = min(float(cap), float(_affordable_dets(basis, memory.growth, width, reort, ranks)))
 
     def release():
         """What only all ranks together can free; left to Python's garbage collector it would go rank by rank."""
@@ -903,46 +690,10 @@ def _run_units_distributed(basis, unit_seeds, unit_weights, kernel, verbose, red
         if split_basis.comm != basis.comm:
             split_basis.free_comm()
 
-    with _restoring_gf_caps(basis, split_basis, guard), collective_finally(basis.comm, release):
-        # Every color starts from the GF cap, not from the cap `split_basis` inherited from the
-        # ground-state basis (which the memory guard may have lowered for the ground state).
-        if _is_auto_gf(basis):
-            # Replicated (derived from the verified-rank-invariant `unit_roots`), so every rank
-            # makes the same collective memory-probe calls.
-            rank_counts = [int(d) for d in np.diff(unit_roots + [basis.comm.size])]
-            cap = _pinned_auto_gf_cap(basis, rank_counts, width, reort, resident_bytes)
-        split_basis.truncation_threshold = cap
-        if np.isfinite(cap) and _may_lower_gf_cap(basis) and not _is_auto_gf(basis):
-            unit_cap = max_unit_dets_within_budget(
-                basis.num_spin_orbitals,
-                width,
-                reort,
-                ranks_per_color,
-                basis.comm,
-                resident_bytes=resident_bytes,
-                row_fanout=_row_fanout(basis),
-            )
-            split_basis.truncation_threshold = min(float(cap), float(unit_cap))
-            if verbose and basis.comm.rank == 0:
-                per_rank = estimate_gf_peak_bytes(
-                    int(split_basis.truncation_threshold),
-                    basis.num_spin_orbitals,
-                    width,
-                    reort,
-                    ranks=ranks_per_color,
-                    row_fanout=_row_fanout(basis),
-                )
-                print(
-                    f"{n_colors} simultaneous unit bases (rank 0's own color has "
-                    f"{ranks_per_color} rank(s) -- see 'Ranks per color' above for the rest): "
-                    f"unit basis capped at {int(split_basis.truncation_threshold):,} determinants "
-                    f"(job-wide truncation_threshold={int(cap):,}; predicted per-rank GF peak "
-                    f"{format_bytes(per_rank)}).",
-                    flush=True,
-                )
+    # `split_basis` is `basis` itself when the split comes to a single color.
+    with _gf_settings(split_basis, cap, memory), collective_finally(basis.comm, release):
         if basis.comm.rank == 0:
-            color_sizes = [int(d) for d in np.diff(unit_roots + [basis.comm.size])]
-            layout = f"{n_units} units on {n_colors} color(s) of {color_sizes} ranks"
+            layout = f"{n_units} units on {n_colors} color(s) of {color_ranks} ranks"
             if use_queue:
                 layout += ", taken heaviest-first from a shared queue"
             if max_colors is not None:
@@ -952,7 +703,7 @@ def _run_units_distributed(basis, unit_seeds, unit_weights, kernel, verbose, red
                 n_free = 1 if procs is None else len(procs)
                 if n_colors < n_free:
                     layout += f" (memory cut this from {n_free} colors, so each unit can afford its cap)"
-            line = _describe_gf_cap(basis, split_basis.truncation_threshold, layout)
+            line = _describe_gf_cap(basis, cap, layout)
             if line is not None:
                 print(line, flush=True)
         sub_rank = split_basis.comm.rank if split_basis.comm is not None else 0
@@ -964,7 +715,6 @@ def _run_units_distributed(basis, unit_seeds, unit_weights, kernel, verbose, red
         t0 = time.perf_counter()
 
         def run_unit(u):
-            _refresh_unit_budgets(split_basis, split_basis.comm, node_ranks)
             started = time.perf_counter() - t0
             local_results.append(kernel(split_basis, u, split_seeds[seed_offsets[u] : seed_offsets[u + 1]]))
             unit_times.append((u, started, time.perf_counter() - t0, _take_unit_passes()))
@@ -1019,11 +769,10 @@ def _run_units_distributed(basis, unit_seeds, unit_weights, kernel, verbose, red
             basis.comm, sub_rank, unit_roots, units_per_color, unit_times, is_array=False
         )
         if basis.comm.rank == 0:
-            colour_ranks = [int(w) for w in np.diff(list(unit_roots) + [basis.comm.size])]
             if timing:
                 print(plain_unit_summary(list(timing)), flush=True)
             for line in format_unit_timing(
-                list(timing), units_per_color, verbose=bool(verbose), colour_ranks=colour_ranks
+                list(timing), units_per_color, verbose=bool(verbose), colour_ranks=color_ranks
             ):
                 print(line, flush=True)
 

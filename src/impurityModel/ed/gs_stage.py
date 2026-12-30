@@ -27,6 +27,7 @@ from impurityModel.ed.gs_report import (
     sharpen_for_report,
 )
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState
+from impurityModel.ed.node_memory import release_freed_heap
 from impurityModel.ed.sector_ensemble import (
     resolve_mixed_valence,
 )
@@ -355,8 +356,6 @@ class GroundStateResult:
             member._states = None
             member._basis = None
             member._released_by = by
-            from impurityModel.ed.memory_estimate import release_freed_heap
-
             release_freed_heap()
 
     def release_all(self, by="the caller"):

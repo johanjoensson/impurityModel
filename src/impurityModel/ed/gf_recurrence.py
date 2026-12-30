@@ -48,15 +48,15 @@ from impurityModel.ed.gf_primitives import (
     calc_G,
 )
 from impurityModel.ed.ManyBodyUtils import ManyBodyState
-from impurityModel.ed.memory_estimate import format_bytes, release_freed_heap, resident_set_bytes
+from impurityModel.ed.memory_estimate import format_bytes
+from impurityModel.ed.node_memory import release_freed_heap
 from impurityModel.ed.stage_timer import stage
 from impurityModel.ed.TSQR import DEFLATE_TOL_SEEDS, spectral_norm, tsqr
 
 #: Fields of :class:`DiscoveredSupport` that live on its :class:`SupportDecisions` (the names callers read).
 _FORWARDED = {
     "cap": "cap",
-    "memory_budget": "memory_budget",
-    "memory_policy": "memory_policy",
+    "memory": "memory",
     "memory_frozen": "memory_frozen",
     "cap_hit": "cap_hit",
     "frozen": "frozen",
@@ -144,10 +144,9 @@ for _name, _attr in _FORWARDED.items():
     setattr(DiscoveredSupport, _name, _forwarded(_attr))
 
 
-#: Fraction of a rank's whole memory share the discovered-key matrix may reach (a constant, not a user knob). The
-#: matrix is resident from the first step and holds the rows outside ``P`` too, so it is priced against a tighter
-#: share than the frozen CSR's ``GF_CSR_MEMORY_SAFETY``.
-MATRIX_MEMORY_SAFETY = 0.75
+#: Share of the memory that the units may take (:attr:`MemoryLimit.growth`) which the second-order rule's accumulator
+#: leaves to the growth, as long as giving up every other point of its mesh is enough for that.
+GROWTH_SHARE = 0.25
 #: ``|K_local|`` as a multiple of ``|P_local|`` before the unit has measured it (the NiO estimate: 2.3-2.5).
 K_OVER_P_ESTIMATE = 2.5
 #: How many times its starting basis a unit's ``P`` is priced at when the cap is larger. Measured |P| / seeds: SMO
@@ -183,114 +182,50 @@ def matrix_need_bytes(n_p_local, n_k_local, fanout, n_global_k, n_ranks, width):
     return matrix + working + ptab + min(_GROW_BATCH, elements) * 160
 
 
-def _sample_fanout(basis, hop):
-    """Mean full ``H``-image size of a strided sample of this rank's determinants (0 for an empty rank)."""
-    from impurityModel.ed.basis_transcription import iter_local_operator_images
-    from impurityModel.ed.gf_solvers import _CSR_FANOUT_SAMPLE
-
-    n_basis_local = len(basis.local_basis)
-    if not n_basis_local:
-        return 0.0
-    positions = np.unique(np.linspace(0, n_basis_local - 1, min(_CSR_FANOUT_SAMPLE, n_basis_local)).astype(np.int64))
-    sampled = elements = 0
-    for image in iter_local_operator_images(basis, hop, 0, indices=positions):
-        sampled += 1
-        elements += len(image)
-    return elements / sampled if sampled else 0.0
-
-
-#: The routing hash is deliberately skewed: the worst rank holds this multiple of the mean share of ``P``.
-REFINE_SKEW = 1.25
-
-
-def choose_matrix_mode(
-    basis, hop, cap, width, memory_budget, report=None, want_discovered=True, refine_shifts=0, pt2=False
-):
+def choose_matrix_mode(basis, hop, cap, width, memory, report=None, want_discovered=True, refine_shifts=0, pt2=False):
     """The matvec mode of a unit, decided once and collectively before its first step.
 
-    ``"discovered"`` when ``want_discovered`` (a consumer of the frontier rows: the importance probe, swap
-    refinement) and the discovered-key matrix fits ``MATRIX_MEMORY_SAFETY`` of the rank's share on every
-    rank, else ``"retained"``: never ``"none"`` from this estimate, which prices at the cap -- the freeze re-prices the
-    ``P H P`` matrix against the real ``P`` (``_ApplyEngine._fits_now``) and falls back to matrix-free there. No memory
-    budget (the guard is off) always fits. ``P`` is priced at ``min(cap, GROWTH_PRICE_FACTOR * |starting basis|)``
-    determinants spread over the ranks (the starting basis when the cap is unbounded), ``K`` at
-    :data:`K_OVER_P_ESTIMATE` times that. ``report`` (a dict) receives the numbers the decision used. ``refine_shifts``
-    (the number of scoring shifts a refinement will accumulate, conjugates included) adds the accumulator's
-    ``2 * shifts * |P_local| * width`` complex entries, times
-    :data:`REFINE_SKEW` for the routing hash's imbalance, to the price of the discovered mode: a unit whose matrix
-    fits but matrix plus accumulator does not runs the retained mode, without a refinement. ``pt2`` (the second-order
-    growth rule asked for; replicated): a matrix that does not fit at that price is priced again at the starting basis
-    alone, and runs ``"discovered"`` if it fits there -- the rule needs the frontier rows, and the measured guard then
-    freezes the growth where the memory runs out (fewer determinants, the rule kept: ``priced_from`` says so). The
-    report's ``rss`` and needs are the worst rank's. **Collective.**
-    """
-    from impurityModel.ed.gf_solvers import _frozen_matrix_need
-    from impurityModel.ed.memory_estimate import resident_set_bytes
+    ``"discovered"`` when ``want_discovered`` (a consumer of the frontier rows: a pruned growth, swap refinement) and
+    the discovered-key matrix is expected to fit (``memory``, a :class:`~impurityModel.ed.node_memory.MemoryLimit`;
+    ``None`` always fits), else ``"retained"``: never ``"none"``, which only the freeze decides, where the ``P H P``
+    matrix is priced against the real ``P`` (``_ApplyEngine._fits_now``).
 
-    comm = basis.comm if basis.is_distributed else None
-    if memory_budget is None:
+    The matrix is priced at :data:`GROWTH_PRICE_FACTOR` times the starting basis, or at the cap if that is less: a cap
+    far above anything the unit will reach says nothing about its size. The growth itself is held by what is measured.
+    ``refine_shifts`` (the number of scoring shifts a refinement will accumulate, conjugates included) adds its
+    accumulator's ``2 * shifts * |P| * width`` complex numbers: a unit whose matrix fits without them runs the retained
+    mode, without a refinement. ``pt2`` (the second-order growth rule is asked for): a matrix that does not fit at that
+    price is priced again at the starting basis alone. The rule needs the frontier rows, and the unit then simply stops
+    growing where the memory runs out: fewer determinants, the rule kept.
+
+    ``report`` (a dict) receives what the decision used: ``n_dets``, ``priced_from``, ``fanout`` and the
+    :class:`~impurityModel.ed.node_memory.Room` left. The arguments must be the same on all ranks. **Collective.**
+    """
+    from impurityModel.ed.gf_solvers import mean_fanout
+
+    if memory is None or not want_discovered:
         return "discovered" if want_discovered else "retained"
+    comm = basis.comm if basis.is_distributed else None
     n_ranks = comm.size if comm is not None else 1
-    n_basis_local = len(basis.local_basis)
-    fanout = _sample_fanout(basis, hop)
-    # A cap far above anything the unit will reach says nothing about its size (the harness's 1e9 priced the matrix at
-    # 4.7e12 B and silently ran `retained`): price at the cap or at GROWTH_PRICE_FACTOR times the starting basis,
-    # whichever is smaller. The growth itself is guarded by the measured memory (``_grow_fits``, the freeze guard).
-    priced = min(float(cap), GROWTH_PRICE_FACTOR * float(basis.size)) if np.isfinite(cap) else None
-    priced_from = (
-        "none" if priced is None else ("the cap" if priced >= float(cap) else f"{GROWTH_PRICE_FACTOR} x the seeds")
-    )
-    n_p = n_basis_local if priced is None else max(n_basis_local, int(priced / n_ranks))
-    n_k = int(K_OVER_P_ESTIMATE * n_p)
-    need_e = matrix_need_bytes(n_p, n_k, fanout, n_k * n_ranks, n_ranks, width)
-    need_acc = int(REFINE_SKEW * 2 * refine_shifts * n_p * width * 16)
-    need_e += need_acc
-    need_csr = _frozen_matrix_need(n_p, fanout, n_p * n_ranks, n_ranks, width)
-    csr_budget = getattr(basis, "gf_csr_memory_budget", None)
-    csr_budget = memory_budget if csr_budget is None else max(memory_budget, csr_budget)
-    e_budget = csr_budget * MATRIX_MEMORY_SAFETY / config.GF_CSR_MEMORY_SAFETY.get()
-    rss = resident_set_bytes()
-    over = np.array([rss + need_e > e_budget, rss + need_csr > csr_budget, rss, need_e, need_csr], dtype=np.int64)
-    if comm is not None:
-        comm.Allreduce(MPI.IN_PLACE, over, op=MPI.MAX)
-    rss, need_e, need_csr = int(over[2]), int(over[3]), int(over[4])  # the worst rank's, for the report
-    if pt2 and want_discovered and over[0] and priced is not None and n_p > n_basis_local:
-        # The second-order rule: price the matrix at the seeds (``n_basis_local``) before giving the rule up. ``pt2``,
-        # ``over`` and ``priced`` are replicated, so every rank joins this reduction or none does.
-        n_p, n_k = n_basis_local, int(K_OVER_P_ESTIMATE * n_basis_local)
-        need_seed = matrix_need_bytes(n_p, n_k, fanout, n_k * n_ranks, n_ranks, width) + int(
-            REFINE_SKEW * 2 * refine_shifts * n_p * width * 16
-        )
-        again = np.array([resident_set_bytes() + need_seed > e_budget], dtype=np.int64)
-        if comm is not None:
-            comm.Allreduce(MPI.IN_PLACE, again, op=MPI.MAX)
-        if not again[0]:
-            over[0] = 0
-            priced_from = "the seeds (the second-order rule; the memory guard bounds the growth)"
-            need_e = need_seed
+    fanout = mean_fanout(basis, hop)
+
+    def room_at(n_dets):
+        n_p = int(np.ceil(n_dets / n_ranks))
+        n_k = int(K_OVER_P_ESTIMATE * n_p)
+        need = matrix_need_bytes(n_p, n_k, fanout, n_k * n_ranks, n_ranks, width)
+        return memory.room(comm, need + 2 * refine_shifts * n_p * width * 16)
+
+    seeds = int(basis.size)
+    n_dets = max(seeds, int(min(cap, GROWTH_PRICE_FACTOR * seeds)))
+    priced_from = f"{GROWTH_PRICE_FACTOR} x the seeds" if n_dets == GROWTH_PRICE_FACTOR * seeds else "the cap"
+    room = room_at(n_dets)
+    if room.left < 0 and pt2 and n_dets > seeds:
+        smallest = room_at(seeds)
+        if smallest.left >= 0:
+            room, n_dets, priced_from = smallest, seeds, "the seeds; it grows until the memory is used up"
     if report is not None:
-        report.update(
-            n_p_local=n_p,
-            n_p_priced=n_p * n_ranks,
-            priced_from=priced_from,
-            n_k_local=n_k,
-            fanout=fanout,
-            need_discovered=need_e,
-            need_accumulator=need_acc,
-            need_retained=need_csr,
-            rss=rss,
-            budget_discovered=e_budget,
-            budget_retained=csr_budget,
-        )
-    if want_discovered and not over[0]:
-        return "discovered"
-    # Never pre-commit to "none" from the cap-priced estimate: "retained" and "none" are the same until the
-    # support freezes, and _ApplyEngine._fits_now re-prices the matrix at the freeze against the real P and
-    # falls back to "none" there. Priced at the cap, a 30k-determinant restart ran matrix-free (every block
-    # re-applied H) because the cap, not P, was over budget. The report keeps ``over`` for the log line.
-    if report is not None:
-        report["retained_fits_at_cap"] = not bool(over[1])
-    return "retained"
+        report.update(n_dets=n_dets, priced_from=priced_from, fanout=fanout, room=room)
+    return "discovered" if room.left >= 0 else "retained"
 
 
 def _allreduce(comm, array, op=MPI.SUM):
@@ -428,7 +363,7 @@ class _Admission:
         keep = amp2 > self.swm**2
         slots = f_slots[keep]
         norms2 = amp2[keep]
-        if d.over_memory_budget(self._to_come()):
+        if d.out_of_memory(self._to_come()):
             d.freeze_on_memory()
             return slots[:0]
         if sup.prunes:
@@ -610,28 +545,17 @@ class _ApplyEngine:
         return apply_and_redistribute(self.hop, block, policy, 0.0, redistribute, self._n_chunks if redistribute else 1)
 
     def _fits_now(self):
-        """Whether the ``P H P`` matrix about to be built fits the budget the mode was priced against, re-measured
-        at the freeze: the worst rank's actual ``P``, and the resident set now (a memory-guard freeze arrives with it
-        at the guard's budget). Replicated; **collective** on every rank whenever a budget is set."""
-        from impurityModel.ed.gf_solvers import _frozen_matrix_need
+        """Whether the ``P H P`` matrix about to be built fits in the memory that is left at the freeze. Replicated;
+        **collective** when there is a limit."""
+        from impurityModel.ed.gf_solvers import _frozen_matrix_need, mean_fanout
 
         matrix, d = self.matrix, self.admission.d
-        budget = d.memory_budget
-        if budget is None:
+        if d.memory is None:
             return True
-        csr_budget = getattr(self.basis, "gf_csr_memory_budget", None)
-        csr_budget = budget if csr_budget is None else max(budget, csr_budget)
-        comm = matrix.comm if matrix.comm is not None and matrix.comm.size > 1 else None
-        worst = np.array([matrix.n_p_local, _sample_fanout(self.basis, self.hop)], dtype=np.float64)
-        if comm is not None:
-            comm.Allreduce(MPI.IN_PLACE, worst, op=MPI.MAX)
-        need = _frozen_matrix_need(
-            int(worst[0]), float(worst[1]), int(d.global_count), comm.size if comm is not None else 1, self._width
-        )
-        over = np.array([resident_set_bytes() + need > csr_budget], dtype=np.int64)
-        if comm is not None:
-            comm.Allreduce(MPI.IN_PLACE, over, op=MPI.MAX)
-        return not over[0]
+        n_ranks = matrix.comm.size if matrix.comm is not None else 1
+        fanout = mean_fanout(self.basis, self.hop)
+        need = _frozen_matrix_need(matrix.n_p_local, fanout, int(d.global_count), n_ranks, self._width)
+        return d.memory.fits(matrix.comm, need)
 
     def array_operator(self, width=None):
         """``(operator, order)``: the frozen ``P H P`` for the array kernel with its P slots renumbered in key order
@@ -712,50 +636,38 @@ class _ApplyEngine:
 
 
 def _pt2_accumulator_fits(support, matrix, width):
-    """How the second-order accumulator over the **measured** ``K`` fits the memory budget: ``(verdict, need_bytes,
-    rss_bytes, budget_bytes)``, ``verdict`` one of ``"full"`` (the whole mesh), ``"thin"`` (every other point,
-    :meth:`GrowthScorer.thin`) or ``"decline"`` (the amplitude rule takes over). **Collective** whenever a budget is
-    set; replicated verdict, and the bytes are the worst rank's. Called once, at the scorer's first fold, where the
-    first shell is in and ``matrix.n_k_local`` is real: the accumulator holds ``(|K|, n_z, p)`` and ``(|K|, n_z, w)``
-    arrays of ``PT2_ACC_DTYPE`` (``width`` is ``p + w``; ``REFINE_SKEW`` is the buffers' own geometric over-allocation).
-    It grows with ``K`` after this, which the measured guard (``SupportDecisions.over_memory_budget``) holds.
+    """How much of its mesh the second-order rule can afford: ``(verdict, room)``, ``verdict`` one of ``"full"``,
+    ``"thin"`` (every other point, :meth:`GrowthScorer.thin`) or ``"decline"`` (the amplitude rule takes over), and
+    ``room`` what is left with it (:class:`~impurityModel.ed.node_memory.Room`, ``None`` without a limit).
 
-    The rule gives way in this order, so it runs whenever it can: the whole mesh inside ``MATRIX_MEMORY_SAFETY`` of the
-    guard's budget (room left for the growth), else the halved mesh inside it, else the halved mesh inside the whole
-    budget (the guard then freezes the growth sooner: fewer determinants, the rule kept), else no rule."""
-    budget = support.decisions.memory_budget
-    if budget is None:
-        return "full", 0, 0, 0
+    Called once, at the scorer's first fold, when the first shell is in and ``matrix.n_k_local`` is real: the
+    accumulator holds ``(|K|, n_z, p)`` and ``(|K|, n_z, w)`` arrays of ``PT2_ACC_DTYPE`` (``width`` is ``p + w``), and
+    grows with ``K`` after this.
+
+    The rule gives way in this order, so it runs whenever it can: the whole mesh if that leaves :data:`GROWTH_SHARE` of
+    the memory to the growth, else half of it if that fits at all (the unit then stops growing sooner: fewer
+    determinants, the rule kept), else no rule. Replicated; **collective** when there is a limit."""
+    memory = support.decisions.memory
+    if memory is None:
+        return "full", None
     scorer = support.scorer
-    n_full = len(scorer.zs)
-    n_thin = len(scorer.kept[::2])
-    per_point = REFINE_SKEW * int(width) * matrix.n_k_local * np.dtype(PT2_ACC_DTYPE).itemsize
-    need_full, need_thin = int(per_point * n_full), int(per_point * n_thin)
-    rss = resident_set_bytes()
-    room = budget * MATRIX_MEMORY_SAFETY
-    worst = np.array(
-        [rss + need_full > room, rss + need_thin > room, rss + need_thin > budget, rss, need_full], dtype=np.int64
-    )
-    comm = matrix.comm
-    if comm is not None and comm.size > 1:
-        comm.Allreduce(MPI.IN_PLACE, worst, op=MPI.MAX)
-    rss, need = int(worst[3]), int(worst[4])
-    if not worst[0]:
-        return "full", need, rss, int(budget)
-    if not worst[2]:
-        return "thin", need, rss, int(budget)
-    return "decline", need, rss, int(budget)
+    per_point = int(width) * matrix.n_k_local * np.dtype(PT2_ACC_DTYPE).itemsize
+    room = memory.room(matrix.comm, per_point * len(scorer.zs))
+    if room.left >= GROWTH_SHARE * memory.growth:
+        return "full", room
+    room = memory.room(matrix.comm, per_point * len(scorer.kept[::2]))
+    return ("thin" if room.left >= 0 else "decline"), room
 
 
-def _decline_second_order(support, need, rss, budget):
+def _decline_second_order(support, room):
     """The second-order rule does not fit: drop its scorer and carry on in the same matrix mode by the amplitude rule at
     its default (what a unit without the rule runs). Replicated; the caller made the verdict collectively. The reason
     stays on the dropped scorer for the unit's report."""
     from impurityModel.ed.options import DEFAULT_GF_PRUNE_TOL
 
     why = (
-        f"the scoring accumulator over the measured K needs {format_bytes(need)}/rank (half of it on a halved mesh) on "
-        f"top of {format_bytes(rss)} resident, budget {format_bytes(budget)}; worst rank"
+        f"with its scores, at every other frequency only, each rank would hold {format_bytes(room.held)} and may hold "
+        f"{format_bytes(room.limit)}"
     )
     support.scorer.declined = why
     support.scorer.release()
@@ -1005,11 +917,11 @@ def block_lanczos_discovered(
                 if support.scorer.acc is None and support.scorer.has_stash():
                     # First fold: the accumulator is about to be allocated over the measured K. Replicated cadence, so
                     # every rank joins the collective on this block, empty or not.
-                    verdict, need, rss, budget_b = _pt2_accumulator_fits(support, matrix, n_curr + q0.shape[1])
+                    verdict, room = _pt2_accumulator_fits(support, matrix, n_curr + q0.shape[1])
                     if verdict == "thin":
                         support.scorer.thin()
                     elif verdict == "decline":
-                        _decline_second_order(support, need, rss, budget_b)
+                        _decline_second_order(support, room)
                 if support.scorer is not None:
                     support.scorer.fold(alpha, beta)
         diverged, t_norm_max, h_norm_est = divergence_guard(
@@ -1108,8 +1020,6 @@ def start_discovered(
     psi_dense_local,
     cap,
     *,
-    memory_budget=None,
-    memory_policy="tighten",
     eta=None,
     first_shell_tol=0.0,
     mode="discovered",
@@ -1120,7 +1030,8 @@ def start_discovered(
     Admits every determinant of ``basis`` (a ``grow`` of its local keys; ``admit_keys``, with no operator
     application, in the ``"retained"`` and ``"none"`` modes) and returns
     ``(matrix, support, q0)`` with ``q0`` the seed block ``psi_dense_local`` (rows in ``basis.local_basis``
-    order) permuted to the matrix's P-slot order. **Collective.**
+    order) permuted to the matrix's P-slot order. The support grows to at most ``cap`` determinants and keeps to
+    ``basis.memory_limit``. **Collective.**
     """
     comm = basis.comm if basis.is_distributed else None
     cps = (basis.n_bytes + 7) // 8
@@ -1128,7 +1039,7 @@ def start_discovered(
     matrix = DistributedSparseMatrix(
         hop, cps, comm, keep_frontier=(mode == "discovered"), plan_width=psi_dense_local.shape[1]
     )
-    decisions = SupportDecisions(comm, cap, int(basis.size), memory_budget=memory_budget, memory_policy=memory_policy)
+    decisions = SupportDecisions(comm, cap, int(basis.size), memory=basis.memory_limit)
     support = DiscoveredSupport(matrix, decisions, eta=eta, first_shell_tol=first_shell_tol, pt2=pt2)
     local = list(basis.local_basis)
     if mode == "discovered":
@@ -1244,8 +1155,6 @@ def block_Green_discovered(
     cap_info=None,
     eval_meshes=None,
     info=None,
-    memory_budget=None,
-    memory_policy="tighten",
     matrix_mode="auto",
     prune_tol=None,
     first_shell_tol=None,
@@ -1266,7 +1175,8 @@ def block_Green_discovered(
     cut and its first-shell cut. ``refine`` (a :class:`~impurityModel.ed.gf_refinement.RefineSpec` with ``rounds > 0``)
     swaps the least important retained determinants of a unit the cap froze for the most important discovered ones
     (``"discovered"`` mode only; the record lands in ``cap_info["refine"]``). The determinant cap is
-    ``basis.truncation_threshold``; ``prune_tol > 0`` turns on importance pruning; ``pt2_tol`` (``None``: off) is the
+    ``basis.truncation_threshold`` and the memory the unit keeps to is ``basis.memory_limit``; ``prune_tol > 0`` turns
+    on importance pruning; ``pt2_tol`` (``None``: off) is the
     second-order rule that replaces it (``doc/plans/pt2_growth_rule.md``). A frontier row is admitted when one block's
     amplitude squared clears ``eta^2``.
     """
@@ -1311,9 +1221,6 @@ def block_Green_discovered(
     prune_tol = 0.0 if prune_tol is None else float(prune_tol)
     if first_shell_tol is None:
         first_shell_tol = 0.0
-    if memory_budget is None:
-        memory_budget = getattr(basis, "gf_memory_budget", None)
-        memory_policy = getattr(basis, "gf_memory_policy", None) or "tighten"
     resolved_reort = False if reort is None else bool(reort)
     if matrix_mode not in ("auto", "discovered", "retained", "none"):
         raise ValueError(f"matrix_mode must be 'auto', 'discovered', 'retained' or 'none', got {matrix_mode!r}")
@@ -1344,7 +1251,7 @@ def block_Green_discovered(
             hOp,
             cap,
             len(psi_arr),
-            memory_budget,
+            basis.memory_limit,
             report,
             # A pruned unit grows on the discovered-key matrix whether or not it refines: stored growth blocks cost
             # a fraction of matrix-free ones (NiO unit 3 at 6 ranks: 40 s against 287 s of growth).
@@ -1364,11 +1271,9 @@ def block_Green_discovered(
             matrix_mode, report = _choose(False)
         if verbose and rank == 0 and report:
             print(
-                f"GF matvec mode {matrix_mode}: {report['n_p_local']:,} local determinants "
-                f"(priced at {report['priced_from']}) x fan-out "
-                f"{report['fanout']:.1f}, need {format_bytes(report['need_discovered'])} (discovered) / "
-                f"{format_bytes(report['need_retained'])} (retained) on top of RSS {format_bytes(report['rss'])}; "
-                f"budgets {format_bytes(report['budget_discovered'])} / {format_bytes(report['budget_retained'])}.",
+                f"GF matvec mode {matrix_mode}: with the matrix of {report['n_dets']:,} determinants "
+                f"({report['priced_from']}), {report['fanout']:.1f} elements each, a rank would hold "
+                f"{format_bytes(report['room'].held)} and may hold {format_bytes(report['room'].limit)}.",
                 flush=True,
             )
     if pt2_asked and pt2_zs is None and cap_info is not None:
@@ -1384,8 +1289,6 @@ def block_Green_discovered(
         basis,
         psi_dense_local,
         cap,
-        memory_budget=memory_budget,
-        memory_policy=memory_policy,
         eta=prune_tol if prune_tol > 0.0 else None,
         first_shell_tol=first_shell_tol if prune_tol > 0.0 else 0.0,
         mode=matrix_mode,
@@ -1492,18 +1395,20 @@ def block_Green_discovered(
             print(f"GF refinement declined: {why}", flush=True)
 
     def _grow_fits(n_add):
-        """Whether admitting ``n_add`` more determinants (global) keeps the discovered matrix and the scoring
-        accumulator inside the memory budget. Replicated; **collective** whenever a budget is set."""
-        budget = support.decisions.memory_budget
-        if budget is None:
+        """Whether there is room for the matrix and the scoring accumulator of ``n_add`` more determinants (global).
+        Replicated; **collective** when there is a limit."""
+        from impurityModel.ed.gf_solvers import mean_fanout
+
+        memory = support.decisions.memory
+        if memory is None:
             return True
         n_p, n_k = matrix.n_alive_local, matrix.n_k_local
         n_ranks = comm.size if comm is not None else 1
-        add = int(np.ceil(REFINE_SKEW * n_add / n_ranks))
+        add = int(np.ceil(n_add / n_ranks))
         # The K rows an admitted determinant brings: the larger of the estimate and this unit's own measured ratio
         # (SMO units 4/5/7: 4.0-4.4 against the 2.5 estimate), measured at the entry to grow mode.
         ratio = max(K_OVER_P_ESTIMATE, grow_ratio)
-        fan = _sample_fanout(basis, hOp)
+        fan = mean_fanout(basis, hOp)
         before = matrix_need_bytes(n_p, n_k, fan, n_k * n_ranks, n_ranks, len(psi_arr))
         after = matrix_need_bytes(
             n_p + add,
@@ -1514,18 +1419,12 @@ def block_Green_discovered(
             len(psi_arr),
         )
         n_shifts = 2 * len(refine.shifts)  # grow mode runs without the check shifts
-        # Only the accumulator's growth: the resident one is in the RSS already (it is freed after the admission).
-        acc_bytes = int(REFINE_SKEW * n_shifts * add * len(psi_arr) * 16)
-        over = np.array(
-            [resident_set_bytes() + (after - before) + acc_bytes > budget * MATRIX_MEMORY_SAFETY], dtype=np.int64
-        )
-        if comm is not None and comm.size > 1:
-            comm.Allreduce(MPI.IN_PLACE, over, op=MPI.MAX)
-        return not over[0]
+        # Only the accumulator's growth: what there is of it is held already (it is freed after the admission).
+        return memory.fits(comm, after - before + n_shifts * add * len(psi_arr) * 16)
 
     if refining and (support.cap_hit or grow_room is not None) and not support.memory_frozen:
         matrix.store_columns()  # the refinement reads them, on some paths before any product
-        from impurityModel.ed.gf_refinement import scoring_plan
+        from impurityModel.ed.gf_refinement import STOPPED_AT_THE_CAP, STOPPED_BY_MEMORY, scoring_plan
         from impurityModel.ed.gf_shift_recycling import ShiftedGalerkin
 
         plan, why = scoring_plan(
@@ -1669,9 +1568,9 @@ def block_Green_discovered(
             support.decisions.global_count = int(n_final[0])
             # Grow mode that ran out of room or memory is cap- or memory-bound exactly like a growth that froze there
             # (replicated: the record's reason and the count are). The report and the advice read these.
-            if outcome.record.get("stopped") == "the next admission would exceed the memory budget":
+            if outcome.record.get("stopped") == STOPPED_BY_MEMORY:
                 support.decisions.cap_hit = support.decisions.memory_frozen = True
-            elif outcome.record.get("stopped") == "no room under the cap" or int(n_final[0]) >= cap:
+            elif outcome.record.get("stopped") == STOPPED_AT_THE_CAP or int(n_final[0]) >= cap:
                 support.decisions.cap_hit = True
         if outcome.result is not None:
             alphas, betas, widths, status, _q_last = outcome.result

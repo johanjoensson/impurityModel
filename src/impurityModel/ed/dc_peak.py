@@ -88,10 +88,9 @@ def fixed_peak_dc(
         electron on/off the impurity *as a whole*, so no group is singled out), mixed valence,
         spin-flip determinants,
         temperature and the determinant budget. ``truncation_threshold=None`` (the default)
-        derives the cap from available per-rank memory (collective on ``comm``,
-        :func:`impurityModel.ed.memory_estimate.resolve_cap_policy`) at the safety
-        fraction of a whole ground state: the three sector solves run one after another. ``numpy.inf``
-        disables capping.
+        derives the cap from the memory each rank may take (collective on ``comm``,
+        :func:`impurityModel.ed.memory_estimate.resolve_cap_policy`), as for one ground
+        state: the three sector solves run one after another. ``numpy.inf`` disables capping.
     solver : impurityModel.ed.model.SolverOptions
         Provides the dense-eigensolver cutoff.
     peak_position : float

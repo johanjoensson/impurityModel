@@ -116,7 +116,7 @@ common cut. Limits:
 
 ## The ground state can take more memory than its guard allows
 
-The guard (`GS_MEMORY_BUDGET_SAFETY`) leaves a quarter of the free memory unused, for two reasons:
+The guard leaves a part of the free memory unused (`MEMORY_FRACTION`), for two reasons:
 
 - One eigensolve can take twice as much as another on the same determinants, depending on how long it iterates. In 44
   test runs with budgets of 140 to 600 MiB, the largest solve took 0.8 to 1.3 times what the guard allows on top of

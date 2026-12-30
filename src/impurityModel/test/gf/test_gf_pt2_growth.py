@@ -15,6 +15,7 @@ from impurityModel.ed.gf_convergence import _gf_eval_meshes
 from impurityModel.ed.gf_growth_score import GrowthScorer, pt2_mesh
 from impurityModel.ed.gf_solvers import block_Green_sparse
 from impurityModel.ed.greens_function import calc_G
+from impurityModel.ed.node_memory import MemoryLimit
 from impurityModel.test.gf.test_gf_truncation import _redistribute_as_width1
 from impurityModel.test.support.gf_oracles import DELTA, MATSUBARA, OMEGA, _dense_G_on, _seed_basis, _seeds, _siam_6
 
@@ -271,39 +272,35 @@ def test_a_finished_growth_releases_the_accumulator(monkeypatch):
     assert made and all(sc.acc is None and sc._stash is None and not sc._queue and not sc._alphas for sc in made)
 
 
-def _stub_support(budget, n_k, n_z=31):
+def test_the_accumulator_is_priced_on_the_measured_k_and_gives_way_mesh_first(monkeypatch):
+    """Whole mesh if a part of the memory then remains for the growth, else the halved mesh (16 of 31 points) if that
+    fits at all, else no rule."""
     import types
 
-    return types.SimpleNamespace(
-        decisions=types.SimpleNamespace(memory_budget=budget),
-        scorer=types.SimpleNamespace(zs=np.zeros(n_z), kept=np.arange(n_z)),
-    ), types.SimpleNamespace(n_k_local=n_k, comm=None)
+    from impurityModel.ed import gf_recurrence, node_memory
 
+    monkeypatch.setattr(MemoryLimit, "held", lambda self: 1000)
+    monkeypatch.setattr(node_memory, "node_available_bytes", lambda: 2**60)
+    growth = 10**9
+    kept_back = gf_recurrence.GROWTH_SHARE * growth
 
-def test_the_accumulator_is_priced_on_the_measured_k_and_gives_way_mesh_first(monkeypatch):
-    """Whole mesh inside MATRIX_MEMORY_SAFETY of the guard's budget, else the halved mesh (16 of 31 points) inside that
-    room, else the halved mesh inside the whole budget, else no rule."""
-    from impurityModel.ed import gf_recurrence
+    def verdict(left, n_k=10**6):
+        """With ``left`` bytes left before the scores are stored, of the ``growth`` a rank could take at the start."""
+        memory = None if left is None else MemoryLimit(1000 + left, growth=growth)
+        support = types.SimpleNamespace(
+            decisions=types.SimpleNamespace(memory=memory),
+            scorer=types.SimpleNamespace(zs=np.zeros(31), kept=np.arange(31)),
+        )
+        return gf_recurrence._pt2_accumulator_fits(support, types.SimpleNamespace(n_k_local=n_k, comm=None), 2)
 
-    monkeypatch.setattr(gf_recurrence, "resident_set_bytes", lambda: 1000)
-    support, matrix = _stub_support(None, 10**6)
-    assert gf_recurrence._pt2_accumulator_fits(support, matrix, 2)[0] == "full", "no budget: the guard is off"
-    per_point = gf_recurrence.REFINE_SKEW * 2 * 10**6 * np.dtype(gf_growth_score.PT2_ACC_DTYPE).itemsize
-    full, thin = int(per_point * 31), int(per_point * 16)
-    safety = gf_recurrence.MATRIX_MEMORY_SAFETY
-
-    def verdict(budget, n_k=10**6):
-        support, matrix = _stub_support(budget, n_k)
-        return gf_recurrence._pt2_accumulator_fits(support, matrix, 2)
-
-    v, got, rss, _b = verdict((1000 + full) / safety + 10)
-    assert (v, got, rss) == ("full", full, 1000)
-    assert verdict((1000 + full) / safety - 10)[0] == "thin"
-    assert verdict((1000 + thin) / safety + 10)[0] == "thin"
-    assert verdict((1000 + thin) / safety - 10)[0] == "thin", "the halved mesh may use the whole budget"
-    assert verdict(1000 + thin + 10)[0] == "thin"
-    assert verdict(1000 + thin - 10)[0] == "decline"
-    assert verdict(1000 + thin + 10, 2 * 10**6)[0] == "decline", "the same budget, twice the measured K"
+    assert verdict(None) == ("full", None), "no limit"
+    per_point = 2 * 10**6 * np.dtype(gf_growth_score.PT2_ACC_DTYPE).itemsize
+    full, thin = per_point * 31, per_point * 16
+    assert verdict(full + kept_back) == ("full", (kept_back, 1000 + full))
+    assert verdict(full + kept_back - 1)[0] == "thin"
+    assert verdict(thin) == ("thin", (0, 1000 + thin)), "the halved mesh may use all that is left"
+    assert verdict(thin - 1) == ("decline", (-1, 1000 + thin))
+    assert verdict(thin, 2 * 10**6)[0] == "decline", "the same memory, twice the measured K"
 
 
 def test_thinning_keeps_every_other_point_and_the_ends():
@@ -317,7 +314,7 @@ def test_thinning_keeps_every_other_point_and_the_ends():
 def test_a_halved_mesh_keeps_the_rule_and_says_so(monkeypatch):
     from impurityModel.ed import gf_recurrence
 
-    monkeypatch.setattr(gf_recurrence, "_pt2_accumulator_fits", lambda support, matrix, width: ("thin", 0, 0, 0))
+    monkeypatch.setattr(gf_recurrence, "_pt2_accumulator_fits", lambda support, matrix, width: ("thin", None))
     _g, info = _run(1e-3)
     assert "declined" not in info["pt2"] and info["pt2"]["mesh_thinned"]
     assert info["pt2"]["mesh_points_kept"] <= 16
@@ -328,14 +325,14 @@ def test_a_halved_mesh_keeps_the_rule_and_says_so(monkeypatch):
 def test_an_accumulator_that_does_not_fit_hands_the_unit_to_the_amplitude_rule_in_the_same_mode(monkeypatch):
     """The verdict is taken at the first fold from the measured K; a refusal drops the scorer and the unit grows by
     the amplitude rule at its default: the rows and G of a unit that asked for it, with the reason on the record."""
-    from impurityModel.ed import gf_recurrence
+    from impurityModel.ed import gf_recurrence, node_memory
     from impurityModel.ed.options import DEFAULT_GF_PRUNE_TOL
 
     calls = []
 
     def refuse(support, matrix, width):
         calls.append(width)
-        return "decline", 123, 456, 789
+        return "decline", node_memory.Room(-333, 456)
 
     monkeypatch.setattr(gf_recurrence, "_pt2_accumulator_fits", refuse)
     comm = MPI.COMM_WORLD
@@ -359,7 +356,7 @@ def test_an_accumulator_that_fits_keeps_the_rule_and_is_priced_on_both_block_wid
 
     def fits(support, matrix, width):
         widths.append(width)
-        return "full", 0, 0, 0
+        return "full", None
 
     monkeypatch.setattr(gf_recurrence, "_pt2_accumulator_fits", fits)
     _g, info = _run(1e-12)
@@ -459,12 +456,12 @@ def test_a_unit_with_plans_stores_no_columns_while_it_grows(comm, cap, rule, mon
     """``MATVEC_APPLY_PLAN``: the matrix stays without columns until the growth is over, whichever rule it grows by, and
     the memory guard is told how much will come. Rows and G are those of a unit that stores them."""
     from impurityModel.ed import DistributedSparseMatrix as dsm
-    from impurityModel.ed import gf_recurrence
+    from impurityModel.ed import gf_recurrence, node_memory
 
     comm = comm if comm is not None and comm.size > 1 else None
     tolerances = dict(pt2_tol=None, prune_tol=1e-3) if rule == "amplitude" else dict(pt2_tol=1e-3)
     if rule == "declined":
-        monkeypatch.setattr(gf_recurrence, "_pt2_accumulator_fits", lambda *args: ("decline", 1, 2, 3))
+        monkeypatch.setattr(gf_recurrence, "_pt2_accumulator_fits", lambda *args: ("decline", node_memory.Room(-1, 2)))
     monkeypatch.setattr(dsm, "_ELEMENT_BYTES", 10**4)  # the accumulator is larger than so few columns are
     seen, credited = [], []
     real = gf_recurrence._Admission.decide

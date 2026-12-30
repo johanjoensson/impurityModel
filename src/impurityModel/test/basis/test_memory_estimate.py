@@ -11,6 +11,7 @@ from impurityModel.ed import memory_estimate as me
 from impurityModel.ed.groundstate import find_ground_state_sector
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant
+from impurityModel.ed.node_memory import MemoryLimit
 
 
 def _make_state(n_spin_orbitals, n_dets):
@@ -119,87 +120,19 @@ def test_gs_graph_exchange_term_is_bounded_by_the_byte_budget(monkeypatch):
     assert me.estimate_gs_peak_bytes(1000, 100, block_width=4, ranks=2) - tiny == 2 * (500 * 4 * 16 - 16)
 
 
-def test_suggest_threshold_monotone_in_safety(monkeypatch):
-    monkeypatch.setattr(me, "available_bytes_per_rank", lambda c: 4 * 2**30)
-    lo = me.suggest_gs_truncation_threshold(100, safety=0.1)
-    hi = me.suggest_gs_truncation_threshold(100, safety=0.5)
-    assert 0 < lo <= hi
-
-
-def test_suggest_threshold_fits_budget(monkeypatch):
-    """The available figure is pinned: read live, it moved between the sizing call and the
-    assertion's own read under memory pressure, which is what made this test flaky."""
-    available = 4 * 2**30
-    monkeypatch.setattr(me, "available_bytes_per_rank", lambda c: available)
+def test_the_suggested_cap_is_the_largest_that_fits_in_the_room(monkeypatch):
     monkeypatch.delenv("GS_NUM_WANTED", raising=False)
-    n = me.suggest_gs_truncation_threshold(100, block_width=4, safety=0.25)
-    budget = 0.25 * available
-    assert me.estimate_gs_peak_bytes(n, 100, 4, 1) <= budget
-    assert me.estimate_gs_peak_bytes(n + 1, 100, 4, 1) > budget or n >= 10**13
+    caps = []
+    for room in (2**29, 2**30, 2**31):
+        n = me.suggest_gs_truncation_threshold(100, block_width=4, room=room)
+        assert me.estimate_gs_peak_bytes(n, 100, 4, 1) <= room < me.estimate_gs_peak_bytes(n + 1, 100, 4, 1)
+        caps.append(n)
+    assert caps == sorted(caps) and caps[0] > 1
 
 
-def test_available_bytes_serial_positive():
-    assert me.available_bytes_per_rank(None) > 0
-
-
-def _write_cgroup_v2(tmp_path, entries):
-    """Build a fake cgroup v2 tree; entries = {relpath: (max, current)} with str/int values."""
-    root = tmp_path / "cgroup"
-    for rel, (limit, current) in entries.items():
-        d = root / rel if rel else root
-        d.mkdir(parents=True, exist_ok=True)
-        (d / "memory.max").write_text(f"{limit}\n")
-        (d / "memory.current").write_text(f"{current}\n")
-    return root
-
-
-def test_cgroup_v2_tightest_ancestor_headroom(tmp_path):
-    """min(limit - current) over the ancestor chain wins, root without files skipped."""
-    root = _write_cgroup_v2(
-        tmp_path,
-        {
-            "slurm/job_1": (8 * 2**30, 2**30),  # 7 GiB headroom
-            "slurm/job_1/step_0": (16 * 2**30, 0),  # looser child
-        },
-    )
-    proc = tmp_path / "proc_cgroup"
-    proc.write_text("0::/slurm/job_1/step_0\n")
-    headroom = me._cgroup_available_bytes(proc_path=str(proc), v2_root=str(root))
-    assert headroom == 7 * 2**30
-
-
-def test_cgroup_v2_unlimited_returns_none(tmp_path):
-    root = _write_cgroup_v2(tmp_path, {"user": ("max", 12345)})
-    proc = tmp_path / "proc_cgroup"
-    proc.write_text("0::/user\n")
-    assert me._cgroup_available_bytes(proc_path=str(proc), v2_root=str(root)) is None
-
-
-def test_cgroup_v1_limit_and_huge_means_unlimited(tmp_path):
-    v1 = tmp_path / "memory" / "slurm" / "job_2"
-    v1.mkdir(parents=True)
-    proc = tmp_path / "proc_cgroup"
-    proc.write_text("3:cpu:/ignored\n2:memory:/slurm/job_2\n")
-    (v1 / "memory.limit_in_bytes").write_text(f"{2**63 - 4096}\n")
-    (v1 / "memory.usage_in_bytes").write_text("0\n")
-    assert me._cgroup_available_bytes(proc_path=str(proc), v1_root=str(tmp_path / "memory")) is None
-    (v1 / "memory.limit_in_bytes").write_text(f"{4 * 2**30}\n")
-    (v1 / "memory.usage_in_bytes").write_text(f"{2**30}\n")
-    headroom = me._cgroup_available_bytes(proc_path=str(proc), v1_root=str(tmp_path / "memory"))
-    assert headroom == 3 * 2**30
-
-
-def test_cgroup_missing_proc_file_returns_none(tmp_path):
-    assert me._cgroup_available_bytes(proc_path=str(tmp_path / "nope")) is None
-
-
-def test_node_available_bytes_respects_cgroup(monkeypatch):
-    """A binding cgroup limit must cap the node availability figure."""
-    unconstrained = me._node_available_bytes()
-    monkeypatch.setattr(me, "_cgroup_available_bytes", lambda **kw: 12345)
-    assert me._node_available_bytes() == 12345
-    monkeypatch.setattr(me, "_cgroup_available_bytes", lambda **kw: None)
-    assert me._node_available_bytes() >= min(unconstrained, 12345)
+def test_without_a_room_the_cap_is_sized_to_what_is_free_now(monkeypatch):
+    monkeypatch.setattr(me, "settle_memory_limit", lambda comm: MemoryLimit(1, free=2**31, growth=2**30))
+    assert me.suggest_gs_truncation_threshold(100) == me.suggest_gs_truncation_threshold(100, room=2**30)
 
 
 def test_log_memory_budget_serial(capsys):
@@ -323,10 +256,10 @@ def test_gs_num_wanted_when_supplied_changes_the_krylov_term():
 def test_suggest_gs_truncation_threshold_gs_num_wanted_reaches_estimate_gs_peak_bytes(monkeypatch):
     """gs_num_wanted must actually thread through to estimate_gs_peak_bytes, not just sit unused
     on the outer signature."""
-    monkeypatch.setattr(me, "available_bytes_per_rank", lambda c: 5 * 2**30)
-    nso, p = 106, 4
-    with_default = me.suggest_gs_truncation_threshold(nso, block_width=p, gs_num_wanted=None)
-    with_measured = me.suggest_gs_truncation_threshold(nso, block_width=p, gs_num_wanted=400)
+    monkeypatch.delenv("GS_NUM_WANTED", raising=False)
+    nso, p, room = 106, 4, 5 * 2**29
+    with_default = me.suggest_gs_truncation_threshold(nso, block_width=p, gs_num_wanted=None, room=room)
+    with_measured = me.suggest_gs_truncation_threshold(nso, block_width=p, gs_num_wanted=400, room=room)
     assert with_measured != with_default
 
 
@@ -376,18 +309,6 @@ def test_find_ground_state_sector_resolves_none_threshold():
 
 
 @pytest.mark.mpi
-def test_available_bytes_per_rank_mpi_consistent():
-    """Collective probe: every rank gets the same positive budget."""
-    comm = MPI.COMM_WORLD
-    per_rank = me.available_bytes_per_rank(comm)
-    assert per_rank > 0
-    gathered = comm.allgather(per_rank)
-    assert all(g == gathered[0] for g in gathered)
-    if comm.size > 1:
-        assert per_rank <= me._node_available_bytes()
-
-
-@pytest.mark.mpi
 def test_log_memory_budget_mpi_verbose_rank_local():
     """Per-rank verbose flags must be safe: collectives run unconditionally."""
     comm = MPI.COMM_WORLD
@@ -411,88 +332,23 @@ def test_krylov_dtype_halves_the_store_term_and_raises_the_cap():
     store_only = me.estimate_gf_peak_bytes(**{**kw, "reort": False})
     assert wide - narrow == pytest.approx((wide - store_only) * 0.5, rel=0.02)
 
-    from types import SimpleNamespace
-
-    import impurityModel.ed.memory_estimate as mem
-
-    def _sixteen_gib(comm=None):
-        return 16 * 2**30
-
-    orig = mem.available_bytes_per_rank
-    mem.available_bytes_per_rank = _sixteen_gib
-    try:
-        comm = SimpleNamespace(size=4)
-        lo = me.max_unit_dets_within_budget(106, 2, True, 4, comm)
-        hi = me.max_unit_dets_within_budget(106, 2, True, 4, comm, krylov_dtype=np.complex64)
-    finally:
-        mem.available_bytes_per_rank = orig
-    assert hi > lo
+    assert me.max_unit_dets(8 * 2**30, 106, 2, True, 4, krylov_dtype=np.complex64) > me.max_unit_dets(
+        8 * 2**30, 106, 2, True, 4
+    )
 
 
-# ---------------------------------------------------------------------------------------
-# routing_hash skew (doc/plans/dc_smo_memory.md, "GF unit memory")
-# ---------------------------------------------------------------------------------------
-
-
-def test_routing_skew_factor_matches_measured_anchors(monkeypatch):
-    """The measured points themselves must come back exactly, not just interpolate near them."""
-    monkeypatch.delenv("IMPURITYMODEL_ROUTING_HASH", raising=False)
-    for ranks, skew in me._ROUTING_SKEW_ANCHORS:
-        assert me._routing_skew_factor(ranks) == pytest.approx(skew)
-
-
-def test_routing_skew_factor_follows_the_routing_hash_mode(monkeypatch):
-    """Under the balanced hash the factor is the orbital anchors', not the nibble ones'."""
-    monkeypatch.setenv("IMPURITYMODEL_ROUTING_HASH", "orbital")
-    for ranks, skew in me._ROUTING_SKEW_ANCHORS_ORBITAL:
-        assert me._routing_skew_factor(ranks) == pytest.approx(skew)
-    assert me._routing_skew_factor(256) < 1.1 < me._ROUTING_SKEW_ANCHORS[-1][1]
-    monkeypatch.setenv("IMPURITYMODEL_ROUTING_HASH", "nibble")
-    assert me._routing_skew_factor(256) == pytest.approx(me._ROUTING_SKEW_ANCHORS[-1][1])
-
-
-def test_routing_skew_factor_is_one_for_a_single_rank():
-    """ranks<=1 is not a partition at all; the ratio is exactly 1 by definition."""
-    assert me._routing_skew_factor(1) == 1.0
-    assert me._routing_skew_factor(0) == 1.0
-
-
-def test_routing_skew_factor_clamps_outside_the_measured_range():
-    """Outside [2, 256] the factor clamps to the nearest anchor rather than extrapolating."""
-    assert me._routing_skew_factor(1000) == me._routing_skew_factor(256)
-
-
-def test_routing_skew_factor_is_monotone_increasing_in_ranks():
-    """Skew grows with rank count (doc/plans/dc_smo_memory.md); interpolation must not reverse
-    that between anchors."""
-    ranks = [2, 3, 4, 6, 8, 12, 16, 32, 64, 96, 128, 200, 256]
-    skews = [me._routing_skew_factor(r) for r in ranks]
-    assert all(b >= a for a, b in pairwise(skews)), skews
-
-
-def test_estimate_gf_peak_bytes_scales_local_rows_by_the_skew(monkeypatch):
-    """Peak bytes at a given `ranks` must equal the unskewed estimate scaled by the same
-    factor `max_unit_dets_within_budget` (and so `gf_units._colors_affording`) sees -- otherwise the two
-    inversions and the direct estimate would disagree on what they are budgeting.
-
-    This is also the test that pins the round-8 matvec-fanout term itself: it asserts the exact
-    byte formula, so removing the term, or changing its constant or its chunking credit without
-    updating this, fails here. (`test_round8_smo_crash_geometry_is_refused` does NOT pin it --
-    that geometry is refused with or without the term.)"""
+def test_a_unit_is_priced_at_a_ranks_mean_share(monkeypatch):
+    """The exact byte formula, with the matvec-fanout term: removing that term, or changing its constant or its
+    chunking credit without updating this, fails here. The share is the mean over the ranks: what they hold is judged
+    together (``MemoryLimit.room``), so the uneven spread of the determinants does not enter."""
     monkeypatch.setenv("APPLY_ROW_CHUNKS", "4")
     n, nso, width = 100_000, 100, 4
-    for ranks in (2, 5, 16, 64):
-        skew = me._routing_skew_factor(ranks)
-        unskewed_local_rows = math.ceil(n / ranks)
-        skewed_local_rows = math.ceil(n / ranks * skew)
-        row_bytes = 16 * width + me._key_heap_bytes(nso) + me._SD_STRUCT_BYTES
-        expected = skewed_local_rows * (me.bytes_per_determinant(nso) + me._PY_BASIS_OVERHEAD_BYTES)
-        expected += 3 * skewed_local_rows * row_bytes
-        expected += (
-            math.ceil(skewed_local_rows * me._GF_MATVEC_ROW_FANOUT_DEFAULT / me._gf_chunk_divisor(4)) * row_bytes
-        )
-        got = me.estimate_gf_peak_bytes(n, nso, width, False, ranks=ranks)
-        assert got == expected, (ranks, skew, unskewed_local_rows, skewed_local_rows)
+    row_bytes = 16 * width + me._key_heap_bytes(nso) + me._SD_STRUCT_BYTES
+    for ranks in (1, 2, 5, 16, 64):
+        rows = math.ceil(n / ranks)
+        expected = rows * (me.bytes_per_determinant(nso) + me._PY_BASIS_OVERHEAD_BYTES) + 3 * rows * row_bytes
+        expected += math.ceil(rows * me._GF_MATVEC_ROW_FANOUT_DEFAULT / me._gf_chunk_divisor(4)) * row_bytes
+        assert me.estimate_gf_peak_bytes(n, nso, width, False, ranks=ranks) == expected, ranks
 
 
 def test_gf_chunk_divisor_credits_chunking_but_never_the_full_chunk_count(monkeypatch):
@@ -520,224 +376,20 @@ def test_gf_chunk_divisor_credits_chunking_but_never_the_full_chunk_count(monkey
     assert one_shot > chunked, (one_shot, chunked)
 
 
-# ---------------------------------------------------------------------------------------
-# max_unit_dets_within_budget: the per-unit inversion of the GF peak model
-# ---------------------------------------------------------------------------------------
-
-
-def test_max_unit_dets_within_budget_inverts_estimate_gf_peak_bytes(monkeypatch):
-    """The returned cap must fit the budget, and one more determinant must not."""
-    from types import SimpleNamespace
-
-    comm = SimpleNamespace(size=5)
+def test_a_units_cap_is_the_largest_basis_that_fits_in_the_room():
     nso, width, ranks = 100, 4, 5
-    target_n = 20_000
-    budget = me.estimate_gf_peak_bytes(target_n, nso, width, False, ranks=ranks)
-    monkeypatch.setattr(me, "available_bytes_per_rank", lambda c: budget / me.DEFAULT_MEMORY_SAFETY)
-
-    cap = me.max_unit_dets_within_budget(nso, width, False, ranks, comm)
-    assert me.estimate_gf_peak_bytes(cap, nso, width, False, ranks=ranks) <= budget
-    assert me.estimate_gf_peak_bytes(cap + 1, nso, width, False, ranks=ranks) > budget
-    assert cap == pytest.approx(target_n, rel=0.01)
+    room = me.estimate_gf_peak_bytes(20_000, nso, width, False, ranks=ranks)
+    cap = me.max_unit_dets(room, nso, width, False, ranks)
+    assert cap == pytest.approx(20_000, rel=0.01)
+    assert me.estimate_gf_peak_bytes(cap, nso, width, False, ranks=ranks) <= room
+    assert me.estimate_gf_peak_bytes(cap + 1, nso, width, False, ranks=ranks) > room
 
 
-def test_max_unit_dets_within_budget_grows_with_ranks(monkeypatch):
-    """More ranks sharing a unit basis must afford a larger cap under the same node budget."""
-    from types import SimpleNamespace
-
-    comm = SimpleNamespace(size=64)
-    monkeypatch.setattr(me, "available_bytes_per_rank", lambda c: 1 * 2**30)
-    nso, width = 100, 4
-    few = me.max_unit_dets_within_budget(nso, width, False, 2, comm)
-    many = me.max_unit_dets_within_budget(nso, width, False, 32, comm)
-    assert many > few
-
-
-def test_max_unit_dets_within_budget_floor_is_one(monkeypatch):
-    """An unaffordable budget still returns a usable (if pessimistic) positive cap."""
-    from types import SimpleNamespace
-
-    comm = SimpleNamespace(size=4)
-    monkeypatch.setattr(me, "available_bytes_per_rank", lambda c: 1)
-    assert me.max_unit_dets_within_budget(100, 4, False, 4, comm) >= 1
-
-
-def test_resident_bytes_tightens_the_unit_cap(monkeypatch):
-    """The resident set is the information the color inversion does not have, so passing it
-    must produce a strictly smaller budget -- and hence a strictly smaller cap -- than the
-    same call without it. Without this the per-unit cap is inert (test above)."""
-    from types import SimpleNamespace
-
-    comm = SimpleNamespace(size=128)
-    nso, width, ranks = 58, 1, 5
-    available = 8 * 2**30
-    monkeypatch.setattr(me, "available_bytes_per_rank", lambda c: available)
-
-    loose = me.max_unit_dets_within_budget(nso, width, False, ranks, comm)
-    tight = me.max_unit_dets_within_budget(nso, width, False, ranks, comm, resident_bytes=3 * 2**30)
-    assert tight < loose
-
-    # The budget is `safety * (available + resident) - resident`, so a bigger resident set
-    # must tighten monotonically.
-    caps = [
-        me.max_unit_dets_within_budget(nso, width, False, ranks, comm, resident_bytes=r * 2**30) for r in (1, 2, 3, 4)
-    ]
-    assert all(b <= a for a, b in pairwise(caps)), caps
-
-    # And the predicted peak at the derived cap must actually fit that tighter budget.
-    resident = 3 * 2**30
-    budget = me.DEFAULT_MEMORY_SAFETY * (available + resident) - resident
-    assert me.estimate_gf_peak_bytes(tight, nso, width, False, ranks=ranks) <= budget
-
-
-def test_resident_bytes_over_the_safety_share_floors_rather_than_collapsing(monkeypatch):
-    """A process already past its safety share must not drive the cap to the 1-determinant
-    floor (garbage physics, and the resident reading over-counts MPI shared memory) -- but it
-    must not get the *loosest* budget either, which the old fallback to `safety * available`
-    gave it. It gets the floor `(1 - safety) * safety * available`: tighter than the unadjusted
-    budget, far above one determinant."""
-    from types import SimpleNamespace
-
-    comm = SimpleNamespace(size=8)
-    nso, width, ranks = 58, 1, 4
-    available = 1 * 2**30
-    monkeypatch.setattr(me, "available_bytes_per_rank", lambda c: available)
-
-    huge = 100 * 2**30
-    assert me.DEFAULT_MEMORY_SAFETY * (available + huge) - huge <= 0
-    floored = me.max_unit_dets_within_budget(nso, width, False, ranks, comm, resident_bytes=huge)
-    baseline = me.max_unit_dets_within_budget(nso, width, False, ranks, comm)
-    assert 1 < floored < baseline
-
-
-def test_the_resident_adjusted_budget_never_grows_with_the_resident_set():
-    """No cliff: across the zero crossing of the headroom the budget is continuous and
-    non-increasing (it used to jump back up to `safety * available`, ~40x, just past it)."""
-    safety, available = me.DEFAULT_MEMORY_SAFETY, 4 * 2**30
-    residents = [r * 2**26 for r in range(1, 400)]
-    budgets = [me._resident_adjusted_budget(safety, available, r) for r in residents]
-    assert all(b <= a for a, b in pairwise(budgets))
-    assert min(budgets) == pytest.approx((1 - safety) * safety * available)
-    assert max(b / a for a, b in pairwise(budgets)) <= 1.0
-
-
-def test_round8_smo_crash_geometry_is_refused(monkeypatch):
-    """The round-8 SrMnO3 crash's own numbers must be refused by the model.
-
-    Pinned geometry (doc/plans/dc_smo_memory.md, round 8): job-wide cap 40,340,864, nso=58,
-    block width 1, available 9.5 GiB/rank, resident ~2.2 GiB at GF entry. 4/5/6 are the
-    smallest color sizes in the crash's own split ([6,6,6,6,6, 5x8, 4,4, 5x10]) -- the colors
-    that lost ranks (16, 25, 32, 33) to the OOM killer.
-
-    **This test does NOT discriminate the round-8 fanout term**, and an earlier version of it
-    claimed to. It passes identically with `_GF_MATVEC_ROW_FANOUT_DEFAULT = 0` (verified),
-    because round 7's mechanism -- the resident-adjusted budget at `safety=0.5`, which is
-    3.65 GiB here, not the 9.5 GiB a first draft of the round-8 write-up mistakenly used --
-    already refuses all three colors on its own. Its value is as a **guard on the production
-    geometry**: these are real numbers off a real crashed job, and the model must never start
-    calling this configuration affordable. The fanout term's own presence and magnitude are
-    pinned by `test_estimate_gf_peak_bytes_scales_local_rows_by_the_skew`, which asserts the
-    exact formula and fails if the term is removed.
-    """
-    from types import SimpleNamespace
-
-    comm = SimpleNamespace(size=128)
-    cap, nso, width = 40_340_864, 58, 1
-    available = int(9.5 * 2**30)
-    resident = int(2.2 * 2**30)
-    monkeypatch.setattr(me, "available_bytes_per_rank", lambda c: available)
-
-    budget = me._resident_adjusted_budget(me.DEFAULT_MEMORY_SAFETY, available, resident)
-    for ranks in (4, 5, 6):
-        peak = me.estimate_gf_peak_bytes(cap, nso, width, False, ranks=ranks)
-        assert peak > budget, (
-            ranks,
-            peak,
-            budget,
-            "the corrected model must predict this configuration does NOT fit -- it is "
-            "exactly what killed ranks 16, 25, 32, 33 on the round-8 archive",
-        )
-        unit_cap = me.max_unit_dets_within_budget(nso, width, False, ranks, comm, resident_bytes=resident)
-        assert unit_cap < cap, (ranks, unit_cap)
-
-
-# ---------------------------------------------------------------------------------------
-# The ranks-per-node count must not outlive the communicator it was measured on
-# (doc/plans/dc_smo_memory.md, round 9)
-# ---------------------------------------------------------------------------------------
-
-
-@pytest.mark.mpi
-@pytest.mark.skipif(
-    MPI.COMM_WORLD.size == 1,
-    reason="`available_bytes_per_rank` returns the node's bytes before it reaches the cache when "
-    "`comm.size == 1`, so no count is ever attached and there is nothing here to assert",
-)
-def test_the_ranks_per_node_count_is_attached_to_the_communicator_not_to_its_handle():
-    """This was cached in a module-level dict keyed on ``comm.py2f()``.
-
-    That is an MPI *Fortran handle*, and MPI may reuse it once the communicator is freed -- which
-    this stack does in several places, including inside ``available_bytes_per_rank`` itself. A
-    recycled handle would then read back the previous communicator's ranks-per-node count and
-    scale every memory budget derived from it by the ratio of the two.
-
-    An MPI attribute is destroyed with its communicator, so the stale read is impossible by
-    construction rather than merely unlikely. Asserted here on a communicator that is freed and
-    replaced; the test reports whether the handle was actually recycled on this run, because that
-    is the case the old key got wrong and it is not reproducible on demand.
-    """
-    # Freed, not leaked: `MPI_Comm_free` is collective, and a communicator left to the garbage
-    # collector can be freed after `MPI_Finalize` (CLAUDE.md's MPI rules).
-    shared = MPI.COMM_WORLD.Split_type(MPI.COMM_TYPE_SHARED)
-    expected_ranks_on_node = shared.size
-    shared.Free()
-
-    a = MPI.COMM_WORLD.Dup()
-    me.available_bytes_per_rank(a)
-    assert a.Get_attr(me._RANKS_PER_NODE_KEYVAL) == expected_ranks_on_node
-    handle = a.py2f()
-    a.Free()
-
-    b = MPI.COMM_WORLD.Dup()
-    recycled = b.py2f() == handle
-    try:
-        assert (
-            b.Get_attr(me._RANKS_PER_NODE_KEYVAL) is None
-        ), f"a fresh communicator saw a freed one's cached count (handle recycled: {recycled})"
-        # And it re-derives the same value from scratch, i.e. dropping the stale read costs
-        # correctness nothing.
-        assert me.available_bytes_per_rank(b) == me.available_bytes_per_rank(MPI.COMM_WORLD)
-    finally:
-        b.Free()
-
-
-def test_the_rss_breakdown_sums_to_the_resident_set():
-    """`VmRSS` -- what both CIPSI memory guards measure -- is anon + file + shmem."""
-    parts = me.rss_breakdown()
-    assert set(parts) == {"anon", "file", "shmem"}
-    if any(parts.values()):  # 0 everywhere only if /proc/self/status is unreadable
-        # Sampled a moment apart, so allow the process to have moved a little in between.
-        assert abs(sum(parts.values()) - me.current_rss_bytes()) < 8 * 2**20
-
-
-def test_an_anonymous_allocation_lands_in_anon_and_not_in_shmem():
-    """The distinction the whole ledger rests on.
-
-    Round 5 read a ratcheting `VmRSS` as the solver's own allocations and round 9 called the
-    crashed run's 2.5 GiB "retained heap"; both were largely `RssShmem`, which is a node-wide
-    pool every rank counts, does not move `MemAvailable`, and no allocator tuning returns
-    (`malloc_trim` measured 0% at 256 ranks). A site's cost is its `anon` delta.
-    """
-    before = me.rss_breakdown()
-    block = np.ones((3000, 3000))  # ~68.7 MiB, touched by `ones` so it is resident
-    after = me.rss_breakdown()
-    try:
-        assert after["anon"] - before["anon"] > 32 * 2**20, (before, after)
-        # File-backed and shared pages have no reason to follow a heap allocation.
-        assert after["shmem"] - before["shmem"] < 8 * 2**20, (before, after)
-        assert after["file"] - before["file"] < 8 * 2**20, (before, after)
-    finally:
-        del block
+def test_a_units_cap_grows_with_the_room_and_the_ranks():
+    caps = [me.max_unit_dets(room, 100, 4, False, 2) for room in (2**28, 2**29, 2**30)]
+    assert caps == sorted(caps) and caps[0] < caps[-1]
+    assert me.max_unit_dets(2**30, 100, 4, False, 32) > 10 * caps[-1]
+    assert me.max_unit_dets(1, 100, 4, False, 4) == 1, "never less than one determinant"
 
 
 def test_every_driver_sizes_the_auto_cap_through_the_one_ground_state_function():
@@ -770,12 +422,11 @@ def test_every_driver_sizes_the_auto_cap_through_the_one_ground_state_function()
 
 
 def test_the_ground_state_sizing_reads_gs_num_wanted(monkeypatch):
-    monkeypatch.setattr(me, "available_bytes_per_rank", lambda comm: 5 * 2**30)
     monkeypatch.setenv("GS_MAX_BLOCK_WIDTH", "5")
     monkeypatch.delenv("GS_NUM_WANTED", raising=False)
-    unset = me.suggest_gs_truncation_threshold(58)
+    unset = me.suggest_gs_truncation_threshold(58, room=5 * 2**29)
     monkeypatch.setenv("GS_NUM_WANTED", "105")
-    assert me.suggest_gs_truncation_threshold(58) < unset
+    assert me.suggest_gs_truncation_threshold(58, room=5 * 2**29) < unset
 
 
 def test_the_double_counting_search_resolves_its_cap_like_every_other_driver():
@@ -794,7 +445,7 @@ def test_the_double_counting_search_resolves_its_cap_like_every_other_driver():
 def test_a_wide_gf_block_no_longer_shrinks_the_ground_state_cap(monkeypatch):
     """The old self-energy sizing charged the GF block width to the GS terms (`max(gs, gf)` width):
     at width 14 against a GS width of 5 that cost ~2x of the cap. The GS cap now ignores it."""
-    monkeypatch.setattr(me, "available_bytes_per_rank", lambda comm: 5 * 2**30)
+    monkeypatch.setattr(me, "settle_memory_limit", lambda comm: MemoryLimit(1, free=5 * 2**30, growth=5 * 2**29))
     monkeypatch.setenv("GS_MAX_BLOCK_WIDTH", "5")
     monkeypatch.setenv("GS_NUM_WANTED", "105")
     # What the removed coupled sizing returned: max(GS, GF) estimates at the GF width.
@@ -803,7 +454,7 @@ def test_a_wide_gf_block_no_longer_shrinks_the_ground_state_cap(monkeypatch):
             me.estimate_gs_peak_bytes(n, 58, 14, 1, 100, num_wanted=105),
             me.estimate_gf_peak_bytes(n, 58, 14, False, 1),
         )
-        <= 0.5 * 5 * 2**30
+        <= 5 * 2**29
     )
     policy, _ = me.resolve_cap_policy(None, 58, comm=None, log="never")
     assert policy.gs > 1.5 * coupled
@@ -890,60 +541,3 @@ def test_a_cap_ledger_leaves_a_user_cap_alone():
     policy, _ = me.resolve_cap_policy(5000, 58, comm=None, log="never", ledger=ledger)
     assert policy.gs == 5000 and not policy.from_memory
     assert ledger.resolved is None
-
-
-def test_the_gf_resident_set_is_vmrss_unless_shared_memory_is_charged_per_node(monkeypatch):
-    """Off (the default), and outside an accounting block, the GF measure is ``VmRSS``. On, inside one, a rank is
-    charged its own memory plus the node's shared pool over the node's ranks, so the node's ranks together count
-    the pool once (the LMO ground state: 1.6 GiB of a 2.3 GiB ``VmRSS`` was shared). The block restores on exit."""
-    mib = 2**20
-    monkeypatch.setattr(me, "current_rss_bytes", lambda: 2300 * mib)
-    monkeypatch.setattr(me, "rss_breakdown", lambda: {"anon": 640 * mib, "file": 60 * mib, "shmem": 1600 * mib})
-    monkeypatch.setattr(me, "node_shmem_bytes", lambda: 3200 * mib)
-    monkeypatch.delenv("GF_SHARED_MEMORY_PER_NODE", raising=False)
-    assert me.resident_set_bytes() == 2300 * mib
-    with me.shared_memory_accounting(128):
-        assert me.resident_set_bytes() == 2300 * mib, "the knob is off: the block is a no-op"
-    monkeypatch.setenv("GF_SHARED_MEMORY_PER_NODE", "1")
-    assert me.resident_set_bytes() == 2300 * mib, "outside a GF stage nothing changes"
-    with me.shared_memory_accounting(128):
-        assert me.resident_set_bytes() == (640 + 60 + 25) * mib
-        assert "128 ranks" in me.resident_set_note()
-        with me.shared_memory_accounting(1):
-            assert me.resident_set_bytes() == (640 + 60 + 3200) * mib
-        assert me.resident_set_bytes() == (640 + 60 + 25) * mib, "nested blocks restore the outer one"
-    assert me.resident_set_bytes() == 2300 * mib and "VmRSS" in me.resident_set_note()
-    # No breakdown readable: VmRSS, never zero.
-    monkeypatch.setattr(me, "rss_breakdown", lambda: {"anon": 0, "file": 0, "shmem": 0})
-    with me.shared_memory_accounting(128):
-        assert me.resident_set_bytes() == 2300 * mib
-
-
-def test_the_peak_charges_the_node_share_of_the_shared_pool_not_the_whole_pool(monkeypatch):
-    """``VmHWM`` has no anon/shmem split. Inside an accounting block the shared pages held now are taken out of it
-    and the node's share put back, never below the current resident set; outside one, or with the knob off, the peak
-    is ``VmHWM``. The numbers are the SMO N_imp=2 sector's: 3.1 GiB of a 3.5 GiB peak was the MPI transport pool."""
-    mib = 2**20
-    parts = {"anon": 400 * mib, "file": 60 * mib, "shmem": 3100 * mib}
-    monkeypatch.setattr(me, "peak_rss_bytes", lambda: 3600 * mib)
-    monkeypatch.setattr(me, "current_rss_bytes", lambda: 3560 * mib)
-    monkeypatch.setattr(me, "rss_breakdown", lambda: dict(parts))
-    monkeypatch.setattr(me, "node_shmem_bytes", lambda: 3200 * mib)
-    monkeypatch.delenv("GF_SHARED_MEMORY_PER_NODE", raising=False)
-    with me.shared_memory_accounting(128):
-        assert me.peak_resident_set_bytes() == 3600 * mib, "the knob is off: VmHWM"
-    monkeypatch.setenv("GF_SHARED_MEMORY_PER_NODE", "1")
-    assert me.peak_resident_set_bytes() == 3600 * mib, "outside a block: VmHWM"
-    with me.shared_memory_accounting(128):
-        assert me.peak_resident_set_bytes() == (3600 - 3100 + 25) * mib
-        # A peak that the shared pages held now would push below the current resident set is floored there.
-        parts["shmem"] = 3590 * mib
-        assert me.peak_resident_set_bytes() == me.resident_set_bytes() == (400 + 60 + 25) * mib
-    # No breakdown readable: VmHWM, never an estimate from zeros.
-    monkeypatch.setattr(me, "rss_breakdown", lambda: {"anon": 0, "file": 0, "shmem": 0})
-    with me.shared_memory_accounting(128):
-        assert me.peak_resident_set_bytes() == 3600 * mib
-
-
-def test_the_node_shared_memory_is_read_from_meminfo():
-    assert me.node_shmem_bytes() >= 0

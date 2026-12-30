@@ -18,15 +18,7 @@ from impurityModel.ed.hartree_fock import hartree_fock_occupation
 from impurityModel.ed.lie_algebra import tensors_to_operator
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import SlaterDeterminant
-from impurityModel.ed.memory_estimate import (
-    DEFAULT_MEMORY_SAFETY,
-    CapPolicy,
-    absolute_rss_budget,
-    available_bytes_per_rank,
-    cap_value,
-    resident_bytes_per_rank,
-    resolve_cap_policy,
-)
+from impurityModel.ed.memory_estimate import CapPolicy, cap_value, resolve_cap_policy
 from impurityModel.ed.mpi_root import on_root
 from impurityModel.ed.orbits import build_orbits
 from impurityModel.ed.sector_certify import WINDOW_OVERTAKE_WARN, certification_plan, describe_plan, window_overtake
@@ -91,74 +83,6 @@ def sector_key(trial_N0, frozen_occupations=None):
     total = sum(int(occ) for occ in trial_N0.values())
     pinned = tuple(sorted((i, int(trial_N0[i])) for i in trial_N0 if i in frozen_occupations))
     return total, pinned
-
-
-def expand_memory_budget(comm, policy=None):
-    """Per-rank RSS trip-wire for :meth:`CIPSISolver.expand`, or ``None`` when disabled.
-
-    .. warning:: **Collective on** ``comm`` -- :func:`memory_estimate.available_bytes_per_rank`
-       splits a shared-memory sub-communicator and min-reduces the result, so every rank must
-       reach this. It is called unconditionally at both :meth:`CIPSISolver.expand` call sites for
-       that reason; never move it behind a rank-local test.
-
-    The fraction comes from ``GS_MEMORY_BUDGET_SAFETY`` (rank 0's value, broadcast), defaulting to
-    :data:`memory_estimate.DEFAULT_MEMORY_SAFETY`. A safety of ``0`` disables the guard and
-    returns ``None``, which restores the behaviour in which an uncapped expansion grows until the
-    kernel kills the rank.
-
-    The budget is **absolute**, not an increment allowance: both guards in
-    :meth:`CIPSISolver.expand` measure this process's *whole* RSS, so what they may be compared
-    against is the rank's whole share of node RAM -- :func:`memory_estimate.absolute_rss_budget`,
-    i.e. ``safety * (available + resident)``. ``safety * available_bytes_per_rank`` alone is the
-    *free* memory fraction, and comparing that against absolute RSS is what pinned the SrMnO3
-    cubic gap-DC search at its seed basis in every sector after the first: 2.5 GiB resident
-    against a 2.45 GiB budget, negative headroom before any work was done, and a first strike
-    that locked the threshold there permanently (``doc/plans/dc_smo_memory.md``, round 9).
-
-    Sampled once per :func:`solve_sector` and shared by every class expansion and the union expand of
-    that sector (not re-sampled per expansion): the RSS a sector's class runs add is not seen by the
-    later runs of the same sector. A new sector, or a new call, samples again, and `available` falls
-    by the same amount as RSS grows, so the ceiling tracks the rank's share across sectors.
-
-    Shared by both call sites on purpose: the budget is a policy, and two copies of a policy
-    expressed as arithmetic is how they drift.
-
-    **With a resolved** ``policy`` (a :class:`CapPolicy` carrying the :class:`~memory_estimate.MemoryBudget` its cap
-    was sized against, replicated), the budget is that sample's backstop instead: ``resident + (1 + safety)/2 *
-    available``, no new sample. The ``safety * (available + resident)`` ceiling above sits *below* the peak the cap
-    model allows (``resident + safety * available``) whenever anything is resident, so the guard tripped on every
-    basis the model sized as fitting and rewrote the auto cap (UO2: 258k -> 170k, members at unequal sizes). The
-    backstop is above it: an emergency stop, not the sizing. Not collective on that path (beyond the broadcast).
-    """
-    knob = config.GS_MEMORY_BUDGET_SAFETY.get()
-    safety = DEFAULT_MEMORY_SAFETY if knob is None else knob
-    if comm is not None:
-        # Root's value wins. The knob is read from each rank's own environment, and whether the
-        # budget is ``None`` decides whether ``CIPSISolver.expand`` runs its measuring collectives
-        # (and the early return in ``_frontier_matrix_fits``): a rank that read ``0`` while the
-        # others did not left them waiting in an allreduce it never entered.
-        safety, knob = comm.bcast((safety, knob), root=0)
-    if safety <= 0.0:
-        return None
-    budget = getattr(policy, "budget", None)
-    if budget is not None:
-        # Unset: the backstop, above the cap model's own growth. Set: the knob's documented ceiling, from the same
-        # sample -- a user (or a test) asking for a particular guard gets exactly that one.
-        if knob is None:
-            return int(budget.backstop())
-        return int(absolute_rss_budget(float(knob), budget.available, budget.resident))
-    # Both collectives, both unconditional and in a fixed order on every rank -- including the
-    # resident one, which runs even when the knob below is about to discard its result. An env
-    # var is not guaranteed uniform across ranks, and a collective skipped on some of them is
-    # the deadlock class CLAUDE.md's MPI rules exist for.
-    available = available_bytes_per_rank(comm)
-    resident = resident_bytes_per_rank(comm)
-    return int(absolute_rss_budget(safety, available, resident))
-
-
-def _memory_policy(truncation_threshold):
-    """``CIPSISolver.expand``'s ``memory_policy`` for a cap: ``"warn"`` only if the user set it."""
-    return "tighten" if CapPolicy.coerce(truncation_threshold).from_memory else "warn"
 
 
 def build_basis_and_solver(
@@ -377,15 +301,7 @@ def solve_sector(
     # One call is one *sector solve* -- the unit the occupation walk and the double-counting search
     # are both counted in. The nested timers say which of build / expand / diagonalize the cost
     # sits in; all are no-ops outside a solver_trace.tracing() block.
-    # The memory budget (`expand_memory_budget`) and the expansion's guards measure the resident set the same way:
-    # with GF_SHARED_MEMORY_PER_NODE, the node's shared pool is charged once per node, not once per rank (the
-    # MPI transport pool reached 3.1 GiB/rank on SMO and pinned every later class of the sector at its seed).
-    # Collective on `comm` the first time (cached on it after); every rank is here.
-    node_ranks = memory_estimate.ranks_per_node(comm)
-    with (
-        memory_estimate.shared_memory_accounting(node_ranks),
-        solver_trace.timed("sector_solve", n0=tuple(sorted(N0.items()))) as sector_fields,
-    ):
+    with solver_trace.timed("sector_solve", n0=tuple(sorted(N0.items()))) as sector_fields:
         with solver_trace.timed("build"):
             basis, solver = build_basis_and_solver(
                 h_op,
@@ -413,11 +329,9 @@ def solve_sector(
             de2_min=de2_min,
             e_pt2_tol=e_pt2_tol,
             slaterWeightMin=slaterWeightMin,
-            # Measured-RSS guards (see `expand_memory_budget`). They may hold the basis below
-            # a cap derived from memory, or below no cap at all; a cap the user set is final,
-            # so for it they only warn. A run that stays under budget is unaffected either way.
-            memory_budget_bytes=expand_memory_budget(comm, CapPolicy.coerce(truncation_threshold)),
-            memory_policy=_memory_policy(truncation_threshold),
+            # What the basis may take of the node's memory. It can hold the basis below a cap that was derived
+            # from memory; a cap the user has set is final, and too much memory in use only warns.
+            memory=CapPolicy.coerce(truncation_threshold).watch(comm),
             solve_memory=SolveMemory(),
         )
         if memory_estimate.SECTOR_CERTIFY:

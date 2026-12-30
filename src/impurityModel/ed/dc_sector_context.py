@@ -182,7 +182,7 @@ def _ctx_cap_policy(ctx):
     """
     cap = ctx.truncation_threshold
     unlimited = cap is None or not cap < np.inf
-    return CapPolicy(gs=cap, gf=cap, from_memory=bool(ctx.cap_from_memory or unlimited), budget=ctx.memory_budget)
+    return CapPolicy(gs=cap, gf=cap, from_memory=bool(ctx.cap_from_memory or unlimited), memory=ctx.memory)
 
 
 def _dump_dc_matrices(dc_guess, dc, rank):
@@ -482,9 +482,8 @@ class _SectorContext:
     #: to second-guess.
     memory_cap: object = None
     cap_from_memory: bool = False
-    #: The memory sample the cap was resolved against (:class:`~impurityModel.ed.memory_estimate.MemoryBudget`):
-    #: every sector solve's policy carries it, so the RSS guard is the same backstop the self-energy solves with.
-    memory_budget: object = None
+    #: The :class:`~impurityModel.ed.node_memory.MemoryLimit` the cap was sized to: every sector solve keeps to it.
+    memory: object = None
     #: The calculation's :class:`~impurityModel.ed.memory_estimate.CapLedger`; :func:`_calibrate_cap` records the cap it
     #: settled on, which is what a later call may not exceed (P10).
     cap_ledger: object = None
@@ -913,7 +912,7 @@ def _prepare_sector_context(
         truncation_threshold=truncation_threshold,
         memory_cap=memory_cap,
         cap_from_memory=cap_from_memory,
-        memory_budget=policy.budget,
+        memory=policy.memory,
         cap_ledger=cap_ledger,
         spin_layout=sb.spin_layout,
         plan_store=SectorPlanStore(active_orbitals=sb.active_impurity_indices),

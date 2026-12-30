@@ -36,11 +36,12 @@ from impurityModel.ed.memory_estimate import (
     format_bytes,
     gs_krylov_bytes,
     memory_warnings_quiet,
-    peak_resident_set_bytes,
+)
+from impurityModel.ed.node_memory import (
+    heaviest_node,
     peak_rss_bytes,
     release_freed_heap,
     reset_peak_rss,
-    resident_set_bytes,
     rss_breakdown,
 )
 from impurityModel.ed.solver_trace import note as _trace_note
@@ -52,16 +53,12 @@ from impurityModel.ed.utils import Heartbeat
 #: initially (:func:`_manifold_request`). The window solve grows its retention past it on demand.
 _EIGENSTATE_PAD = 10
 
-#: Stands in for the peak of a rank that cannot measure it: larger than any, so a maximum over the ranks keeps it.
-_NOT_MEASURED = 1 << 62
-
-#: Largest share of the expansion's per-rank memory budget the kept Hamiltonian matrix may take.
+#: Largest share of the memory that is still free for a rank which the kept Hamiltonian matrix may take.
 #: :meth:`CIPSISolver._build_h_matrix` keeps the last matrix through the selection round so the next
-#: cycle can grow it (:meth:`DistributedSparseMatrix.set_p_keys`) instead of rebuilding it;
-#: the selection round is the expansion's memory peak, so the kept matrix adds to it. Above this
-#: share the matrix is dropped and the next cycle rebuilds -- the old behaviour, at the scale where
-#: the build was measured to be a few percent of a cycle.
-_SNAPSHOT_BUDGET_FRACTION = 0.1
+#: cycle can grow it (:meth:`DistributedSparseMatrix.set_p_keys`) instead of rebuilding it. Above this
+#: share it would take the room of determinants: it is dropped and the next cycle builds it again, which is a few
+#: percent of a cycle at the size where that happens.
+_KEPT_MATRIX_SHARE = 0.1
 
 #: Bytes per stored image entry of a ``keep_frontier`` matrix as priced before it is built: the 24 B element plus
 #: the share of the key store its frontier rows add. Measured 40.7 on UO2 (2026-12, 78k local determinants);
@@ -331,15 +328,15 @@ def _manifold_request(n_kept, prev_kept):
     return n_kept + max(_EIGENSTATE_PAD, 2 * growth)
 
 
-def _memory_growth_bound(budget_bytes, basis_size, p_now, p_next, largest_solve=np.inf):
+def _memory_growth_bound(basis_size, p_now, p_next, largest_solve=np.inf):
     """The look-ahead half of ``expand``'s memory guard, as a callable for ``determine_new_Dj``.
 
     A CIPSI selection round's transient memory scales with the candidate space it enumerates,
     ``Hpsi_rows x p`` -- proportional to the basis it runs on and to the reference-block width.
     Given this round's measured transient ``T`` on a basis of ``basis_size`` determinants, the
-    next round on ``b_next`` determinants with ``p_next`` references is predicted to peak at
-    ``rss + T * (b_next / basis_size) * (p_next / p_now)``, and the largest ``b_next`` that keeps
-    that under ``budget_bytes`` bounds how many determinants this round may admit.
+    next round on ``b_next`` determinants with ``p_next`` references is predicted to take
+    ``T * (b_next / basis_size) * (p_next / p_now)``, and the largest ``b_next`` for which that is
+    not more than the room the round started with bounds how many determinants this round may admit.
 
     Linear in the basis is conservative: the fan-out ``Hpsi_rows / basis`` falls as the basis
     grows (10.4 -> 7.4 -> 5.8 across the crashed SrMnO3 sector's last cycles). ``p_next`` is the
@@ -347,48 +344,40 @@ def _memory_growth_bound(budget_bytes, basis_size, p_now, p_next, largest_solve=
     keeps. No byte model anywhere: only the round's own measured peak, so a skewed partition or
     an under-counted term in :mod:`memory_estimate` cannot fool it.
 
-    ``budget_bytes`` is an **absolute** RSS ceiling -- the rank's whole share of node RAM, from
-    :func:`memory_estimate.absolute_rss_budget` -- because ``rss_bytes`` is an absolute reading.
-    Handing it the *free*-memory fraction instead is what pinned the SrMnO3 gap-DC search at its
-    seed basis in every sector after the first (``doc/plans/dc_smo_memory.md``, round 9).
-
-    ``largest_solve`` is the largest basis whose eigensolve is predicted to stay inside the budget
+    ``largest_solve`` is the largest basis whose eigensolve is predicted to stay inside the limit
     (:class:`~impurityModel.ed.cipsi_budget.SolveMemory`), ``inf`` when that cannot be told. It bounds
     the admission too, and is usually the tighter bound: a round holds its candidates packed and works
     from a plan, often within the memory the eigensolve before it has just freed. It always leaves a tenth
     of the basis: that much is for the next solve to measure, not for a prediction to refuse.
 
-    Returns ``callable(transient_bytes, rss_bytes) -> (int | None, str)``: the affordable
+    Returns ``callable(transient_bytes, room_bytes) -> (int | None, str)``: the affordable
     admission and *why* it came out that way --
 
     ``"unmeasured"``
         the transient could not be measured; the cap is ``None`` ("no opinion").
-    ``"budget"``
-        the process already holds its whole share, so headroom is non-positive and nothing is
+    ``"full"``
+        the ranks held as much as they may when the round started, and nothing is
         affordable *whatever* this round cost.
     ``"transient"``
-        headroom is positive and this round's own measured cost is what bounds the next one.
+        there was room and this round's own measured cost is what bounds the next one.
     ``"eigensolve"``
         the next eigensolve is the tighter bound, or the only one: this round took nothing measurable.
 
     The caller needs that distinction: only a ``"transient"`` zero is a measurement of *this*
-    round. A ``"budget"`` zero is one sample of a ceiling that moves with the other ranks on the
-    node, so acting on it immediately lets a momentary dip in ``MemAvailable`` pin a sector's
-    basis for the rest of the run -- the shape of the very bug this function was fixed for.
+    round. A ``"full"`` zero is one sample of what is free on the node, which moves with everything else that
+    runs there.
     """
     p_ratio = max(1.0, float(p_next) / max(1, int(p_now)))
-    budget_bytes = float(budget_bytes)
     basis_size = int(basis_size)
 
     by_solve = None if np.isinf(largest_solve) else max(-(-basis_size // 10), int(largest_solve) - basis_size)
 
-    def affordable(transient_bytes, rss_bytes):
+    def affordable(transient_bytes, room_bytes):
         if transient_bytes <= 0:
             return (None, "unmeasured") if by_solve is None else (by_solve, "eigensolve")
-        headroom = budget_bytes - float(rss_bytes)
-        if headroom <= 0.0:
-            return 0, "budget"
-        by_round = max(0, int(basis_size * headroom / (float(transient_bytes) * p_ratio)) - basis_size)
+        if room_bytes <= 0.0:
+            return 0, "full"
+        by_round = max(0, int(basis_size * room_bytes / (float(transient_bytes) * p_ratio)) - basis_size)
         if by_solve is not None and by_solve < by_round:
             return by_solve, "eigensolve"
         return by_round, "transient"
@@ -540,23 +529,31 @@ class CIPSISolver:
         #: (:func:`sector_solver.manifold_deficit`); ``None`` when nothing checked it.
         self.manifold_check = None
         #: ``(key, matrix)``: the last Hamiltonian matrix and what it was built on, kept during
-        #: :meth:`expand` only; see :data:`_SNAPSHOT_BUDGET_FRACTION`.
+        #: :meth:`expand` only; see :data:`_KEPT_MATRIX_SHARE`.
         self._h_matrix = None
+        self._keeps_matrix = False
+        #: What the ranks may hold during :meth:`expand`, or ``None``: nothing is measured.
+        self._memory = None
         #: Bytes per image entry a ``keep_frontier`` matrix is priced at (:data:`_FRONTIER_BYTES_PER_ENTRY`, raised to
         #: what this solver's builds measured), and the mean image size of the last price check (this rank's).
         self._frontier_price = float(_FRONTIER_BYTES_PER_ENTRY)
         self._frontier_fanout = 0.0
-        self._snapshot_budget = False
 
     def _allreduce_sum(self, value):
         if self.basis.is_distributed:
             return self.basis.comm.allreduce(value, op=MPI.SUM)
         return value
 
-    def _allreduce_max(self, value):
+    def _on_every_rank(self, value):
+        """Whether ``value`` is true on every rank (collective)."""
         if self.basis.is_distributed:
-            return self.basis.comm.allreduce(value, op=MPI.MAX)
-        return value
+            return self.basis.comm.allreduce(bool(value), op=MPI.LAND)
+        return bool(value)
+
+    @property
+    def _comm(self):
+        """The communicator the basis is spread over, ``None`` when one rank has all of it."""
+        return self.basis.comm if self.basis.is_distributed else None
 
     def truncate_initial(self, H: ManyBodyOperator, manifold, dense_cutoff=1e3) -> None:
         """Perform an initial truncation if the basis exceeds the truncation threshold.
@@ -883,7 +880,7 @@ class CIPSISolver:
         max_new=None,
         affordable_growth=None,
         e_pt2_tol=None,
-        clamp_admission=True,
+        memory=None,
     ):
         """Select the candidate determinants to add to the basis.
 
@@ -899,15 +896,15 @@ class CIPSISolver:
         "residual_pt2", "n_references", "hpsi_rows"}``. Collective on ``basis.comm``.
 
         ``affordable_growth``, optional
-            ``callable(transient_bytes, rss_bytes) -> int | None``: a second, *memory-derived*
+            ``callable(transient_bytes, room_bytes) -> (int | None, str)``: a second, *memory-derived*
             cap on the admitted count, evaluated after the candidate space has been built and
-            scored but before anything is admitted. ``transient_bytes`` is this round's own
-            memory peak above the RSS it started from and ``rss_bytes`` the RSS it ends at, both
-            MAX over ranks; the callable returns how many new determinants the *next* round can
-            afford (``None`` for "no opinion", e.g. the peak could not be measured). The result
+            scored but before anything is admitted. ``room_bytes`` is what each rank could still take when the round
+            started and ``transient_bytes`` what the round took at its peak, both by the measure of ``memory`` and the
+            same on all ranks; the callable returns how many new determinants the *next* round can
+            afford (``None`` for "no opinion", e.g. the peak could not be measured) and why. The result
             is combined with ``max_new`` by ``min``. Every rank must pass the same callable (or
             ``None``): the measurement is collective. The selection stats then also carry
-            ``"round_transient_bytes"``, ``"round_rss_bytes"`` and ``"memory_admit_cap"``.
+            ``"round_transient_bytes"``, ``"round_room_bytes"`` and ``"memory_admit_cap"``.
 
             This is the look-ahead half of ``expand``'s memory guard: the round that would not
             fit is the *next* one, on the basis this admission creates, and its cost scales with
@@ -916,14 +913,13 @@ class CIPSISolver:
             the SrMnO3 double-counting search at 3.6M determinants, one cycle after reading
             2.4 GiB against a 2.5 GiB budget (``doc/plans/dc_smo_memory.md``, round 6).
 
-        ``clamp_admission``
-            ``False`` measures the round and records the memory stats exactly as above, but does
-            not let the result cap the admission: ``expand``'s warn-only mode, for a cap the user
-            set. Must be replicated across ranks, like ``affordable_growth``.
+        ``memory``, with ``affordable_growth``
+            The :class:`~impurityModel.ed.node_memory.MemoryLimit` that measures. One that is not ``enforced`` (the
+            user has set the cap) records the same numbers but caps no admission.
         """
         measure = affordable_growth is not None
         if measure:
-            rss_start = resident_set_bytes()
+            held_at_start = memory.held()
             peak_is_own = reset_peak_rss()
         reached = self._reached_by_plan(H, psi_ref, slater_cutoff) if config.MATVEC_APPLY_PLAN.get() else None
         if reached is None:
@@ -953,24 +949,23 @@ class CIPSISolver:
         if measure:
             # The apply, the redistribution and the overlaps above are where this round peaks
             # (measured: ~6x the owned candidate block, doc/plans/dc_smo_memory.md round 6);
-            # `_admit_top` below adds only per-candidate scalars. Sampled per rank, then reduced
-            # unconditionally -- the callable is replicated, so every rank takes this branch.
-            transient = (peak_resident_set_bytes() - rss_start) if peak_is_own else -1
-            transient = self._allreduce_max(int(transient))
-            # The baseline is the RSS the round *started* from, not the RSS now: at this point
-            # the candidate space (`reached`, `scores`) is still
-            # resident, so "now" already contains most of the transient and would count it
-            # twice in the prediction `baseline + transient * growth`. Measured on SrMnO3 at
+            # `_admit_top` below adds only per-candidate scalars. Reduced unconditionally -- the callable is
+            # replicated, so every rank takes this branch.
+            #
+            # The room is what was left when the round *started*, not now: at this point the candidate space
+            # (`reached`, `scores`) is still there, and would count twice. Measured on SrMnO3 at
             # 2 ranks: 953 MiB "now" against a ~600 MiB start, under a 1.2 GiB transient.
-            rss_base = self._allreduce_max(int(rss_start))
-            cap, cap_reason = affordable_growth(transient, rss_base) if transient >= 0 else (None, "unmeasured")
+            room = memory.room_beside(self._comm, held_at_start).left
+            transient = heaviest_node(self._comm, memory.peak() - held_at_start)
+            measured = self._on_every_rank(peak_is_own)
+            cap, cap_reason = affordable_growth(transient, room) if measured else (None, "unmeasured")
             if cap is not None:
                 cap = int(cap)
-                if clamp_admission:
+                if memory.enforced:
                     max_new = cap if max_new is None else min(int(max_new), cap)
             memory_stats = {
                 "round_transient_bytes": int(transient),
-                "round_rss_bytes": int(rss_base),
+                "round_room_bytes": int(room),
                 "memory_admit_cap": cap,
                 "memory_cap_reason": cap_reason,
             }
@@ -1008,9 +1003,8 @@ class CIPSISolver:
         slaterWeightMin=0,
         cap_e_tol=1e-8,
         max_cap_cycles=10,
-        memory_budget_bytes=None,
         e_pt2_tol=DEFAULT_E_PT2_TOL,
-        memory_policy="tighten",
+        memory=None,
         solve_memory=None,
         memory_cap=None,
     ):
@@ -1053,17 +1047,16 @@ class CIPSISolver:
         either way. ``truncation_report`` records whether (and how) the cap bound the
         expansion.
 
-        ``memory_budget_bytes``, optional
-            Per-rank byte budget (e.g. ``memory_estimate.available_bytes_per_rank(comm) *
-            memory_estimate.DEFAULT_MEMORY_SAFETY``). ``None`` (the default) disables both
-            guards below entirely and the expansion never samples its memory.
+        ``memory``, optional
+            The :class:`~impurityModel.ed.node_memory.MemoryLimit` of the calculation: what its ranks may hold.
+            ``None`` (the default) switches both guards below off, and the expansion never measures its memory.
 
             **Look-ahead bound** (:func:`_memory_growth_bound`, evaluated inside
             :meth:`determine_new_Dj`): every selection round measures its own transient -- the
-            process high-water mark is reset before the round (``memory_estimate.reset_peak_rss``)
+            process high-water mark is reset before the round (``node_memory.reset_peak_rss``)
             -- and this cycle's admission is capped so that the *next* round, on the basis it
             creates and with the reference-block width the next eigensolve will request, is
-            predicted to fit the budget. When that bound decides the admission, the affordable
+            predicted to stay inside the limit. When that bound decides the admission, the affordable
             size becomes the fixed budget (``truncation_threshold``, tightened only) and the
             fixed-budget machinery above takes over; ``truncation_report["memory_bound"]``
             records it. This is what an expansion that admits everything needs: its basis grows
@@ -1072,23 +1065,18 @@ class CIPSISolver:
             double-counting search read 2.4 GiB against a 2.5 GiB budget and was OOM-killed at
             5.8 GiB one cycle later (``doc/plans/dc_smo_memory.md``, round 6).
 
-            **After-the-fact trip-wire** (the backstop): the first cycle whose measured peak RSS
-            (MAX over ranks, already sampled for the diagnostic log) reaches the budget adopts a
-            fixed-budget cap at the *current* basis size and warns. It fires whatever the cap --
+            **After the fact**: the first cycle whose measured peak leaves nothing of the limit adopts a
+            fixed-budget cap at the *current* basis size and warns. It does so whatever the cap --
             a finite cap far beyond what memory allows is exactly the configuration that crashed
             -- and only ever tightens one.
 
-            Both are empirical: they react to what the process actually allocated, so a skewed
+            Both are empirical: they react to what the ranks actually hold, so a skewed
             hash partition or an under-counted term in :mod:`memory_estimate` cannot fool them.
-            Wired at both production call sites through ``groundstate.expand_memory_budget``.
 
-        ``memory_policy``, ``"tighten"`` (default) or ``"warn"``
-            What the two guards above may do. ``"tighten"`` is the behaviour described there, for
-            a cap derived from memory or no cap at all. ``"warn"`` is for a cap the **user** set,
-            which is final: every round is still measured, but neither guard limits an admission
-            or lowers the cap; the first time the budget is exceeded a warning is printed on rank
-            0 (stdout and stderr, whatever the verbosity) and ``memory_warning`` records it. Must
-            be replicated across ranks.
+            A limit that is not ``enforced`` is for a cap the **user** set, which is final: every round is still
+            measured, but neither guard limits an admission or lowers the cap; the first time too much is held a
+            warning is printed on rank 0 (stdout and stderr, whatever the verbosity) and ``memory_warning``
+            records it.
 
         ``solve_memory``, optional
             The :class:`~impurityModel.ed.cipsi_budget.SolveMemory` that this expansion shares with others of the
@@ -1099,8 +1087,6 @@ class CIPSISolver:
             as if it had set it itself: it improves the basis at that size and reports that memory limited it. Must
             be replicated across ranks.
         """
-        if memory_policy not in ("tighten", "warn"):
-            raise ValueError(f"memory_policy must be 'tighten' or 'warn', got {memory_policy!r}")
         if isinstance(H, dict):
             H = ManyBodyOperator(H)
         # Unconditional (None clears): a mask left on H by an earlier Green's-function stage must
@@ -1110,32 +1096,34 @@ class CIPSISolver:
         psi_refs = getattr(self, "psi_refs", None)
 
         if self.basis.is_distributed:
-            # Whether a budget exists decides which collectives every rank runs below (`measuring`, the
-            # frontier-fit test). A rank-divergent budget is a deadlock; make it an error on every rank.
-            n_budgeted = self.basis.comm.allreduce(int(memory_budget_bytes is not None), op=MPI.SUM)
-            if 0 < n_budgeted < self.basis.comm.size:
+            # Whether there is a limit decides which collectives every rank runs below (`measuring`, the
+            # frontier-fit test). Ranks that differ in it would wait for each other; make it an error on every rank.
+            n_limited = self.basis.comm.allreduce(int(memory is not None), op=MPI.SUM)
+            if 0 < n_limited < self.basis.comm.size:
                 raise RuntimeError(
-                    f"memory_budget_bytes is set on {n_budgeted} of {self.basis.comm.size} ranks; it must be "
-                    "None on all or an int on all (a rank-local GS_MEMORY_BUDGET_SAFETY read?)"
+                    f"the memory limit is set on {n_limited} of {self.basis.comm.size} ranks; it must be set on "
+                    "all of them or on none"
                 )
-        guard = MemoryGuard(self.basis, memory_budget_bytes, tighten=memory_policy == "tighten", memory_cap=memory_cap)
+        guard = MemoryGuard(self.basis, memory, memory_cap=memory_cap)
         discarded_total = 0.0
         orbit_stalled = False
         self.stopped_early = False
         #: The cap refiner (not the cycle hook) ended the last expansion: a class ranked under a smaller cap than
         #: the full one still has to be ranked, since the hook never voted on it.
         self.refiner_stopped = False
-        # Matrix snapshots are kept only while this call runs (see `_build_h_matrix`).
-        self._snapshot_budget = memory_budget_bytes
+        # The matrix is kept from cycle to cycle only while this call runs (see `_build_h_matrix`).
+        self._keeps_matrix = True
+        self._memory = memory
         self._h_matrix = None
         # A cycle at the cap must gain the accuracy asked for to count as progress; below it, one is enough to stop.
         settle_tol = max(float(cap_e_tol), float(e_pt2_tol or 0.0))
         refiner = CapRefiner(settle_tol, max_cap_cycles, patience=1 if settle_tol > float(cap_e_tol) else 2)
-        measuring = memory_budget_bytes is not None
+        measuring = memory is not None
         if measuring:
             release_freed_heap()
             solves = SolveMemory() if solve_memory is None else solve_memory
-            solves.start(self._allreduce_max(int(resident_set_bytes())), memory_budget_bytes)
+            held_at_start = memory.held()
+            solves.start(memory.room_beside(self._comm, held_at_start).left)
         cap_cycles = 0
         e0 = np.inf
         self.truncation_report = None
@@ -1170,17 +1158,16 @@ class CIPSISolver:
                 slaterWeightMin=slaterWeightMin,
                 psi_refs=psi_refs,
             )
-            # Both measures: VmHWM for the cycle report, the guard's own measure (shared memory per node under
-            # GF_SHARED_MEMORY_PER_NODE) for the trip-wire.
-            eigensolve_peak = (peak_rss_bytes(), peak_resident_set_bytes()) if measuring else (0, 0)
+            # Both measures: VmHWM for the cycle report, and that of the limit.
+            eigensolve_peak = (peak_rss_bytes(), memory.peak()) if measuring else (0, 0)
             if len(e_ref) == 0:
                 break
             if measuring:
-                # The worst rank's peak. A dense solve says nothing about a sparse one, nor does a high-water mark that
-                # some rank could not reset.
-                solve_peak = self._allreduce_max(int(eigensolve_peak[1]) if peak_is_own else _NOT_MEASURED)
-                if self.basis.size >= dense_cutoff and solve_peak < _NOT_MEASURED:
-                    solves.note(self.basis.size, solve_peak, self._krylov_held)
+                # A dense solve says nothing about a sparse one, nor does a high-water mark that some rank could not
+                # reset.
+                taken = heaviest_node(self._comm, eigensolve_peak[1] - self._krylov_held - held_at_start)
+                if self._on_every_rank(peak_is_own) and self.basis.size >= dense_cutoff:
+                    solves.note(self.basis.size, taken)
             e0 = float(np.min(e_ref))
             if self.basis.is_distributed:
                 # Rank 0's value on every rank: the refiner's snapshot and its restore (collectives) decide on it,
@@ -1225,7 +1212,7 @@ class CIPSISolver:
                 largest_solve = solves.largest_basis(old_size, krylov_per_det)
                 if guard.threshold <= max(largest_solve, old_size):
                     largest_solve = np.inf  # the cap keeps the basis small enough; at the cap it does not grow
-                affordable_growth = _memory_growth_bound(memory_budget_bytes, old_size, p_now, p_next, largest_solve)
+                affordable_growth = _memory_growth_bound(old_size, p_now, p_next, largest_solve)
             with _trace_timed("cipsi_selection", cycle=cycle) as _sel_event:
                 new_Dj = self.determine_new_Dj(
                     e_ref,
@@ -1236,7 +1223,7 @@ class CIPSISolver:
                     max_new=admit_target,
                     affordable_growth=affordable_growth,
                     e_pt2_tol=e_pt2_tol,
-                    clamp_admission=guard.tighten,
+                    memory=memory,
                 )
                 n_new = self._allreduce_sum(len(new_Dj))
                 sel = self.last_selection or {}
@@ -1261,9 +1248,7 @@ class CIPSISolver:
                     subthreshold_de2_mass=float(sel.get("subthreshold_de2_mass", 0.0)),
                     residual_pt2=float(sel.get("residual_pt2", 0.0)),
                 )
-            charged_peak, peak_rss, anon_rss, shmem_rss, local_min, local_max = self._cycle_memory(
-                eigensolve_peak, cycle
-            )
+            peak_room, peak_rss, anon_rss, shmem_rss, local_min, local_max = self._cycle_memory(eigensolve_peak, cycle)
             if self.basis.comm is None or self.basis.comm.rank == 0:
                 _heartbeat.beat(
                     f"GS expansion cycle {cycle}: {old_size:,} -> {old_size + n_new:,} determinants, "
@@ -1281,7 +1266,7 @@ class CIPSISolver:
                     flush=True,
                 )
             cycle += 1
-            guard.after_cycle(charged_peak, anon_rss, shmem_rss)
+            guard.after_cycle(peak_room)
 
             if self.stop_at_cap and guard.tightened and self.basis.size + n_new > guard.threshold:
                 # Memory holds this class below its ranking cap. Nothing is swapped at a cap while a class is only
@@ -1367,7 +1352,8 @@ class CIPSISolver:
             quiet=self.stopped_early,
         )
         self._h_matrix = None
-        self._snapshot_budget = False
+        self._keeps_matrix = False
+        self._memory = None
 
         if self.basis.verbose and (self.basis.comm is None or self.basis.comm.rank == 0):
             print(f"After expansion, the basis contains {self.basis.size} elements.", flush=True)
@@ -1381,19 +1367,20 @@ class CIPSISolver:
         return refused
 
     def _cycle_memory(self, eigensolve_peak, cycle):
-        """``(charged_peak, peak_rss, anon_rss, shmem_rss, local_min, local_max)`` for the cycle just run, and its
-        trace note. ``eigensolve_peak`` is ``(VmHWM, charged)`` sampled after the cycle's eigensolve.
+        """``(peak_room, peak_rss, anon_rss, shmem_rss, local_min, local_max)`` for the cycle just run, and its
+        trace note. ``eigensolve_peak`` is ``(VmHWM, the limit's measure)`` sampled after the cycle's eigensolve.
 
-        Unconditional collectives (never gated on rank-local state such as ``verbose``): single-scalar
-        reductions against a selection round that costs seconds to minutes. ``VmHWM`` alone cannot be
+        ``peak_room`` is what the cycle's peak left of the limit (:class:`~impurityModel.ed.node_memory.Room`), which
+        the guard goes by; ``None`` without a limit. The others are for the report: ``VmHWM`` alone cannot be
         attributed -- under an MPI that uses shared memory the ``shmem`` part is a node-wide pool every rank
-        counts -- so ``anon``, the part a code change can move, is reported beside it. ``charged_peak`` is what the
-        memory guard compares against its budget: the peak in :func:`memory_estimate.resident_set_bytes`'s measure,
-        which is ``VmHWM`` unless ``GF_SHARED_MEMORY_PER_NODE`` charges the shared pool once per node.
+        counts -- so ``anon``, the part a code change can move, is reported beside it. Collective on every rank,
+        whatever its verbosity.
         """
         local_count = len(self.basis.local_basis)
+        peak_room = None
+        if self._memory is not None:
+            peak_room = self._memory.room_beside(self._comm, max(self._memory.peak(), eigensolve_peak[1]))
         peak_rss = max(peak_rss_bytes(), eigensolve_peak[0])
-        charged_peak = max(peak_resident_set_bytes(), eigensolve_peak[1])
         rss_parts = rss_breakdown()
         anon_rss, shmem_rss = rss_parts["anon"], rss_parts["shmem"]
         if self.basis.is_distributed:
@@ -1401,7 +1388,6 @@ class CIPSISolver:
             local_max = comm.allreduce(local_count, op=MPI.MAX)
             local_min = comm.allreduce(local_count, op=MPI.MIN)
             peak_rss = comm.allreduce(peak_rss, op=MPI.MAX)
-            charged_peak = comm.allreduce(charged_peak, op=MPI.MAX)
             anon_rss = comm.allreduce(anon_rss, op=MPI.MAX)
             shmem_rss = comm.allreduce(shmem_rss, op=MPI.MAX)
         else:
@@ -1412,11 +1398,11 @@ class CIPSISolver:
             local_max=int(local_max),
             local_min=int(local_min),
             vm_hwm_bytes=int(peak_rss),
-            charged_peak_bytes=int(charged_peak),
+            charged_peak_bytes=None if peak_room is None else int(peak_room.held),
             anon_rss_bytes=int(anon_rss),
             shmem_rss_bytes=int(shmem_rss),
         )
-        return charged_peak, peak_rss, anon_rss, shmem_rss, local_min, local_max
+        return peak_room, peak_rss, anon_rss, shmem_rss, local_min, local_max
 
     def _record_truncation(self, cap_cycles, guard, discarded_total=0.0, cap_bound=True):
         """Write ``truncation_report`` (and warn): a cap or the memory guard limited this expansion.
@@ -1529,25 +1515,25 @@ class CIPSISolver:
         with _trace_timed("h_matrix_build", n=len(self.basis)):
             return self._build_h_matrix_untimed(H)
 
+    def _may_keep(self, matrix_bytes):
+        """Whether a matrix of ``matrix_bytes`` (this rank's part) may be kept from cycle to cycle: it takes little of
+        the memory that is left (:data:`_KEPT_MATRIX_SHARE`). Without a limit it always may. Collective."""
+        return self._memory is None or self._memory.fits(self._comm, matrix_bytes / _KEPT_MATRIX_SHARE)
+
     def _frontier_matrix_fits(self, H):
         """Whether a ``keep_frontier`` matrix (every column's complete image, generated without the basis filter)
-        is expected to fit the share of the memory budget a kept matrix may take (collective). Without a budget it
-        always does. Sized from the mean image of a strided sample of the local basis: a matrix that is too big to
+        is expected to be small enough to keep (:meth:`_may_keep`; collective). Sized from the mean image of a strided
+        sample of the local basis: a matrix that is too big to
         keep is built as the cheaper ``P H P`` (through the basis filter) instead of built whole and thrown away."""
-        # The reduction below is unconditional: whether this rank has a budget must never decide whether it
-        # joins the collective (a rank-local early return here once left the others waiting in the LAND).
-        fits = True
-        if self._snapshot_budget is not None:
-            local = self.basis.local_basis
-            picked = range(0, len(local), max(1, len(local) // 64))
-            op = ManyBodyOperator(H) if isinstance(H, dict) else H
-            sizes = [len(image) for image in iter_local_operator_images(self.basis, op, 0.0, indices=picked)]
-            fanout = float(np.mean(sizes)) if sizes else 0.0
-            self._frontier_fanout = fanout
-            fits = len(local) * fanout * self._frontier_price <= _SNAPSHOT_BUDGET_FRACTION * self._snapshot_budget
-        if self.basis.is_distributed:
-            fits = self.basis.comm.allreduce(fits, op=MPI.LAND)
-        return bool(fits)
+        if self._memory is None:
+            return True
+        local = self.basis.local_basis
+        picked = range(0, len(local), max(1, len(local) // 64))
+        op = ManyBodyOperator(H) if isinstance(H, dict) else H
+        sizes = [len(image) for image in iter_local_operator_images(self.basis, op, 0.0, indices=picked)]
+        fanout = float(np.mean(sizes)) if sizes else 0.0
+        self._frontier_fanout = fanout
+        return self._may_keep(len(local) * fanout * self._frontier_price)
 
     def _build_h_matrix_untimed(self, H):
         """``H`` on the current basis as a sparse matrix (collective).
@@ -1562,7 +1548,7 @@ class CIPSISolver:
         """
         key = (H, repr(self.basis.restrictions), repr(self.basis.weighted_restrictions))
         H_mat = None
-        if self._snapshot_budget is not False:
+        if self._keeps_matrix:
             held, self._h_matrix = self._h_matrix, None
             reuse = held is not None and held[0][0] is H and held[0][1:] == key[1:]
             if self.basis.is_distributed:
@@ -1583,12 +1569,8 @@ class CIPSISolver:
                     # like the check itself, whose verdict is reduced.
                     measured = H_mat.nbytes / (n_local * self._frontier_fanout)
                     self._frontier_price = max(self._frontier_price, float(measured))
-                keep = (
-                    self._snapshot_budget is None or H_mat.nbytes <= _SNAPSHOT_BUDGET_FRACTION * self._snapshot_budget
-                )
-                if self.basis.is_distributed:
-                    keep = self.basis.comm.allreduce(keep, op=MPI.LAND)
-                if keep:
+                # It is in memory already, so what more there may be is nine times its size.
+                if self._may_keep((1.0 - _KEPT_MATRIX_SHARE) * H_mat.nbytes):
                     self._h_matrix = (key, H_mat)
         if H_mat is None:
             H_mat = build_sparse_matrix(self.basis, H)
