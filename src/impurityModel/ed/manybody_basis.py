@@ -524,25 +524,36 @@ class Basis:
         under the (unwidened) ground-state window instead (review ledger C4).
         If comm is None, the new basis will inherit self.comm.
         """
+        settings = self.settings()
+        if restrictions is not INHERIT:
+            settings["restrictions"] = restrictions
+        if weighted_restrictions is not INHERIT:
+            settings["weighted_restrictions"] = weighted_restrictions
+        if verbose is not None:
+            settings["verbose"] = verbose
         return self._carry_cap_settings(
             Basis(
-                impurity_orbitals=self.impurity_orbitals,
-                bath_states=self.bath_states,
                 initial_basis=initial_basis if initial_basis is not None else list(self.local_basis),
-                restrictions=self.restrictions if restrictions is INHERIT else restrictions,
-                weighted_restrictions=(
-                    self.weighted_restrictions if weighted_restrictions is INHERIT else weighted_restrictions
-                ),
-                split_threshold=self.split_threshold,
-                truncation_threshold=self.truncation_threshold,
-                tau=self.tau,
-                chain_restrict=self.chain_restrict,
-                collapse_chains=self.collapse_chains,
                 comm=comm if comm is not None else self.comm,
-                verbose=verbose if verbose is not None else self.verbose,
-                debug=self.debug,
+                **settings,
             )
         )
+
+    def settings(self):
+        """The constructor arguments of this basis except its determinants and its communicator."""
+        return {
+            "impurity_orbitals": self.impurity_orbitals,
+            "bath_states": self.bath_states,
+            "restrictions": self.restrictions,
+            "weighted_restrictions": self.weighted_restrictions,
+            "split_threshold": self.split_threshold,
+            "truncation_threshold": self.truncation_threshold,
+            "tau": self.tau,
+            "chain_restrict": self.chain_restrict,
+            "collapse_chains": self.collapse_chains,
+            "verbose": self.verbose,
+            "debug": self.debug,
+        }
 
     def clone_from_keys(self, keys):
         """A clone of this basis (window, settings, communicator) holding exactly ``keys``.
@@ -1137,30 +1148,6 @@ class Basis:
         if not self.is_distributed:
             return (self._contains_local(item) for item in items)
         return (index < self.size for index in self._index_sequence(items))
-
-    def copy(self) -> "Basis":
-        """Create a copy of this Basis.
-
-        Returns
-        -------
-        Basis
-            A new Basis object with identical states and parameters.
-        """
-        return self._carry_cap_settings(
-            Basis(
-                self.impurity_orbitals,
-                self.bath_states,
-                initial_basis=self.local_basis,
-                restrictions=self.restrictions,
-                weighted_restrictions=self.weighted_restrictions,
-                split_threshold=self.split_threshold,
-                chain_restrict=self.chain_restrict,
-                collapse_chains=self.collapse_chains,
-                comm=self.comm,
-                truncation_threshold=self.truncation_threshold,
-                verbose=self.verbose,
-            )
-        )
 
     def clear(self) -> None:
         """Clear all states from the basis."""

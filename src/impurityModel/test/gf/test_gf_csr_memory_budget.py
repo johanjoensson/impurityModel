@@ -62,7 +62,7 @@ def test_clones_and_copies_carry_the_csr_budget():
     basis = _excited_basis(np.inf)
     basis.gf_csr_memory_budget = 12345
     assert basis.clone().gf_csr_memory_budget == 12345
-    assert basis.copy().gf_csr_memory_budget == 12345
+    assert basis.clone().gf_csr_memory_budget == 12345
 
 
 @pytest.mark.mpi

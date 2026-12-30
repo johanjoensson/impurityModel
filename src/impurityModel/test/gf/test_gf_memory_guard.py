@@ -201,7 +201,7 @@ def test_clones_carry_the_cap_policy_and_the_gf_guard():
     policy = CapPolicy(gs=CAP, gf=None, from_memory=True)
     basis = _basis(None, policy)
     basis.gf_memory_budget, basis.gf_memory_policy = 123, "warn"
-    for derived in (basis.clone(initial_basis=[]), basis.copy()):
+    for derived in (basis.clone(initial_basis=[]), basis.clone()):
         assert derived.cap_policy is policy
         assert (derived.gf_memory_budget, derived.gf_memory_policy) == (123, "warn")
     assert not hasattr(_basis(None, None).clone(initial_basis=[]), "gf_memory_budget")
