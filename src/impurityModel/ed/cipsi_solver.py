@@ -11,7 +11,7 @@ from impurityModel.ed.basis_transcription import (
     build_state,
     iter_local_operator_images,
 )
-from impurityModel.ed.cipsi_budget import CapRefiner, MemoryGuard
+from impurityModel.ed.cipsi_budget import CapRefiner, MemoryGuard, SolveMemory
 from impurityModel.ed.degeneracy import absorb_degenerate_tail, degenerate_groups
 from impurityModel.ed.DistributedSparseMatrix import DistributedSparseMatrix
 from impurityModel.ed.eigensolvers import (
@@ -34,6 +34,7 @@ from impurityModel.ed.ManyBodyUtils import KeyIndex, ManyBodyOperator, ManyBodyS
 from impurityModel.ed.memory_estimate import (
     emit_memory_warning,
     format_bytes,
+    gs_krylov_blocks,
     memory_warnings_quiet,
     peak_resident_set_bytes,
     peak_rss_bytes,
@@ -49,6 +50,9 @@ from impurityModel.ed.utils import Heartbeat
 #: Headroom, in states, on the number of eigenstates one CIPSI cycle asks the eigensolver to retain
 #: initially (:func:`_manifold_request`). The window solve grows its retention past it on demand.
 _EIGENSTATE_PAD = 10
+
+#: Stands in for the peak of a rank that cannot measure it: larger than any, so a maximum over the ranks keeps it.
+_NOT_MEASURED = 1 << 62
 
 #: Largest share of the expansion's per-rank memory budget the kept Hamiltonian matrix may take.
 #: :meth:`CIPSISolver._build_h_matrix` keeps the last matrix through the selection round so the next
@@ -329,7 +333,7 @@ def _manifold_request(n_kept, prev_kept):
     return n_kept + max(_EIGENSTATE_PAD, 2 * growth)
 
 
-def _memory_growth_bound(budget_bytes, basis_size, p_now, p_next, solve_peak_bytes=0):
+def _memory_growth_bound(budget_bytes, basis_size, p_now, p_next, largest_solve=np.inf):
     """The look-ahead half of ``expand``'s memory guard, as a callable for ``determine_new_Dj``.
 
     A CIPSI selection round's transient memory scales with the candidate space it enumerates,
@@ -350,10 +354,11 @@ def _memory_growth_bound(budget_bytes, basis_size, p_now, p_next, solve_peak_byt
     Handing it the *free*-memory fraction instead is what pinned the SrMnO3 gap-DC search at its
     seed basis in every sector after the first (``doc/plans/dc_smo_memory.md``, round 9).
 
-    ``solve_peak_bytes`` is the RSS the eigensolve before the round peaked at. The next one grows with
-    the basis as the round does, so what it took above the round's baseline is the transient when it is
-    the larger of the two -- as it can be when the round works from a plan, which holds half as much.
-    Zero leaves it out.
+    ``largest_solve`` is the largest basis whose eigensolve is predicted to stay inside the budget
+    (:class:`~impurityModel.ed.cipsi_budget.SolveMemory`), ``inf`` when that cannot be told. It bounds
+    the admission too, and is usually the tighter bound: a round holds its candidates packed and works
+    from a plan, often within the memory the eigensolve before it has just freed. It always leaves a tenth
+    of the basis: that much is for the next solve to measure, not for a prediction to refuse.
 
     Returns ``callable(transient_bytes, rss_bytes) -> (int | None, str)``: the affordable
     admission and *why* it came out that way --
@@ -365,6 +370,8 @@ def _memory_growth_bound(budget_bytes, basis_size, p_now, p_next, solve_peak_byt
         affordable *whatever* this round cost.
     ``"transient"``
         headroom is positive and this round's own measured cost is what bounds the next one.
+    ``"eigensolve"``
+        the next eigensolve is the tighter bound, or the only one: this round took nothing measurable.
 
     The caller needs that distinction: only a ``"transient"`` zero is a measurement of *this*
     round. A ``"budget"`` zero is one sample of a ceiling that moves with the other ranks on the
@@ -375,15 +382,18 @@ def _memory_growth_bound(budget_bytes, basis_size, p_now, p_next, solve_peak_byt
     budget_bytes = float(budget_bytes)
     basis_size = int(basis_size)
 
+    by_solve = None if np.isinf(largest_solve) else max(-(-basis_size // 10), int(largest_solve) - basis_size)
+
     def affordable(transient_bytes, rss_bytes):
         if transient_bytes <= 0:
-            return None, "unmeasured"
+            return (None, "unmeasured") if by_solve is None else (by_solve, "eigensolve")
         headroom = budget_bytes - float(rss_bytes)
         if headroom <= 0.0:
             return 0, "budget"
-        transient_bytes = max(float(transient_bytes), solve_peak_bytes - float(rss_bytes))
-        next_max = basis_size * headroom / (transient_bytes * p_ratio)
-        return max(0, int(next_max) - basis_size), "transient"
+        by_round = max(0, int(basis_size * headroom / (float(transient_bytes) * p_ratio)) - basis_size)
+        if by_solve is not None and by_solve < by_round:
+            return by_solve, "eigensolve"
+        return by_round, "transient"
 
     return affordable
 
@@ -493,6 +503,8 @@ class CIPSISolver:
         #: The width of the manifold the previous window solve was warm-started from (``None``: no history),
         #: for the growth margin of the next request (:func:`_manifold_request`). ``expand`` resets it.
         self._prev_kept: int | None = None
+        #: Bytes per rank of the last window solve's Krylov store (:meth:`_krylov_bytes`); 0 after any other solve.
+        self._krylov_held = 0
         # Diagnostics of the latest candidate selection / basis truncation (see
         # determine_new_Dj / truncate); None until the corresponding event happens.
         self.last_selection = None
@@ -1144,6 +1156,8 @@ class CIPSISolver:
         settle_tol = max(float(cap_e_tol), float(e_pt2_tol or 0.0))
         refiner = CapRefiner(settle_tol, max_cap_cycles, patience=1 if settle_tol > float(cap_e_tol) else 2)
         measuring = memory_budget_bytes is not None
+        if measuring:
+            solves = SolveMemory(memory_budget_bytes, self._allreduce_max(int(resident_set_bytes())))
         cap_cycles = 0
         e0 = np.inf
         self.truncation_report = None
@@ -1168,8 +1182,7 @@ class CIPSISolver:
         while True:
             # The eigensolve belongs to the cycle the guard measures: reset the high-water mark here and
             # sample right after, since the selection round resets it again for its own transient.
-            if measuring:
-                reset_peak_rss()
+            peak_is_own = measuring and reset_peak_rss()
             e_ref, psi_refs = self.get_eigenvectors(
                 H,
                 manifold,
@@ -1221,14 +1234,16 @@ class CIPSISolver:
             affordable_growth = None
             if measuring:
                 p_now = _psi_ref_width(psi_refs)
-                planned = config.MATVEC_APPLY_PLAN.get()
-                affordable_growth = _memory_growth_bound(
-                    memory_budget_bytes,
-                    old_size,
-                    p_now,
-                    1 if lowest else _manifold_request(p_now, self._prev_kept),
-                    solve_peak_bytes=self._allreduce_max(int(eigensolve_peak[1])) if planned else 0,
-                )
+                p_next = 1 if lowest else _manifold_request(p_now, self._prev_kept)
+                # The worst rank's peak. A dense solve says nothing about a sparse one, nor does a high-water mark that
+                # some rank could not reset.
+                solve_peak = self._allreduce_max(int(eigensolve_peak[1]) if peak_is_own else _NOT_MEASURED)
+                if old_size >= dense_cutoff and solve_peak < _NOT_MEASURED:
+                    solves.note(old_size, solve_peak, self._krylov_held)
+                largest_solve = solves.largest_basis(0 if lowest else self._krylov_bytes(p_now, p_next) / old_size)
+                if guard.threshold <= max(largest_solve, old_size):
+                    largest_solve = np.inf  # the cap keeps the basis small enough; at the cap it does not grow
+                affordable_growth = _memory_growth_bound(memory_budget_bytes, old_size, p_now, p_next, largest_solve)
             with _trace_timed("cipsi_selection", cycle=cycle) as _sel_event:
                 new_Dj = self.determine_new_Dj(
                     e_ref,
@@ -1603,6 +1618,15 @@ class CIPSISolver:
             return np.zeros((len(self.basis.local_basis), 0), dtype=complex)
         return np.ascontiguousarray(build_distributed_vector(self.basis, states).T)
 
+    def _krylov_bytes(self, n_warm, num_wanted):
+        """Bytes per rank of the Krylov store of a window solve on the current basis, warm-started from ``n_warm``
+        states and asked for ``num_wanted``."""
+        cap = config.GS_MAX_BLOCK_WIDTH.get()
+        width = self.n_random + (n_warm if cap is None else min(n_warm, cap))
+        n_dets = len(self.basis)
+        n_ranks = self.basis.comm.size if self.basis.is_distributed else 1
+        return 16 * width * gs_krylov_blocks(n_dets, width, num_wanted) * n_dets // n_ranks
+
     def _eig_scale(self):
         """Energies whose magnitude sets the degeneracy tolerance's roundoff term (the last result's)."""
         return self.eig.e if self.eig is not None and len(self.eig.e) else np.zeros(1)
@@ -1675,6 +1699,7 @@ class CIPSISolver:
             n_kept = _psi_ref_width(psi_refs)
             num_wanted = _manifold_request(n_kept, self._prev_kept)
             self._prev_kept = n_kept
+        self._krylov_held = 0
 
         # A certified class expansion's Lowest solves (and its verdict solve) go sparse far below
         # ``dense_cutoff``: there a dense solve is O(n^3) every CIPSI cycle (it was 80% of a NiO d7
@@ -1832,6 +1857,7 @@ class CIPSISolver:
         # converged energies below.
         deg_tol = _degeneracy_tol(self._eig_scale(), slaterWeightMin)
         _trace_note("eigensolve_block_width", p=int(warm.shape[1] + self.n_random), num_wanted=int(num_wanted))
+        self._krylov_held = self._krylov_bytes(warm.shape[1], num_wanted)
         with _trace_timed("eigensolve", n=len(self.basis), window=float(max_energy)):
             eig = solve_window(
                 H_mat,

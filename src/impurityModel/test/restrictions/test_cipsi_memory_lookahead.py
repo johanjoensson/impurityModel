@@ -21,6 +21,7 @@ import pytest
 from mpi4py import MPI
 
 from impurityModel.ed import cipsi_solver
+from impurityModel.ed.cipsi_budget import MemoryGuard, SolveMemory
 from impurityModel.ed.cipsi_solver import CIPSISolver, _memory_growth_bound
 from impurityModel.ed.eigensolvers import Within
 from impurityModel.ed.groundstate import GS_DE2_MIN
@@ -124,14 +125,61 @@ def test_bound_never_shrinks_the_width_ratio_below_one():
     assert a(100 * MiB, 400 * MiB) == b(100 * MiB, 400 * MiB)
 
 
-def test_bound_takes_the_larger_of_the_round_and_the_eigensolve_before_it():
-    # The eigensolve peaked at 700 MiB, 300 above the baseline: with 600 MiB of headroom the basis may double.
-    affordable = _memory_growth_bound(1000 * MiB, 1000, 10, 10, solve_peak_bytes=700 * MiB)
-    assert affordable(100 * MiB, 400 * MiB) == (1000, "transient")
-    # The round's own 400 MiB decide, and an eigensolve below the baseline says nothing.
+def test_bound_takes_the_tighter_of_the_round_and_the_next_eigensolve():
+    affordable = _memory_growth_bound(1000 * MiB, 1000, 10, 10, largest_solve=1800.5)
+    # The round alone would allow 5000 more, or cost nothing measurable: the eigensolve decides.
+    assert affordable(100 * MiB, 400 * MiB) == (800, "eigensolve")
+    assert affordable(0, 400 * MiB) == (800, "eigensolve")
+    # The round is the tighter of the two, and a resident set over the budget outranks both.
     assert affordable(400 * MiB, 400 * MiB) == (500, "transient")
-    assert affordable(100 * MiB, 750 * MiB) == (1500, "transient")
-    assert affordable(0, 400 * MiB) == (None, "unmeasured")
+    assert affordable(100 * MiB, 1000 * MiB) == (0, "budget")
+    # Predicted not to fit even as it is: a tenth, for the next solve to measure.
+    assert _memory_growth_bound(1000 * MiB, 1000, 10, 10, largest_solve=900.0)(0, 400 * MiB) == (100, "eigensolve")
+
+
+def test_the_eigensolves_predict_the_largest_basis():
+    solves = SolveMemory(budget_bytes=1000 * MiB, start_bytes=100 * MiB)
+    assert solves.largest_basis(0) == np.inf, "nothing has been solved"
+    # One solve: 300 MiB above the start for 1000 determinants, and the 900 MiB of room hold three times as many.
+    solves.note(1000, 400 * MiB, 0)
+    assert solves.largest_basis(0) == pytest.approx(3000)
+    # 1400 determinants are too close to 1000 to tell the constant part apart, 2000 are not: 100 MiB for another
+    # 1000, so 300 MiB are constant, and 7000 determinants fit beside them.
+    solves.note(1400, 440 * MiB, 0)
+    assert solves.largest_basis(0) == pytest.approx(900 / (340 / 1400))
+    solves.note(2000, 500 * MiB, 0)
+    assert solves.largest_basis(0) == pytest.approx(7000)
+    # A solve that took no more than the one before it tells nothing.
+    solves.note(4000, 500 * MiB, 0)
+    assert solves.largest_basis(0) == np.inf
+
+
+def test_the_krylov_store_of_the_next_solve_is_priced_on_its_own():
+    """The states asked for may multiply from one cycle to the next; the matrix does not follow them."""
+    solves = SolveMemory(budget_bytes=1000 * MiB, start_bytes=100 * MiB)
+    solves.note(1000, 400 * MiB, krylov_bytes=100 * MiB)
+    solves.note(2000, 700 * MiB, krylov_bytes=200 * MiB)
+    # 0.2 MiB per determinant and 0.1 more for the store: 3000 with as many states, 1500 with five times the store,
+    # which is less than there are now; without any store 4500.
+    assert solves.largest_basis(0.1 * MiB) == pytest.approx(3000)
+    assert solves.largest_basis(0.4 * MiB) == pytest.approx(1500)
+    assert solves.largest_basis(0) == pytest.approx(4500)
+
+
+def test_only_a_measured_round_makes_its_bound_the_cap():
+    """A round's own cost does when it bounds twice in a row, or leaves nothing. The eigensolves' prediction never does:
+    the next solve measures it, and :meth:`MemoryGuard.after_cycle` goes by that."""
+
+    def guard_after(reason, *memory_caps):
+        guard = MemoryGuard(_make_solver(None).basis, 1000 * MiB, tighten=True)
+        for memory_cap in memory_caps:
+            sel = {"memory_admit_cap": memory_cap, "memory_cap_reason": reason, "n_candidates": 5000}
+            guard.after_selection(sel, old_size=1000, admit_target=None)
+        return guard
+
+    assert not guard_after("transient", 200).capped and guard_after("transient", 200).limited
+    assert guard_after("transient", 200, 200).threshold == 1200 and guard_after("transient", 0).threshold == 1000
+    assert not guard_after("eigensolve", 100, 100).capped and not guard_after("eigensolve", 100, 100).limited
 
 
 # ---------------------------------------------------------------------------------------
@@ -196,34 +244,56 @@ def test_tight_budget_stops_growth_before_the_predicted_overrun(monkeypatch):
     assert solver.basis.size < 1024 * MiB / (40 * MiB)
 
 
+def _expand_with_costly_solves(comm, monkeypatch, bytes_per_det, **kwargs):
+    """An expansion whose rounds take nothing measurable and whose eigensolves take ``bytes_per_det(size)`` for each
+    determinant above 100 MiB. Returns the solver and the size and peak of every eigensolve."""
+    solver = _make_solver(comm)
+    fake = _FakeMemory(monkeypatch, solver, 0)
+    solve, solves = solver.get_eigenvectors, []
+
+    def solve_and_peak(*args, **kw):
+        size = solver.basis.size
+        fake.peak = fake.floor + bytes_per_det(size) * size
+        solves.append((size, fake.peak))
+        return solve(*args, **kw)
+
+    monkeypatch.setattr(solver, "get_eigenvectors", solve_and_peak)
+    solver.expand(
+        _hamiltonian(), Within.thermal(solver.basis.tau), de2_min=GS_DE2_MIN, dense_cutoff=1, max_cap_cycles=1, **kwargs
+    )
+    return solver, solves
+
+
 @pytest.mark.parametrize("comm", COMMS)
-def test_a_round_from_a_plan_leaves_room_for_the_eigensolve(comm, monkeypatch):
-    """The rounds cost next to nothing here and the eigensolves 40 MiB per determinant."""
+def test_rounds_that_take_nothing_leave_room_for_the_eigensolves(comm, monkeypatch):
+    """Rounds from a plan reuse what the eigensolve before them has freed and measure 0: the solves still count."""
+    free, _ = _expand_with_costly_solves(comm, monkeypatch, lambda size: 40 * MiB, memory_budget_bytes=2**60)
+    budget = 380 * MiB  # room for 7 determinants
+    solver, solves = _expand_with_costly_solves(comm, monkeypatch, lambda size: 40 * MiB, memory_budget_bytes=budget)
+    assert free.basis.size > 7 and free.truncation_report is None
+    assert solver.truncation_report["memory_bound"] and solver.basis.size == 7
+    assert max(peak for _size, peak in solves) == budget
 
-    def run(plan):
-        monkeypatch.setenv("MATVEC_APPLY_PLAN", plan)
-        solver = _make_solver(comm)
-        fake = _FakeMemory(monkeypatch, solver, bytes_per_det=40 * MiB)
-        select, solve = solver.determine_new_Dj, solver.get_eigenvectors
 
-        def costing(bytes_per_det, call):
-            def wrapped(*args, **kwargs):
-                fake.bytes_per_det = bytes_per_det
-                fake._reset()
-                return call(*args, **kwargs)
+@pytest.mark.parametrize("comm", COMMS)
+def test_a_basis_whose_eigensolve_went_over_the_budget_does_not_grow_again(comm, monkeypatch):
+    """The solves turn out four times as costly from 5 determinants on, which the ones before could not tell."""
+    solver, solves = _expand_with_costly_solves(
+        comm, monkeypatch, lambda size: (10 if size < 5 else 200) * MiB, memory_budget_bytes=600 * MiB
+    )
+    over = [size for size, peak in solves if peak >= 600 * MiB]
+    assert over and max(over) == over[0] and solver.basis.size <= over[0]
+    assert solver.basis.truncation_threshold == over[0]
 
-            return wrapped
 
-        monkeypatch.setattr(solver, "determine_new_Dj", costing(1, select))
-        monkeypatch.setattr(solver, "get_eigenvectors", costing(40 * MiB, solve))
-        solver.expand(
-            _hamiltonian(), Within.thermal(solver.basis.tau), de2_min=GS_DE2_MIN, memory_budget_bytes=600 * MiB
-        )
-        return solver
-
-    planned = run("1")
-    assert planned.truncation_report["memory_bound"] and planned.basis.size * 40 <= 500
-    assert run("0").basis.size > planned.basis.size
+@pytest.mark.parametrize("comm", COMMS)
+def test_a_user_cap_is_reached_whatever_the_eigensolves_take(comm, monkeypatch):
+    """Under ``"warn"`` nothing is limited."""
+    solver, _ = _expand_with_costly_solves(
+        comm, monkeypatch, lambda size: 40 * MiB, memory_budget_bytes=300 * MiB, memory_policy="warn"
+    )
+    free, _ = _expand_with_costly_solves(comm, monkeypatch, lambda size: 40 * MiB, memory_budget_bytes=2**60)
+    assert solver.basis.size == free.basis.size and solver.memory_warning is not None
 
 
 def test_the_look_ahead_never_loosens_a_caller_cap(monkeypatch):

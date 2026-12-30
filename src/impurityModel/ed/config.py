@@ -481,6 +481,9 @@ GS_MEMORY_BUDGET_SAFETY = Knob(
     selection round, measures that round's own transient, and caps the admission so the *next*
     round -- whose cost scales with the basis this admission creates and with the reference-block
     width -- is predicted to fit; when it binds, the affordable size becomes the fixed budget. It
+    also keeps the next eigensolve inside, going by what the ones so far peaked at
+    (`cipsi_budget.SolveMemory`): that limits how far one round grows the basis, never to less than a
+    tenth, and does not become the fixed budget, since the next solve measures it. The look-ahead
     exists because the after-the-fact trip-wire cannot catch an expansion that admits everything:
     the basis grows 5-10x per cycle, so the crashed SrMnO3 run read 2.4 GiB against a 2.5 GiB
     budget and was killed at 5.8 GiB one cycle later. The **after-the-fact** trip-wire stays as a

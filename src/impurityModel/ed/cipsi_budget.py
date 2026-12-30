@@ -99,12 +99,14 @@ class MemoryGuard:
         (candidates above ``de2_min``, ``admit_target``, itself). One binding round already limited *that*
         round's admission; a permanent tightening needs two in a row, so one noisy transient cannot freeze
         the basis. A cap of zero affordable growth locks in at once: that round admitted nothing, so the
-        expansion ends before a second could confirm it.
+        expansion ends before a second could confirm it. A bound predicted from the eigensolves is never permanent:
+        the next solve, closer to the limit, measures what it predicts, and :meth:`after_cycle` goes by that.
         """
         memory_cap = sel.get("memory_admit_cap")
         round_bound = (
             self.tighten
             and memory_cap is not None
+            and sel.get("memory_cap_reason") != "eigensolve"
             and memory_cap < sel.get("n_candidates", 0)
             and (admit_target is None or memory_cap < admit_target)
         )
@@ -193,6 +195,39 @@ class MemoryGuard:
     def limited(self):
         """Whether memory kept something out of the basis."""
         return self.withheld
+
+
+class SolveMemory:
+    """What the sparse eigensolves of one expansion peaked at, and how large a basis the next one may have.
+
+    A solve peaks at a constant plus so many bytes per determinant: SrMnO3 on one rank, 500 to 72,000 determinants,
+    105 MiB + 12.1 KiB each, within 10 MiB. Two solves on clearly different bases tell the two apart; until there are
+    two, all that a solve took above what the process held before counts as per determinant, which errs on the low
+    side. The Krylov store is left out of the measured peaks and priced on its own: it follows the number of states
+    asked for, which may multiply from one cycle to the next, and the matrix does not.
+
+    Every argument is the same on all ranks, and so is the answer.
+    """
+
+    def __init__(self, budget_bytes, start_bytes):
+        self.budget_bytes = budget_bytes
+        self._solves = [(0, start_bytes)]  # a solve of nothing
+
+    def note(self, n_dets, peak_bytes, krylov_bytes):
+        """Record a solve on ``n_dets`` determinants: the resident set it peaked at, and its Krylov store."""
+        self._solves.append((n_dets, peak_bytes - krylov_bytes))
+
+    def largest_basis(self, krylov_per_det):
+        """The largest basis whose solve is predicted to stay inside the budget, with a Krylov store of
+        ``krylov_per_det`` bytes per determinant; ``inf`` when that cannot be told."""
+        n_dets, peak = self._solves[-1]
+        if not n_dets:
+            return np.inf
+        n_before, peak_before = [solve for solve in self._solves if 3 * solve[0] <= 2 * n_dets][-1]
+        per_det = (peak - peak_before) / (n_dets - n_before)
+        constant = peak - per_det * n_dets
+        per_det += krylov_per_det
+        return (self.budget_bytes - constant) / per_det if per_det > 0 else np.inf
 
 
 class CapRefiner:
