@@ -17,9 +17,14 @@ from impurityModel.ed.ManyBodyUtils import ManyBodyOperator
 
 
 class UnphysicalGreensFunctionError(Exception):
+    """A Green's function or a self-energy whose imaginary part is positive at some frequencies.
+
+    ``saved_to`` names the file a finished but acausal self-energy was saved to, with its Green's function.
     """
-    Excpetion signalling an unphysical Greens function, i.e. the imaginary part is positive for some frequencies.
-    """
+
+    def __init__(self, message="", saved_to=None):
+        super().__init__(message)
+        self.saved_to = saved_to
 
 
 def _localize_causality_violation(diag_imag, omega_mesh=None, g0_inv_diag=None, ginv_diag=None):

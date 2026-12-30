@@ -4,6 +4,7 @@ from dataclasses import replace
 import numpy as np
 
 from impurityModel.ed import config
+from impurityModel.ed.archive import selfenergy_filename, write_selfenergy_result
 from impurityModel.ed.cipsi_solver import _degeneracy_tol
 
 # The double-counting criteria live in their own modules; re-export their public entry points so
@@ -33,14 +34,13 @@ from impurityModel.ed.greens_function import (
     build_full_greens_function,
     get_Greens_function,
     get_greens_function_moments,
-    save_Greens_function,
 )
 from impurityModel.ed.gs_problem import solve_valence_ground_state
 from impurityModel.ed.gs_stage import clear_masks
 from impurityModel.ed.memory_estimate import (
     log_peak_vs_predicted,
 )
-from impurityModel.ed.mpi_root import on_every_rank, raise_together
+from impurityModel.ed.mpi_root import on_every_rank
 from impurityModel.ed.sigma import (  # noqa: F401
     UnphysicalGreensFunctionError,
     _format_causality_report,
@@ -65,48 +65,40 @@ from impurityModel.ed.utils import V_DETAIL, V_RESULT, V_SUMMARY, Reporter
 DEFAULT_CAUSALITY_TOL = 1e-3
 
 
-def _raise_together(comm, message):
-    """Turn a rank-local validation verdict into a *collective* raise.
+def _unphysical_green(gss, label):
+    """The message of the check on the impurity Green's function ``gss`` (one matrix per block), or ``None``.
 
-    .. warning:: **Collective on** ``comm`` (broadcast of the verdict from rank 0). Call it
-       unconditionally on every rank, outside the ``if gs is not None`` guard.
+    Its diagonal may have no positive imaginary part anywhere. Rank-local: ``gss`` lives on rank 0, and the ``None``
+    of the other ranks passes, as does a mesh that was not asked for."""
+    try:
+        for g in gss or ():
+            if g is not None:
+                check_greens_function(g)
+    except UnphysicalGreensFunctionError as error:
+        return f"{label} interacting Greens function:\n{error}"
+    return None
 
-    ``get_Greens_function`` gathers its results to global rank 0, so ``gs_matsubara`` /
-    ``gs_realaxis`` (and the self-energies built from them) are ``None`` on every other rank.
-    The physicality checks therefore run on rank 0 alone. Raising there unwinds rank 0 out of
-    :func:`calc_selfenergy` and into ``MPI_Finalize`` while the remaining ranks walk on to the
-    next collective -- ``log_peak_vs_predicted``'s ``Allreduce`` -- and block there forever.
-    An unphysical Green's function then presents as a *hang* rather than an error.
 
-    Broadcasting the verdict makes every rank raise the same exception at the same point.
+def _save_and_raise(comm, failures, save):
+    """Raise on every rank when a check failed, after rank 0 saved what was computed.
 
-    Parameters
-    ----------
-    comm : MPI communicator or None
-    message : str or None
-        The failure message on rank 0; ``None`` on the other ranks and when the check passed.
-        Only rank 0's value is used.
+    ``failures`` are the messages of the checks that failed (rank 0's count; the results live there) and
+    ``save(message)`` writes the results and returns the file's name. **Collective on** ``comm``: call it
+    unconditionally on every rank, so that all of them raise at the same point or none does.
     """
-    raise_together(comm, message, UnphysicalGreensFunctionError)
-
-
-def _check_gf_physical(comm, gss, label):
-    """Collectively verify a list of Green's functions is physical.
-
-    Runs :func:`check_greens_function` on each block (skipping ``None`` and the ``None`` the
-    non-root ranks hold), then broadcasts the verdict via :func:`_raise_together` so every rank
-    raises (or continues) as one. Call it unconditionally on every rank.
-    """
-    message = None
-    if gss is not None:
+    message = saved_to = None
+    if failures:
+        message = "\n".join(failures)
         try:
-            for gs in gss:
-                if gs is None:
-                    continue
-                check_greens_function(gs)
-        except UnphysicalGreensFunctionError as err:
-            message = f"{label} interacting Greens function:\n" + str(err)
-    _raise_together(comm, message)
+            saved_to = save(message)
+        except Exception as error:  # a full disk, say: the user must still learn what is wrong with the result
+            message += f"\nThe results could not be saved: {error}"
+        else:
+            message += f"\nWhat was computed is in {saved_to}, for inspection. The usual result files were not written."
+    if comm is not None:
+        message, saved_to = comm.bcast((message, saved_to), root=0)
+    if message is not None:
+        raise UnphysicalGreensFunctionError(message, saved_to)
 
 
 def _sigma_collect(mesh, gss, *, delta, estimator, solver_basis, cluster_label, blocks):
@@ -134,43 +126,30 @@ def _sigma_collect(mesh, gss, *, delta, estimator, solver_basis, cluster_label, 
     return sigma, components, reports
 
 
-def _judge_sigma(sigma, mesh, reports, *, label, cluster_label, tol, note=""):
+def _judge_sigma(reports, *, label, tol):
     """Rank 0: print the within-tolerance warnings, and return the failure message (or ``None``).
 
     A violation within ``tol`` (``SolverOptions.sigma_causality_tol``; relative, per diagonal orbital) is printed
-    and tolerated; the first
-    block above it fails the run: every block's self-energy is saved (``sig-i``) and the message names it
-    (``note`` -- the retry's attribution -- is appended). Same verdicts and output as the check it replaces."""
+    and tolerated; the message names the first block above it."""
+    failure = None
     for block_i in sorted(reports):
         record = reports[block_i]
         text = _format_causality_report(record, f"{label} self-energy")
-        if record["worst_ratio"] > tol:
-            for i, sig in enumerate(sigma):
-                # "sig", not "sig+dc": the returned self-energy is the pure interaction term.
-                # The double counting is already removed from the operator it is extracted
-                # against (SolverBasis.h0_solve) and is applied to the lattice by RSPt.
-                save_Greens_function(sig, mesh, f"sig-{i}", cluster_label)
-            message = f"{label} self-energy:\nDiagonal term has positive imaginary part.\n{text}"
-            return message + (f"\n{note}" if note else "")
-        print(f"warning: {label} self-energy causality violated within tolerance (tol={tol:.1e}):\n{text}", flush=True)
-    return None
+        if record["worst_ratio"] <= tol:
+            print(
+                f"warning: {label} self-energy causality violated within tolerance (tol={tol:.1e}):\n{text}", flush=True
+            )
+        elif failure is None:
+            failure = f"{label} self-energy:\nDiagonal term has positive imaginary part.\n{text}"
+    return failure
 
 
-def _self_energy_on_mesh(
-    mesh, gss, *, delta, estimator, solver_basis, cluster_label, blocks, comm, label, tol, note=""
-):
-    """Compute (and collectively physicality-check) the self-energy on one frequency mesh.
+def _self_energy_on_mesh(mesh, gss, *, delta, estimator, solver_basis, cluster_label, blocks, label, tol):
+    """``(sigma, failure)`` on one frequency mesh: the self-energy per inequivalent block, and the message of its
+    causality check (``None`` when it passed).
 
-    ``gss`` are the Green's functions of ``estimator``'s operator families, and ``estimator``
-    reads the self-energy off them. Returns the per-inequivalent-block self-energy list, or
-    ``None`` when ``gss`` is ``None``
-    (``get_Greens_function`` gathers to rank 0, so the non-root ranks hold ``None``). On an
-    unphysical result the offending blocks are saved to disk before the collective raise.
-
-    .. warning:: **Collective on** ``comm`` (:func:`_raise_together`). The estimator and the
-       check run on rank 0 only, but ``_raise_together`` must run on *every* rank -- it is
-       therefore called outside the ``gss is not None`` guard, never short-circuited by an
-       early return.
+    ``gss`` are the Green's functions of ``estimator``'s operator families, and ``estimator`` reads the self-energy
+    off them. They live on rank 0; elsewhere, and for a mesh that was not asked for, both are ``None``. Rank-local.
     """
     sigma, _components, reports = _sigma_collect(
         mesh,
@@ -181,11 +160,7 @@ def _self_energy_on_mesh(
         cluster_label=cluster_label,
         blocks=blocks,
     )
-    message = None
-    if sigma is not None:
-        message = _judge_sigma(sigma, mesh, reports, label=label, cluster_label=cluster_label, tol=tol, note=note)
-    _raise_together(comm, message)
-    return sigma
+    return sigma, _judge_sigma(reports, label=label, tol=tol)
 
 
 #: A violation within this many broadenings of a bath level coupled to the block is reported as sitting on that pole.
@@ -587,7 +562,9 @@ def selfenergy_from_ground_state(gs, meshes, solver, *, verbosity=0, release=Fal
     Green's function, retry and moments are done, so at most one member's GF runs beside the others' held states.
     With ``release=False`` (the default) every member stays held for another consumer, at that memory cost.
 
-    Returns the dict :func:`calc_selfenergy` returns.
+    Returns the dict :func:`calc_selfenergy` returns. A self-energy that is not causal raises
+    :class:`~impurityModel.ed.sigma.UnphysicalGreensFunctionError` on every rank, after rank 0 saved everything that
+    was computed to ``selfenergy-<label>-acausal.h5``, beside the ground-state report.
     """
     problem = gs.problem
     ctx = problem.context
@@ -654,6 +631,28 @@ def selfenergy_from_ground_state(gs, meshes, solver, *, verbosity=0, release=Fal
         if families is None:
             return None
         return [estimator.impurity_gf(g, block) for g, block in zip(families, inequivalent_blocks)]
+
+    # The solver basis is the caller's basis: results need no rotation, only reassembly from the blocks.
+    def _reassemble(block_list):
+        """Reassemble per-inequivalent-block matrices into the full impurity matrix."""
+        if block_list is None:
+            return None
+        return build_full_greens_function(block_list, block_structure)
+
+    def save_failed(result, message):
+        path = selfenergy_filename(f"{cluster_label}-acausal", ctx.report_dir)
+        write_selfenergy_result(path, cluster_label, result, meshes, ground_state=gs.summary(), failed_check=message)
+        return path
+
+    def check_green(families_matsubara, families_realaxis):
+        """Raise on every rank when the impurity Green's function is unphysical, after saving it (collective)."""
+        green = _impurity_gf(families_matsubara), _impurity_gf(families_realaxis)
+        failures = [_unphysical_green(g, label) for g, label in zip(green, ("Matsubara", "Real frequency"))]
+        _save_and_raise(
+            comm,
+            [failure for failure in failures if failure is not None],
+            lambda message: save_failed(dict(zip(("gs_matsubara", "gs_realaxis"), map(_reassemble, green))), message),
+        )
 
     def member_moments(psis, es, ground_state_basis):
         """The spectral moments M1..M3 of one set of thermal states (collective; replicated result).
@@ -778,10 +777,7 @@ def selfenergy_from_ground_state(gs, meshes, solver, *, verbosity=0, release=Fal
         # function is the leading block of each (the whole of it for the Dyson estimator).
         family_matsubara, family_realaxis = gs_matsubara, gs_realaxis
 
-        # Physicality checks run on rank 0 (where the gathered results live); _check_gf_physical
-        # broadcasts each verdict so every rank raises (or continues) as one.
-        _check_gf_physical(comm, _impurity_gf(family_matsubara), "Matsubara")
-        _check_gf_physical(comm, _impurity_gf(family_realaxis), "Real frequency")
+        check_green(family_matsubara, family_realaxis)
 
         # A block whose self-energy is acausal although none of its units hit the cap or the memory limit is solved
         # once more with a tighter selection (replicated decision: rank 0 judges, the flags are broadcast, and every
@@ -804,8 +800,7 @@ def selfenergy_from_ground_state(gs, meshes, solver, *, verbosity=0, release=Fal
             comm=comm,
             report=report,
         )
-        _check_gf_physical(comm, _impurity_gf(family_matsubara), "Matsubara")
-        _check_gf_physical(comm, _impurity_gf(family_realaxis), "Real frequency")
+        check_green(family_matsubara, family_realaxis)
         if rank == 0 and gf_report is not None:
             gf_report.add("ground state", check_ground_state_truncation(truncation, convergence))
             # Always shown (this is the diagnostics report itself, not detail): only
@@ -898,44 +893,32 @@ def selfenergy_from_ground_state(gs, meshes, solver, *, verbosity=0, release=Fal
     gs_realaxis = _impurity_gf(family_realaxis)
     if len(live) > 1:
         # The merged Green's function is judged as one; a failure is reported, not retried.
-        _check_gf_physical(comm, gs_matsubara, "Matsubara")
-        _check_gf_physical(comm, gs_realaxis, "Real frequency")
+        check_green(family_matsubara, family_realaxis)
 
     report.banner("Self-energy")
     report("Calculating self-energy ...")
-    sigma_real = _self_energy_on_mesh(
-        w,
-        family_realaxis,
-        delta=delta,
-        estimator=estimator,
-        solver_basis=sb,
-        cluster_label=cluster_label,
-        blocks=inequivalent_blocks,
-        comm=comm,
-        label="Real frequency",
-        tol=causality_tol,
-        note=retry_note,
-    )
-    sigma = _self_energy_on_mesh(
-        iw,
-        family_matsubara,
-        delta=0,
-        estimator=estimator,
-        solver_basis=sb,
-        cluster_label=cluster_label,
-        blocks=inequivalent_blocks,
-        comm=comm,
-        label="Matsubara",
-        tol=causality_tol,
-        note=retry_note,
-    )
 
-    # The solver basis is the caller's basis: results need no rotation, only reassembly from the blocks.
-    def _reassemble(block_list):
-        """Reassemble per-inequivalent-block matrices into the full impurity matrix."""
-        if block_list is None:
-            return None
-        return build_full_greens_function(block_list, block_structure)
+    def _self_energies():
+        return [
+            _self_energy_on_mesh(
+                mesh,
+                families,
+                delta=broadening,
+                estimator=estimator,
+                solver_basis=sb,
+                cluster_label=cluster_label,
+                blocks=inequivalent_blocks,
+                label=label,
+                tol=causality_tol,
+            )
+            for label, mesh, families, broadening in (
+                ("Real frequency", w, family_realaxis, delta),
+                ("Matsubara", iw, family_matsubara, 0),
+            )
+        ]
+
+    # Rank 0 holds the Green's functions, the others None: an error there is raised on every rank.
+    (sigma_real, real_failure), (sigma, matsubara_failure) = on_every_rank(comm, _self_energies)
 
     sigma_full = _reassemble(sigma)
     sigma_real_full = _reassemble(sigma_real)
@@ -960,7 +943,7 @@ def selfenergy_from_ground_state(gs, meshes, solver, *, verbosity=0, release=Fal
     # so it runs unconditionally; only the printing is verbosity-gated.
     log_peak_vs_predicted(ctx.memory_budget, comm=comm, verbose=verbosity > 0, label=cluster_label)
 
-    return {
+    result = {
         "sigma": sigma_full,
         "sigma_real": sigma_real_full,
         "sigma_static": sigma_static,
@@ -984,3 +967,10 @@ def selfenergy_from_ground_state(gs, meshes, solver, *, verbosity=0, release=Fal
         # The charge-sector ensemble record: members, weights c_s, global e0 (one member when mixed_valence is off).
         "gs_ensemble": ensemble,
     }
+    failures = [failure for failure in (real_failure, matsubara_failure) if failure is not None]
+    _save_and_raise(
+        comm,
+        [*failures, retry_note] if failures and retry_note else failures,
+        lambda message: save_failed(result, message),
+    )
+    return result

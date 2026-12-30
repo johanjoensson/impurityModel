@@ -191,7 +191,10 @@ export `.dat` on request. See `--help` on each for the full option set.
 shares the ground-state and Green's-function machinery with `spectra`. Choose the frequency axes
 with `--w_min/--w_max/--w_n/--delta` (real) and `--n_matsubara` (fermionic Matsubara); the run
 writes the frequency-dependent Σ and impurity G in RSPt `.dat` format, the static Σ to a `.dat`
-file, and a per-cluster HDF5 archive. `--from-archive impurityModel_data.h5 [--cluster L]`
+file, and a per-cluster HDF5 archive, `selfenergy-<cluster>.h5`. A result that is not causal (a
+positive imaginary part above `sigma_causality_tol`) ends the run with an error. What was computed is
+then in `selfenergy-<cluster>-acausal.h5`: the same datasets, plus the message in `failed check`. The
+usual files are not written, so an acausal result cannot be picked up by accident. `--from-archive impurityModel_data.h5 [--cluster L]`
 reproduces a recorded DFT-embedded run (model, meshes and solver options all come from the
 archive). The double-counting is fixed by pinning either a spectral peak or the impurity
 occupation (`dc_peak.py`, `dc_gap.py`, `dc_occupation.py`; the closed-form FLL/AMF/Σ(∞) schemes are in `dc_static.py`).

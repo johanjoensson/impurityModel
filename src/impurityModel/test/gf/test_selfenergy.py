@@ -2,6 +2,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import h5py
 import numpy as np
 import pytest
 
@@ -129,37 +130,6 @@ def test_check_greens_function_reports_g0_inv_breakdown():
     with pytest.raises(UnphysicalGreensFunctionError) as exc_info:
         selfenergy.check_greens_function(G, tol=0.0, g0_inv=g0_inv, ginv=ginv)
     assert "Im(G0^-1)" in str(exc_info.value) and "Im(G^-1)" in str(exc_info.value)
-
-
-def test_raise_together_serial():
-    selfenergy._raise_together(None, None)  # clean verdict: must not raise
-    with pytest.raises(UnphysicalGreensFunctionError, match="boom"):
-        selfenergy._raise_together(None, "boom")
-
-
-@pytest.mark.mpi
-def test_raise_together_is_collective():
-    """An unphysical Green's function must raise on *every* rank, not just rank 0.
-
-    ``get_Greens_function`` gathers to global rank 0, so the physicality verdict exists only
-    there. Raising it on rank 0 alone left the other ranks to march into the next collective
-    (``log_peak_vs_predicted``'s ``Allreduce``) and hang, turning an error into a deadlock.
-    """
-    from mpi4py import MPI
-
-    comm = MPI.COMM_WORLD
-    if comm.size < 2:
-        pytest.skip("needs at least 2 ranks")
-
-    # The verdict lives on rank 0 only, exactly as `gs_matsubara` does.
-    message = "Matsubara self-energy:\nDiagonal term has positive imaginary part." if comm.rank == 0 else None
-    with pytest.raises(UnphysicalGreensFunctionError, match="positive imaginary part"):
-        selfenergy._raise_together(comm, message)
-
-    # A clean verdict must leave every rank running, so the next collective completes. If any
-    # rank had bailed out above, this Allreduce would hang (or the count would be short).
-    selfenergy._raise_together(comm, None)
-    assert comm.allreduce(1, op=MPI.SUM) == comm.size
 
 
 def test_get_hcorr_v_hbath():
@@ -425,6 +395,8 @@ def _fake_calc_gs(psis, es, basis, thermal_rho, gs_info):
         info["ensemble"] = {
             "members": [{"weight": 1.0, "total": 0, "e0": float(np.min(es))}],
             "es": list(es),
+            "e0": float(np.min(es)),
+            "tau": 0.1,
             "mixed_valence": False,
         }
         return GroundStateResult(
@@ -549,38 +521,126 @@ def test_calc_selfenergy_exceptions(mock_get_gf, mock_calc_gs):
         selfenergy.calc_selfenergy(**_selfenergy_args(), comm=None)
 
 
-@patch("impurityModel.ed.selfenergy.get_greens_function_moments", return_value=None)
-@patch("impurityModel.ed.selfenergy.save_Greens_function")
-@patch("impurityModel.ed.gs_problem.solve_ground_state_stage")
-@patch("impurityModel.ed.selfenergy.get_Greens_function")
-@patch("impurityModel.ed.sigma_estimators.get_sigma")
-def test_calc_selfenergy_sigma_exceptions(mock_get_sigma, mock_get_gf, mock_calc_gs, mock_save_gf, mock_moments):
-    mock_moments.return_value = _identity_moments()
-    mock_calc_gs.side_effect = _fake_calc_gs(
-        [np.array([1.0])],
-        [0.0],
-        MagicMock(restrictions=None, impurity_orbitals={0: [[0]]}),
-        np.array([[1.0]]),
-        {"rhos": [np.array([[1.0]])]},
-    )
+@pytest.fixture
+def one_orbital_selfenergy(monkeypatch, tmp_path):
+    """``run(sigma_real, sigma_iw)``: calc_selfenergy on stand-ins, with these self-energies on its two meshes."""
+    monkeypatch.chdir(tmp_path)
 
-    # get_sigma is called with return_components=True since the causality check localizes
-    # against the G0^-1/G^-1 breakdown; the components' values don't matter for these tests.
-    dummy_components = [(np.zeros((1, 1, 1), dtype=complex), np.zeros((1, 1, 1), dtype=complex))]
+    def run(sigma_real, sigma_iw, *, green_real=-1j, meshes=("w", "iw"), **solver):
+        def fake_sigma(*, omega_mesh, **_kwargs):
+            value = sigma_iw if np.any(np.imag(omega_mesh)) else sigma_real
+            # the components are read by the causality check, which localizes a violation against them
+            return [np.array([[[value]]])], [(np.zeros((1, 1, 1), dtype=complex),) * 2]
 
-    # Test unphysical sigma_real
-    mock_get_gf.return_value = (None, [np.array([[[-1j]]])], None)  # Valid GS
-    mock_get_sigma.return_value = ([np.array([[[1j]]])], dummy_components)  # Invalid sigma
+        args = _selfenergy_args(**dict.fromkeys({"w", "iw"} - set(meshes)))
+        args["solver"] = replace(args["solver"], **solver)
+        with (
+            patch("impurityModel.ed.selfenergy.get_greens_function_moments", return_value=_identity_moments()),
+            patch("impurityModel.ed.gs_problem.solve_ground_state_stage") as ground_state,
+            patch("impurityModel.ed.selfenergy.get_Greens_function") as green_function,
+            patch("impurityModel.ed.sigma_estimators.get_sigma", side_effect=fake_sigma),
+        ):
+            ground_state.side_effect = _fake_calc_gs(
+                [np.array([1.0])],
+                [0.0],
+                MagicMock(restrictions=None, impurity_orbitals={0: [[0]]}),
+                np.array([[1.0]]),
+                {"rhos": [np.array([[1.0]])]},
+            )
+            green_function.return_value = (
+                [np.array([[[-1j]]])] if "iw" in meshes else None,
+                [np.array([[[green_real]]])] if "w" in meshes else None,
+                None,
+            )
+            return selfenergy.calc_selfenergy(**args, comm=None)
 
-    with pytest.raises(UnphysicalGreensFunctionError):
-        selfenergy.calc_selfenergy(**_selfenergy_args(), comm=None)
+    return run
 
-    # Test unphysical sigma matsubara
-    mock_get_gf.return_value = ([np.array([[[-1j]]])], None, None)  # Valid GS
-    mock_get_sigma.return_value = ([np.array([[[1j]]])], dummy_components)  # Invalid sigma
 
-    with pytest.raises(UnphysicalGreensFunctionError):
-        selfenergy.calc_selfenergy(**_selfenergy_args(), comm=None)
+@pytest.mark.parametrize("bad", ["w", "iw"])
+def test_an_acausal_self_energy_is_saved_before_it_raises(bad, one_orbital_selfenergy, tmp_path):
+    """The Green's function is the expensive part: failing the check must not throw it away, nor the self-energy of
+    the other mesh. The file is not the one a successful run writes, so nobody mistakes it for a result."""
+    values = {"w": -0.25j, "iw": -0.5j, bad: 1j}
+    (tmp_path / "selfenergy-test.h5").write_text("an earlier, good result")
+    with pytest.raises(UnphysicalGreensFunctionError, match="positive imaginary part") as raised:
+        one_orbital_selfenergy(values["w"], values["iw"])
+    assert "selfenergy-test-acausal.h5" in str(raised.value), "the user must be told where the results are"
+    assert sorted(f.name for f in tmp_path.glob("*")) == ["selfenergy-test-acausal.h5", "selfenergy-test.h5"]
+    assert (tmp_path / "selfenergy-test.h5").read_text() == "an earlier, good result"
+    with h5py.File(raised.value.saved_to) as f:
+        saved = f["test"]
+        assert b"positive imaginary part" in saved["failed check"][()]
+        assert saved["Sigma real"][0, 0, 0] == values["w"] and saved["Sigma Matsubara"][0, 0, 0] == values["iw"]
+        assert saved["Gimp real"][0, 0, 0] == saved["Gimp Matsubara"][0, 0, 0] == -1j
+
+
+def test_both_meshes_are_named_when_both_are_acausal(one_orbital_selfenergy):
+    with pytest.raises(UnphysicalGreensFunctionError) as raised:
+        one_orbital_selfenergy(1j, 1j)
+    assert "Real frequency self-energy:" in str(raised.value) and "Matsubara self-energy:" in str(raised.value)
+
+
+def test_the_verdict_survives_a_disk_that_cannot_be_written(one_orbital_selfenergy, monkeypatch):
+    def full(*_args, **_kwargs):
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(selfenergy, "write_selfenergy_result", full)
+    with pytest.raises(UnphysicalGreensFunctionError, match="positive imaginary part") as raised:
+        one_orbital_selfenergy(1j, -1j)
+    assert "could not be saved" in str(raised.value) and "No space left" in str(raised.value)
+
+
+@pytest.mark.parametrize("tol, raises", [(0.5, True), (2.0, False)])
+def test_the_tolerance_decides_and_a_causal_result_leaves_no_file(tol, raises, one_orbital_selfenergy, tmp_path):
+    if raises:
+        with pytest.raises(UnphysicalGreensFunctionError):
+            one_orbital_selfenergy(1j, -1j, sigma_causality_tol=tol)
+    else:
+        assert one_orbital_selfenergy(1j, -1j, sigma_causality_tol=tol)["sigma_real"][0, 0, 0] == 1j
+        assert not list(tmp_path.glob("*"))
+
+
+@pytest.mark.parametrize("only", ["w", "iw"])
+def test_a_mesh_that_was_not_asked_for_is_not_judged(only, one_orbital_selfenergy):
+    result = one_orbital_selfenergy(-1j, -1j, meshes=(only,))
+    assert (result["sigma"] is None) == (only == "w") and (result["sigma_real"] is None) == (only == "iw")
+
+
+def test_an_unphysical_green_function_is_saved_before_it_raises(one_orbital_selfenergy, tmp_path):
+    """It has no self-energy worth computing, but it took the whole run to get and is what must be looked at."""
+    with pytest.raises(UnphysicalGreensFunctionError, match="Real frequency interacting Greens function") as raised:
+        one_orbital_selfenergy(-1j, -1j, green_real=1j)
+    with h5py.File(raised.value.saved_to) as f:
+        saved = f["test"]
+        assert b"positive imaginary part" in saved["failed check"][()]
+        assert saved["Gimp real"][0, 0, 0] == 1j and saved["Gimp Matsubara"][0, 0, 0] == -1j
+        assert not [name for name in saved if name.startswith("Sigma")]
+
+
+@pytest.mark.mpi
+@pytest.mark.parametrize("disk_is_full", [False, True])
+def test_a_failed_check_raises_on_every_rank_after_rank_0_saved(disk_is_full):
+    """Only rank 0 has the results and the verdict. Raising there alone would leave the others waiting for it."""
+    from mpi4py import MPI
+
+    comm = MPI.COMM_WORLD
+    saved = []
+
+    def save(message):
+        saved.append(message)
+        if disk_is_full:
+            raise OSError("No space left on device")
+        return "x-acausal.h5"
+
+    with pytest.raises(UnphysicalGreensFunctionError, match="acausal here") as raised:
+        selfenergy._save_and_raise(comm, ["acausal here"] if comm.rank == 0 else [], save)
+    assert saved == (["acausal here"] if comm.rank == 0 else [])
+    # saved_to names a file only when there is one: the command line adds its input to it
+    assert raised.value.saved_to == (None if disk_is_full else "x-acausal.h5")
+    assert ("No space left" in str(raised.value)) == disk_is_full
+    selfenergy._save_and_raise(comm, [], None)  # nothing wrong: nobody saves or raises
+    assert comm.allreduce(1) == comm.size
 
 
 # --- Self-energy moments (Sigma_1, Sigma_2) --------------------------------------------------
@@ -714,12 +774,11 @@ def test_greens_function_moments_hubbard_atom():
         (dict(gf_pt2_tol=0.0), 1e-3, 3, None),  # the second-order rule off: the amplitude rule's default
     ],
 )
-@patch("impurityModel.ed.selfenergy.save_Greens_function")
 @patch("impurityModel.ed.gs_problem.solve_ground_state_stage")
 @patch("impurityModel.ed.selfenergy.get_Greens_function")
 @patch("impurityModel.ed.sigma_estimators.get_sigma")
 def test_calc_selfenergy_hands_the_default_pruning_and_refinement_to_the_green_function(
-    mock_get_sigma, mock_get_gf, mock_calc_gs, mock_save_gf, solver_kwargs, prune, rounds, pt2
+    mock_get_sigma, mock_get_gf, mock_calc_gs, solver_kwargs, prune, rounds, pt2
 ):
     mock_calc_gs.side_effect = _fake_calc_gs(
         [np.array([1.0])],

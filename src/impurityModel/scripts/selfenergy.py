@@ -11,7 +11,6 @@ disk: the frequency-dependent self-energy and impurity Green's function in RSPt 
 """
 
 import argparse
-import json
 import os
 import sys
 from dataclasses import replace
@@ -19,7 +18,7 @@ from dataclasses import replace
 import numpy as np
 from mpi4py import MPI
 
-from impurityModel.ed.archive import load_selfenergy_archive
+from impurityModel.ed.archive import load_selfenergy_archive, write_selfenergy_result
 from impurityModel.ed.model import (
     BasisOptions,
     Meshes,
@@ -155,6 +154,7 @@ def solve_and_save(model, meshes, basis, solver, *, comm, verbosity, cluster_lab
 
     Collective on ``comm``. The ground state is solved and reported before any Green's function starts, so its
     report files exist even when the self-energy fails; each member is released once its self-energy is done.
+    A self-energy that fails its causality check is saved apart, by the second stage, before that raises.
     ``report_dir`` is where the ground-state report and the ``.dat`` files go (``None``: the current directory).
     """
     # Looked up on the modules at call time, so a test can stand in for either stage.
@@ -184,12 +184,9 @@ def _save_results(result, meshes, cluster_label, output, directory=None, ground_
     """Rank-0 saving: RSPt ``.dat`` files for Sigma/G, static Sigma, and a per-cluster HDF5 archive.
 
     The ``.dat`` files go to ``directory`` (default: the current directory, where RSPt reads
-    them); ``output`` is the archive's own path. ``ground_state`` (a
-    :meth:`~impurityModel.ed.gs_stage.GroundStateResult.summary`) is stored as the cluster group's
-    ``"ground state"`` attribute (JSON).
+    them); ``output`` is the archive's own path (:func:`~impurityModel.ed.archive.write_selfenergy_result`), and
+    ``ground_state`` the :meth:`~impurityModel.ed.gs_stage.GroundStateResult.summary` it records.
     """
-    import h5py
-
     from impurityModel.ed.greens_function import save_Greens_function
 
     if meshes.iw is not None and result["sigma"] is not None:
@@ -201,24 +198,7 @@ def _save_results(result, meshes, cluster_label, output, directory=None, ground_
     _save_static(result["sigma_static"], cluster_label, directory=directory)
 
     output = output or f"selfenergy-{cluster_label}.h5"
-    with h5py.File(output, "w") as f:
-        g = f.create_group(cluster_label)
-        if ground_state is not None:
-            g.attrs["ground state"] = json.dumps(ground_state)
-        g.create_dataset("Sigma Static", data=result["sigma_static"])
-        # High-frequency self-energy moments: Sigma(z) = Sigma_Static + Moment1/z + Moment2/z^2 + ...
-        g.create_dataset("Sigma Moment 1", data=result["sigma_moment_1"])
-        g.create_dataset("Sigma Moment 2", data=result["sigma_moment_2"])
-        g.create_dataset("thermal_rho", data=result["thermal_rho"])
-        g.create_dataset("gs_energies", data=result["gs_energies"])
-        if meshes.iw is not None and result["sigma"] is not None:
-            g.create_dataset("iw", data=meshes.iw)
-            g.create_dataset("Sigma Matsubara", data=result["sigma"])
-            g.create_dataset("Gimp Matsubara", data=result["gs_matsubara"])
-        if meshes.w is not None and result["sigma_real"] is not None:
-            g.create_dataset("w", data=meshes.w)
-            g.create_dataset("Sigma real", data=result["sigma_real"])
-            g.create_dataset("Gimp real", data=result["gs_realaxis"])
+    write_selfenergy_result(output, cluster_label, result, meshes, ground_state=ground_state)
     print(f"Wrote self-energy archive to {output} (cluster '{cluster_label}').")
 
 

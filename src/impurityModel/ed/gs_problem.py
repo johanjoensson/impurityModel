@@ -86,13 +86,14 @@ class ValenceContext:
     structure, groups); ``basis_options`` the run's ``BasisOptions`` (the second stage reads only its GF-side
     values: ``occ_cutoff``, ``dN``, ``slater_weight_min``, ``tau``); ``memory_budget`` what
     :func:`~impurityModel.ed.memory_estimate.resolve_cap_policy` logged, for the predicted-vs-measured peak line;
-    ``cluster_label`` the run's label.
+    ``cluster_label`` the run's label and ``report_dir`` the folder of its files (``None``: the current one).
     """
 
     sb: object
     basis_options: object
     memory_budget: object
     cluster_label: str
+    report_dir: object = None
 
 
 def solve_valence_ground_state(
@@ -143,7 +144,13 @@ def solve_valence_ground_state(
     # What decides which state is found, explicit (A1): the run's values, built as every valence driver builds them.
     problem = replace(
         build_valence_problem(sb, basis, solver, cap_policy=cap_policy, mixed_valence=mixed_valence, comm=comm),
-        context=ValenceContext(sb=sb, basis_options=basis, memory_budget=memory_budget, cluster_label=cluster_label),
+        context=ValenceContext(
+            sb=sb,
+            basis_options=basis,
+            memory_budget=memory_budget,
+            cluster_label=cluster_label,
+            report_dir=report_dir,
+        ),
     )
     t_phase = time.perf_counter()
     result = solve_ground_state_stage(

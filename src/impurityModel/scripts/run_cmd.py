@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 
+from impurityModel.ed.sigma import UnphysicalGreensFunctionError
 from impurityModel.ed.utils import V_DEBUG
 from impurityModel.inputformat import schema
 from impurityModel.inputformat.reader import apply_environment, load_input
@@ -264,7 +265,12 @@ def run(args):
             Path(outdir).mkdir(parents=True, exist_ok=True)
         comm.Barrier()
 
-        target = _dispatch(resolved, built, comm, verbosity, outdir)
+        try:
+            target = _dispatch(resolved, built, comm, verbosity, outdir)
+        except UnphysicalGreensFunctionError as error:
+            if comm.rank == 0 and error.saved_to is not None:
+                _write_provenance(error.saved_to, resolved, built)
+            raise
 
     if comm.rank == 0:
         _write_provenance(target, resolved, built)
