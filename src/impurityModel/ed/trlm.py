@@ -29,11 +29,11 @@ from mpi4py import MPI
 from impurityModel.ed.BlockLanczosCore import (
     BREAKDOWN_TOL,
     DEFAULT_EIGEN_TOL,
+    DenseKrylovStore,
     _build_full_T,
     block_apply,
     block_cols,
     block_combine,
-    block_inner,
     block_normalize,
     block_orthogonalize,
     eigh_block_tridiagonal,
@@ -161,56 +161,6 @@ def trim_trailing_beta(betas, m_act):
     """Drop the trailing residual-block coupling from ``betas`` (a running sweep has one entry per step,
     including the not-yet-accepted residual); a sweep that already split it off is returned unchanged."""
     return betas[: m_act - 1] if len(betas) == m_act else betas
-
-
-class KrylovColumnStore:
-    """Append-only column store for the Krylov basis of one TRLM restart.
-
-    A preallocated C-ordered buffer whose filled prefix is handed out as a view: numpy passes the strided
-    view to BLAS through its leading dimension, so products against it are bit-identical to ones against a
-    concatenated copy, and appending a block copies that block and nothing else. The buffer is kept across
-    restarts and reallocated only when a restart asks for more columns than it holds. :attr:`columns` taken
-    before :meth:`reset` is overwritten by the next restart's columns, so callers drop it first.
-    """
-
-    def __init__(self):
-        self._buf = None
-        self._filled = 0
-
-    def reset(self, like, capacity):
-        """Empty the store, with room for ``capacity`` columns shaped like the block ``like``."""
-        self._filled = 0
-        n_rows = like.shape[0]
-        if self._buf is None or self._buf.shape[0] != n_rows or self._buf.shape[1] < capacity:
-            self._buf = None  # free the old buffer before allocating the new one
-            self._buf = np.empty((n_rows, capacity), dtype=complex)
-
-    def append(self, block):
-        """Copy the columns of ``block`` in after the ones already stored."""
-        w = block.shape[1]
-        if self._filled + w > self._buf.shape[1]:
-            grown = np.empty((self._buf.shape[0], max(2 * self._buf.shape[1], self._filled + w)), dtype=complex)
-            grown[:, : self._filled] = self._buf[:, : self._filled]
-            self._buf = grown
-        self._buf[:, self._filled : self._filled + w] = block
-        self._filled += w
-
-    @property
-    def columns(self):
-        """A view of the filled prefix."""
-        return self._buf[:, : self._filled]
-
-    def project(self, wp, mpi=False, comm=None):
-        """One classical Gram-Schmidt pass of ``wp`` against the stored columns.
-
-        Returns ``(wp - Q O, O)`` with ``O = Q^H wp`` taken *before* the pass and summed over ranks, so the
-        first of two passes also yields the Lanczos ``alpha`` (its last rows). Collective on ``comm``: one
-        ``Allreduce`` of the ``(n_cols, p)`` overlaps, on every rank.
-        """
-        Q = self.columns
-        overlaps = block_inner(Q, wp, mpi, comm)
-        wp, _ = block_orthogonalize(wp, Q, overlaps=overlaps, mpi=mpi, comm=comm)
-        return wp, overlaps
 
 
 class StagnationMonitor:
@@ -487,6 +437,9 @@ def trlm(
     n_converge = num_wanted if num_converge is None else max(1, min(int(num_converge), num_wanted))
 
     # --- Initial sweep ---------------------------------------------------
+    # The Krylov space is what a solve needs most memory for. One buffer holds it: allocated here for the m blocks of
+    # the sweep and its residual, filled by the sweep, and filled again by every restart.
+    store = DenseKrylovStore(psi0.shape[0], capacity=(m + 1) * p)
     alphas, betas, Q_basis, widths, _status = block_lanczos(
         psi0=psi0,
         h_op=h_op,
@@ -498,6 +451,7 @@ def trlm(
         return_status=True,
         comm=comm,
         locked=locked,
+        krylov_store=store,
     )
     m_actual = len(alphas)
     if m_actual == 0:
@@ -530,7 +484,6 @@ def trlm(
     done = False
     status = "restart_cap"
     n_in = None
-    store = KrylovColumnStore()
 
     for restart in range(max_restarts):
         check_width_sync(Q_basis, cur_widths, f"TRLM restart {restart}", exact=True)
@@ -599,12 +552,13 @@ def trlm(
         T_full = np.zeros((dim, dim), dtype=complex)
         T_full[:k_ret, :k_ret] = T_lead
 
-        # The old basis is dead (Q_ret is a fresh array) and may be a view of the store's buffer,
-        # which reset overwrites: drop it first so a growing reallocation does not hold two buffers.
+        # The old basis is dead (Q_ret is a fresh array) and a view of the store's buffer, which reset
+        # overwrites: drop it first so a growing reallocation does not hold two buffers.
         Q_basis = None
-        store.reset(Q_ret, dim)
-        store.append(Q_ret)
-        store.append(q_m)
+        store.reset(Q_ret.shape[0], dim)
+        store.append_block(Q_ret)
+        store.append_block(q_m)
+        Q_ret = None
         Q_basis = store.columns
         T_full[k_ret : k_ret + p_resid, :k_ret] = cross
         T_full[:k_ret, k_ret : k_ret + p_resid] = np.conj(cross.T)
@@ -620,9 +574,9 @@ def trlm(
                 wp = block_apply(h_op, q1, None, mpi, 0.0)
             # CGS2 against the stored basis. The first pass's overlaps, taken before it projects,
             # are Q^H H q1, so their last w1 rows are alpha_i.
-            wp, overlaps = store.project(wp, mpi, comm)
+            wp, overlaps = store.project(wp, comm if mpi else None)
             T_full[off : off + w1, off : off + w1] = overlaps[overlaps.shape[0] - w1 :, :]
-            wp, _ = store.project(wp, mpi, comm)
+            wp, _ = store.project(wp, comm if mpi else None)
             wp = _deflate(wp, locked, mpi, comm)
 
             try:
@@ -654,7 +608,7 @@ def trlm(
             if i < m - 1:
                 T_full[off + w1 : off + w1 + w_next, off : off + w1] = beta_i
                 T_full[off : off + w1, off + w1 : off + w1 + w_next] = np.conj(beta_i.T)
-                store.append(q_next)
+                store.append_block(q_next)
                 Q_basis = store.columns
                 cur_widths.append(w_next)
                 off += w1

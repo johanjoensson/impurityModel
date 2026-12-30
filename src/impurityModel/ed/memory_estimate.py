@@ -665,7 +665,7 @@ def estimate_gf_peak_bytes(
 #: The pre-Phase-4 coupled-regime assumption ``num_wanted ~= _GS_COUPLED_NUM_WANTED_RATIO *
 #: block_width`` (``cipsi_solver.expand``'s ``num_wanted = 2 * len(psi_refs)`` against
 #: ``block_width = len(psi_refs) + 1``, true only while ``GS_MAX_BLOCK_WIDTH`` is unset). A
-#: single source of truth for both :func:`_gs_krylov_columns`'s default and
+#: single source of truth for both :func:`gs_krylov_bytes`'s default and
 #: :func:`log_memory_budget`'s warning message, so the two cannot silently drift apart.
 _GS_COUPLED_NUM_WANTED_RATIO = 2
 
@@ -675,19 +675,18 @@ _GS_COUPLED_NUM_WANTED_RATIO = 2
 #: requested beyond the states found) and ``_MIN_RANDOM_COLUMNS`` (generic columns in the start block).
 _WINDOW_EIGENSTATE_PAD = 10
 _WINDOW_RANDOM_COLUMNS = 4
-#: Copies of the Krylov basis alive in the window solve. Measured on NiO linked-chain iteration 1
-#: (``solver_trace`` ``gs_phase_memory``; ``KrylovColumnStore`` capacity): the restart store holds the
-#: ``gs_krylov_blocks`` columns (196 at a block of 7 and 13 retained) and the initial sweep's own basis
-#: holds the same again while the store is filled, so the phase costs 9.4 kB per determinant against
-#: 3.1 kB per copy.
-WINDOW_KRYLOV_COPIES = 2
+#: Blocks a window solve holds besides the Krylov space itself (:func:`gs_krylov_bytes`), measured from the resident
+#: set of solves with blocks of 17 and 30: 7 during the first sweep (the residual, the last two blocks, the product
+#: and the factorization's copies), and at a restart 4 for each retained block (the new block and its
+#: orthonormalization) and 2 more.
+_KRYLOV_SWEEP_WORK_BLOCKS = 7
 
 
 def gs_krylov_blocks(n_dets, block_width, num_wanted):
     """Krylov depth, in blocks, of a ground-state window solve that starts by retaining ``num_wanted`` vectors.
 
     The single definition: :func:`impurityModel.ed.eigensolvers.solve_window` sizes its subspace with it
-    and :func:`_gs_krylov_columns` prices the retained store with it, so the estimate cannot drift from
+    and :func:`gs_krylov_bytes` prices the retained store with it, so the estimate cannot drift from
     the solve. ``k = ceil(num_wanted / p)`` blocks are retained across a restart and ``3k + 20`` more are
     built after them, bounded by what the basis can hold (``n_dets // p - 1`` blocks, since the sweep
     needs room for a trailing residual). A window wider than ``num_wanted`` grows the retained set at a
@@ -698,16 +697,20 @@ def gs_krylov_blocks(n_dets, block_width, num_wanted):
     return max(k + 1, min(4 * k + 20, max(2, n_dets // p - 1)))
 
 
-def _gs_krylov_columns(n_dets, block_width, num_wanted=None):
-    """Peak column count of the retained dense Krylov store, at the ground-state default ``reort=True``.
+def gs_krylov_bytes(n_dets, n_local, block_width, num_wanted=None):
+    """Bytes a rank with ``n_local`` of ``n_dets`` determinants needs for the vectors of a ground-state solve.
 
-    ``p * gs_krylov_blocks(...)``. ``num_wanted`` is the initial retention the solve is asked for;
-    ``None`` assumes ``2 * block_width``, the relationship that holds while it tracks the block width 1:1
-    (``GS_MAX_BLOCK_WIDTH`` unset).
+    The Krylov space of :func:`gs_krylov_blocks` blocks, which is held once, the blocks the solve works with
+    (:data:`_KRYLOV_SWEEP_WORK_BLOCKS`), and the projected matrix with its eigenvectors, which every rank has whole.
+    ``num_wanted`` is the initial retention the solve is asked for; ``None`` assumes ``2 * block_width``, the
+    relationship that holds while it tracks the block width 1:1 (``GS_MAX_BLOCK_WIDTH`` unset).
     """
     p = max(1, block_width)
     nw = _GS_COUPLED_NUM_WANTED_RATIO * p if num_wanted is None else num_wanted
-    return p * gs_krylov_blocks(n_dets, p, nw)
+    retained = ceil(max(1, nw) / p)
+    blocks = gs_krylov_blocks(n_dets, p, nw)
+    vectors = n_local * p * (blocks + max(_KRYLOV_SWEEP_WORK_BLOCKS, 4 * retained + 2))
+    return _COMPLEX_BYTES * (vectors + 2 * (p * blocks) ** 2)
 
 
 def resolve_gs_block_width(default=4):
@@ -812,7 +815,7 @@ def estimate_gs_peak_bytes(
         connectivity of ~41 (``doc/plans/dc_smo_memory.md``), so conflating the two would
         undercount the selection term by an order of magnitude.
     num_wanted : int, optional
-        Forwarded to :func:`_gs_krylov_columns`; ``None`` assumes ``2 * block_width`` (the
+        Forwarded to :func:`gs_krylov_bytes`; ``None`` assumes ``2 * block_width`` (the
         pre-Phase-4 coupled regime -- still the best available default even when
         ``GS_MAX_BLOCK_WIDTH`` caps ``block_width``, since ``num_wanted`` is *not* capped by that
         knob and has no static bound tighter than ``n_dets`` itself; substituting ``n_dets`` here
@@ -836,8 +839,8 @@ def estimate_gs_peak_bytes(
         positive the estimate is the larger of two phases -- the class expansions (everything above) and
         the window solve, whose start block is those states plus :data:`_WINDOW_RANDOM_COLUMNS` generic
         columns (the warm block capped at ``GS_MAX_BLOCK_WIDTH`` when set), retaining
-        ``GS_NUM_WANTED`` or the states plus :data:`_WINDOW_EIGENSTATE_PAD`, with the Krylov basis held
-        :data:`WINDOW_KRYLOV_COPIES` times. ``0`` prices the class expansions alone.
+        ``GS_NUM_WANTED`` or the states plus :data:`_WINDOW_EIGENSTATE_PAD`. ``0`` prices the class expansions
+        alone.
 
     Returns
     -------
@@ -857,7 +860,7 @@ def estimate_gs_peak_bytes(
     per_buffer = min(config.GS_MATVEC_EXCHANGE_BYTES.get(), degree * local * block_width * _COMPLEX_BYTES)
     exchange_bytes = 2 * per_buffer
     replicated_bytes = local * block_width * _COMPLEX_BYTES + exchange_bytes
-    krylov_bytes = local * _gs_krylov_columns(n_dets, block_width, num_wanted) * _COMPLEX_BYTES
+    krylov_bytes = gs_krylov_bytes(n_dets, local, block_width, num_wanted)
     # CIPSI selection round transient (doc/plans/dc_smo_memory.md): `local * selection_fanout`
     # approximates this rank's local candidate-row count the same way `local * nnz_per_state`
     # approximates the stored CSR nnz above -- a different, larger quantity (raw connectivity
@@ -881,7 +884,7 @@ def estimate_gs_peak_bytes(
     wanted = num_wanted if num_wanted is not None else window_states + _WINDOW_EIGENSTATE_PAD
     per_buffer = min(config.GS_MATVEC_EXCHANGE_BYTES.get(), degree * local * p_win * _COMPLEX_BYTES)
     window_replicated = local * p_win * _COMPLEX_BYTES + 2 * per_buffer
-    window_krylov = WINDOW_KRYLOV_COPIES * local * _gs_krylov_columns(n_dets, p_win, wanted) * _COMPLEX_BYTES
+    window_krylov = gs_krylov_bytes(n_dets, local, p_win, wanted)
     # The selection round's reference block is the kept manifold, not the Lanczos block: as wide as the
     # states the caller says it converges (`GS_NUM_WANTED`) or, failing that, the states found on the seed.
     selection_width = max(window_states, num_wanted or 0)

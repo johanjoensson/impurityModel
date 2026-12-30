@@ -305,7 +305,7 @@ def test_gs_num_wanted_none_keeps_the_pre_phase4_coupled_default():
     """gs_num_wanted=None (the default, whether or not GS_MAX_BLOCK_WIDTH is set) must be a
     total no-op: byte-identical to bceaef5's pre-this-fix behaviour. A review round found that
     substituting n_dets as a "worst case" for an unmeasured num_wanted makes the Krylov term
-    scale like n_dets^2 (_gs_krylov_columns's min(...,n_dets) clamp binds and blocks~n_dets/p),
+    scale like n_dets^2 (gs_krylov_blocks's min(...,n_dets) clamp binds and blocks~n_dets/p),
     inverting the whole point of GS_MAX_BLOCK_WIDTH -- reverted; see
     doc/plans/dc_smo_performance.md. The honest fix is a measured value, like nnz_per_state."""
     n, nso, p = 200_000, 106, 4
@@ -840,15 +840,14 @@ def test_the_window_phase_is_priced_by_its_states_and_never_below_the_class_phas
 
 
 def test_the_window_phase_reproduces_the_measured_nio_cost_per_determinant(monkeypatch):
-    """NiO linked-chain iteration 1, serial, cap 20,000 (``gs_phase_memory``): the thermal window solve
-    added 9.4 kB per determinant (class expansions 1.0-5.0). Inputs are what the probe measures there:
-    raw connectivity 16.7, selection fan-out 4.3, a triplet. The model is a plan, not a fit: it must land
-    within a factor of the measurement, on the side that does not over-prune the cap."""
+    """The stored workload ``nio_10`` on one rank with a cap of 20,000: the thermal window solve, 13 states on the
+    40,045 determinants of the two symmetry classes together, added 12.4 kB per determinant (``gs_phase_memory``).
+    The connectivity is what the probe measures there."""
     monkeypatch.delenv("GS_MAX_BLOCK_WIDTH", raising=False)
     monkeypatch.delenv("GS_NUM_WANTED", raising=False)
-    n = 20_000
-    predicted = me.estimate_gs_peak_bytes(n, 102, 4, 1, 16.7, selection_fanout=4.3, window_states=3) / n / 1024
-    assert 0.7 * 9.4 <= predicted <= 2.0 * 9.4, predicted
+    n = 40_045
+    predicted = me.estimate_gs_peak_bytes(n, 102, 4, 1, 5.1, selection_fanout=1.0, window_states=13) / n / 1024
+    assert 0.8 * 12.4 <= predicted <= 1.3 * 12.4, predicted
 
 
 @pytest.fixture

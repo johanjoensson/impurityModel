@@ -182,8 +182,8 @@ def test_the_krylov_store_of_the_next_solve_is_priced_on_its_own():
 
 
 def test_a_window_solve_takes_the_krylov_bytes_it_is_priced_at(monkeypatch):
-    """Two copies of its store, for one that starts from the states of the last cycle and has to restart. One that does
-    not restart takes less."""
+    """One copy of its Krylov space and the blocks it works with, for a solve that starts from the states of the last
+    cycle and has to restart."""
     _h, h_op, impurity, baths = cubic_d_shell(n_bath_sets=1)
     basis = Basis(impurity, baths, nominal_impurity_occ={0: 7}, comm=None, verbose=False)
     basis.add_states([_det(set(range(20)) - set(empty)) for empty in itertools.combinations(range(20), 3)])
@@ -202,7 +202,7 @@ def test_a_window_solve_takes_the_krylov_bytes_it_is_priced_at(monkeypatch):
     states = None
     for _ in range(2):
         _es, states = solver.get_eigenvectors(h_op, Within(0.02), dense_cutoff=1, psi_refs=states)
-    assert 0.4 < taken[1] < 1.25
+    assert 0.6 < taken[1] < 1.1
 
 
 def test_only_a_measured_round_makes_its_bound_the_cap():

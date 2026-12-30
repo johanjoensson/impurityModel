@@ -205,33 +205,46 @@ def lanczos_step(
 
 
 cdef class DenseKrylovStore:
-    """The retained Krylov basis of an array (``ndarray``-block) run: ``(N_local, columns)`` in one
-    over-allocated buffer grown geometrically (amortized O(1) copies instead of one full
-    ``np.concatenate`` per step) -- the dense counterpart of :class:`SparseKrylovDense`, with the same
-    ``append_block`` / ``reort`` / ``__len__`` surface, so one driver loop serves both.
+    """The Krylov basis of an array (``ndarray``-block) run: ``(rows, columns)`` complex numbers in one C-ordered buffer.
 
-    ``from_array`` adopts a caller's basis with zero spare capacity: the first append reallocates, so
-    the caller's array is never written to.
+    The buffer is allocated with ``capacity`` columns. A block that does not fit doubles it, and the two buffers exist
+    side by side while the columns are copied, so whoever knows how many columns will come says so. The filled part is
+    handed out as a view (:attr:`columns`): BLAS takes its row stride as the leading dimension, so a product with it
+    has the same bits as one with a copy, and no copy is made.
+
+    ``append_block`` / ``reort`` / ``__len__`` are what :class:`SparseKrylovDense` has too, so one driver loop serves
+    both. A restarted solve (:func:`impurityModel.ed.trlm.trlm`) fills one store again and again with :meth:`reset`.
     """
     cdef np.ndarray _buf
     cdef Py_ssize_t _cols
 
-    def __cinit__(self, Py_ssize_t rows=0, np.ndarray initial=None):
+    def __cinit__(self, Py_ssize_t rows=0, np.ndarray initial=None, Py_ssize_t capacity=0):
         if initial is not None:
             self._buf = initial
             self._cols = initial.shape[1]
         else:
-            self._buf = np.empty((rows, 0), dtype=complex, order='C')
+            self._buf = np.empty((rows, capacity), dtype=complex, order='C')
             self._cols = 0
 
     @staticmethod
     def from_array(np.ndarray Q):
+        """A store of the columns of ``Q``, which is never written to: the first append copies them."""
         return DenseKrylovStore(Q.shape[0], Q)
+
+    def reset(self, Py_ssize_t rows, Py_ssize_t capacity):
+        """Empty the store and see to it that ``capacity`` columns fit. The buffer is kept when it is large enough, so
+        :attr:`columns` taken earlier is overwritten; otherwise it is freed before the new one is allocated, which
+        only works if the caller has let go of such views."""
+        self._cols = 0
+        if self._buf.shape[0] != rows or self._buf.shape[1] < capacity:
+            self._buf = None
+            self._buf = np.empty((rows, capacity), dtype=complex, order='C')
 
     def __len__(self):
         return self._cols
 
     def append_block(self, block):
+        """Copy the columns of ``block`` in after the ones already stored."""
         cdef Py_ssize_t n_new = block.shape[1]
         cdef Py_ssize_t cap = self._buf.shape[1]
         if self._cols + n_new > cap:
@@ -241,21 +254,34 @@ cdef class DenseKrylovStore:
         self._buf[:, self._cols : self._cols + n_new] = block
         self._cols += n_new
 
+    @property
+    def columns(self):
+        """The stored columns, as a view of the buffer."""
+        return self._buf[:, : self._cols]
+
+    def project(self, wp, comm=None):
+        """One classical Gram-Schmidt pass of ``wp`` (updated in place) against the stored columns.
+
+        Returns ``(wp - Q O, O)`` with ``O = Q^H wp`` taken *before* the pass and summed over the ranks of ``comm``, so
+        the first of two passes also yields the Lanczos ``alpha`` (its last rows). Collective on ``comm``: one
+        ``Allreduce`` of the ``(columns, p)`` overlaps, on every rank."""
+        return block_orthogonalize_array(wp, self.columns, None, comm)
+
     def reort(self, wp, cols, int n_passes, comm):
         """``n_passes`` of classical Gram-Schmidt of ``wp`` against the stored columns (``cols``: a
         subset); returns ``(wp, last overlap)``. ``wp`` is updated in place."""
-        Qv = self._buf[:, : self._cols] if cols is None else self._buf[:, cols]
+        Qv = self.columns if cols is None else self._buf[:, cols]
         overlap = None
         for _ in range(n_passes):
             wp, overlap = block_orthogonalize_array(wp, Qv, None, comm)
         return wp, overlap
 
     def array(self):
-        """The basis as an ``(N_local, columns)`` C-contiguous array. A trimmed copy when the buffer has
-        spare capacity: a view would pin it for as long as the caller (e.g. a TRLM restart) holds it."""
+        """The basis as an ``(rows, columns)`` C-contiguous array. A trimmed copy when the buffer has
+        spare capacity: a view would pin it for as long as the caller holds it."""
         if self._buf.shape[1] == self._cols:
             return self._buf
-        return np.ascontiguousarray(self._buf[:, : self._cols])
+        return np.ascontiguousarray(self.columns)
 
 
 def _block_lanczos_array(
@@ -278,10 +304,14 @@ def _block_lanczos_array(
     tail=None,
     return_tail=False,
     local_reort=None,
+    krylov_store=None,
 ):
     """The array setup of :func:`block_lanczos`: ``h_op`` (a :class:`DistributedSparseMatrix`) applied to
     ``(N_local, p)`` blocks. The array front end of :func:`_lanczos_loop`: this function only builds
     the starting blocks and the dense Krylov store and packs the result.
+
+    ``krylov_store``: an empty :class:`DenseKrylovStore` with room for the run, which collects the Krylov basis; the
+    basis is then returned as a view of it. ``None``: the run has a store of its own and returns an array.
 
     ``tail=(q_prev, q_curr)`` resumes a non-reorthogonalized recurrence from its last two blocks -- the local
     rows of the block before the current one and of the current one, each at its own width -- with
@@ -313,6 +343,8 @@ def _block_lanczos_array(
         keep_krylov = bool(build_krylov_basis)
         if not keep_krylov and (reort or Q is not None):
             raise ValueError("build_krylov_basis=False requires reort=False and no warm-start Q")
+    if krylov_store is not None and (not keep_krylov or Q is not None or len(krylov_store)):
+        raise ValueError("krylov_store must be empty, for a run that starts afresh and keeps its Krylov basis")
     cdef int N
     cdef int n
     if tail is not None:
@@ -339,7 +371,7 @@ def _block_lanczos_array(
         q_prev = np.zeros((N, n), dtype=complex, order='C')
         q_curr = np.ascontiguousarray(psi0 if psi0.ndim == 2 else psi0.reshape(-1, 1))
         if keep_krylov:
-            store = DenseKrylovStore(N)
+            store = DenseKrylovStore(N) if krylov_store is None else krylov_store
             store.append_block(q_curr)
 
     if max_iter is None:
@@ -405,7 +437,7 @@ def _block_lanczos_array(
     # columns see identical data. The blocks recorded before each narrowing (deflated_tail) come
     # first, so those trailing columns are unchanged.
     if keep_krylov:
-        res_Q = store.array()
+        res_Q = store.array() if krylov_store is None else store.columns
     elif deflated_tail:
         res_Q = np.ascontiguousarray(np.hstack(deflated_tail + [q_curr]))
     else:
@@ -911,6 +943,7 @@ def block_lanczos(
     return_status=False,
     return_tail=False,
     local_reort=None,
+    krylov_store=None,
 ):
     """Block Lanczos: the one entry point, for either block representation.
 
@@ -932,8 +965,9 @@ def block_lanczos(
     ``"diverged"``, ``"max_iter"`` or ``"frozen"``) and, for arrays, the resumable ``(q_prev, q_curr)``
     tail (``return_tail``).
 
-    Array-only: ``tail`` (resume a non-reorthogonalized recurrence from its last two blocks) and
-    ``return_tail``. ManyBodyState-only: ``basis``, ``slaterWeightMin``, ``truncation_threshold`` and
+    Array-only: ``tail`` (resume a non-reorthogonalized recurrence from its last two blocks),
+    ``return_tail``, and ``krylov_store`` (an empty :class:`DenseKrylovStore` the run fills, so that whoever
+    knows the size of the Krylov space allocates it once; ``Q`` is then a view of it). ManyBodyState-only: ``basis``, ``slaterWeightMin``, ``truncation_threshold`` and
     ``krylov_dtype``; passing them with array blocks raises instead of being silently ignored.
     """
     is_array_run = (
@@ -953,10 +987,10 @@ def block_lanczos(
             psi0, h_op, converged, verbose=verbose, reort=reort, alphas=alphas_init, betas=betas_init, Q=Q_init,
             comm=comm, return_widths=return_widths, return_status=return_status, build_krylov_basis=store_krylov,
             deflate_tol=deflate_tol, max_iter=max_iter, block_widths_init=block_widths_init, locked=locked,
-            tail=tail, return_tail=return_tail, local_reort=local_reort,
+            tail=tail, return_tail=return_tail, local_reort=local_reort, krylov_store=krylov_store,
         )
-    if tail is not None or return_tail:
-        raise ValueError("tail / return_tail apply to array blocks only")
+    if tail is not None or return_tail or krylov_store is not None:
+        raise ValueError("tail / return_tail / krylov_store apply to array blocks only")
     return _block_lanczos_mbs(
         psi0, h_op, basis, converged, verbose=verbose, reort=reort, max_iter=max_iter,
         slaterWeightMin=slaterWeightMin, truncation_threshold=truncation_threshold, comm=comm,

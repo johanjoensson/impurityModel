@@ -32,10 +32,9 @@ from impurityModel.ed.manybody_basis import (
 )
 from impurityModel.ed.ManyBodyUtils import KeyIndex, ManyBodyOperator, ManyBodyState, split_diagonal
 from impurityModel.ed.memory_estimate import (
-    WINDOW_KRYLOV_COPIES,
     emit_memory_warning,
     format_bytes,
-    gs_krylov_blocks,
+    gs_krylov_bytes,
     memory_warnings_quiet,
     peak_resident_set_bytes,
     peak_rss_bytes,
@@ -1618,14 +1617,13 @@ class CIPSISolver:
         return np.ascontiguousarray(build_distributed_vector(self.basis, states).T)
 
     def _krylov_bytes(self, n_warm, num_wanted):
-        """Bytes per rank that a window solve on the current basis takes for its Krylov vectors, all copies of them,
-        warm-started from ``n_warm`` states and asked for ``num_wanted``."""
+        """Bytes per rank that a window solve on the current basis takes for its Krylov vectors and the blocks it works
+        with, warm-started from ``n_warm`` states and asked for ``num_wanted``."""
         cap = config.GS_MAX_BLOCK_WIDTH.get()
         width = self.n_random + (n_warm if cap is None else min(n_warm, cap))
         n_dets = len(self.basis)
         n_ranks = self.basis.comm.size if self.basis.is_distributed else 1
-        columns = WINDOW_KRYLOV_COPIES * width * gs_krylov_blocks(n_dets, width, num_wanted)
-        return 16 * columns * n_dets // n_ranks
+        return gs_krylov_bytes(n_dets, n_dets // n_ranks, width, num_wanted)
 
     def _eig_scale(self):
         """Energies whose magnitude sets the degeneracy tolerance's roundoff term (the last result's)."""
