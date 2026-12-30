@@ -38,6 +38,7 @@ from impurityModel.ed.memory_estimate import (
     memory_warnings_quiet,
     peak_resident_set_bytes,
     peak_rss_bytes,
+    release_freed_heap,
     reset_peak_rss,
     resident_set_bytes,
     rss_breakdown,
@@ -1046,6 +1047,7 @@ class CIPSISolver:
         memory_budget_bytes=None,
         e_pt2_tol=DEFAULT_E_PT2_TOL,
         memory_policy="tighten",
+        solve_memory=None,
     ):
         """Expand the basis variationally (CIPSI) until it stops growing.
 
@@ -1122,6 +1124,10 @@ class CIPSISolver:
             or lowers the cap; the first time the budget is exceeded a warning is printed on rank
             0 (stdout and stderr, whatever the verbosity) and ``memory_warning`` records it. Must
             be replicated across ranks.
+
+        ``solve_memory``, optional
+            The :class:`~impurityModel.ed.cipsi_budget.SolveMemory` that this expansion shares with others of the
+            same operator, on the same ranks. ``None``: it goes by its own eigensolves only.
         """
         if memory_policy not in ("tighten", "warn"):
             raise ValueError(f"memory_policy must be 'tighten' or 'warn', got {memory_policy!r}")
@@ -1157,7 +1163,9 @@ class CIPSISolver:
         refiner = CapRefiner(settle_tol, max_cap_cycles, patience=1 if settle_tol > float(cap_e_tol) else 2)
         measuring = memory_budget_bytes is not None
         if measuring:
-            solves = SolveMemory(memory_budget_bytes, self._allreduce_max(int(resident_set_bytes())))
+            release_freed_heap()
+            solves = SolveMemory() if solve_memory is None else solve_memory
+            solves.start(self._allreduce_max(int(resident_set_bytes())), memory_budget_bytes)
         cap_cycles = 0
         e0 = np.inf
         self.truncation_report = None
@@ -1182,6 +1190,8 @@ class CIPSISolver:
         while True:
             # The eigensolve belongs to the cycle the guard measures: reset the high-water mark here and
             # sample right after, since the selection round resets it again for its own transient.
+            if measuring and self.basis.size >= dense_cutoff:
+                release_freed_heap()  # see `SolveMemory`
             peak_is_own = measuring and reset_peak_rss()
             e_ref, psi_refs = self.get_eigenvectors(
                 H,
@@ -1195,6 +1205,12 @@ class CIPSISolver:
             eigensolve_peak = (peak_rss_bytes(), peak_resident_set_bytes()) if measuring else (0, 0)
             if len(e_ref) == 0:
                 break
+            if measuring:
+                # The worst rank's peak. A dense solve says nothing about a sparse one, nor does a high-water mark that
+                # some rank could not reset.
+                solve_peak = self._allreduce_max(int(eigensolve_peak[1]) if peak_is_own else _NOT_MEASURED)
+                if self.basis.size >= dense_cutoff and solve_peak < _NOT_MEASURED:
+                    solves.note(self.basis.size, solve_peak, self._krylov_held)
             e0 = float(np.min(e_ref))
             if self.basis.is_distributed:
                 # Rank 0's value on every rank: the refiner's snapshot and its restore (collectives) decide on it,
@@ -1235,12 +1251,8 @@ class CIPSISolver:
             if measuring:
                 p_now = _psi_ref_width(psi_refs)
                 p_next = 1 if lowest else _manifold_request(p_now, self._prev_kept)
-                # The worst rank's peak. A dense solve says nothing about a sparse one, nor does a high-water mark that
-                # some rank could not reset.
-                solve_peak = self._allreduce_max(int(eigensolve_peak[1]) if peak_is_own else _NOT_MEASURED)
-                if old_size >= dense_cutoff and solve_peak < _NOT_MEASURED:
-                    solves.note(old_size, solve_peak, self._krylov_held)
-                largest_solve = solves.largest_basis(0 if lowest else self._krylov_bytes(p_now, p_next) / old_size)
+                krylov_per_det = 0 if lowest else self._krylov_bytes(p_now, p_next) / old_size
+                largest_solve = solves.largest_basis(old_size, krylov_per_det)
                 if guard.threshold <= max(largest_solve, old_size):
                     largest_solve = np.inf  # the cap keeps the basis small enough; at the cap it does not grow
                 affordable_growth = _memory_growth_bound(memory_budget_bytes, old_size, p_now, p_next, largest_solve)

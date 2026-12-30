@@ -198,36 +198,46 @@ class MemoryGuard:
 
 
 class SolveMemory:
-    """What the sparse eigensolves of one expansion peaked at, and how large a basis the next one may have.
+    """What the sparse eigensolves so far have taken, and how large a basis the next one may have.
 
-    A solve peaks at a constant plus so many bytes per determinant: SrMnO3 on one rank, 500 to 72,000 determinants,
-    105 MiB + 12.1 KiB each, within 10 MiB. Two solves on clearly different bases tell the two apart; until there are
-    two, all that a solve took above what the process held before counts as per determinant, which errs on the low
-    side. The Krylov store is left out of the measured peaks and priced on its own: it follows the number of states
-    asked for, which may multiply from one cycle to the next, and the matrix does not.
+    A solve takes so many bytes per determinant on top of what the process holds when the expansion starts. How many
+    varies by a factor of two between solves on the same basis: with 22,331 determinants of CrI3 one took 38 MiB and
+    another 79, depending on how long it iterates. So the next one is priced at the most that any solve has taken on a
+    basis at least a third as large. (On a much smaller one, what does not grow with the basis would count as well.)
+
+    The expansions of one sector share an object. One that continues a class starts on a large basis and has only a
+    first solve of its own to go by.
+
+    What a solve took only shows if freed memory was handed back to the system before it. Otherwise the solve refills
+    that first, and seems to take nothing.
+
+    The Krylov store is left out of what was measured and priced on its own: it follows the number of states asked
+    for, which may multiply from one cycle to the next, and the matrix does not.
 
     Every argument is the same on all ranks, and so is the answer.
     """
 
-    def __init__(self, budget_bytes, start_bytes):
-        self.budget_bytes = budget_bytes
-        self._solves = [(0, start_bytes)]  # a solve of nothing
+    def __init__(self):
+        self._held = 0
+        self._budget = np.inf
+        self._solves = []
+
+    def start(self, held_bytes, budget_bytes):
+        """An expansion starts, in a process that holds ``held_bytes`` and may take ``budget_bytes``."""
+        self._held, self._budget = held_bytes, budget_bytes
 
     def note(self, n_dets, peak_bytes, krylov_bytes):
         """Record a solve on ``n_dets`` determinants: the resident set it peaked at, and its Krylov store."""
-        self._solves.append((n_dets, peak_bytes - krylov_bytes))
+        self._solves.append((n_dets, (peak_bytes - krylov_bytes - self._held) / n_dets))
 
-    def largest_basis(self, krylov_per_det):
-        """The largest basis whose solve is predicted to stay inside the budget, with a Krylov store of
-        ``krylov_per_det`` bytes per determinant; ``inf`` when that cannot be told."""
-        n_dets, peak = self._solves[-1]
-        if not n_dets:
-            return np.inf
-        n_before, peak_before = [solve for solve in self._solves if 3 * solve[0] <= 2 * n_dets][-1]
-        per_det = (peak - peak_before) / (n_dets - n_before)
-        constant = peak - per_det * n_dets
-        per_det += krylov_per_det
-        return (self.budget_bytes - constant) / per_det if per_det > 0 else np.inf
+    def largest_basis(self, n_dets, krylov_per_det):
+        """The largest basis whose solve is expected to stay inside the budget, seen from one of ``n_dets``
+        determinants and with a Krylov store of ``krylov_per_det`` bytes per determinant; ``inf`` when that cannot
+        be told."""
+        taken = [per_det for n, per_det in self._solves if 3 * n >= n_dets]
+        # A solve that did not need its whole store may have taken less than the store's price: count the store alone.
+        per_det = max(0.0, *taken) + krylov_per_det if taken else 0.0
+        return (self._budget - self._held) / per_det if per_det > 0 else np.inf
 
 
 class CapRefiner:

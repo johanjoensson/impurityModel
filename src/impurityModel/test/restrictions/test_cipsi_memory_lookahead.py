@@ -66,23 +66,26 @@ def _hamiltonian():
 
 class _FakeMemory:
     """RSS samplers that report a selection-round transient of ``bytes_per_det`` per determinant
-    of the basis the round runs on, above a flat ``floor``. Installed into ``cipsi_solver``'s
+    of the basis the round runs on, above a flat ``floor``. ``freed`` more is resident although nobody uses it,
+    until it is handed back to the system. Installed into ``cipsi_solver``'s
     namespace so only the guard's own samples are faked."""
 
     def __init__(self, monkeypatch, solver, bytes_per_det, floor=100 * MiB):
         self.solver = solver
         self.bytes_per_det = bytes_per_det
         self.floor = floor
+        self.freed = 0
         self.peak = floor
         self.resets = 0
-        monkeypatch.setattr(cipsi_solver, "resident_set_bytes", lambda: self.floor)
+        monkeypatch.setattr(cipsi_solver, "resident_set_bytes", lambda: self.floor + self.freed)
+        monkeypatch.setattr(cipsi_solver, "release_freed_heap", lambda: setattr(self, "freed", 0))
         monkeypatch.setattr(cipsi_solver, "reset_peak_rss", self._reset)
         monkeypatch.setattr(cipsi_solver, "peak_resident_set_bytes", self._peak)
 
     def _reset(self):
         self.resets += 1
         # The round about to run enumerates the candidates of the *current* basis.
-        self.peak = self.floor + self.bytes_per_det * self.solver.basis.size
+        self.peak = self.floor + self.freed + self.bytes_per_det * self.solver.basis.size
         return True
 
     def _peak(self):
@@ -138,32 +141,42 @@ def test_bound_takes_the_tighter_of_the_round_and_the_next_eigensolve():
 
 
 def test_the_eigensolves_predict_the_largest_basis():
-    solves = SolveMemory(budget_bytes=1000 * MiB, start_bytes=100 * MiB)
-    assert solves.largest_basis(0) == np.inf, "nothing has been solved"
-    # One solve: 300 MiB above the start for 1000 determinants, and the 900 MiB of room hold three times as many.
+    solves = SolveMemory()
+    solves.start(held_bytes=100 * MiB, budget_bytes=1000 * MiB)
+    assert solves.largest_basis(1000, 0) == np.inf, "nothing has been solved"
+    # 0.3 MiB for each of 1000 determinants: the 900 MiB of room hold three times as many. Another solve on the same
+    # basis took half of that, which says nothing about the next one.
     solves.note(1000, 400 * MiB, 0)
-    assert solves.largest_basis(0) == pytest.approx(3000)
-    # 1400 determinants are too close to 1000 to tell the constant part apart, 2000 are not: 100 MiB for another
-    # 1000, so 300 MiB are constant, and 7000 determinants fit beside them.
-    solves.note(1400, 440 * MiB, 0)
-    assert solves.largest_basis(0) == pytest.approx(900 / (340 / 1400))
-    solves.note(2000, 500 * MiB, 0)
-    assert solves.largest_basis(0) == pytest.approx(7000)
-    # A solve that took no more than the one before it tells nothing.
-    solves.note(4000, 500 * MiB, 0)
-    assert solves.largest_basis(0) == np.inf
+    solves.note(1000, 250 * MiB, 0)
+    assert solves.largest_basis(1000, 0) == pytest.approx(3000)
+    solves.note(2000, 900 * MiB, 0)
+    assert solves.largest_basis(2000, 0) == pytest.approx(2250)
+    # The next expansion of the sector starts with more in memory, and goes by the same solves.
+    solves.start(held_bytes=250 * MiB, budget_bytes=1000 * MiB)
+    assert solves.largest_basis(1000, 0) == pytest.approx(1875)
+    # It does not count for a basis more than three times as large as its own: part of it does not grow with the basis.
+    assert solves.largest_basis(6000, 0) == pytest.approx(1875) and solves.largest_basis(6001, 0) == np.inf
+    # A solve that seems to have taken nothing tells nothing.
+    solves.note(9000, 240 * MiB, 0)
+    assert solves.largest_basis(9000, 0) == np.inf
 
 
 def test_the_krylov_store_of_the_next_solve_is_priced_on_its_own():
     """The states asked for may multiply from one cycle to the next; the matrix does not follow them."""
-    solves = SolveMemory(budget_bytes=1000 * MiB, start_bytes=100 * MiB)
+    solves = SolveMemory()
+    solves.start(held_bytes=100 * MiB, budget_bytes=1000 * MiB)
     solves.note(1000, 400 * MiB, krylov_bytes=100 * MiB)
     solves.note(2000, 700 * MiB, krylov_bytes=200 * MiB)
-    # 0.2 MiB per determinant and 0.1 more for the store: 3000 with as many states, 1500 with five times the store,
+    # 0.2 MiB per determinant and 0.1 more for the store: 3000 with as many states, 1500 with four times the store,
     # which is less than there are now; without any store 4500.
-    assert solves.largest_basis(0.1 * MiB) == pytest.approx(3000)
-    assert solves.largest_basis(0.4 * MiB) == pytest.approx(1500)
-    assert solves.largest_basis(0) == pytest.approx(4500)
+    assert solves.largest_basis(2000, 0.1 * MiB) == pytest.approx(3000)
+    assert solves.largest_basis(2000, 0.4 * MiB) == pytest.approx(1500)
+    assert solves.largest_basis(2000, 0) == pytest.approx(4500)
+    # A solve that did without a part of its store took less than the store is priced at. The next one may need it.
+    solves = SolveMemory()
+    solves.start(held_bytes=100 * MiB, budget_bytes=1000 * MiB)
+    solves.note(1000, 150 * MiB, krylov_bytes=100 * MiB)
+    assert solves.largest_basis(1000, 0.1 * MiB) == pytest.approx(9000)
 
 
 def test_only_a_measured_round_makes_its_bound_the_cap():
@@ -244,20 +257,31 @@ def test_tight_budget_stops_growth_before_the_predicted_overrun(monkeypatch):
     assert solver.basis.size < 1024 * MiB / (40 * MiB)
 
 
-def _expand_with_costly_solves(comm, monkeypatch, bytes_per_det, **kwargs):
+def _expand_with_costly_solves(comm, monkeypatch, bytes_per_det, freed=(0, 0), hook=None, **kwargs):
     """An expansion whose rounds take nothing measurable and whose eigensolves take ``bytes_per_det(size)`` for each
-    determinant above 100 MiB. Returns the solver and the size and peak of every eigensolve."""
+    determinant above 100 MiB. Freed memory stays resident, and the next solve fills it first: what a solve took, and
+    the bytes in ``freed``, those at the start and those that every round leaves behind. Returns the solver and the
+    size and peak of every eigensolve."""
     solver = _make_solver(comm)
+    solver.cycle_hook = hook
     fake = _FakeMemory(monkeypatch, solver, 0)
-    solve, solves = solver.get_eigenvectors, []
+    fake.freed, by_round = freed
+    solve, select, solves = solver.get_eigenvectors, solver.determine_new_Dj, []
 
     def solve_and_peak(*args, **kw):
         size = solver.basis.size
-        fake.peak = fake.floor + bytes_per_det(size) * size
+        fake.freed = max(fake.freed, bytes_per_det(size) * size)
+        fake.peak = fake.floor + fake.freed
         solves.append((size, fake.peak))
         return solve(*args, **kw)
 
+    def select_and_free(*args, **kw):
+        picked = select(*args, **kw)
+        fake.freed += by_round
+        return picked
+
     monkeypatch.setattr(solver, "get_eigenvectors", solve_and_peak)
+    monkeypatch.setattr(solver, "determine_new_Dj", select_and_free)
     solver.expand(
         _hamiltonian(), Within.thermal(solver.basis.tau), de2_min=GS_DE2_MIN, dense_cutoff=1, max_cap_cycles=1, **kwargs
     )
@@ -273,6 +297,43 @@ def test_rounds_that_take_nothing_leave_room_for_the_eigensolves(comm, monkeypat
     assert free.basis.size > 7 and free.truncation_report is None
     assert solver.truncation_report["memory_bound"] and solver.basis.size == 7
     assert max(peak for _size, peak in solves) == budget
+
+
+@pytest.mark.parametrize("comm", COMMS)
+@pytest.mark.parametrize("freed", [(200, 0), (300, 0), (0, 200)], ids=["at the start", "over the budget", "by rounds"])
+def test_freed_memory_neither_hides_nor_takes_the_room(comm, freed, monkeypatch):
+    """A solve that refills what another expansion has left seems to take nothing, and the next basis to be free. If
+    that is more than the budget, the expansion would end at its first determinant. What a round has left would count
+    as the solve's."""
+    solver, solves = _expand_with_costly_solves(
+        comm, monkeypatch, lambda size: 40 * MiB, freed=[x * MiB for x in freed], memory_budget_bytes=380 * MiB
+    )
+    assert solver.basis.size == 7 and max(peak for _size, peak in solves) == 380 * MiB
+
+
+@pytest.mark.parametrize("comm", COMMS)
+def test_an_expansion_goes_by_the_solves_of_the_ones_before_it(comm, monkeypatch):
+    """The first solve of an expansion may take much less than the later ones, and it has no other of its own. The last
+    solve of an earlier one counts as well, although a hook ends that expansion there."""
+    budget, record, sizes = 380 * MiB, SolveMemory(), []  # room for 7 determinants at 40 MiB each
+
+    def stop_here(solver, *_):
+        sizes.append(solver.basis.size)
+        return True
+
+    def first_solve_cheap():
+        costs = iter([10 * MiB])
+        return lambda size: next(costs, 40 * MiB)
+
+    kwargs = {"memory_budget_bytes": budget}
+    _expand_with_costly_solves(comm, monkeypatch, lambda size: 40 * MiB, hook=stop_here, solve_memory=record, **kwargs)
+    assert len(sizes) == 1
+    monkeypatch.undo()
+    _, alone = _expand_with_costly_solves(comm, monkeypatch, first_solve_cheap(), **kwargs)
+    assert max(peak for _size, peak in alone) > budget
+    monkeypatch.undo()
+    _, informed = _expand_with_costly_solves(comm, monkeypatch, first_solve_cheap(), solve_memory=record, **kwargs)
+    assert max(peak for _size, peak in informed) <= budget
 
 
 @pytest.mark.parametrize("comm", COMMS)
