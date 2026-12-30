@@ -359,8 +359,8 @@ GS_RANKING_CAP = Knob(
     default="auto",
     group="groundstate",
     doc="""Determinant cap under which the sector certifier first *ranks* its symmetry classes. Pass 1 stops
-    a class once its basis reaches this size (the cap binds only there: nothing is truncated) and bounds
-    what it may still fall to; pass 2 continues only the classes that can still win, from their pass-1
+    a class once its basis reaches this size, or what memory allows if that is less (nothing is truncated),
+    and bounds what it may still fall to; pass 2 continues only the classes that can still win, from their pass-1
     determinants, under the full ``truncation_threshold``. On a cap-bound system (a metal) every class
     otherwise runs to the full cap before any is compared. ``auto`` (default): ``max(cap // 8, 20000)``,
     never above the cap; ``off`` ranks at the full cap (no pass-1 stop); an integer sets it. A class
@@ -481,9 +481,9 @@ GS_MEMORY_BUDGET_SAFETY = Knob(
     selection round, measures that round's own transient, and caps the admission so the *next*
     round -- whose cost scales with the basis this admission creates and with the reference-block
     width -- is predicted to fit; when it binds, the affordable size becomes the fixed budget. It
-    also keeps the next eigensolve inside, going by what the ones so far peaked at
-    (`cipsi_budget.SolveMemory`): that limits how far one round grows the basis, never to less than a
-    tenth, and does not become the fixed budget, since the next solve measures it. The look-ahead
+    also keeps the next eigensolve inside, going by the most that one of the sector's has taken per
+    determinant (`cipsi_budget.SolveMemory`): that limits how far one round grows the basis, never to
+    less than a tenth, and does not become the fixed budget, since the next solve measures it. The look-ahead
     exists because the after-the-fact trip-wire cannot catch an expansion that admits everything:
     the basis grows 5-10x per cycle, so the crashed SrMnO3 run read 2.4 GiB against a 2.5 GiB
     budget and was killed at 5.8 GiB one cycle later. The **after-the-fact** trip-wire stays as a
@@ -491,8 +491,11 @@ GS_MEMORY_BUDGET_SAFETY = Knob(
     basis size. The two overlap by construction -- the look-ahead reports a `"budget"`-reason zero
     only when the round's starting RSS is already over budget, and the trip-wire's `peak_rss` is
     never below that -- so in that case the backstop has always fired first. Both only ever
-    *tighten* a memory-derived cap, never loosen it, never touch a cap the user set, and a run
-    that stays under budget is bit-identical to one without the guard.""",
+    *tighten* a memory-derived cap, never loosen it and never touch a cap the user set. Until one of
+    them binds, the run is the one it would be without the guard. The look-ahead can bind below the
+    budget: it goes by an estimate, and prices the next round for every state the solve may return,
+    spare ones included. A symmetry class that memory stops while the classes are ranked is bounded
+    like one at the ranking cap (`GS_RANKING_CAP`), and if it can still win, improved at the size it has.""",
 )
 
 
@@ -549,10 +552,11 @@ MATVEC_APPLY_PLAN = Knob(
     for every row of the whole space. The matrix is not stored at all until the basis is final: the plan takes its place
     in memory. Measured on Dardel, groups of 64 ranks, four vectors: such a product 1450 to 243 ms for CrI3, 4145 to 218
     ms for UO2, and 310 and 206 ms per growth step to make the plan. The operator's occupation restrictions hold. `0`
-    applies the operator to one determinant after the other and computes the products from the stored matrix; so does an
-    operator plans do not work for (an interaction beyond the first 64 orbitals, more than 256 orbitals in all). The
-    results of the two differ by rounding (another order of summation). The buffers of a product are bounded by 8 MiB,
-    or `GS_MATVEC_EXCHANGE_BYTES` if that is less.""",
+    applies the operator to one determinant after the other and computes the products from the stored matrix. So does an
+    operator plans do not work for: an interaction beyond the first 64 orbitals, more than 256 orbitals in all, more
+    than 65,535 different hopping amplitudes, or as many different occupations of the interacting orbitals on one rank.
+    The results of the two differ by rounding (another order of summation). The buffers of a product are bounded by
+    8 MiB, or `GS_MATVEC_EXCHANGE_BYTES` if that is less.""",
 )
 
 

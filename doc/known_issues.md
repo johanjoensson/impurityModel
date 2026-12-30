@@ -141,6 +141,18 @@ common cut. Limits:
   union size is exact, the cut tie-breaks are not rank-invariant at 1e-16).
 - Per-block caps are not yet reduced under a memory guard to keep symmetric blocks equal.
 
+## The ground state can take more memory than its guard allows
+
+The guard (`GS_MEMORY_BUDGET_SAFETY`) leaves a quarter of the free memory unused, for two reasons:
+
+- One eigensolve can take twice as much as another on the same determinants, depending on how long it iterates. In 44
+  test runs with budgets of 140 to 600 MiB, the largest solve took 0.8 to 1.3 times what the guard allows on top of
+  what is held at the start, and in five of them up to 1.6 times.
+- It does not limit the thermal window. That starts with one solve for all its states on all its symmetry classes
+  together. An `auto` cap is sized for it, but not safely if little memory is free: LaMnO3 with 14 states took 0.7 to 0.9
+  of the free memory with 600 to 1200 MiB for each rank, all of it with 200 or 300, and 1.2 times that with 150. With
+  `truncation_threshold unlimited` it can take several times what is free.
+
 ## Sector certification ranks at a ranking cap
 
 Pass 1 of the certification stops a class once its basis reaches the ranking cap (`GS_RANKING_CAP=auto|off|N`;
@@ -151,6 +163,9 @@ cap (`sector_solver.effective_ranking_cap`, `_cap_tail`, `_ranking_contenders`).
   bound). A class whose growth was still falling steeply at the ranking cap is a contender automatically.
 - The contender set is frozen on pass-1 energies and closed under ties within both error bars, so degenerate
   partners are always re-solved together (SYM). It is the same set at every rank count.
+- A class that the measured-memory guard stops before the ranking cap is ranked at the size it has, by the same rule,
+  and carries `memory_bound`. Pass 2 improves it at that size. Rounds that memory cut short do not count towards
+  "settled": their energy drops are small because their steps are.
 - `GS_RANKING_CAP=off` restores ranking at the full cap. Seed-spin-trap models (NiO d6) are covered by the tail.
 
 ## Real-axis Σ moves at the 1e-6 level on the first run after the local-reorthogonalization upgrade
