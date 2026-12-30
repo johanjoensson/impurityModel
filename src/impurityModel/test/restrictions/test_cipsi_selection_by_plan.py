@@ -11,7 +11,7 @@ import pytest
 from impurityModel.ed import split_product
 from impurityModel.ed.cipsi_solver import CIPSISolver, _Reached
 from impurityModel.ed.manybody_basis import PackedKeys
-from impurityModel.ed.ManyBodyUtils import ManyBodyState
+from impurityModel.ed.ManyBodyUtils import ManyBodyState, SlaterDeterminant
 from impurityModel.ed.orbits import Orbits, _bits
 from impurityModel.test.basis.test_discovered_matrix import _admitted
 from impurityModel.test.basis.test_sparse_matrix_build import _basis, _operator
@@ -95,11 +95,13 @@ def test_one_rank_without_a_plan(comm, monkeypatch):
     assert solver.determine_new_Dj(np.array([-9.0]), _states(solver, 1), op, 1e-3) == want
 
 
-def test_packed_determinants_are_a_sequence_of_them():
-    dets = [*_admitted(30)]
-    packed = PackedKeys(np.array([[*det] for det in dets], dtype=np.uint64))
+@pytest.mark.parametrize("words, n_orb", [(1, 12), (2, 100)])
+def test_packed_determinants_are_a_sequence_of_them(words, n_orb):
+    """The orbits read the occupations from the words, of which there are several for more than 64 orbitals."""
+    packed = PackedKeys(np.random.default_rng(5).integers(0, 2**64, (30, words), dtype=np.uint64))
+    dets = [SlaterDeterminant(tuple(row)) for row in packed.words.tolist()]
     assert list(packed) == dets and len(packed) == 30 and packed[-1] == dets[-1]
     assert list(packed.take([4, 2])) == [dets[4], dets[2]]
     assert list(packed.take(np.arange(30) % 7 == 0)) == dets[::7]
-    np.testing.assert_array_equal(_bits(packed, 12), _bits(dets, 12))
-    assert _bits(packed.take([]), 12).shape == (0, 12)
+    np.testing.assert_array_equal(_bits(packed, n_orb), _bits(dets, n_orb))
+    assert _bits(packed.take([]), n_orb).shape == (0, n_orb)
