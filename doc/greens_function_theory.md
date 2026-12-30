@@ -563,7 +563,8 @@ I(\omega) \;=\; -\frac{1}{\pi}\, \mathrm{Im} \sum_m \frac{w_m}{Z}\,
 $$
 
 with the broadening $\Gamma$ now playing a physical role: the inverse core-hole lifetime.
-The spectroscopies differ only in $T$:
+(Background: [26] for core-level spectroscopy in general, [27] for a ligand-field model built
+from Wannier orbitals.) The spectroscopies differ only in $T$:
 
 * **PES / IPS** (photoemission / inverse photoemission): $T = c_i$ / $c^\dagger_i$ over the
   valence orbitals (`photoemission_operators`, `inverse_photoemission_operators`) — these

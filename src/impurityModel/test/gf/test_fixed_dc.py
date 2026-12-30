@@ -2421,8 +2421,8 @@ def test_the_criteria_report_the_sector_they_settled_on(criterion, call):
     A double counting is only meaningful if the following ``calc_selfenergy`` lands on the state
     it was measured against, and the charge sector is the one part of that which is a *discrete*
     choice -- a small change in the incoming hybridization can flip it. The interface persists
-    this and seeds the next solve with it (``impmod_interface``'s ``_double_counting_sector``),
-    so it has to come back out rather than being printed and discarded.
+    this and seeds the next solve with it, so it has to come back out rather than being printed
+    and discarded.
     """
     kwargs, _ = _frozen_core_kwargs()
     try:
