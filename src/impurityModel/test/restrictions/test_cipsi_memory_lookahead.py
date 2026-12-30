@@ -209,16 +209,18 @@ def test_only_a_measured_round_makes_its_bound_the_cap():
     """A round's own cost does when it bounds twice in a row, or leaves nothing. The eigensolves' prediction never does:
     the next solve measures it, and :meth:`MemoryGuard.after_cycle` goes by that."""
 
-    def guard_after(reason, *memory_caps):
+    def guard_after(reason, *memory_caps, admitted=None):
         guard = MemoryGuard(_make_solver(None).basis, 1000 * MiB, tighten=True)
-        for memory_cap in memory_caps:
-            sel = {"memory_admit_cap": memory_cap, "memory_cap_reason": reason, "n_candidates": 5000}
-            guard.after_selection(sel, old_size=1000, admit_target=None)
+        for cap in memory_caps:
+            sel = {"memory_admit_cap": cap, "memory_cap_reason": reason, "n_candidates": 5000}
+            guard.after_selection(sel | {"n_admitted": cap if admitted is None else admitted}, 1000, admit_target=None)
         return guard
 
     assert not guard_after("transient", 200).capped and guard_after("transient", 200).limited
     assert guard_after("transient", 200, 200).threshold == 1200 and guard_after("transient", 0).threshold == 1000
     assert not guard_after("eigensolve", 100, 100).capped and not guard_after("eigensolve", 100, 100).limited
+    # No symmetry orbit was as small as that: the expansion ends there, and memory is why.
+    assert guard_after("eigensolve", 100, admitted=0).limited
 
 
 # ---------------------------------------------------------------------------------------
@@ -283,12 +285,13 @@ def test_tight_budget_stops_growth_before_the_predicted_overrun(monkeypatch):
     assert solver.basis.size < 1024 * MiB / (40 * MiB)
 
 
-def _expand_with_costly_solves(comm, monkeypatch, bytes_per_det, freed=(0, 0), hook=None, **kwargs):
+def _expand_with_costly_solves(comm, monkeypatch, bytes_per_det, freed=(0, 0), ranking_cap=None, hook=None, **kwargs):
     """An expansion whose rounds take nothing measurable and whose eigensolves take ``bytes_per_det(size)`` for each
     determinant above 100 MiB. Freed memory stays resident, and the next solve fills it first: what a solve took, and
     the bytes in ``freed``, those at the start and those that every round leaves behind. Returns the solver and the
     size and peak of every eigensolve."""
-    solver = _make_solver(comm)
+    solver = _make_solver(comm, truncation_threshold=ranking_cap)
+    solver.stop_at_cap = ranking_cap is not None
     solver.cycle_hook = hook
     fake = _FakeMemory(monkeypatch, solver, 0)
     fake.freed, by_round = freed
@@ -360,6 +363,32 @@ def test_an_expansion_goes_by_the_solves_of_the_ones_before_it(comm, monkeypatch
     monkeypatch.undo()
     _, informed = _expand_with_costly_solves(comm, monkeypatch, first_solve_cheap(), solve_memory=record, **kwargs)
     assert max(peak for _size, peak in informed) <= budget
+
+
+@pytest.mark.parametrize("comm", COMMS)
+def test_an_expansion_can_start_under_the_cap_that_memory_set_in_an_earlier_one(comm, monkeypatch):
+    """Whatever it has free now. It improves the basis at that size and says that memory limited it."""
+    solver, _ = _expand_with_costly_solves(comm, monkeypatch, lambda size: 0, memory_budget_bytes=2**60, memory_cap=7)
+    assert solver.basis.size == solver.basis.truncation_threshold == 7
+    assert solver.truncation_report["memory_bound"] and solver.truncation_report["cap_bound"]
+
+
+@pytest.mark.parametrize("comm", COMMS)
+def test_a_class_that_is_ranked_ends_where_memory_stops_it(comm, monkeypatch):
+    """Nothing is swapped at a cap while a class is ranked. It used to go on by one determinant per round, over the
+    budget all along, until its energy hardly moved and it counted as settled."""
+    solver, solves = _expand_with_costly_solves(
+        comm, monkeypatch, lambda size: (10 if size < 5 else 200) * MiB, ranking_cap=1000, memory_budget_bytes=600 * MiB
+    )
+    over = [size for size, peak in solves if peak >= 600 * MiB]
+    assert over == [solver.basis.size] and solver.basis.size < 20, "20 determinants are all there are"
+    assert solver.truncation_report["memory_bound"] and solver.truncation_report["cap_bound"]
+    # What the last round had picked stays out as well, so the estimate of what is missing counts it.
+    last, report = solver.last_selection, solver.convergence_report
+    assert last["n_candidates"] > 0 and last["n_admitted"] == 0
+    assert report["residual_pt2"] == last["scored_pt2"] == solver.truncation_report["residual_pt2"] > 0
+    assert last["discarded_de2_mass"] == pytest.approx(last["scored_pt2"] - last["subthreshold_de2_mass"])
+    assert report["residual_is_current"] and report["limited_by"] == "memory"
 
 
 @pytest.mark.parametrize("comm", COMMS)

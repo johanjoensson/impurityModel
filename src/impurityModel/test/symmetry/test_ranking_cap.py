@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 from mpi4py import MPI
 
-from impurityModel.ed import sector_certify
+from impurityModel.ed import cipsi_solver, sector_certify
 from impurityModel.ed.cipsi_solver import CIPSISolver
 from impurityModel.ed.manybody_basis import PackedKeys
 from impurityModel.ed.sector_certify import (
@@ -155,6 +155,69 @@ def test_pass_1_stops_at_the_ranking_cap_pass_2_reaches_the_full_cap_and_the_win
     assert winner.truncation_threshold == basis.truncation_threshold
     uncapped = certify_sector(h_op, basis, plan, expand_kwargs=EXPAND, dense_cutoff=1000, slater_weight_min=0)[0]
     assert float(np.min(es)) == pytest.approx(float(np.min(uncapped)), abs=1e-9)
+
+
+@pytest.mark.parametrize("comm", COMMS)
+@pytest.mark.parametrize("peak_in_pass_2", [10, 2000], ids=["short in pass 1", "short in both"])
+def test_a_class_that_memory_stops_in_pass_1_is_bounded_like_one_at_the_ranking_cap(comm, peak_in_pass_2, monkeypatch):
+    """Its energy may be far from converged, so its own PT2 does not bound it. Pass 2 improves it at the size it has:
+    a first solve that takes little is no reason to let it grow again."""
+    h_op = _hamiltonian()
+    basis = _seed(h_op, comm)
+    plan = certification_plan(h_op, basis)
+    ranking, seen, real = [False], [], sector_certify._expand_job
+
+    def spy(*args, rank=False, **kwargs):
+        ranking[0] = rank
+        out = real(*args, rank=rank, **kwargs)
+        ranking[0] = False
+        seen.append((rank, out[0]))
+        return out
+
+    monkeypatch.setattr(sector_certify, "_expand_job", spy)
+    monkeypatch.setattr(cipsi_solver, "reset_peak_rss", lambda: True)
+    monkeypatch.setattr(cipsi_solver, "resident_set_bytes", lambda: 10)
+    monkeypatch.setattr(cipsi_solver, "peak_resident_set_bytes", lambda: 2000 if ranking[0] else peak_in_pass_2)
+    es, *_, verdicts = certify_sector(
+        h_op, basis, plan, expand_kwargs=EXPAND | {"memory_budget_bytes": 1000}, dense_cutoff=1000, slater_weight_min=0,
+        ranking_cap=1000,
+    )  # fmt: skip
+    pass_1 = [v for ranked, v in seen if ranked]
+    assert pass_1 and all(v.ranked and v.memory_bound and v.bound_source == "memory" for v in pass_1)
+    tails = [sector_certify.RANK_KAPPA * v.cap_pt2 for v in pass_1]
+    assert min(tails) > 0.1 and [v.energy - v.lower for v in pass_1] == pytest.approx(tails)
+    winning = min(verdicts, key=lambda v: v.energy)
+    before = next(v for v in pass_1 if v.job == winning.job)
+    assert not winning.ranked and winning.memory_bound and winning.n_dets == before.n_dets
+    assert float(np.min(es)) == winning.energy <= before.energy + 1e-12
+
+
+@pytest.mark.parametrize("cut, votes", [([], 4), ([1], 5), ([0, 1, 2, 3, 4, 5, 6], 7)], ids=["none", "one", "all"])
+def test_rounds_that_memory_cut_short_do_not_settle_a_class(cut, votes, monkeypatch):
+    """Their drops are small because their steps are."""
+    h_op = _hamiltonian()
+    basis = _seed(h_op, None)
+    plan = certification_plan(h_op, basis)
+    energies = [-1.0, -1.0005, -1.0009, -1.0012, -1.0014, -1.0015, -1.00155]
+    voted = []
+
+    def scripted(self, H, manifold, **_):
+        _es, self.psi_refs = self.get_eigenvectors(H, manifold)
+        self.stopped_early, self.truncation_report = False, None
+        self.convergence_report = {"residual_pt2": 0.0, "converged": False}
+        for i, energy in enumerate(energies):
+            left_out = {"n_admitted": 3, "memory_admit_cap": 3} if i in cut else {"n_admitted": 9}
+            self.last_selection = {"n_candidates": 9, "scored_pt2": 0.0, "residual_pt2": 0.0} | left_out
+            voted.append(i)
+            if self.cycle_hook(self, np.array([energy]), self.psi_refs):
+                self.stopped_early = True
+                break
+
+    monkeypatch.setattr(CIPSISolver, "expand", scripted)
+    verdict = sector_certify._expand_job(
+        h_op, basis, plan, plan.jobs[0], {}, EXPAND, 1000, 0, None, rank=True, ranking_cap=1000
+    )[0]
+    assert len(voted) == votes and verdict.ranked == (votes < len(energies))
 
 
 @pytest.mark.mpi

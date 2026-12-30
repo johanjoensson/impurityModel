@@ -1049,6 +1049,7 @@ class CIPSISolver:
         e_pt2_tol=DEFAULT_E_PT2_TOL,
         memory_policy="tighten",
         solve_memory=None,
+        memory_cap=None,
     ):
         """Expand the basis variationally (CIPSI) until it stops growing.
 
@@ -1129,6 +1130,11 @@ class CIPSISolver:
         ``solve_memory``, optional
             The :class:`~impurityModel.ed.cipsi_budget.SolveMemory` that this expansion shares with others of the
             same operator, on the same ranks. ``None``: it goes by its own eigensolves only.
+
+        ``memory_cap``, optional
+            The size at which memory has stopped an earlier expansion of this basis. This one starts under that cap,
+            as if it had set it itself: it improves the basis at that size and reports that memory limited it. Must
+            be replicated across ranks.
         """
         if memory_policy not in ("tighten", "warn"):
             raise ValueError(f"memory_policy must be 'tighten' or 'warn', got {memory_policy!r}")
@@ -1149,7 +1155,7 @@ class CIPSISolver:
                     f"memory_budget_bytes is set on {n_budgeted} of {self.basis.comm.size} ranks; it must be "
                     "None on all or an int on all (a rank-local GS_MEMORY_BUDGET_SAFETY read?)"
                 )
-        guard = MemoryGuard(self.basis, memory_budget_bytes, tighten=memory_policy == "tighten")
+        guard = MemoryGuard(self.basis, memory_budget_bytes, tighten=memory_policy == "tighten", memory_cap=memory_cap)
         discarded_total = 0.0
         orbit_stalled = False
         self.stopped_early = False
@@ -1314,6 +1320,14 @@ class CIPSISolver:
             cycle += 1
             guard.after_cycle(charged_peak, anon_rss, shmem_rss)
 
+            if self.stop_at_cap and guard.tightened and self.basis.size + n_new > guard.threshold:
+                # Memory holds this class below its ranking cap. Nothing is swapped at a cap while a class is only
+                # ranked, so this is as far as it gets, and what the round has just picked stays out.
+                discarded_total += self._refuse_admission()
+                guard.note_truncation(self.basis.size + n_new)
+                residual_current = True
+                break
+
             truncated = False
             if guard.capped and not self.stop_at_cap and self.basis.size + n_new > guard.threshold:
                 # Fixed-budget cycle: make room by dropping the currently least important determinants
@@ -1394,6 +1408,14 @@ class CIPSISolver:
 
         if self.basis.verbose and (self.basis.comm is None or self.basis.comm.rank == 0):
             print(f"After expansion, the basis contains {self.basis.size} elements.", flush=True)
+
+    def _refuse_admission(self):
+        """The last round's admission does not take place after all: correct its record, and return the importance of
+        what now stays out as well."""
+        sel = self.last_selection
+        refused = sel["scored_pt2"] - sel["residual_pt2"]
+        sel.update(n_admitted=0, discarded_de2_mass=sel["discarded_de2_mass"] + refused, residual_pt2=sel["scored_pt2"])
+        return refused
 
     def _cycle_memory(self, eigensolve_peak, cycle):
         """``(charged_peak, peak_rss, anon_rss, shmem_rss, local_min, local_max)`` for the cycle just run, and its
