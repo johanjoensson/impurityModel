@@ -373,6 +373,15 @@ def test_an_expansion_can_start_under_the_cap_that_memory_set_in_an_earlier_one(
     assert solver.truncation_report["memory_bound"] and solver.truncation_report["cap_bound"]
 
 
+@pytest.mark.mpi
+@pytest.mark.skipif(MPI.COMM_WORLD.size == 1, reason="needs a rank that differs from another")
+def test_the_rank_whose_eigensolves_take_the_most_decides_for_all(monkeypatch):
+    comm = MPI.COMM_WORLD
+    cost = (40 if comm.rank == comm.size - 1 else 1) * MiB
+    solver, _ = _expand_with_costly_solves(comm, monkeypatch, lambda size: cost, memory_budget_bytes=380 * MiB)
+    assert comm.allgather(int(solver.basis.size)) == [7] * comm.size
+
+
 @pytest.mark.parametrize("comm", COMMS)
 def test_a_class_that_is_ranked_ends_where_memory_stops_it(comm, monkeypatch):
     """Nothing is swapped at a cap while a class is ranked. It used to go on by one determinant per round, over the

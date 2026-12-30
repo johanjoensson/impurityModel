@@ -6,11 +6,14 @@ the boundary ranking admits exactly the free slots, and the memory guard counts 
 handed back to the system.
 """
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
 from impurityModel.ed import gf_primitives
 from impurityModel.ed.gf_primitives import SupportDecisions, SupportPolicy
+from impurityModel.ed.gf_recurrence import _Admission
 from impurityModel.test.gf.test_gf_lanczos_pruning import _seed_basis
 from impurityModel.test.support.comms import COMMS
 
@@ -56,3 +59,19 @@ def test_the_guard_hands_freed_memory_back_before_it_calls_a_unit_full(comm, fre
     held[0] = 99
     assert d.over_memory_budget() is False and len(calls) == 1, "under the budget nothing has to be handed back"
     assert d.over_memory_budget(to_come=freed + 1 if rank == 0 else 0) is True, "what is to come counts"
+
+
+@pytest.mark.parametrize("scorer, to_come", [(None, 70), (30, 40), (90, 0)], ids=["alone", "goes first", "is larger"])
+def test_a_growing_unit_counts_the_columns_it_has_yet_to_store(scorer, to_come):
+    """Less the accumulator of the second-order rule, which is gone before they come."""
+    asked = []
+    decisions = SimpleNamespace(
+        over_memory_budget=lambda more: asked.append(more) or True, freeze_on_memory=lambda: asked.append("frozen")
+    )
+    support = SimpleNamespace(
+        decisions=decisions,
+        matrix=SimpleNamespace(pending_bytes=70),
+        scorer=None if scorer is None else SimpleNamespace(nbytes=scorer),
+    )
+    admitted = _Admission(support, 0.0)._decide(np.arange(3), np.ones((3, 2)), None)
+    assert asked == [to_come, "frozen"] and len(admitted) == 0
