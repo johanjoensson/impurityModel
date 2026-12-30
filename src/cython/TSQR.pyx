@@ -548,7 +548,8 @@ def tsqr(A, comm=None, double scale=1.0, Py_ssize_t panel_rows=PANEL_ROWS, bint 
         Communicator over which the rows are distributed. ``None`` for a serial block.
     scale : float
         Reference for the *breakdown* test: the block is declared numerically zero when
-        :math:`\sigma_{\max} \le` ``BREAKDOWN_TOL * scale``. Pass ``~||H||`` for a Lanczos
+        :math:`\sigma_{\max} \le` ``BREAKDOWN_TOL * scale``, and a single direction is dropped
+        when its own :math:`\sigma_k` is. Pass ``~||H||`` for a Lanczos
         residual block (a residual is zero when it is negligible against the operator, not
         against 1); leave at ``1.0`` for a block whose columns are already O(1).
     panel_rows : int
@@ -556,7 +557,8 @@ def tsqr(A, comm=None, double scale=1.0, Py_ssize_t panel_rows=PANEL_ROWS, bint 
     refine : bool
         Allow the conditional second pass. ``False`` inside the recursion.
     deflate_tol : float
-        Rank floor: a direction is deflated when ``sigma_k <= deflate_tol * sigma_max``.
+        Rank floor: a direction is deflated when ``sigma_k <= deflate_tol * sigma_max``
+        (or when it is zero against ``scale``).
         Negative (the default) means :data:`DEFLATE_TOL`, which is set to resolve directions
         down to the factorization's own noise. Callers whose blocks are *structurally*
         rank-deficient -- the transition-operator seed blocks of the spectroscopies, whose
@@ -600,7 +602,9 @@ def tsqr(A, comm=None, double scale=1.0, Py_ssize_t panel_rows=PANEL_ROWS, bint 
     cdef double s_max = float(sv[0]) if sv.size else 0.0
     if s_max <= BREAKDOWN_TOL * scale:
         return None, None, 0, sv
-    cdef Py_ssize_t k = int(np.count_nonzero(sv > deflate_tol * s_max))
+    # The second floor is the breakdown test per direction: in a block that is itself almost zero, rounding noise is
+    # far above `deflate_tol * s_max`, and keeping it as a direction costs the Krylov basis its orthogonality.
+    cdef Py_ssize_t k = int(np.count_nonzero(sv > max(deflate_tol * s_max, BREAKDOWN_TOL * scale)))
     if k == 0:                       # unreachable: sv[0] > 0 always survives its own floor
         return None, None, 0, sv
 
