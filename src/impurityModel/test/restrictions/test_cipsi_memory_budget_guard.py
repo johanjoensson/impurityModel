@@ -22,6 +22,7 @@ from impurityModel.ed.groundstate import GS_DE2_MIN
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, SlaterDeterminant
 from impurityModel.ed.node_memory import MemoryLimit, Room
+from impurityModel.test.support.memory import PretendProcess
 
 IMPURITY_ORBITALS = {0: [[0, 1]]}
 BATH_STATES = ({0: [[2, 3]]}, {0: [[4, 5]]})
@@ -177,7 +178,7 @@ def test_the_guard_fires_once_and_does_not_ratchet_the_cap_down(monkeypatch):
         return real_eigenvectors(self, *args, **kwargs)
 
     monkeypatch.setattr(_cs.CIPSISolver, "get_eigenvectors", counting_eigenvectors)
-    monkeypatch.setattr(MemoryLimit, "peak", lambda self: 0 if cycles["n"] <= 2 else limit * 2)
+    monkeypatch.setattr(MemoryLimit, "peak", lambda self, since=None: 0 if cycles["n"] <= 2 else limit * 2)
 
     H = _hamiltonian()
     all_dets = [_det(occ) for occ in itertools.combinations(range(N_SPIN_ORBITALS), N_ELECTRONS)]
@@ -263,29 +264,17 @@ def test_a_user_cap_is_kept_mpi():
 def test_the_trip_wire_sees_a_peak_that_happens_during_the_eigensolve(monkeypatch):
     """The selection round resets the high-water mark to measure its own transient; a spike that
     lives only inside the eigensolve (at scale ~95% of an expansion's cost) was wiped by that reset
-    before the trip-wire looked. Modelled directly: the fake high-water mark is huge only between an
-    eigensolve and the next reset."""
-    from impurityModel.ed import cipsi_solver as _cs
-
-    limit = 1 << 40
-    state = {"spiked": False}
-    real_eigenvectors = _cs.CIPSISolver.get_eigenvectors
+    before the trip-wire looked."""
+    process = PretendProcess(monkeypatch, held=100)
+    real_eigenvectors = CIPSISolver.get_eigenvectors
 
     def spiking_eigenvectors(self, *args, **kwargs):
-        result = real_eigenvectors(self, *args, **kwargs)
-        state["spiked"] = True
-        return result
+        process.spike(300)
+        return real_eigenvectors(self, *args, **kwargs)
 
-    def fake_reset():
-        state["spiked"] = False
-        return True
-
-    monkeypatch.setattr(_cs.CIPSISolver, "get_eigenvectors", spiking_eigenvectors)
-    monkeypatch.setattr(_cs, "reset_peak_rss", fake_reset)
-    monkeypatch.setattr(MemoryLimit, "peak", lambda self: limit * 2 if state["spiked"] else 0)
-
+    monkeypatch.setattr(CIPSISolver, "get_eigenvectors", spiking_eigenvectors)
     solver = _make_solver(None)
-    solver.expand(_hamiltonian(), Within.thermal(solver.basis.tau), de2_min=GS_DE2_MIN, memory=MemoryLimit(limit))
+    solver.expand(_hamiltonian(), Within.thermal(solver.basis.tau), de2_min=GS_DE2_MIN, memory=MemoryLimit(200))
     assert solver.truncation_report is not None and solver.truncation_report["memory_bound"]
 
 
@@ -356,7 +345,7 @@ def _expand_with_peak(monkeypatch, peak_from_cycle, limit=1 << 40, cap=10**6):
         cycles["n"] += 1
         return real_eigenvectors(self, *args, **kwargs)
 
-    def fake_peak(self):
+    def fake_peak(self, since=None):
         return 0 if peak_from_cycle is None or cycles["n"] < peak_from_cycle else limit * 2
 
     monkeypatch.setattr(_cs.CIPSISolver, "get_eigenvectors", counting_eigenvectors)
@@ -440,7 +429,7 @@ def test_a_shared_pool_is_no_reason_to_stop(monkeypatch):
     unguarded.expand(_hamiltonian(), Within.thermal(unguarded.basis.tau), de2_min=GS_DE2_MIN)
     assert unguarded.basis.size > 1, "the toy must grow, or a pinned seed proves nothing"
 
-    monkeypatch.setattr(node_memory, "peak_rss_bytes", lambda: own + pool)
+    monkeypatch.setattr(node_memory, "peak_rss_bytes", lambda since=None: own + pool)
     monkeypatch.setattr(node_memory, "current_rss_bytes", lambda: own + pool)
     monkeypatch.setattr(node_memory, "rss_breakdown", lambda: {"anon": own, "file": 0, "shmem": pool})
     monkeypatch.setattr(node_memory, "node_shmem_bytes", lambda: pool)
@@ -464,7 +453,7 @@ def test_a_rank_that_holds_more_than_the_others_does_not_stop_them(monkeypatch):
     for held, stops in (([1.8] + [0.1] * (comm.size - 1), False), ([1.8] + [1.1] * (comm.size - 1), True)):
         mine = int(held[comm.rank] * limit)
         monkeypatch.setattr(MemoryLimit, "held", lambda self, mine=mine: mine)
-        monkeypatch.setattr(MemoryLimit, "peak", lambda self, mine=mine: mine)
+        monkeypatch.setattr(MemoryLimit, "peak", lambda self, since=None, mine=mine: mine)
         solver = _make_solver(comm)
         memory = MemoryLimit(limit, node_ranks=comm.size)
         solver.expand(_hamiltonian(), Within.thermal(solver.basis.tau), de2_min=GS_DE2_MIN, memory=memory)

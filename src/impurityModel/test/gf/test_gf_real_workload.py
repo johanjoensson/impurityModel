@@ -74,7 +74,7 @@ def _phase_timers(phases):
                 seconds = time.perf_counter() - t0
                 phases[name] = phases.get(name, 0.0) + seconds
                 # The high-water mark as each phase ends attributes a rank's peak to a phase.
-                peaks_after.setdefault(name, peak_rss_bytes())
+                peaks_after.setdefault(name, peak_rss_bytes(0))
                 if name == "gf_units":
                     # _block_green_group records one gf_unit_memory note per unit (collective, so
                     # it is there on every rank of the color); pair it with the unit's time.
@@ -156,7 +156,7 @@ def test_real_workload_selfenergy():
     wall = time.perf_counter() - t0
     all_phases = comm.gather(phases, root=0)
 
-    peaks = comm.gather(peak_rss_bytes(), root=0)
+    peaks = comm.gather(peak_rss_bytes(0), root=0)
     if comm.rank == 0:
         print(
             f"\n[real-workload] {workload['label']} ({name}) "

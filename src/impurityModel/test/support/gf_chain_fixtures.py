@@ -43,11 +43,13 @@ def chain_seeds():
     ]
 
 
-def run_chain(comm=None, op=None, reort=None, verbose=False, cap=CAP, slater_min=0.0, kernel=None, **kernel_kw):
-    """``block_Green_sparse`` on the chain from its two seeds: ``(alphas, betas, r, cap_info)``; ``kernel_kw``
-    (``prune_tol``, ...) goes to the kernel."""
+def run_chain(
+    comm=None, op=None, reort=None, verbose=False, cap=CAP, slater_min=0.0, kernel=None, memory=None, **kernel_kw
+):
+    """``block_Green_sparse`` on the chain from its two seeds, under the limit ``memory``: ``(alphas, betas, r,
+    cap_info)``; ``kernel_kw`` (``prune_tol``, ...) goes to the kernel."""
     basis = _basis(sorted({d for s in chain_seeds() for d in s}), comm, n_orb=N_ORB)
-    basis.truncation_threshold = cap
+    basis.truncation_threshold, basis.memory_limit = cap, memory
     full = chain_seeds()
     seeds = _redistribute_as_width1(basis, full if comm is None or comm.rank == 0 else None, len(full))
     info = {}

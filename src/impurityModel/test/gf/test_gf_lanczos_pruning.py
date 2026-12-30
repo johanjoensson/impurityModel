@@ -204,7 +204,7 @@ def test_the_memory_is_measured_once_per_admission_and_freezes_the_support(monke
     proxy = SupportPolicy(_seed_basis(), 10**9)
     calls = []
 
-    monkeypatch.setattr(proxy.decisions, "out_of_memory", lambda to_come=0: calls.append(to_come) or True)
+    monkeypatch.setattr(proxy.decisions, "out_of_memory", lambda: calls.append(1) or True)
     block = ManyBodyState.from_states(_seeds())
     out = proxy._admit(block)
     assert len(calls) == 1

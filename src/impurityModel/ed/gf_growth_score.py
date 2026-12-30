@@ -28,6 +28,7 @@ from mpi4py import MPI
 from impurityModel.ed.gf_primitives import calc_G
 from impurityModel.ed.gf_shift_recycling import ShiftedGalerkin
 from impurityModel.ed.manybody_basis import collective_mass_cutoff
+from impurityModel.ed.node_memory import release_freed_heap
 from impurityModel.ed.SparseScatter import pt2_scores
 
 #: Points of the uniform scoring mesh over the unit's real-frequency window.
@@ -149,18 +150,20 @@ class GrowthScorer:
         self._forced = False
 
     def thin(self):
-        """Keep every other mesh point (31 -> 16, the ends kept), before the accumulator exists: half its memory,
-        measured on SMO unit 7 at twice the error of ``G`` for 9 % fewer rows (``pt2-accumulator-efficiency``).
-        Replicated; the caller decides it collectively."""
-        if self.acc is not None:
-            raise RuntimeError("the scoring mesh can only be thinned before the accumulator is allocated")
-        self.kept = self.kept[::2]
-        self._live = np.zeros(self.kept.size, dtype=bool)
+        """Keep every other mesh point (31 -> 16, the ends kept), once: half the accumulator's memory, measured on SMO
+        unit 7 at twice the error of ``G`` for 9 % fewer rows (``pt2-accumulator-efficiency``). The points that stay
+        carry on as if nothing had happened. Replicated; the caller decides it collectively."""
+        stays = np.zeros(self.kept.size, dtype=bool)
+        stays[::2] = True
+        self._keep(stays)
         self.thinned = True
 
-    def has_stash(self):
-        """Whether a matvec output is waiting to be folded (replicated: set on every unfrozen apply)."""
-        return self._stash is not None
+    def _keep(self, stays):
+        """Go on with the mesh points of the mask ``stays`` alone, and give back the memory of the others."""
+        if self.acc is not None:
+            self.acc.keep(stays)
+            release_freed_heap()
+        self.kept, self._live = self.kept[stays], self._live[stays]
 
     @property
     def zs(self):
@@ -254,8 +257,7 @@ class GrowthScorer:
         if self._seen >= self.drop_blocks:
             self.dropped = True
             if not self._live.all():
-                self.acc.keep(self._live)
-                self.kept = self.kept[self._live]
+                self._keep(self._live)
 
     def quiet(self, retained=None):
         """Whether the growth is over (replicated): the blocks since the last activity (an admission from a frontier
@@ -267,10 +269,16 @@ class GrowthScorer:
         last = max(self.last_active or 0, self.last_rise or 0)
         return self.blocks - last >= max(PT2_QUIET_BLOCKS, last)
 
+    def bytes_for(self, n_rows, width):
+        """What the accumulator takes for ``n_rows`` rows of this rank; before it exists, for a recurrence that starts
+        with blocks of ``width`` columns."""
+        columns = 2 * width if self.acc is None else self.acc.columns
+        return n_rows * self.kept.size * columns * np.dtype(PT2_ACC_DTYPE).itemsize
+
     @property
-    def nbytes(self):
-        """What the accumulator holds on this rank."""
-        return 0 if self.acc is None else self.acc.nbytes
+    def held_bytes(self):
+        """What the accumulator holds on this rank: the rows in use."""
+        return 0 if self.acc is None else self.bytes_for(self.acc.n_rows, 0)
 
     def release(self):
         """Drop the accumulator, the stash, the queue and the coefficient lists (GBs on a large unit); the counters

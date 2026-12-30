@@ -115,18 +115,15 @@ def test_a_unit_that_reaches_a_quarter_of_its_cap_is_not_priced_at_the_cap(monke
     assert report["n_dets"] == 4 * 2_600_000
 
 
-def test_a_second_order_unit_that_does_not_fit_at_the_growth_price_is_priced_at_its_seeds(monkeypatch):
+def test_a_second_order_unit_is_priced_at_its_seeds(monkeypatch):
     """The rule needs the frontier rows: rather than lose it to ``retained`` (and the amplitude trickle: SMO unit 5,
     2,387 growth blocks against unit 12's 536 under the rule), the unit runs discovered until its memory is used up."""
     mode, report = _heavy_unit(monkeypatch, 1.0)
     assert (mode, report["priced_from"]) == ("retained", "4 x the seeds"), "premise: the growth price refuses"
-    mode, report = _heavy_unit(monkeypatch, 1.0, pt2=True)
-    assert mode == "discovered" and report["priced_from"].startswith("the seeds")
-    assert report["n_dets"] == 2_600_000 and report["room"].left > 0
-    mode, report = _heavy_unit(monkeypatch, 3.1, pt2=True)
-    assert report["priced_from"] == "4 x the seeds", "a unit that fits at the growth price is not re-priced"
-    mode, report = _heavy_unit(monkeypatch, 0.3, pt2=True)
-    assert mode == "retained" and report["priced_from"] == "4 x the seeds", "nothing fits even at the seeds"
+    for left, expected in ((1.0, "discovered"), (3.1, "discovered"), (0.3, "retained")):
+        mode, report = _heavy_unit(monkeypatch, left, pt2=True)
+        assert mode == expected and report["priced_from"].startswith("the seeds;")
+        assert report["n_dets"] == 2_600_000 and (report["room"].left > 0) == (expected == "discovered")
 
 
 # --- the ranks --------------------------------------------------------------------------------------------------------

@@ -920,7 +920,7 @@ class CIPSISolver:
         measure = affordable_growth is not None
         if measure:
             held_at_start = memory.held()
-            peak_is_own = reset_peak_rss()
+            peak_is_own = reset_peak_rss() is not None
         reached = self._reached_by_plan(H, psi_ref, slater_cutoff) if config.MATVEC_APPLY_PLAN.get() else None
         if reached is None:
             reached = self._candidates_of(H, self._apply_block_and_redistribute(H, psi_ref, slater_cutoff))
@@ -1146,11 +1146,11 @@ class CIPSISolver:
         self._prev_kept = None
         lowest = isinstance(manifold, Lowest)
         while True:
-            # The eigensolve belongs to the cycle the guard measures: reset the high-water mark here and
-            # sample right after, since the selection round resets it again for its own transient.
+            # The eigensolve belongs to the cycle the guard measures; the selection round resets the high-water mark
+            # again for its own transient.
             if measuring and self.basis.size >= dense_cutoff:
                 release_freed_heap()  # see `SolveMemory`
-            peak_is_own = measuring and reset_peak_rss()
+            cycle_start = reset_peak_rss() if measuring else None
             e_ref, psi_refs = self.get_eigenvectors(
                 H,
                 manifold,
@@ -1158,15 +1158,13 @@ class CIPSISolver:
                 slaterWeightMin=slaterWeightMin,
                 psi_refs=psi_refs,
             )
-            # Both measures: VmHWM for the cycle report, and that of the limit.
-            eigensolve_peak = (peak_rss_bytes(), memory.peak()) if measuring else (0, 0)
             if len(e_ref) == 0:
                 break
             if measuring:
                 # A dense solve says nothing about a sparse one, nor does a high-water mark that some rank could not
                 # reset.
-                taken = heaviest_node(self._comm, eigensolve_peak[1] - self._krylov_held - held_at_start)
-                if self._on_every_rank(peak_is_own) and self.basis.size >= dense_cutoff:
+                taken = heaviest_node(self._comm, memory.peak(cycle_start) - self._krylov_held - held_at_start)
+                if self._on_every_rank(cycle_start is not None) and self.basis.size >= dense_cutoff:
                     solves.note(self.basis.size, taken)
             e0 = float(np.min(e_ref))
             if self.basis.is_distributed:
@@ -1248,7 +1246,7 @@ class CIPSISolver:
                     subthreshold_de2_mass=float(sel.get("subthreshold_de2_mass", 0.0)),
                     residual_pt2=float(sel.get("residual_pt2", 0.0)),
                 )
-            peak_room, peak_rss, anon_rss, shmem_rss, local_min, local_max = self._cycle_memory(eigensolve_peak, cycle)
+            peak_room, peak_rss, anon_rss, shmem_rss, local_min, local_max = self._cycle_memory(cycle_start, cycle)
             if self.basis.comm is None or self.basis.comm.rank == 0:
                 _heartbeat.beat(
                     f"GS expansion cycle {cycle}: {old_size:,} -> {old_size + n_new:,} determinants, "
@@ -1366,9 +1364,9 @@ class CIPSISolver:
         sel.update(n_admitted=0, discarded_de2_mass=sel["discarded_de2_mass"] + refused, residual_pt2=sel["scored_pt2"])
         return refused
 
-    def _cycle_memory(self, eigensolve_peak, cycle):
+    def _cycle_memory(self, cycle_start, cycle):
         """``(peak_room, peak_rss, anon_rss, shmem_rss, local_min, local_max)`` for the cycle just run, and its
-        trace note. ``eigensolve_peak`` is ``(VmHWM, the limit's measure)`` sampled after the cycle's eigensolve.
+        trace note. ``cycle_start`` is what the reset of the high-water mark at the cycle's start returned.
 
         ``peak_room`` is what the cycle's peak left of the limit (:class:`~impurityModel.ed.node_memory.Room`), which
         the guard goes by; ``None`` without a limit. The others are for the report: ``VmHWM`` alone cannot be
@@ -1379,8 +1377,8 @@ class CIPSISolver:
         local_count = len(self.basis.local_basis)
         peak_room = None
         if self._memory is not None:
-            peak_room = self._memory.room_beside(self._comm, max(self._memory.peak(), eigensolve_peak[1]))
-        peak_rss = max(peak_rss_bytes(), eigensolve_peak[0])
+            peak_room = self._memory.room_beside(self._comm, self._memory.peak(cycle_start))
+        peak_rss = peak_rss_bytes(cycle_start)
         rss_parts = rss_breakdown()
         anon_rss, shmem_rss = rss_parts["anon"], rss_parts["shmem"]
         if self.basis.is_distributed:

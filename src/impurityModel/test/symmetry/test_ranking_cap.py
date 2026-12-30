@@ -179,7 +179,7 @@ def test_a_class_that_memory_stops_in_pass_1_is_bounded_like_one_at_the_ranking_
     monkeypatch.setattr(sector_certify, "_expand_job", spy)
     monkeypatch.setattr(cipsi_solver, "reset_peak_rss", lambda: True)
     monkeypatch.setattr(MemoryLimit, "held", lambda self: 10)
-    monkeypatch.setattr(MemoryLimit, "peak", lambda self: 2000 if ranking[0] else peak_in_pass_2)
+    monkeypatch.setattr(MemoryLimit, "peak", lambda self, since=None: 2000 if ranking[0] else peak_in_pass_2)
     es, *_, verdicts = certify_sector(
         h_op, basis, plan, expand_kwargs=EXPAND | {"memory": MemoryLimit(1000)}, dense_cutoff=1000, slater_weight_min=0,
         ranking_cap=1000,

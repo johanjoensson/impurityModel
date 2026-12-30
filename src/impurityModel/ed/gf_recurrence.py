@@ -10,7 +10,7 @@ with ``A`` a callable, so the same step serves a fixed matrix and one that grows
 the matvec returns the step's rows in ``P`` (the Lanczos step) and in ``F = K \\ P`` (the frontier), the
 admission decision reads ``F``, :meth:`DistributedSparseMatrix.grow` admits the chosen rows (one operator
 application per admitted determinant), and the admitted rows' amplitude enters the same step. After the
-support freezes (cap, memory guard) ``F`` is discarded and the recurrence runs on ``P H P`` from
+support freezes (the cap is reached, the memory used up) ``F`` is discarded and the recurrence runs on ``P H P`` from
 the same blocks -- the flag is the whole freeze.
 
 **Cut semantics are the array kernel's**: no ``slaterWeightMin`` cut on the ``P`` rows of ``w`` and none on
@@ -18,9 +18,8 @@ the same blocks -- the flag is the whole freeze.
 the frozen restart of the ManyBodyState kernel (the GF's growth path until 2026-10) did; it differed from that
 kernel's pre-freeze steps by the cut amounts at ``slaterWeightMin > 0``.
 
-The admission rules (cap with importance-ranked boundary, importance pruning ``eta`` without a ban, the
-measured-memory guard) are the :class:`~impurityModel.ed.gf_primitives.SupportDecisions`
-applied to dense frontier rows.
+Which rows of the frontier are worth a place is decided by the growth rule (:class:`_Admission`), and how many places
+there are, under the cap and in the memory, by :class:`~impurityModel.ed.gf_primitives.SupportDecisions`.
 """
 
 import time
@@ -39,7 +38,7 @@ from impurityModel.ed.gf_convergence import (
     full_reort_fits,
     krylov_exhausted,
 )
-from impurityModel.ed.gf_growth_score import PT2_ACC_DTYPE, GrowthScorer, pt2_mesh
+from impurityModel.ed.gf_growth_score import GrowthScorer, pt2_mesh
 from impurityModel.ed.gf_primitives import (
     SupportDecisions,
     _distributed_seed_qr,
@@ -144,9 +143,8 @@ for _name, _attr in _FORWARDED.items():
     setattr(DiscoveredSupport, _name, _forwarded(_attr))
 
 
-#: Share of the memory that the units may take (:attr:`MemoryLimit.growth`) which the second-order rule's accumulator
-#: leaves to the growth, as long as giving up every other point of its mesh is enough for that.
-GROWTH_SHARE = 0.25
+#: A pruned support that the memory holds back goes on growing while there is room for this part of its size.
+_WORTH_GROWING = 0.05
 #: ``|K_local|`` as a multiple of ``|P_local|`` before the unit has measured it (the NiO estimate: 2.3-2.5).
 K_OVER_P_ESTIMATE = 2.5
 #: How many times its starting basis a unit's ``P`` is priced at when the cap is larger. Measured |P| / seeds: SMO
@@ -194,9 +192,8 @@ def choose_matrix_mode(basis, hop, cap, width, memory, report=None, want_discove
     far above anything the unit will reach says nothing about its size. The growth itself is held by what is measured.
     ``refine_shifts`` (the number of scoring shifts a refinement will accumulate, conjugates included) adds its
     accumulator's ``2 * shifts * |P| * width`` complex numbers: a unit whose matrix fits without them runs the retained
-    mode, without a refinement. ``pt2`` (the second-order growth rule is asked for): a matrix that does not fit at that
-    price is priced again at the starting basis alone. The rule needs the frontier rows, and the unit then simply stops
-    growing where the memory runs out: fewer determinants, the rule kept.
+    mode, without a refinement. ``pt2`` (the second-order growth rule is asked for) prices it at the starting basis
+    alone: the rule needs the frontier rows, and the unit simply stops growing where the memory is used up.
 
     ``report`` (a dict) receives what the decision used: ``n_dets``, ``priced_from``, ``fanout`` and the
     :class:`~impurityModel.ed.node_memory.Room` left. The arguments must be the same on all ranks. **Collective.**
@@ -216,13 +213,12 @@ def choose_matrix_mode(basis, hop, cap, width, memory, report=None, want_discove
         return memory.room(comm, need + 2 * refine_shifts * n_p * width * 16)
 
     seeds = int(basis.size)
-    n_dets = max(seeds, int(min(cap, GROWTH_PRICE_FACTOR * seeds)))
-    priced_from = f"{GROWTH_PRICE_FACTOR} x the seeds" if n_dets == GROWTH_PRICE_FACTOR * seeds else "the cap"
+    if pt2:
+        n_dets, priced_from = seeds, "the seeds; it grows until the memory is used up"
+    else:
+        n_dets = max(seeds, int(min(cap, GROWTH_PRICE_FACTOR * seeds)))
+        priced_from = f"{GROWTH_PRICE_FACTOR} x the seeds" if n_dets == GROWTH_PRICE_FACTOR * seeds else "the cap"
     room = room_at(n_dets)
-    if room.left < 0 and pt2 and n_dets > seeds:
-        smallest = room_at(seeds)
-        if smallest.left >= 0:
-            room, n_dets, priced_from = smallest, seeds, "the seeds; it grows until the memory is used up"
     if report is not None:
         report.update(n_dets=n_dets, priced_from=priced_from, fanout=fanout, room=room)
     return "discovered" if room.left >= 0 else "retained"
@@ -353,53 +349,31 @@ class _Admission:
         """The frontier rows to admit from the step's matvec output.
 
         ``f_ids`` identify this rank's frontier rows (K slots, or row numbers of the applied block) and
-        ``wf`` their amplitudes ``(n_f, p)`` and ``keys_of(ids)`` the determinants of some ids. Cuts the
-        frontier at ``slaterWeightMin``, applies the memory guard, then the counted or pruned rule; at the cap it
-        ranks the candidates and freezes. Returns the ids admitted."""
-        d = self.d
+        ``wf`` their amplitudes ``(n_f, p)`` and ``keys_of(ids)`` the determinants of some ids. Applies the rule by
+        which the support grows, then lets in what there is room for (:meth:`_admit`). Returns the ids admitted.
+
+        The second-order rule weighs a row by all blocks so far, the others by this one, cut at ``slaterWeightMin``."""
         sup = self.support
+        width = wf.shape[1]
         f_slots = np.asarray(f_ids, dtype=np.int64)
-        amp2 = (np.abs(wf) ** 2).max(axis=1) if wf.shape[1] else np.zeros(len(f_slots))
+        if sup.pt2 and sup._shell_admitted:
+            return self._second_order(keys_of, f_slots, width)
+        amp2 = (np.abs(wf) ** 2).max(axis=1) if width else np.zeros(len(f_slots))
         keep = amp2 > self.swm**2
-        slots = f_slots[keep]
-        norms2 = amp2[keep]
-        if d.out_of_memory(self._to_come()):
-            d.freeze_on_memory()
-            return slots[:0]
+        slots, norms2 = f_slots[keep], amp2[keep]
         if sup.prunes:
-            return self._pruned(keys_of, slots, norms2)
-        n_new = int(d.allreduce_sum(len(slots)))
-        if d.global_count + n_new <= d.cap:
-            d.global_count += n_new
-            return slots
-        return self._top_and_freeze(keys_of, slots, norms2)
+            first_shell = not sup._shell_admitted and int(self.d.allreduce_sum(len(slots))) > 0
+            sup._shell_admitted = sup._shell_admitted or first_shell
+            sup._shell_pending = first_shell
+            sel = norms2 > (sup._shell_tol2 if first_shell else sup._eta2)
+            slots, norms2 = slots[sel], norms2[sel]
+        return self._admit(keys_of, slots, norms2, width)
 
-    def _to_come(self):
-        """Bytes this rank will hold more of once the growth is over: the columns the matrix has not stored, less what
-        goes before they come, the plan and the accumulator."""
-        scorer = self.support.scorer
-        return max(0, self.support.matrix.pending_bytes - (0 if scorer is None else scorer.nbytes))
-
-    def _pruned(self, keys_of, slots, norms2):
-        sup, d = self.support, self.d
-        first_shell = not sup._shell_admitted and int(d.allreduce_sum(len(slots))) > 0
-        sup._shell_admitted = sup._shell_admitted or first_shell
-        sup._shell_pending = first_shell
-        if sup.pt2 and not first_shell:
-            return self._second_order(keys_of, slots)
-        sel = norms2 > (sup._shell_tol2 if first_shell else sup._eta2)
-        slots, norms2 = slots[sel], norms2[sel]
-        n_new = int(d.allreduce_sum(len(slots)))
-        if d.global_count + n_new <= d.cap:
-            d.global_count += n_new
-            return slots
-        return self._top_and_freeze(keys_of, slots, norms2)
-
-    def _second_order(self, keys_of, slots):
+    def _second_order(self, keys_of, slots, width):
         """The second-order rule (:mod:`~impurityModel.ed.gf_growth_score`): after the first shell, the frontier rows
         whose score clears one global tail cut of mass ``tau``; nothing on a block that is not on the scoring cadence.
-        At the cap the candidates are ranked by score. Every collective is unconditional on the replicated cadence
-        (a rank with no frontier rows takes part with empty arrays)."""
+        Where not all fit, those with the highest scores go in. Every collective is unconditional on the replicated
+        cadence (a rank with no frontier rows takes part with empty arrays)."""
         sup, d = self.support, self.d
         sc = sup.scorer
         if not sc.due():
@@ -407,32 +381,91 @@ class _Admission:
         s, mass = sc.scores(slots, sup.matrix.k_diagonal().real[slots])
         sel = (s > sc.cutoff(s)) & (s > 0.0)
         sc.note_mass(mass)
-        slots, s = slots[sel], s[sel]
-        n_new = int(d.allreduce_sum(len(slots)))
-        if d.global_count + n_new <= d.cap:
-            d.global_count += n_new
-            sc.note_decision(n_new)
-            return slots
-        admitted = self._top_and_freeze(keys_of, slots, s)
-        sc.note_decision(int(d.allreduce_sum(len(admitted))))  # what the cap let in, not the candidates
+        before = d.global_count
+        admitted = self._admit(keys_of, slots[sel], s[sel], width)
+        sc.note_decision(d.global_count - before)  # what was let in, not the candidates
         return admitted
 
-    def _top_and_freeze(self, keys_of, slots, norms2):
-        """Admit the ``cap - retained`` most important candidates (whole near-tie groups, the boundary group
-        in determinant-key order), then freeze at the cap."""
+    def _admit(self, keys_of, slots, weights, width):
+        """Of the rows ``slots`` that the rule lets in, those that the cap and the memory have room for: all, or the
+        ones of most weight.
+
+        At the cap the support is final. So it is where the memory is used up, but a pruned support that is held back
+        goes on growing as long as there is room for a :data:`_WORTH_GROWING` part of it: the price of a determinant
+        falls as the support grows, so there was more room than it seemed, and what is left out now may enter later.
+        The recurrence of a support that is not pruned is the answer itself and cannot take a row in late."""
         d = self.d
-        above, boundary, n_fill = d.rank_boundary(norms2)
-        take = norms2 > above
+        wanted = int(d.allreduce_sum(len(slots)))
+        under_cap = min(wanted, d.cap - d.global_count)
+        fits = self._memory_for(under_cap, width)
+        if fits >= wanted:
+            d.global_count += wanted
+            return slots
+        goes_on = self.support.prunes and fits >= _WORTH_GROWING * d.global_count
+        admitted = slots[self._most_important(keys_of, slots, weights, fits)] if fits > 0 else slots[:0]
+        if fits >= under_cap:
+            d.freeze_at_cap(len(admitted))
+        elif goes_on:
+            d.global_count += int(d.allreduce_sum(len(admitted)))
+        else:
+            d.freeze_on_memory(len(admitted), wanted)
+        return admitted
+
+    def _memory_for(self, wanted, width):
+        """How many of ``wanted`` more determinants there is memory for. Where that would end the growth, the
+        second-order rule gives way first: every other point of its mesh goes, and if the scores do not fit even so when
+        they are about to be made for the first time, the amplitude rule takes over."""
+        d, sup = self.d, self.support
+        scores_to_come = sup.scorer is not None and sup.scorer.acc is None
+        if not d.watches or not (wanted or scores_to_come):
+            return wanted
+        enough = min(wanted, _WORTH_GROWING * d.global_count)
+        d.note_memory(0 if sup.scorer is None else sup.scorer.held_bytes)
+        fits = d.memory_for(wanted, *self._scores_and_columns(width))
+        if fits < enough and sup.scorer is not None and not sup.scorer.thinned:
+            sup.scorer.thin()
+            fits = d.memory_for(wanted, *self._scores_and_columns(width))
+        if fits < enough and scores_to_come:
+            self._drop_second_order()
+            fits = d.memory_for(wanted, *self._scores_and_columns(width))
+        return fits
+
+    def _scores_and_columns(self, width):
+        """What this rank needs for the scores at the present size of the support, and how much more it will hold once
+        the growth is over: the columns that the matrix has not stored, less the scores, which go before they come."""
+        matrix, scorer = self.support.matrix, self.support.scorer
+        if scorer is None:
+            return 0, matrix.pending_bytes
+        return scorer.bytes_for(matrix.n_k_local, width), matrix.pending_bytes - scorer.held_bytes
+
+    def _drop_second_order(self):
+        """The second-order rule does not fit: drop its scorer and carry on in the same matrix mode by the amplitude
+        rule at its default (what a unit without the rule runs). The reason stays on the dropped scorer for the unit's
+        report. Replicated."""
+        from impurityModel.ed.options import DEFAULT_GF_PRUNE_TOL
+
+        sup = self.support
+        sup.scorer.declined = "there is no memory for its scores, not even at every other frequency"
+        sup.scorer.release()
+        sup.scorer = None
+        sup.pt2 = False
+        sup._eta = float(DEFAULT_GF_PRUNE_TOL)
+        sup._eta2 = sup._eta**2
+
+    def _most_important(self, keys_of, slots, weights, n_free):
+        """Mask of the ``n_free`` rows of most weight (whole near-tie groups, the boundary group in determinant-key
+        order). Collective."""
+        d = self.d
+        above, boundary, n_fill = d.rank_boundary(weights, n_free)
+        take = weights > above
         if n_fill > 0:
-            group = np.flatnonzero(~take & (norms2 > boundary))
+            group = np.flatnonzero(~take & (weights > boundary))
             keys = keys_of(slots[group])
             chosen = d.first_keys([bytes(k.to_bytearray()) for k in keys], n_fill)
             for g, key in zip(group, keys):
                 if bytes(key.to_bytearray()) in chosen:
                     take[g] = True
-        admitted = slots[take]
-        d.freeze_at_cap(len(admitted))
-        return admitted
+        return take
 
 
 class _OutputBuffer:
@@ -633,48 +666,6 @@ class _ApplyEngine:
             w_new[new] = amps[rows]
             w_p = w_new
         return w_p
-
-
-def _pt2_accumulator_fits(support, matrix, width):
-    """How much of its mesh the second-order rule can afford: ``(verdict, room)``, ``verdict`` one of ``"full"``,
-    ``"thin"`` (every other point, :meth:`GrowthScorer.thin`) or ``"decline"`` (the amplitude rule takes over), and
-    ``room`` what is left with it (:class:`~impurityModel.ed.node_memory.Room`, ``None`` without a limit).
-
-    Called once, at the scorer's first fold, when the first shell is in and ``matrix.n_k_local`` is real: the
-    accumulator holds ``(|K|, n_z, p)`` and ``(|K|, n_z, w)`` arrays of ``PT2_ACC_DTYPE`` (``width`` is ``p + w``), and
-    grows with ``K`` after this.
-
-    The rule gives way in this order, so it runs whenever it can: the whole mesh if that leaves :data:`GROWTH_SHARE` of
-    the memory to the growth, else half of it if that fits at all (the unit then stops growing sooner: fewer
-    determinants, the rule kept), else no rule. Replicated; **collective** when there is a limit."""
-    memory = support.decisions.memory
-    if memory is None:
-        return "full", None
-    scorer = support.scorer
-    per_point = int(width) * matrix.n_k_local * np.dtype(PT2_ACC_DTYPE).itemsize
-    room = memory.room(matrix.comm, per_point * len(scorer.zs))
-    if room.left >= GROWTH_SHARE * memory.growth:
-        return "full", room
-    room = memory.room(matrix.comm, per_point * len(scorer.kept[::2]))
-    return ("thin" if room.left >= 0 else "decline"), room
-
-
-def _decline_second_order(support, room):
-    """The second-order rule does not fit: drop its scorer and carry on in the same matrix mode by the amplitude rule at
-    its default (what a unit without the rule runs). Replicated; the caller made the verdict collectively. The reason
-    stays on the dropped scorer for the unit's report."""
-    from impurityModel.ed.options import DEFAULT_GF_PRUNE_TOL
-
-    why = (
-        f"with its scores, at every other frequency only, each rank would hold {format_bytes(room.held)} and may hold "
-        f"{format_bytes(room.limit)}"
-    )
-    support.scorer.declined = why
-    support.scorer.release()
-    support.scorer = None
-    support.pt2 = False
-    support._eta = float(DEFAULT_GF_PRUNE_TOL)
-    support._eta2 = support._eta**2
 
 
 def _global_k_and_p(matrix, comm):
@@ -914,16 +905,7 @@ def block_lanczos_discovered(
                 support.scorer.release()
                 support.scorer = None
             else:
-                if support.scorer.acc is None and support.scorer.has_stash():
-                    # First fold: the accumulator is about to be allocated over the measured K. Replicated cadence, so
-                    # every rank joins the collective on this block, empty or not.
-                    verdict, room = _pt2_accumulator_fits(support, matrix, n_curr + q0.shape[1])
-                    if verdict == "thin":
-                        support.scorer.thin()
-                    elif verdict == "decline":
-                        _decline_second_order(support, room)
-                if support.scorer is not None:
-                    support.scorer.fold(alpha, beta)
+                support.scorer.fold(alpha, beta)
         diverged, t_norm_max, h_norm_est = divergence_guard(
             spectral_norm(beta), spectral_norm(alpha), it == 0, t_norm_max, h_norm_est
         )
@@ -1035,7 +1017,8 @@ def start_discovered(
     """
     comm = basis.comm if basis.is_distributed else None
     cps = (basis.n_bytes + 7) // 8
-    # While the basis grows, only products over all of K are needed: the columns can wait (``_Admission._to_come``).
+    # While the basis grows, only products over all of K are needed: the columns can wait, and whoever asks for memory
+    # counts them (``_Admission._scores_and_columns``).
     matrix = DistributedSparseMatrix(
         hop, cps, comm, keep_frontier=(mode == "discovered"), plan_width=psi_dense_local.shape[1]
     )
@@ -1259,8 +1242,8 @@ def block_Green_discovered(
             # Upper bound of len(ScoringPlan.accumulator_shifts): need_y is decided later, from the seeds.
             (2 * (len(refine.shifts) + (len(refine.checks) if refine.verify else 0)) if refine_on else 0),
             pt2=pt2_on,
-            # The second-order accumulator is not priced here: its size is |K| x the mesh, and |K| is measured after the
-            # first shell (``_pt2_accumulator_fits``); a guessed |K| at the cap refused every SMO unit.
+            # The second-order scores are not priced here: they take |K| x the mesh, and |K| is known at the first
+            # decision (``_Admission._memory_for``); a guessed |K| at the cap refused every SMO unit.
         )
         return mode, report
 

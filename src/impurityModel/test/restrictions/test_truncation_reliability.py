@@ -48,10 +48,10 @@ def _env(name, default):
 
 
 def _peak_rss_bytes():
-    """Process high-water-mark RSS (VmHWM) in bytes."""
+    """The most the process has held so far, in bytes."""
     from impurityModel.ed.node_memory import peak_rss_bytes
 
-    return peak_rss_bytes()
+    return peak_rss_bytes(0)
 
 
 def _reference_path(outdir, nbaths, ranks):

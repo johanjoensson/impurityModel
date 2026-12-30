@@ -82,7 +82,7 @@ class _FakeMemory:
         monkeypatch.setattr(MemoryLimit, "held", lambda memory: self.floor + self.freed)
         monkeypatch.setattr(cipsi_solver, "release_freed_heap", lambda: setattr(self, "freed", 0))
         monkeypatch.setattr(cipsi_solver, "reset_peak_rss", self._reset)
-        monkeypatch.setattr(MemoryLimit, "peak", lambda memory: self.peak)
+        monkeypatch.setattr(MemoryLimit, "peak", lambda memory, since=None: self.peak)
 
     def _reset(self):
         self.resets += 1

@@ -18,6 +18,7 @@ from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant
 from impurityModel.ed.memory_estimate import CapPolicy, reset_memory_warnings
 from impurityModel.ed.node_memory import MemoryLimit
+from impurityModel.test.support.memory import PretendProcess
 
 # Six impurity orbitals with nearest-neighbour hopping: the removal recurrence provably grows past
 # its one-determinant seed (the same fixture shape as test_gf_unit_basis_report).
@@ -28,6 +29,7 @@ for _i in range(5):
 HOP = ManyBodyOperator(_TERMS)
 GROUND = b"\xe0"
 BLOCKS = [[0], [1]]
+GIB = 2**30
 CAP = 100_000  # never reached by this fixture: any freeze below it is the memory guard's
 
 
@@ -86,6 +88,27 @@ def _basis_cap_messages(report):
     return [d.message for d in report.diagnostics if d.name == "basis_cap"]
 
 
+def test_the_growth_steps_do_not_hide_the_peak_of_their_unit(monkeypatch):
+    """Each of them measures its own."""
+    from impurityModel.ed import gf_primitives, solver_trace
+
+    process, resets = PretendProcess(monkeypatch, held=GIB), []
+    monkeypatch.setattr(node_memory, "node_available_bytes", lambda: 100 * GIB)
+    real_note = gf_primitives.SupportDecisions.note_memory
+
+    def note(self, apart=0):
+        process.spike((7 if not resets else 2) * GIB)
+        resets.append(1)
+        real_note(self, apart)
+
+    monkeypatch.setattr(gf_primitives.SupportDecisions, "note_memory", note)
+    with solver_trace.tracing() as trace:
+        _gf(None, CapPolicy(gs=CAP, gf=CAP, from_memory=True))
+    grown = [unit for unit in trace.of_kind("gf_unit_memory") if unit["retained_size"]]
+    assert len(resets) > 2 and all(unit["peak_is_unit_transient"] for unit in grown)
+    assert [unit["peak_rss_bytes"] for unit in grown] == [7 * GIB, 2 * GIB]
+
+
 def test_a_basis_without_a_limit_is_not_checked():
     proxy = SupportPolicy(_basis(None, None), CAP)
     assert proxy.memory is None and not proxy.decisions.out_of_memory()
@@ -107,7 +130,7 @@ def test_a_user_gf_cap_is_not_frozen_by_memory_only_warned_about(monkeypatch, ca
     messages = _basis_cap_messages(report)
     assert not any("memory guard" in m for m in messages), messages
     _out, err = capfd.readouterr()
-    assert err.count("determinants in a Green's-function unit each rank needs") == 1
+    assert err.count("WARNING") == err.count("determinants a Green's-function unit is growing to") == 1, err
 
 
 def test_a_limit_that_is_not_reached_changes_nothing(monkeypatch):

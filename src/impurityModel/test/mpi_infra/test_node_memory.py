@@ -13,7 +13,8 @@ import pytest
 from mpi4py import MPI
 
 from impurityModel.ed import mpi_comm, node_memory
-from impurityModel.ed.node_memory import MemoryLimit, settle_memory_limit
+from impurityModel.ed.node_memory import MemoryLimit, PricePerDeterminant, heaviest_node, settle_memory_limit
+from impurityModel.test.support.memory import PretendProcess
 
 MIB = 2**20
 GIB = 2**30
@@ -137,7 +138,7 @@ def test_an_anonymous_allocation_lands_in_anon_and_not_in_shmem():
 def _pretend_process(monkeypatch, parts, peak=0, node_shmem=0):
     monkeypatch.setattr(node_memory, "rss_breakdown", lambda: dict(parts))
     monkeypatch.setattr(node_memory, "current_rss_bytes", lambda: sum(parts.values()))
-    monkeypatch.setattr(node_memory, "peak_rss_bytes", lambda: peak)
+    monkeypatch.setattr(node_memory, "peak_rss_bytes", lambda since=None: peak)
     monkeypatch.setattr(node_memory, "node_shmem_bytes", lambda: node_shmem)
 
 
@@ -284,16 +285,70 @@ def test_a_rank_that_cannot_reset_its_peak_says_so(monkeypatch):
         raise PermissionError
 
     monkeypatch.setattr("builtins.open", refuse)
-    assert not node_memory.reset_peak_rss()
+    assert node_memory.reset_peak_rss() is None
 
 
 def test_a_peak_is_that_of_the_work_since_the_reset():
-    if not node_memory.reset_peak_rss():
+    first = node_memory.reset_peak_rss()
+    if first is None:
         pytest.skip("/proc/self/clear_refs is unavailable")
     held = node_memory.current_rss_bytes()
     block = mmap.mmap(-1, 128 * MIB)
     np.frombuffer(block, dtype=np.uint8)[:] = 1
     del block
     assert node_memory.peak_rss_bytes() - held > 100 * MIB
-    node_memory.reset_peak_rss()
+    second = node_memory.reset_peak_rss()
     assert node_memory.peak_rss_bytes() - held < 64 * MIB
+    assert node_memory.peak_rss_bytes(second) - held < 64 * MIB
+    assert node_memory.peak_rss_bytes(first) - held > 100 * MIB
+
+
+def test_a_step_that_is_measured_may_be_part_of_a_longer_one(monkeypatch):
+    """The kernel has one mark for a process. A growth step inside a unit, or a selection round inside a cycle, resets
+    it for itself."""
+    process = PretendProcess(monkeypatch, held=10)
+    unit = node_memory.reset_peak_rss()
+    process.spike(70)
+    step = node_memory.reset_peak_rss()
+    process.spike(40)
+    assert [node_memory.peak_rss_bytes(since) for since in (unit, step, None)] == [70, 40, 40]
+    later = node_memory.reset_peak_rss()
+    assert [node_memory.peak_rss_bytes(since) for since in (unit, step, later, None)] == [70, 40, 10, 10]
+    process.spike(50)
+    node_memory.reset_peak_rss()
+    assert [node_memory.peak_rss_bytes(since) for since in (unit, step, later, None)] == [70, 50, 50, 10]
+
+
+def test_every_reset_can_be_looked_back_to(monkeypatch):
+    """Against the whole history, over many resets; and what is kept for it stays small."""
+    rng = np.random.default_rng(5)
+    process = PretendProcess(monkeypatch, held=500)
+    history, resets = [500], []
+    for _ in range(2000):
+        process.held = int(rng.integers(1, 1000))
+        history.append(process.held)
+        if rng.random() < 0.3:
+            resets.append((node_memory.reset_peak_rss(), len(history) - 1))
+            number, when = resets[int(rng.integers(len(resets)))]
+            assert node_memory.peak_rss_bytes(number) == max(history[when:])
+    assert len(resets) > 500 and len(node_memory._marks_before) < 50
+
+
+def test_a_determinant_is_priced_at_the_dearest_measurement_on_a_basis_of_like_size():
+    price = PricePerDeterminant()
+    assert price.at(100) is None
+    price.note(10, 5000)
+    price.note(40, 400)
+    price.note(90, 1800)
+    price.note(100, -5)
+    assert price.at(30) == 500 and price.at(31) == 20, "a basis less than a third as large says nothing"
+    assert price.at(270) == 20 and price.at(300) == 0 and price.at(301) is None
+
+
+@pytest.mark.mpi
+def test_several_numbers_are_each_taken_where_they_are_largest(two_nodes):
+    """Not all from the same node."""
+    comm = two_nodes
+    here = 1 if comm.rank == 0 else 5
+    assert heaviest_node(comm, here, 100 - here) == [5 if comm.size > 1 else 1, 99]
+    assert heaviest_node(None, 3, -4) == [3, -4] and heaviest_node(None, 3) == 3

@@ -203,7 +203,7 @@ def main(argv=None):
         if tee is not None:
             sys.stdout = tee.stream
     record["seconds"] = time.perf_counter() - t0
-    record["peak_rss_bytes"] = comm.allreduce(int(node_memory.peak_rss_bytes()), op=MPI.MAX)
+    record["peak_rss_bytes"] = comm.allreduce(int(node_memory.peak_rss_bytes(0)), op=MPI.MAX)
     record["anon_end"] = comm.allreduce(int(node_memory.rss_breakdown()["anon"]), op=MPI.MAX)
 
     if comm.rank == 0:

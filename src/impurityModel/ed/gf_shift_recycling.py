@@ -341,6 +341,10 @@ def _shifted_tridiag_solutions(alphas, betas, block_widths, b0, zs):
     return Y, res
 
 
+#: Rows that :meth:`ShiftedGalerkin.keep` moves at a time.
+_NARROW_ROWS = 4096
+
+
 class ShiftedGalerkin:
     r"""Galerkin solutions of ``(z - H) X = Q_1`` for many shifts, accumulated one Lanczos block at a time.
 
@@ -401,6 +405,11 @@ class ShiftedGalerkin:
         self._xc = []
         self._capacity = 0
         self.n_steps = 0
+
+    @property
+    def columns(self):
+        """Columns per row and shift: of the solution, and of the direction that belongs to it."""
+        return sum(chunks[0].shape[2] for chunks in (self._pc, self._xc) if chunks)
 
     @property
     def nbytes(self):
@@ -510,7 +519,8 @@ class ShiftedGalerkin:
     def keep(self, mask):
         """Drop every shift where the boolean ``mask`` (``(n_z,)``) is False, with its accumulated state. The kept
         shifts continue exactly as they would have (the shifts do not interact); :attr:`zs` is the kept subset in
-        order. At least one shift must stay. The chunks are narrowed one at a time (no second copy of the whole)."""
+        order. At least one shift must stay. The chunks are narrowed in place: this may be what makes room when the
+        memory is used up."""
         mask = np.asarray(mask, dtype=bool).reshape(-1)
         if mask.shape != (self.n_z,) or not mask.any():
             raise ValueError(f"ShiftedGalerkin.keep: need a mask of {self.n_z} flags with at least one True")
@@ -520,8 +530,27 @@ class ShiftedGalerkin:
         if self._d_inv is not None:
             self._d_inv, self._zeta = np.ascontiguousarray(self._d_inv[mask]), np.ascontiguousarray(self._zeta[mask])
         for chunks in (self._pc, self._xc):
-            for i in range(len(chunks)):
-                chunks[i] = np.ascontiguousarray(chunks[i][:, mask])
+            left = self.n_rows
+            for chunk in chunks:
+                self._narrow(chunk, mask, max(0, min(left, chunk.shape[0])))
+                left -= chunk.shape[0]
+
+    @staticmethod
+    def _narrow(chunk, mask, used):
+        """``chunk`` becomes ``chunk[:, mask]`` in its own memory, and what is left over goes back. Its first ``used``
+        rows are in use, the others are zero and stay untouched."""
+        rows, n_z, w = chunk.shape
+        kept = np.flatnonzero(mask)
+        flat = chunk.reshape(-1)
+        to = 0
+        for start in range(0, used, _NARROW_ROWS):
+            part = chunk[start : min(start + _NARROW_ROWS, used), kept]  # a copy; it goes where rows already read were
+            flat[to : to + part.size] = part.reshape(-1)
+            to += part.size
+        shape = (rows, len(kept), w)
+        flat[to : min(int(np.prod(shape)), used * n_z * w)] = 0
+        del flat
+        chunk.resize(shape, refcheck=False)  # no view of it is alive: the callers read the accumulator step by step
 
     def note_deflation(self, sigma_dropped):
         """Account for a TSQR deflation that dropped singular values ``sigma_dropped`` at this step."""

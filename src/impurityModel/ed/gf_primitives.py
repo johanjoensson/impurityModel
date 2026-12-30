@@ -22,6 +22,7 @@ from impurityModel.ed.BlockLanczosCore import BETA_BLOWUP_FACTOR
 from impurityModel.ed.manybody_basis import collective_first_keys, collective_top_k_bounds
 from impurityModel.ed.ManyBodyUtils import ManyBodyState
 from impurityModel.ed.memory_estimate import emit_memory_warning, format_bytes
+from impurityModel.ed.node_memory import PricePerDeterminant, heaviest_node, release_freed_heap, reset_peak_rss
 
 
 def build_qr(psi):
@@ -206,6 +207,9 @@ class SupportDecisions:
     ``global_count`` is the replicated number of admitted determinants; ``frozen`` is whether the retained set
     is final (replicated: derived only from allreduced data). ``memory`` is the
     :class:`~impurityModel.ed.node_memory.MemoryLimit` the ranks of ``comm`` keep to, ``None`` for no check.
+
+    Memory is asked before determinants are admitted, not after (:meth:`memory_for`): a support can grow sixfold in one
+    step. What it has taken of each rank so far, counted from the making of this object, gives the price of one more.
     """
 
     def __init__(self, comm, cap, global_count, memory=None):
@@ -217,6 +221,11 @@ class SupportDecisions:
         self.memory = memory
         self.memory_frozen = False
         self.memory_warned = False
+        self._price = PricePerDeterminant()
+        self._start, self._mark = 0, None
+        if self.watches:
+            release_freed_heap()  # the support would refill it first and seem to take nothing
+            self._start, self._mark = memory.held(), reset_peak_rss()
         #: The support is closed under ``H``: every row the matvec reaches is already retained, so nothing can ever be
         #: admitted and the support is final without being cap-bound (``cap_hit`` stays as it was).
         self.closed = False
@@ -226,56 +235,105 @@ class SupportDecisions:
             return value
         return self.comm.allreduce(value, op=MPI.SUM)
 
-    def out_of_memory(self, to_come=0):
-        """Whether the ranks hold as much as they may, ``to_come`` bytes (this rank's number) more counted as if they
-        were there: what this rank will hold more of when the growth is over.
+    @property
+    def watches(self):
+        """Whether the memory is looked at (still): not without a limit, and no more once the user, whose cap is final,
+        has been warned. Replicated."""
+        return self.memory is not None and self.memory.watched and not self.memory_warned
+
+    def note_memory(self, apart=0):
+        """Measure what the support, at its present size, has taken of each rank at the most since the last time.
+
+        ``apart`` is the part of it that this rank holds now and that :meth:`memory_for` gets told instead of going by
+        the measurement. **Collective.**"""
+        if not self.watches:
+            return
+        # Where the high-water mark cannot be reset it may be from long ago: what is held now has to do.
+        most = self.memory.held() if self._mark is None else self.memory.peak(self._mark)
+        self._price.note(self.global_count, heaviest_node(self.comm, most - self._start - apart))
+        self._mark = reset_peak_rss()
+
+    def memory_for(self, n_new, apart=0, afterwards=0):
+        """How many of ``n_new`` more determinants there is memory for: a negative number when the support has already
+        taken more than it may.
+
+        They are priced at the most that a determinant has taken so far (:meth:`note_memory`). ``apart`` is what this
+        rank needs besides, at the present size, and ``afterwards`` how much more (or less) than now it will hold when
+        the growth is over; both are taken to grow with the support.
+
+        A cap the user has set is final: the answer is then ``n_new``, with a warning the first time there is less.
+        **Collective**; the answer is replicated.
+        """
+        if not self.watches:
+            return n_new
+        n = self.global_count
+        taken = self.memory.held() - self._start
+        apart, after = heaviest_node(self.comm, apart, taken + afterwards)
+        needed = max((self._price.at(n) or 0.0) * n + apart, after, 1.0)  # now, for each rank
+        may_take = max(0.0, self.memory.room(self.comm, -taken).left)
+        fits = min(n_new, int(n * may_take / needed) - n)
+        if fits >= n_new or self.memory.enforced:
+            return fits
+        self.memory_warned = True
+        self._warn(
+            f"with the {n + n_new:,} determinants a Green's-function unit is growing to, each rank is expected to take "
+            f"{format_bytes(needed * (n + n_new) / n)}, more than the {format_bytes(may_take)} it should. Your "
+            f"truncation_threshold={self.cap:,} is kept as set; if the job is killed, lower it, use 'auto', or run "
+            "fewer ranks per node."
+        )
+        return n_new
+
+    def _warn(self, text):
+        emit_memory_warning(
+            f"WARNING determinant cap: {text}", root=self.comm is None or self.comm.rank == 0, kind="gf-memory"
+        )
+
+    def out_of_memory(self):
+        """Whether the ranks hold as much as they may: for a step whose own output, which nobody could foresee, is too
+        large before there is anything to admit.
 
         A cap the user has set is final: the answer is then always no, with a warning the first time.
 
         Called only while the support still grows, right beside that path's own reduction of the number admitted, so
         every rank reaches it equally often. Collective when there is a limit; the answer is replicated.
         """
-        if self.memory is None or not self.memory.watched or self.memory_warned:
+        if not self.watches:
             return False
-        room = self.memory.room(self.comm, to_come)
+        room = self.memory.room(self.comm)
         if room.left > 0:
             return False
-        root = self.comm is None or self.comm.rank == 0
         if self.memory.enforced:
-            cap_text = f"cap {self.cap:,}" if self.cap < 2**62 else "no cap"
-            emit_memory_warning(
-                f"WARNING determinant cap: a Green's-function unit stopped growing at {self.global_count:,} "
-                f"determinants ({cap_text}), where each rank needs {format_bytes(room.held)} of memory and may use "
-                f"{format_bytes(room.limit)}.",
-                root=root,
-                kind="gf-memory",
-            )
             return True
         self.memory_warned = True
-        emit_memory_warning(
-            f"WARNING determinant cap: with {self.global_count:,} determinants in a Green's-function unit each rank "
-            f"needs {format_bytes(room.held)} of memory, more than the {format_bytes(room.limit)} it should. Your "
+        self._warn(
+            f"with {self.global_count:,} determinants in a Green's-function unit each rank holds "
+            f"{format_bytes(room.held)} of memory, more than the {format_bytes(room.limit)} it should. Your "
             f"truncation_threshold={self.cap:,} is kept as set; if the job is killed, lower it, use 'auto', or "
-            "run fewer ranks per node.",
-            root=root,
-            kind="gf-memory",
+            "run fewer ranks per node."
         )
         return False
 
-    def freeze_on_memory(self):
-        """The memory is used up: freeze where the support stands. Nothing new is admitted from here on,
-        exactly as a cap hit at the current size (the recurrence continues as the exact PHP on what is
-        retained)."""
+    def freeze_on_memory(self, n_admitted_local=0, wanted=0):
+        """The memory is used up: count what the last step admitted (summed over the ranks) and freeze. Nothing new is
+        admitted from here on, exactly as at a cap (the recurrence continues as the exact ``P H P`` on what is
+        retained). ``wanted`` is how many determinants the step would have taken, for the message."""
+        admitted = self.allreduce_sum(n_admitted_local)
+        self.global_count += admitted
         self.frozen = True
         self.cap_hit = True
         self.memory_frozen = True
+        left_out = f" {wanted - admitted:,} more would have followed." if wanted else ""
+        self._warn(
+            f"a Green's-function unit stops growing at {self.global_count:,} determinants, because the memory is used "
+            f"up.{left_out}"
+        )
 
-    def rank_boundary(self, norms2):
-        """Rank the candidates' max column ``|amp|^2`` for the ``cap - retained`` free slots: whole near-tie
+    def rank_boundary(self, norms2, n_free):
+        """Rank the candidates' max column ``|amp|^2`` for ``n_free`` places: whole near-tie
         groups above the boundary, then the boundary group. Returns
         :func:`~impurityModel.ed.manybody_basis.collective_top_k_bounds`'s ``(above, boundary, n_fill)``.
         Collective."""
-        return collective_top_k_bounds(norms2, self.cap - self.global_count, self.comm)
+        return collective_top_k_bounds(norms2, n_free, self.comm)
 
     def first_keys(self, key_bytes, n_fill):
         """The first ``n_fill`` boundary-group keys in determinant-key order, collectively
@@ -340,9 +398,9 @@ class SupportPolicy:
 
     Policy (freeze-growth + importance-ranked boundary admission):
 
-    * while ``retained + n_new <= cap``: admit every newly discovered determinant;
+    * while ``retained + n_new <= cap`` and there is memory for them: admit every newly discovered determinant;
     * on the single overflow step: rank that step's candidate rows by max column
-      ``|amp|^2`` of the residual and admit exactly the top ``cap - retained``
+      ``|amp|^2`` of the residual and admit exactly the top ones that still have a place
       (``collective_top_k_bounds``: whole near-tie groups, then the boundary group in
       determinant-key order -- collective and layout-invariant), then freeze;
     * after the freeze: drop non-retained rows of every residual (rank-local
@@ -603,27 +661,37 @@ class SupportPolicy:
         return block
 
     def _admit_counted(self, block):
-        """Admit ``block``'s new rows if they fit under the cap, else its top rows, and freeze. Collective."""
+        """Admit ``block``'s new rows if they fit under the cap and in the memory, else the top ones, and freeze.
+        Collective."""
+        d = self.decisions
         n_new = self._allreduce_sum(len(block) - block.count_rows_in(self._mask))
-        if self._global_count + n_new <= self.cap:
+        fits = under_cap = min(n_new, self.cap - self._global_count)
+        if n_new:
+            d.note_memory()
+            fits = d.memory_for(under_cap)
+        if fits >= n_new:
             self._mask.merge_keys(block)
             self._global_count += n_new
             return block
-        self._admit_top_and_freeze(block)
+        admitted = self._admit_top(block, fits) if fits > 0 else ()
+        if fits < under_cap:
+            d.freeze_on_memory(len(admitted), n_new)
+        else:
+            d.freeze_at_cap(len(admitted))
         block.keep_rows(self._mask)
         return block
 
-    def _admit_top_and_freeze(self, block):
-        """Admit the ``cap - retained`` most important candidate rows, then freeze.
+    def _admit_top(self, block, n_free):
+        """Admit the ``n_free`` most important candidate rows, which are returned as a key-only block.
 
         Ranked on the rows' max column ``|amp|^2`` by
         :func:`~impurityModel.ed.manybody_basis.collective_top_k_bounds`: whole near-tie groups
         above the boundary, then the boundary group filled in determinant-key order
-        (:func:`~impurityModel.ed.manybody_basis.collective_first_keys`). The cap is filled exactly
+        (:func:`~impurityModel.ed.manybody_basis.collective_first_keys`). The places are filled exactly
         and the retained set does not depend on the rank count, colour width or rounding.
         """
         norms2 = block.new_row_max_norms2(self._mask)
-        above, boundary, n_fill = self.decisions.rank_boundary(norms2)
+        above, boundary, n_fill = self.decisions.rank_boundary(norms2, n_free)
         admitted = block.keys_new_above(self._mask, above)
         if n_fill > 0:
             # The boundary group: new rows above `boundary` that are not already admitted (a key-only
@@ -634,7 +702,7 @@ class SupportPolicy:
             picked = [k for k in group_keys if bytes(k.to_bytearray()) in chosen]
             admitted = admitted.key_union(ManyBodyState.from_keys(picked))
         self._mask.merge_keys(admitted)
-        self.decisions.freeze_at_cap(len(admitted))
+        return admitted
 
     def stop_phrase(self):
         """How the support stopped growing, as the opening of a log line: held or frozen at the cap."""

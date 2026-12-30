@@ -1206,10 +1206,10 @@ def measured_phase(name, comm=None, *, verbose=False):
 
     record = PhaseMemory(name)
     ranks = comm.size if comm is not None else 1
-    own = reset_peak_rss()
+    start = reset_peak_rss()
     resident = current_rss_bytes()
     yield record
-    peak = peak_rss_bytes()
+    peak, own = peak_rss_bytes(start), start is not None
     if comm is not None and ranks > 1:
         # Unconditional: a rank-local `own` must not decide whether this reduction runs.
         peak, resident, own_all = comm.allreduce((peak, resident, int(own)), op=_phase_reduce)
@@ -1267,7 +1267,7 @@ def log_peak_vs_predicted(memory_budget, comm=None, verbose=True, label=""):
     int
         Measured peak RSS in bytes (communicator-wide maximum).
     """
-    measured = peak_rss_bytes()
+    measured = peak_rss_bytes(0)  # of the whole run
     if comm is not None and comm.size > 1:
         measured = comm.allreduce(measured, op=MPI.MAX)
     if verbose and (comm is None or comm.rank == 0):

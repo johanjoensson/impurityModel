@@ -487,7 +487,7 @@ def test_a_unit_that_memory_froze_without_room_for_the_matrix_applies_the_operat
 
 def test_a_unit_that_memory_froze_runs_on_the_frozen_matrix_when_it_fits(monkeypatch):
     """What the growth took and has given back since may be enough for it: what is left is measured again."""
-    monkeypatch.setattr(SupportDecisions, "out_of_memory", lambda self, to_come=0: True)
+    monkeypatch.setattr(SupportDecisions, "memory_for", lambda self, n_new, *more: 0)
     g, info = _run_capped(1000, memory=MemoryLimit(2**62))
     assert info["cap_hit"] and info["memory_frozen"]
     assert info["engine"] == "retained"

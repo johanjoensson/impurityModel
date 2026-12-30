@@ -8,10 +8,12 @@ import pytest
 from mpi4py import MPI
 
 from impurityModel.ed import memory_estimate as me
+from impurityModel.ed import node_memory
 from impurityModel.ed.groundstate import find_ground_state_sector
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant
 from impurityModel.ed.node_memory import MemoryLimit
+from impurityModel.test.support.memory import PretendProcess
 
 
 def _make_state(n_spin_orbitals, n_dets):
@@ -164,6 +166,22 @@ def test_log_peak_vs_predicted_uncapped(capsys):
     assert "predicted uncapped" in capsys.readouterr().out
 
 
+def test_the_steps_inside_do_not_hide_the_peak_of_a_phase_or_of_the_run(monkeypatch):
+    """Every expansion cycle resets the high-water mark for itself. A phase used to report the peak of its last one."""
+    process = PretendProcess(monkeypatch, held=100)
+    process.spike(900)
+    with me.measured_phase("a phase") as phase:
+        for peak in (300, 700, 200):
+            node_memory.reset_peak_rss()
+            process.spike(peak)
+    assert phase.own_peak and (phase.peak, phase.resident, phase.increment) == (700, 100, 600)
+    assert me.log_peak_vs_predicted(None, verbose=False) == 900
+    monkeypatch.setattr(me, "reset_peak_rss", lambda: None)
+    with me.measured_phase("a phase") as phase:
+        process.spike(300)
+    assert not phase.own_peak and phase.increment == 0
+
+
 @pytest.mark.mpi
 def test_log_peak_vs_predicted_mpi_rank_local_verbose():
     """Collectives must run unconditionally under per-rank verbose flags."""
@@ -175,7 +193,7 @@ def test_log_peak_vs_predicted_mpi_rank_local_verbose():
     # 143155200) roughly one run in three at -n 3. The property under test is that the collective
     # ran on this rank and returned at least this rank's own peak, which a before-reading pins
     # without racing the process against itself.
-    before = me.peak_rss_bytes()
+    before = me.peak_rss_bytes(0)
     measured = me.log_peak_vs_predicted(budget, comm=comm, verbose=comm.rank == 0)
     assert measured >= before
 

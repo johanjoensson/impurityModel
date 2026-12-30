@@ -80,7 +80,7 @@ def _block_green_group(
     string or index, not interpreted otherwise.
 
     Every call -- one per work unit, this being the per-unit body ``run_units_distributed``
-    calls into -- reports its own peak, the largest of the color's ranks: ``peak_rss_bytes()`` is reset on entry, so
+    calls into -- reports its own peak, the largest of the color's ranks: the high-water mark is reset on entry, so
     it is this unit's and not the run's. Collective, called unconditionally
     whether or not the print fires; the note is recorded even with no active
     :func:`solver_trace.tracing` block (a no-op then).
@@ -89,7 +89,8 @@ def _block_green_group(
     # container where /proc/self/clear_refs is unwritable, `peak_rss_bytes()` below is a
     # run-wide cumulative mark, not this unit's transient, and reporting it as the latter is
     # exactly the staleness that misled an earlier debugging session (round 6).
-    peak_is_own = reset_peak_rss()
+    entered = reset_peak_rss()
+    peak_is_own = entered is not None
     # Per-unit wall time, so a production log attributes the GF wall clock to units.
     t_start = time.perf_counter()
     excited_basis = split_basis.clone(
@@ -181,7 +182,7 @@ def _block_green_group(
             "seed_size": seed_size,
         }
     comm = split_basis.comm
-    peak = peak_rss_bytes()
+    peak = peak_rss_bytes(entered)
     seconds = time.perf_counter() - t_start
     # The per-rank spread of what `excited_basis` holds (routing_hash skew shows up here; max/mean is the
     # step's efficiency loss). On the sparse path that is the SEED support (see `retained_size` above: the

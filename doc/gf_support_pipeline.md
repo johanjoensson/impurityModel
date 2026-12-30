@@ -164,12 +164,13 @@ Two further limits: the unit's scoring accumulator (|K| x 31 x width complex) is
 `gf_pt2_tol` set the spectra and off-diagonal drivers hand the unit's frequency mesh to the convergence monitor as
 well, so its stopping rule differs from a run without the option.
 
-Memory. The rule needs the discovered-key matrix and its accumulator, and gives way in this order so that it runs
-whenever it can: a discovered matrix that does not fit at the growth price (`GROWTH_PRICE_FACTOR` x the seeds) is priced
-again at the seeds alone, and runs if it fits there (the memory guard then freezes the growth where the memory runs
-out); an accumulator over the measured K that would leave the growth less than `GROWTH_SHARE` of what the unit may take
-runs on every other mesh point (16 of 31: half the memory, measured on SMO unit 7 at twice the error of `G`), if that
-fits at all. The unit line names the rule that grew it, and whether the mesh was halved.
+Memory. The rule needs the discovered-key matrix, which must fit at the seeds, and its accumulator. Before each
+admission the unit asks how many more determinants there is memory for, at the price that those it has were measured to
+take. If not all rows that the rule lets in fit, the ones with the highest scores go in and the growth continues: the
+price falls as the support grows, so there is usually more room than it seemed. When there is room for less than a
+twentieth of the support, the scoring mesh gives way first: every other point goes (16 of 31 stay: half the
+accumulator's memory, measured on SMO unit 7 at twice the error of `G`). Only when there is no more room after that
+either does the growth end. The unit line names the rule that grew it, and whether the mesh was halved.
 
 Limits. A unit with no real-frequency evaluation mesh (Matsubara only), one whose matrix mode is not `discovered`, or
 one without the memory for even the halved mesh, falls back to the amplitude rule with `gf_prune_tol = 1e-3` and says

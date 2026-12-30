@@ -145,9 +145,20 @@ def release_freed_heap():
         return False
 
 
-def peak_rss_bytes():
-    """This process's high-water-mark RSS (``VmHWM`` from /proc/self/status); 0 if unreadable."""
-    return _proc_status_bytes("VmHWM:")
+#: ``(number of the reset, what the high-water mark stood at before it)`` for the resets made so far, less those where a
+#: later one found it higher: what :func:`peak_rss_bytes` needs to look back over a reset.
+_marks_before = [(0, 0)]
+
+
+def peak_rss_bytes(since=None):
+    """This process's high-water-mark RSS (``VmHWM`` from /proc/self/status); 0 if unreadable.
+
+    ``since``, what a :func:`reset_peak_rss` has returned, gives the peak since that one, and ``0`` the peak since the
+    process started. Without it the peak is the one since the last reset, whoever made it."""
+    peak = _proc_status_bytes("VmHWM:")
+    if since is None:
+        return peak
+    return max([peak, *(mark for number, mark in _marks_before if number > since)])
 
 
 def current_rss_bytes():
@@ -192,20 +203,46 @@ def reset_peak_rss():
     """Reset this process's ``VmHWM`` to its current RSS, so the next :func:`peak_rss_bytes` reads
     the peak of what runs *after* this call rather than of the whole process lifetime.
 
-    Writes ``5`` to ``/proc/self/clear_refs`` (Linux >= 4.0; needs no privilege). Returns whether
-    it worked -- a caller that cannot reset must treat the peak as cumulative, not as its own.
+    Writes ``5`` to ``/proc/self/clear_refs`` (Linux >= 4.0; needs no privilege). Returns the number of this reset, for
+    :func:`peak_rss_bytes`: a step that is measured on its own may be part of a longer one that is measured too. Returns
+    ``None`` where it did not work: a caller that cannot reset must treat the peak as cumulative, not as its own.
 
     Why it exists: ``VmHWM`` never decreases, so once one solve has set a high mark every later
     step's own peak is invisible behind it. The SrMnO3 double-counting crash log shows exactly
     that -- three CIPSI cycles whose selection rounds grew 10x each all reported the previous
     sector's "2.0 GiB" (``doc/plans/dc_smo_memory.md``, round 6).
     """
+    before = peak_rss_bytes()
     try:
         with open("/proc/self/clear_refs", "w") as f:
             f.write("5")
-        return True
     except OSError:
-        return False
+        return None
+    number = _marks_before[-1][0] + 1
+    while _marks_before and _marks_before[-1][1] <= before:
+        _marks_before.pop()
+    _marks_before.append((number, before))
+    return number
+
+
+class PricePerDeterminant:
+    """What a determinant of a growing basis takes of each rank, from what has been measured at its earlier sizes.
+
+    The price goes by the dearest measurement on a basis at least a third as large as the present one. It varies: two
+    solves on one basis have differed by a factor of two. On a much smaller basis, what does not grow with it would
+    count as well.
+    """
+
+    def __init__(self):
+        self._seen = []
+
+    def note(self, n_dets, taken):
+        """With ``n_dets`` determinants a rank has taken ``taken`` bytes."""
+        self._seen.append((n_dets, max(0.0, taken) / n_dets))
+
+    def at(self, n_dets):
+        """Bytes per determinant, seen from a basis of ``n_dets``; ``None`` when nothing comparable was measured."""
+        return max((price for n, price in self._seen if 3 * n >= n_dets), default=None)
 
 
 class Room(NamedTuple):
@@ -267,8 +304,9 @@ class MemoryLimit:
             return current_rss_bytes()
         return parts["anon"] + parts["file"] + node_shmem_bytes() // self.node_ranks
 
-    def peak(self):
-        """The most this rank has held since :func:`reset_peak_rss`, in the measure of :meth:`held`. Rank-local.
+    def peak(self, since=None):
+        """The most this rank has held since :func:`reset_peak_rss` (``since`` as in :func:`peak_rss_bytes`), in the
+        measure of :meth:`held`. Rank-local.
 
         The high-water mark has no part for shared memory. What this rank has of it now is taken out and the rank's part
         of the node's put back. Where the shared memory grew after the peak, the answer is low by that growth, but
@@ -276,8 +314,8 @@ class MemoryLimit:
         """
         parts = rss_breakdown()
         if self.node_ranks == 1 or not any(parts.values()):
-            return peak_rss_bytes()
-        own_peak = max(0, peak_rss_bytes() - parts["shmem"])
+            return peak_rss_bytes(since)
+        own_peak = max(0, peak_rss_bytes(since) - parts["shmem"])
         return max(own_peak + node_shmem_bytes() // self.node_ranks, self.held())
 
     def room_beside(self, comm, held):
@@ -328,11 +366,13 @@ def _node_means(comm, values):
     return node_group(comm).means(comm, mine)
 
 
-def heaviest_node(comm, taken):
-    """What a rank has taken on average on the node where that is most; ``taken`` is this rank's number of bytes.
+def heaviest_node(comm, *taken):
+    """What a rank has taken on average on the node where that is most; ``taken`` is this rank's number of bytes. For
+    several numbers, a list with the most of each.
 
     **Collective on** ``comm``; the answer is the same on all its ranks."""
-    return float(_node_means(comm, [taken]).max())
+    most = _node_means(comm, taken).max(axis=0).tolist()
+    return most if len(most) > 1 else most[0]
 
 
 def _worst_node(comm, held, *lefts):

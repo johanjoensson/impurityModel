@@ -15,6 +15,7 @@ import numpy as np
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyState
 from impurityModel.ed.memory_estimate import emit_memory_warning, format_bytes
+from impurityModel.ed.node_memory import PricePerDeterminant
 
 
 class MemoryGuard:
@@ -197,8 +198,8 @@ class SolveMemory:
 
     A solve takes so many bytes per determinant on top of what the process holds when the expansion starts. How many
     varies by a factor of two between solves on the same basis: with 22,331 determinants of CrI3 one took 38 MiB and
-    another 79, depending on how long it iterates. So the next one is priced at the most that any solve has taken on a
-    basis at least a third as large. (On a much smaller one, what does not grow with the basis would count as well.)
+    another 79, depending on how long it iterates. The next one is priced by
+    :class:`~impurityModel.ed.node_memory.PricePerDeterminant`.
 
     The expansions of one sector share an object. One that continues a class starts on a large basis and has only a
     first solve of its own to go by.
@@ -214,7 +215,7 @@ class SolveMemory:
 
     def __init__(self):
         self._room = np.inf
-        self._solves = []
+        self._price = PricePerDeterminant()
 
     def start(self, room):
         """An expansion starts, and each rank may take ``room`` bytes more than it holds."""
@@ -222,15 +223,16 @@ class SolveMemory:
 
     def note(self, n_dets, taken):
         """Record a solve on ``n_dets`` determinants that took ``taken`` bytes of each rank, its Krylov store apart."""
-        self._solves.append((n_dets, taken / n_dets))
+        self._price.note(n_dets, taken)
 
     def largest_basis(self, n_dets, krylov_per_det):
         """The largest basis whose solve is expected to stay inside the room, seen from one of ``n_dets``
         determinants and with a Krylov store of ``krylov_per_det`` bytes per determinant; ``inf`` when that cannot
         be told."""
-        taken = [per_det for n, per_det in self._solves if 3 * n >= n_dets]
-        # A solve that did not need its whole store may have taken less than the store's price: count the store alone.
-        per_det = max(0.0, *taken) + krylov_per_det if taken else 0.0
+        # A solve that did not need its whole store may have taken less than the store's price: the price is then zero,
+        # and the store alone counts.
+        price = self._price.at(n_dets)
+        per_det = 0.0 if price is None else price + krylov_per_det
         return self._room / per_det if per_det > 0 else np.inf
 
 
