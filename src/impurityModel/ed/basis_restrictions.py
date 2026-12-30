@@ -422,10 +422,6 @@ class ChainZone:
     def p_intermediate(self):
         return sum(self.excitation_weight[o] for o in self.intermediate)
 
-    @property
-    def p_deep(self):
-        return sum(self.excitation_weight[o] for o in self.deep)
-
 
 def _zone_sites(zone, group):
     """``site (a=..., w=...)`` for each site of ``group`` (``-`` if empty)."""

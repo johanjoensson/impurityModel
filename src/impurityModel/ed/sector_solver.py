@@ -78,14 +78,6 @@ from impurityModel.ed.symmetries import (
 from impurityModel.ed.truncation_flags import is_cap_bound
 
 
-def _spin_partner_keys(keys, pairs, max_two_sz, n_orb):
-    """This rank's share of the spin partners' supports of the states on ``keys``: ``S_+-^k``, ``k >= 1``.
-
-    All rows of :func:`_spin_partner_rows`, flat.
-    """
-    return [det for row in _spin_partner_rows(keys, pairs, max_two_sz, n_orb) for det in row]
-
-
 def _spin_partner_rows(keys, pairs, max_two_sz, n_orb):
     """This rank's share of each partner row of the states on ``keys``: ``rows[k - 1]`` holds ``S_+^k`` and ``S_-^k``.
 

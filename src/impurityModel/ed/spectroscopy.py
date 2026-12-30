@@ -32,6 +32,7 @@ from impurityModel.ed.gs_stage import (
     clear_masks,
     solve_ground_state_stage,
 )
+from impurityModel.ed.lie_algebra import extract_tensors
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator
 from impurityModel.ed.memory_estimate import resolve_cap_policy
 from impurityModel.ed.model import load_model
@@ -51,11 +52,7 @@ from impurityModel.ed.spectra_techniques import (
     ordered_requests,
     run_techniques,
 )
-from impurityModel.ed.symmetries import (
-    classify_bath_occupation,
-    extract_tensors,
-    impurity_block_structure,
-)
+from impurityModel.ed.symmetries import classify_bath_occupation, impurity_block_structure
 from impurityModel.ed.utils import V_RESULT, Reporter
 
 

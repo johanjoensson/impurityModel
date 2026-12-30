@@ -26,6 +26,7 @@ from typing import Any, Optional
 
 import numpy as np
 
+from impurityModel.ed.lie_algebra import component_symmetry_reduction, extract_tensors
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator
 from impurityModel.ed.operator_algebra import arrayOp2Dict, c2i, combineOp, daggerOp
 from impurityModel.ed.options import NIXSOptions, PESOptions, RIXSOptions, XASOptions, XPSOptions
@@ -37,7 +38,6 @@ from impurityModel.ed.spectra import (
     calc_spectra,
     calc_spectra_tensor,
 )
-from impurityModel.ed.symmetries import component_symmetry_reduction, extract_tensors
 from impurityModel.ed.transition_operators import (
     daggered_dipole_operators,
     dipole_operators,

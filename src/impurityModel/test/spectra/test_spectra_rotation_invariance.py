@@ -6,7 +6,7 @@ state consistently leaves ``I(w)`` unchanged. That invariance is what makes it s
 spectra in the cheaper symmetry-adapted basis. These tests verify:
 
 * one-body (dipole-like) transition spectrum is identical in the spherical and the
-  symmetry-adapted basis (:func:`impurity_symmetry_rotation`);
+  basis that diagonalizes the impurity block;
 * the *summed* PES spectrum (trace of the spectral function) is basis-invariant, and equals the
   degeneracy-weighted sum over the inequivalent orbital classes -- the B2a dedup identity.
 """
@@ -19,18 +19,15 @@ from mpi4py import MPI
 from impurityModel.ed import spectra
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant, applyOp, inner
-from impurityModel.ed.symmetries import (
-    impurity_block_structure,
-    impurity_symmetry_rotation,
-    rotate_hamiltonian,
-)
+from impurityModel.ed.symmetries import impurity_block_structure
+from impurityModel.test.support.basis_rotation import impurity_eigenbasis, rotate_operator
 
 N_ORB = 4  # 0,1 = core doublet; 2,3 = degenerate impurity doublet.
 
 
 def _model():
     """Core doublet + a split impurity doublet + on-site U. Impurity block is non-diagonal, so
-    impurity_symmetry_rotation returns a genuinely non-trivial rotation of orbitals 2,3."""
+    its eigenbasis is a genuinely non-trivial rotation of orbitals 2,3."""
     ec, ei, t, u = -2.0, 0.3, 0.4, 1.5
     terms = {
         ((0, "c"), (0, "a")): ec,
@@ -107,9 +104,9 @@ def test_one_body_spectrum_is_rotation_invariant():
     spec_sph = _spectrum(op, [tOp], gs, e0, dets)
 
     # Symmetry-adapted basis: rotate H, the ground state (re-solved) and the operator by the SAME W.
-    W, _ = impurity_symmetry_rotation(op, [2, 3], n_orb=N_ORB)
-    op_rot = rotate_hamiltonian(op, W)
-    tOp_rot = rotate_hamiltonian(tOp, W)
+    W = impurity_eigenbasis(op, [2, 3], N_ORB)
+    op_rot = rotate_operator(op, W)
+    tOp_rot = rotate_operator(tOp, W)
     gs_rot, e0_rot, dets_rot = _ground_state(op_rot, n_elec)
 
     assert np.isclose(e0, e0_rot, atol=1e-10)  # eigenvalues are basis-invariant
@@ -130,8 +127,8 @@ def test_summed_pes_spectrum_invariant_and_dedup_identity():
     # Symmetry-adapted basis: PES operators are the rotated-orbital removals, which split into
     # inequivalent classes by impurity_block_structure. The trace (sum over all orbitals) is
     # invariant, and equals the degeneracy-weighted sum over one representative per class.
-    W, _ = impurity_symmetry_rotation(op, [2, 3], n_orb=N_ORB)
-    op_rot = rotate_hamiltonian(op, W)
+    W = impurity_eigenbasis(op, [2, 3], N_ORB)
+    op_rot = rotate_operator(op, W)
     gs_rot, e0_rot, dets_rot = _ground_state(op_rot, n_elec)
 
     pes_rot = [ManyBodyOperator({((i, "a"),): 1.0}) for i in (2, 3)]

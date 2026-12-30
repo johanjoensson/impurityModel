@@ -22,7 +22,7 @@ from .test_fixed_dc import common_kwargs
 
 def test_hooks_are_inert_outside_a_tracing_block():
     """The production path must pay nothing: every hook short-circuits on a single None test."""
-    assert not solver_trace.is_active()
+    assert solver_trace._ACTIVE is None
     with solver_trace.timed("sector_solve") as fields:
         fields["n_dets"] = 7
     solver_trace.note("sector_cache_hit")
@@ -73,7 +73,7 @@ def test_tracing_refuses_to_nest():
             pass
         # The refusal must not damage the enclosing trace.
         solver_trace.note("sector_cache_hit")
-    assert solver_trace.is_active() is False
+    assert solver_trace._ACTIVE is None
     assert outer.count("sector_cache_hit") == 1
 
 
@@ -87,7 +87,7 @@ def test_labels_do_not_outlive_their_block_and_the_trace_is_restored():
     assert labelled["mu"] == 1.0
     assert "mu" not in unlabelled
     # And the module is left with no active trace, so a later block starts clean.
-    assert not solver_trace.is_active()
+    assert solver_trace._ACTIVE is None
 
 
 def test_chi_is_the_slope_of_the_closest_pair_straddling_the_answer():

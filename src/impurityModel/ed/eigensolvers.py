@@ -562,11 +562,6 @@ def _rank_offsets(n_local, comm):
     return int(np.sum(counts[: comm.rank])), counts
 
 
-def _local_diagonal(h_op, offset):
-    """The diagonal entries of ``h_op``'s local columns, ``(n_local,)`` (``offset`` is kept for the callers)."""
-    return np.asarray(h_op.diagonal()).real
-
-
 def _gather_sum(local, comm):
     """``Allreduce(SUM)`` of a small vector, bitwise identical on every rank.
 
@@ -612,13 +607,12 @@ def davidson_lowest(h_op, comm, start, *, tol, max_vectors=None, max_iter=None):
     h_op = DistributedSparseMatrix.coerce(h_op, comm)
     start = np.ascontiguousarray(start, dtype=complex)
     n_local = start.shape[0]
-    offset, _counts = _rank_offsets(n_local, comm)
-    diag = _local_diagonal(h_op, offset)
+    diag = np.asarray(h_op.diagonal()).real
     scale = float(np.max(np.abs(diag))) if diag.size else 0.0
     if comm is not None:
         scale = comm.allreduce(scale, op=MPI.MAX)
     tol = max(float(tol), _DAVIDSON_TOL_ULPS * np.finfo(float).eps * scale)
-    plan = h_op.exchange_plan(1, "davidson")  # after _local_diagonal, which unbinds
+    plan = h_op.exchange_plan(1, "davidson")
 
     max_vectors = max(int(DAVIDSON_MAX_VECTORS if max_vectors is None else max_vectors), 3)
     max_iter = int(DAVIDSON_MAX_ITER if max_iter is None else max_iter)

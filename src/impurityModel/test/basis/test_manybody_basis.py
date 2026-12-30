@@ -7,9 +7,9 @@ from impurityModel.ed.basis_restrictions import get_effective_restrictions
 from impurityModel.ed.basis_transcription import (
     build_dense_matrix,
     build_distributed_vector,
-    build_local_operator_list,
     build_state,
     build_vector,
+    iter_local_operator_images,
 )
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant
@@ -18,7 +18,7 @@ from impurityModel.test.support.comms import COMMS
 
 def build_operator_dict(basis, op):
     """Express op in the current basis: map each local basis state to the result of applying op to it."""
-    return dict(zip(basis.local_basis, build_local_operator_list(basis, ManyBodyOperator(op), 0)))
+    return dict(zip(basis.local_basis, iter_local_operator_images(basis, ManyBodyOperator(op), 0)))
 
 
 def build_states(states: list[bytes]):

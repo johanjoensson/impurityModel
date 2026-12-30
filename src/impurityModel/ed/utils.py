@@ -161,59 +161,6 @@ def matrix_print(m: np.ndarray, label: Optional[str] = None, n_prec: int = 15, *
     print(matrix_to_string(m, n_prec, 4 + (len(label) - len(label.lstrip())) if label is not None else 0), **kwargs)
 
 
-def matrix_connectivity_print(m: np.ndarray, block_size: int = 1, label: Optional[str] = None) -> None:
-    """Print the connections in a matrix.
-
-    "O" signifies a (block-) diagonal term, "X" represents a (block-) offdiagonal term.
-
-    Parameters
-    ----------
-    m : np.ndarray
-        Matrix to print.
-    block_size : int, default 1
-        Size of blocks.
-    label : str, optional
-        Label to print above the matrix.
-    """
-
-    def get_char(el: float | complex, i: int, j: int) -> str:
-        """Get the character representation for a matrix element.
-
-        Parameters
-        ----------
-        el : float or complex
-            The matrix element value to represent.
-        i : int
-            The block row index of the element.
-        j : int
-            The block column index of the element.
-
-        Returns
-        -------
-        str
-            "O" if diagonal, "X" if off-diagonal, or " " if zero.
-        """
-        if np.abs(el) <= np.finfo(float).eps:
-            return " "
-        if i == j:
-            return "O"
-        return "X"
-
-    offset = 4 + (len(label) - len(label.lstrip())) if label is not None else 0
-    if label is not None:
-        print(label)
-        print(" " * offset, end="")
-
-    print(
-        ("\n" + " " * offset).join(
-            [
-                " ".join([get_char(el, i // block_size, j // block_size) for j, el in enumerate(row)])
-                for i, row in enumerate(m)
-            ]
-        )
-    )
-
-
 REPORT_WIDTH = 80
 
 

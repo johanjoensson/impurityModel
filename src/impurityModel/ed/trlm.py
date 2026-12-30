@@ -177,7 +177,7 @@ class KrylovColumnStore:
         self._buf = None
         self._filled = 0
 
-    def reset(self, like, capacity, row_hint=None):
+    def reset(self, like, capacity):
         """Empty the store, with room for ``capacity`` columns shaped like the block ``like``."""
         self._filled = 0
         n_rows = like.shape[0]
@@ -531,7 +531,6 @@ def trlm(
     status = "restart_cap"
     n_in = None
     store = KrylovColumnStore()
-    row_hint = psi0.shape[0]
 
     for restart in range(max_restarts):
         check_width_sync(Q_basis, cur_widths, f"TRLM restart {restart}", exact=True)
@@ -603,7 +602,7 @@ def trlm(
         # The old basis is dead (Q_ret is a fresh array) and may be a view of the store's buffer,
         # which reset overwrites: drop it first so a growing reallocation does not hold two buffers.
         Q_basis = None
-        store.reset(Q_ret, dim, row_hint=row_hint)
+        store.reset(Q_ret, dim)
         store.append(Q_ret)
         store.append(q_m)
         Q_basis = store.columns

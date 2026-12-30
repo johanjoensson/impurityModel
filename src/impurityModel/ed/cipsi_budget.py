@@ -86,7 +86,7 @@ class MemoryGuard:
         """Whether the cap in force is one that memory has set, below the one this expansion started with."""
         return self.threshold < self.initial_threshold
 
-    def note_truncation(self, size_before_truncation):
+    def note_truncation(self):
         """Record a truncation: memory withheld something if it truncates to a cap below the starting one."""
         if self.tightened:
             self.withheld = True

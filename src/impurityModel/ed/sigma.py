@@ -102,7 +102,6 @@ def get_sigma(
     h0op,
     delta,
     blocks,
-    clustername="",
     return_components=False,
 ):
     """Calculate self-energy from interacting Greens function and local hamiltonian.
@@ -123,8 +122,6 @@ def get_sigma(
         Smearing parameter.
     blocks : list of list of int
         List of blocks.
-    clustername : str, optional
-        Label for the cluster.
     return_components : bool, optional
         If True, also return the two terms of :math:`\\Sigma = G_0^{-1} - G^{-1}` per block, which
         :func:`causality.find_violation` uses.

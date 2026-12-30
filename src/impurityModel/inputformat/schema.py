@@ -24,7 +24,6 @@ __all__ = [
     "CALCULATIONS",
     "DC_SCHEMES",
     "HAMILTONIAN_SOURCES",
-    "INTERACTION_KINDS",
     "SPEC_VERSION",
     "TABLES",
     "UNSET",
@@ -196,9 +195,6 @@ CALCULATIONS = ("spectroscopy", "selfenergy", "susceptibility")
 #: Hamiltonian source variants, as sub-tables of ``[hamiltonian]``.
 HAMILTONIAN_SOURCES = ("file", "crystal_field", "archive", "blocks", "matrix")
 
-#: Interaction variants, as sub-tables of ``[interaction]``.
-INTERACTION_KINDS = ("slater", "kanamori", "density_density", "terms", "u4_file", "none")
-
 #: Double-counting variants, as sub-tables of ``[double_counting]``. ``mlft`` is not a
 #: double-counting *matrix* at all -- it is RSPt's charge-transfer correction ``c``, folded
 #: into ``h0`` with a ``+`` sign by ``ImpurityModel.from_shells`` -- which is exactly why it
@@ -214,10 +210,6 @@ DC_SCHEMES = (
     "fixed_gap",
     "none",
 )
-
-#: Schemes that run a search: each costs 1-15 full collective ground-state solves, all on the
-#: communicator the search is given (``ed/dc_sector_context.py``).
-DC_SEARCH_SCHEMES = ("fixed_occupation", "fixed_peak", "fixed_gap")
 
 #: Keys shared by every searching double-counting variant.
 _DC_SEARCH_KEYS = (

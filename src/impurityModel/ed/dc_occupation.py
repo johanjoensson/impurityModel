@@ -277,7 +277,7 @@ class _OccupationVisitor:
         )
 
 
-def _evaluate_occupation_and_energy_at_mu(ctx, mu, verbose, rank):
+def _evaluate_occupation_and_energy_at_mu(ctx, mu, verbose):
     """Evaluate the true, re-expanding occupation observable at one ``mu``: the identical
     HF-seed-then-walk :func:`groundstate.find_ground_state_sector` search, refinement, and thermal
     average :func:`fixed_occupation_dc` performs per trial shift -- not a cheaper approximation.
@@ -386,10 +386,8 @@ def occupation_and_energy_at_mu(model, basis, solver, mu, *, comm, verbosity=0):
     config.assert_uniform(comm)  # collective: a rank-divergent env knob is an error, not a deadlock
     # The search does not shift a bath-less shell: it takes FLL at the nominal occupations (rank-local).
     model = with_bathless_shells_at_nominal_fll(model, basis.nominal_occ, rank=comm.rank)
-    rank = comm.rank
-    verbose = verbosity > 0
     ctx = _prepare_occupation_context(model, basis, solver, comm=comm, verbosity=verbosity)
-    return _evaluate_occupation_and_energy_at_mu(ctx, mu, verbose, rank)
+    return _evaluate_occupation_and_energy_at_mu(ctx, mu, verbosity > 0)
 
 
 def fixed_occupation_dc(
@@ -537,7 +535,7 @@ def fixed_occupation_dc(
 
         def occupation_observable(mu):
             with solver_trace.labelled(mu=mu), solver_trace.timed("dc_evaluation") as evaluation_fields:
-                n_out, _e0, sector = _evaluate_occupation_and_energy_at_mu(ctx, mu, verbose, rank)
+                n_out, _e0, sector = _evaluate_occupation_and_energy_at_mu(ctx, mu, verbose)
                 occupation_at[mu] = n_out
                 sector_at[mu] = sector
                 if verbose and rank == 0:
@@ -604,7 +602,7 @@ def fixed_occupation_dc(
 
                 _calibrate_cap(
                     ctx,
-                    lambda: _evaluate_occupation_and_energy_at_mu(ctx, 0.0, verbose, rank)[0],
+                    lambda: _evaluate_occupation_and_energy_at_mu(ctx, 0.0, verbose)[0],
                     _clear_occupation_caches,
                     occ_tol,
                     dc_rec,

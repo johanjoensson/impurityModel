@@ -79,7 +79,7 @@ def block_Green(
     # diff below has matching shapes; they are trimmed to true block widths before
     # any continued-fraction evaluation and at the final return.
     alphas, betas, r, last_q, widths = block_green_impl(
-        basis, hOp, basis.redistribute_psis(*psi_arr), delta, reort, slaterWeightMin, verbose, eval_meshes, info
+        basis, hOp, basis.redistribute_psis(*psi_arr), delta, reort, slaterWeightMin, eval_meshes, info
     )
     done = False
     while not done:
@@ -111,7 +111,7 @@ def block_Green(
         betas_prev = betas
         widths_prev = widths
         alphas, betas, r, last_q, widths = block_green_impl(
-            basis, hOp, basis.redistribute_psis(*psi_arr), delta, reort, slaterWeightMin, verbose, eval_meshes, info
+            basis, hOp, basis.redistribute_psis(*psi_arr), delta, reort, slaterWeightMin, eval_meshes, info
         )
 
         if alphas.shape[1:] != alphas_prev.shape[1:]:
@@ -184,7 +184,7 @@ _GF_BICGSTAB_RESTARTS = 10
 _GF_GMRES_MAX_RESTARTS = 25
 
 
-def block_green_impl(basis, hOp, psi_arr, delta, reort, slaterWeightMin, verbose, eval_meshes=None, info=None):
+def block_green_impl(basis, hOp, psi_arr, delta, reort, slaterWeightMin, eval_meshes=None, info=None):
     """
     Internal block Green's function implementation.
 

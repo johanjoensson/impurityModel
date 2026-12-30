@@ -69,27 +69,6 @@ class ThermalEnsemble:
         return self.weights / self.Z
 
 
-def thermal_average(energies, observable, T=300):
-    """
-    Returns thermally averaged observables.
-
-    Assumes all relevant states are included.
-    Thus, no not check e.g. if the Boltzmann weight
-    of the last state is small.
-
-    Parameters
-    ----------
-    energies - list(N)
-        energies[i] is the energy of state i.
-    observable - list(N,...)
-        observable[i,...] are observables for state i.
-    T : float
-        Temperature
-
-    """
-    return thermal_average_scale_indep(energies, observable, k_B * T)
-
-
 def thermal_average_scale_indep(energies, observable, tau):
     """
     Return the thermal average of an observable, using energy scale tau.

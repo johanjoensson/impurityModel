@@ -1,72 +1,24 @@
-"""G5: the discovered generators are symmetries, and the ground state has them.
+"""The ground state has the quantum numbers of the Hamiltonian's symmetries.
 
-Two things were asserted nowhere before. First, that the operators the discovery routine offers
-actually commute with the Hamiltonian -- the discovery routine works from the
-*one-body* block, whose commutant is far larger than the interacting Hamiltonian's, so it
-over-produces by construction. Second, that a ground state which comes back from ``calc_gs``
-carries the quantum numbers it should: the existing symmetry tests either check ``[h, g] = 0``
-against the one-body ``h`` only (``test_symmetries.py``) or build a Casimir by hand and never
-touch a produced state (``test_nonabelian_casimir.py``).
-
-The model here is a cubic d-shell -- an ``eg``/``t2g`` crystal field on 5 spatial orbitals in the
-down-then-up spin layout, with a genuine Slater-Condon interaction and a hybridising bath. Its
-continuous symmetries are total charge and total spin: the octahedral point group is discrete,
-so the orbital part has no Lie generators at all, and everything the one-body commutant offers
-beyond spin is broken by ``U``.
+The model is a cubic d-shell: an ``eg``/``t2g`` crystal field on 5 spatial orbitals in the down-then-up spin layout,
+with a genuine Slater-Condon interaction and a hybridising bath. It conserves the charge and the total spin.
 """
 
 import numpy as np
 
 from impurityModel.ed.cipsi_solver import CIPSISolver
 from impurityModel.ed.eigensolvers import Within
-from impurityModel.ed.lie_algebra import tensors_to_operator
 from impurityModel.ed.manybody_basis import Basis
-from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState
+from impurityModel.ed.ManyBodyUtils import ManyBodyState
 from impurityModel.ed.observables import (
     casimir_operator,
     casimir_to_quantum_number,
     make_spin_operators,
     manifold_observable_values,
 )
-from impurityModel.ed.solver_basis import get_symmetry_generators
 from impurityModel.ed.spin_pairs import bath_spin_pairs, impurity_spin_pairs
 from impurityModel.test.support.cubic_d_shell import cubic_d_shell
 from impurityModel.test.support.testtol import ORACLE_E_PT2_TOL
-
-
-def _commutes_with(h_op, op, tol: float = 1e-10) -> bool:
-    residual = h_op.commutator(op)
-    return not residual or max((abs(v) for v in residual.values()), default=0.0) <= tol
-
-
-def _as_operator(generator):
-    return generator if isinstance(generator, ManyBodyOperator) else tensors_to_operator(generator, tol=1e-12)
-
-
-def test_every_generator_offered_is_a_symmetry_of_the_full_hamiltonian():
-    """Every discovered generator commutes with the full Hamiltonian.
-
-    A generator that does not commute with ``H`` still enlarges the candidate set, and under a
-    binding ``truncation_threshold`` its images displace determinants that carry real weight --
-    which is how a "symmetry-adapted" run came back with a *higher* variational energy.
-    """
-    h_op, h_full, impurity_orbitals, bath_states = cubic_d_shell()
-    generators = get_symmetry_generators(h_op, impurity_orbitals, bath_states)
-
-    assert generators, "no symmetry generators offered for a cubic d-shell with SU(2) spin symmetry"
-    for i, generator in enumerate(generators):
-        assert _commutes_with(
-            h_full, _as_operator(generator)
-        ), f"generator {i} does not commute with the full Hamiltonian (two-body terms included)"
-
-
-def test_spin_orbit_coupling_withdraws_the_spin_generators():
-    """``S_+-`` is genuinely not a symmetry once spin is mixed, and must not be offered."""
-    h_op, h_full, impurity_orbitals, bath_states = cubic_d_shell(soc=0.15)
-    generators = get_symmetry_generators(h_op, impurity_orbitals, bath_states)
-
-    for i, generator in enumerate(generators):
-        assert _commutes_with(h_full, _as_operator(generator)), f"generator {i} survives a spin-mixing term"
 
 
 def test_the_ground_state_is_a_spin_eigenstate():

@@ -445,7 +445,7 @@ def test_a_cap_already_at_the_basis_size_is_not_tightened_again(monkeypatch, cap
     out, err = capfd.readouterr()
     assert "tightening" not in out + err
     assert not guard.withheld
-    guard.note_truncation(solver.basis.size + 5)  # over the cap this expansion started with: the user's
+    guard.note_truncation()  # at the cap this expansion started with: the user's
     assert not guard.withheld
 
 
@@ -465,10 +465,10 @@ def test_a_trip_wire_that_cuts_deeper_than_the_starting_cap_withholds():
 
     basis, _ = _make_solver(None, truncation_threshold=1000).basis, None
     guard = MemoryGuard(basis, 1, tighten=True)
-    guard.note_truncation(1050)  # at the starting cap: the user's cap would have cut here too
+    guard.note_truncation()  # at the starting cap: the user's cap would have cut here too
     assert not guard.withheld
     guard._lower(990)
-    guard.note_truncation(1050)
+    guard.note_truncation()
     assert guard.withheld
 
 

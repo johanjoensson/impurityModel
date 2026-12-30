@@ -520,12 +520,12 @@ class SupportPolicy:
     def redistribute_psis(self, *blocks):
         return self._basis.redistribute_psis(*blocks)
 
-    def add_states(self, new_states, unique_sorted=False):
+    def add_states(self, new_states):
         # Growth bookkeeping only: every determinant block_bicgstab offers here came off a
         # redistribute_block-capped block, so it is already inside the retained mask and
         # counted by _global_count -- the wrapped basis can never outgrow the cap through
         # this path.
-        return self._basis.add_states(new_states, unique_sorted=unique_sorted)
+        return self._basis.add_states(new_states)
 
     def contains_local(self, state):
         return self._basis.contains_local(state)

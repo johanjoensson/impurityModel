@@ -28,11 +28,11 @@ def test_sum_rule_pass_and_fail():
     # occupations n=[0.3,0.8] -> addition seed weights 1-n, removal seed weights n; sum = 2.
     r_ips = np.diag(np.sqrt([0.7, 0.2])).astype(complex)
     r_ps = np.diag(np.sqrt([0.3, 0.8])).astype(complex)
-    ok = gd.check_spectral_sum_rule([r_ips, r_ips], [r_ps, r_ps], [0.0, 0.4], 0.0, 0.5, block_dim=2)
+    ok = gd.check_spectral_sum_rule([r_ips, r_ips], [r_ps, r_ps], block_dim=2)
     assert ok.severity == gd.Severity.OK and ok.value < 1e-12
 
     r_bad = (r_ips * 1.3).copy()  # un-normalized seed -> sum != block_dim
-    bad = gd.check_spectral_sum_rule([r_bad], [r_ps], [0.0], 0.0, 0.5, block_dim=2)
+    bad = gd.check_spectral_sum_rule([r_bad], [r_ps], block_dim=2)
     assert bad.severity == gd.Severity.FAIL and bad.value > 1e-2
 
 
@@ -171,7 +171,7 @@ def test_causality_sign_convention():
 
 def test_report_aggregation_and_render():
     rep = gd.DiagnosticReport()
-    sr = gd.check_spectral_sum_rule([np.eye(1, dtype=complex)], [np.zeros((1, 1), complex)], [0.0], 0.0, 1.0, 1)
+    sr = gd.check_spectral_sum_rule([np.eye(1, dtype=complex)], [np.zeros((1, 1), complex)], 1)
     rep.add("[0,1]", sr)
     rep.add("[0,1]", gd.check_thermal_weight_cutoff([0.0, 0.05], 0.0, 0.5, n_returned=10, num_wanted=10))
     rep.add("[2]", gd.check_lanczos_convergence(False, 0.1, 50, 1e-9))
@@ -267,8 +267,6 @@ def test_the_kms_check_is_not_applicable_to_one_member_and_never_raises():
     omega, add, rem = _grand_canonical_poles(tau, sector_scale=3.0)
     d = gd.kms_pole_check(omega, add, omega, rem, tau, n_members=1)
     assert d.severity == gd.Severity.OK and "not applicable" in d.message
-    with pytest.raises(NotImplementedError, match="kms_pole_check"):
-        gd.addition_removal_peak_check()
 
 
 def test_basis_truncation_check():

@@ -1,21 +1,14 @@
-"""P1: impurity_block_structure folds full-Hamiltonian conserved charges into the GF blocks.
+"""``impurity_block_structure``: the blocks of the impurity Green's function, and which of them are equal.
 
-Verifies the routine the spectra / self-energy paths use to partition the impurity
-Green's function: it must merge impurity orbitals coupled through a shared bath (or a
-two-body term) that ``auto_block_structure`` (one-body-only) would wrongly split, while
-still returning the value-based equivalences when the two partitions agree.
+Impurity orbitals that are coupled through a shared bath orbital, or through the interaction, must share a block even
+though their own one-body matrix element is zero; blocks with equal values must be found as identical.
 """
 
 import numpy as np
 
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator
-from impurityModel.ed.symmetries import (
-    auto_block_structure,
-    discovered_orbital_blocks,
-    impurity_block_structure,
-    impurity_symmetry_rotation,
-    rotate_hamiltonian,
-)
+from impurityModel.ed.symmetries import impurity_block_structure
+from impurityModel.test.support.basis_rotation import impurity_eigenbasis, rotate_operator
 
 
 def _bath_mediated(imp=(0, 1), bath=2, v=0.5, e_bath=1.3):
@@ -29,9 +22,6 @@ def _bath_mediated(imp=(0, 1), bath=2, v=0.5, e_bath=1.3):
 def test_merges_bath_mediated_impurity_pair():
     """0 and 1 share bath orb 2 -> one impurity block, even though h[0,1] = 0."""
     op = _bath_mediated()
-    # auto_block_structure (one-body only) wrongly splits them.
-    assert len(auto_block_structure(op, orbitals=[0, 1]).blocks) == 2
-
     bs = impurity_block_structure(op, [0, 1], n_orb=3)
     assert [sorted(b) for b in bs.blocks] == [[0, 1]]
     assert bs.inequivalent_blocks == [0]
@@ -61,11 +51,10 @@ def test_agreement_keeps_equivalences():
     op = ManyBodyOperator({((i, "c"), (i, "a")): diag[i] for i in range(10)})
 
     bs = impurity_block_structure(op, list(range(10)), n_orb=10)
-    one_body = auto_block_structure(op, orbitals=list(range(10)))
-    # Identical object contents -> equivalences preserved (not the coarsened fallback).
-    assert {frozenset(b) for b in bs.blocks} == {frozenset(b) for b in one_body.blocks}
-    identical_groups = {frozenset(g) for g in bs.identical_blocks if len(g) > 1}
-    assert identical_groups  # degenerate eg / t2g detected as identical blocks
+    assert bs.blocks == [[i] for i in range(10)]
+    # The degenerate eg / t2g orbitals are found as identical blocks, and one of each class is solved.
+    assert {frozenset(g) for g in bs.identical_blocks if g} == {frozenset({0, 1, 5, 6}), frozenset({2, 3, 4, 7, 8, 9})}
+    assert bs.inequivalent_blocks == [0, 2]
 
 
 def test_rotation_splits_degenerate_shell_into_1x1_blocks():
@@ -83,25 +72,11 @@ def test_rotation_splits_degenerate_shell_into_1x1_blocks():
     # Before rotation the shell is one connected 4x4 block.
     assert len(impurity_block_structure(op, [0, 1, 2, 3], n_orb=4).blocks) == 1
 
-    W, _u = impurity_symmetry_rotation(op, [0, 1, 2, 3], n_orb=4)
-    rotated = rotate_hamiltonian(op, W)
+    rotated = rotate_operator(op, impurity_eigenbasis(op, [0, 1, 2, 3], 4))
     bs = impurity_block_structure(rotated, [0, 1, 2, 3], n_orb=4)
 
-    # Ten... here four 1x1 blocks, with the two degenerate pairs flagged identical.
+    # Four 1x1 blocks, with the two degenerate pairs flagged identical.
     assert [sorted(b) for b in bs.blocks] == [[0], [1], [2], [3]]
     degenerate = sorted(sorted(g) for g in bs.identical_blocks if len(g) > 1)
     assert len(degenerate) == 2 and all(len(g) == 2 for g in degenerate)
     assert len(bs.inequivalent_blocks) == 2  # one representative GF per irrep
-
-
-def test_partition_matches_gf_selection_rule():
-    """The block partition equals the full one-body connectivity restricted to impurity."""
-    op = _bath_mediated(imp=(0, 1), bath=2)
-    imp = {0, 1}
-    gf = discovered_orbital_blocks(op, n_orb=3)
-    projected = sorted((frozenset(b & imp) for b in gf if b & imp), key=min)
-    bs = impurity_block_structure(op, [0, 1], n_orb=3)
-    # Map local block indices back to global to compare with the GF selection rule.
-    imp_sorted = [0, 1]
-    got = sorted((frozenset(imp_sorted[i] for i in b) for b in bs.blocks), key=min)
-    assert got == projected

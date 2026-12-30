@@ -187,7 +187,7 @@ drop the pair (i,j),(j,i)  iff  max(|H[i,j]|, |H[j,i]|) <= drop_tolerance * max|
 ```
 
 applied *before* formatting, with `drop_tolerance` defaulting to `1e-12` (the code's own noise
-floor — cf. `BREAKDOWN_TOL`, `rotate_hamiltonian(tol=1e-12)`). Pairwise is what keeps the key
+floor, cf. `BREAKDOWN_TOL`). Pairwise is what keeps the key
 sets symmetric. A flat *absolute* cut is wrong: an f-shell workload has a continuous magnitude
 distribution from 6.6e-12 up to 4.4e-1 with no gap, so an absolute 1e-10 would delete real
 physics.

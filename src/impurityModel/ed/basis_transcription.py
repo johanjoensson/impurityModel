@@ -222,10 +222,8 @@ def basis_filter(basis):
 def iter_local_operator_images(basis, op, slaterWeightMin, indices=None, keep=None):
     """Yield ``op`` applied to each (MPI local) basis state, in basis order.
 
-    The streaming counterpart of :func:`build_local_operator_list`. A caller that consumes
-    one image at a time should use this: the list form keeps every image alive at once, so
-    the whole ``H|D>`` image of the local basis -- ``O(N_local * fan-out)`` rows -- is
-    resident before the first one is read, and stays resident until the consumer finishes.
+    One image at a time: a list of them would hold the whole ``H|D>`` image of the local basis,
+    ``O(N_local * fan-out)`` rows, before the first one is read.
 
     ``indices`` (local positions) restricts the walk to those states, in the order given; a
     caller sampling the image size passes a stride, because ``local_basis`` is sorted and its
@@ -248,22 +246,8 @@ def iter_local_operator_images(basis, op, slaterWeightMin, indices=None, keep=No
         unit_state.erase(state)
 
 
-def build_local_operator_list(basis, op, slaterWeightMin):
-    """
-    Apply the operator to all (MPI local) basis states, in order.
-    Return the results in a list.
-
-    Materializes every image at once; prefer :func:`iter_local_operator_images` unless the
-    whole list is genuinely needed.
-    """
-    return list(iter_local_operator_images(basis, op, slaterWeightMin))
-
-
-def build_dense_matrix(basis, op, distribute=True):
-    """
-    Get the operator as a dense matrix in the current basis.
-    by default the dense matrix is distributed to all ranks.
-    """
+def build_dense_matrix(basis, op):
+    """The operator as a dense matrix in the current basis, the same on every rank."""
     h_local = build_sparse_matrix(basis, op).toarray()
     if basis.is_distributed:
         h = np.empty(h_local.shape, dtype=h_local.dtype)

@@ -244,7 +244,7 @@ def test_get_sigma():
     g0_inv = wIs - hcorr[block_ix] - hyb_func
     g0 = np.linalg.inv(g0_inv)
 
-    sigma = selfenergy.get_sigma(omega_mesh, impurity_orbitals, nBaths, [g0], h0op, delta, blocks, clustername="test")
+    sigma = selfenergy.get_sigma(omega_mesh, impurity_orbitals, nBaths, [g0], h0op, delta, blocks)
 
     assert len(sigma) == 1
     assert sigma[0].shape == (2, 2, 2)

@@ -46,6 +46,7 @@ from impurityModel.ed.BlockLanczosCore import (
     eigh_block_tridiagonal,
 )
 from impurityModel.ed.groundstate import solve_ground_state
+from impurityModel.ed.lie_algebra import extract_tensors
 from impurityModel.ed.ManyBodyUtils import (
     ManyBodyOperator,
     ManyBodyState,
@@ -53,12 +54,7 @@ from impurityModel.ed.ManyBodyUtils import (
     support_stats,
 )
 from impurityModel.ed.selfenergy import _per_group_occupation
-from impurityModel.ed.symmetries import (
-    classify_bath_occupation,
-    extract_tensors,
-    group_orbitals_by_blocks,
-    impurity_block_structure,
-)
+from impurityModel.ed.symmetries import classify_bath_occupation, group_orbitals_by_blocks, impurity_block_structure
 from impurityModel.ed.trlm import thick_restart_block_lanczos
 from impurityModel.test.support.bench_opts import bench_opt
 

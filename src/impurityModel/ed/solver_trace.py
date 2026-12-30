@@ -149,8 +149,3 @@ def note(kind, **fields):
     if _ACTIVE is None:
         return
     _ACTIVE.add(kind, 0.0, **fields)
-
-
-def is_active():
-    """Whether a :func:`tracing` block is open. For call sites that would do real work to report."""
-    return _ACTIVE is not None

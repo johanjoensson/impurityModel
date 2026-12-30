@@ -12,9 +12,7 @@ from impurityModel.ed.ManyBodyUtils import (
     ManyBodyOperator,
     ManyBodyState,
     SlaterDeterminant,
-)
-from impurityModel.ed.ManyBodyUtils import (
-    applyOp as applyOp_test,
+    applyOp,
 )
 from impurityModel.ed.mpi_comm import (
     distribute_determinants,
@@ -23,18 +21,6 @@ from impurityModel.ed.mpi_comm import (
     graph_alltoall_block,
     routed_index_lookup,
 )
-
-
-def collective_amplitude_cutoff(scores, k, comm):
-    """The raw cutoff above which the whole near-tie groups of the global top ``k`` lie.
-
-    ``score > cutoff`` admits at most ``k`` entries: every near-tie group (:func:`_tie_bins`) that
-    fits, none of the group that would overflow ``k``. Selection code should use
-    :func:`collective_top_k_bounds` instead, which also fills the remaining slots from that group
-    in a rank-invariant key order; this is its first return value, kept for callers that only need
-    an under-filling cut. **Collective on** ``comm``: call unconditionally on all ranks.
-    """
-    return collective_top_k_bounds(scores, k, comm)[0]
 
 
 def collective_top_k_bounds(scores, k, comm):
@@ -135,7 +121,7 @@ def _bisect_count_cutoff(scores, k, comm):
     return hi
 
 
-#: Mantissa bits a score keeps when ties are decided (:func:`collective_amplitude_cutoff`). Bins
+#: Mantissa bits a score keeps when ties are decided (:func:`collective_top_k_bounds`). Bins
 #: are 2**-32 ~ 2.3e-10 relative: far wider than summation-order rounding (~1e-16), so near-ties
 #: share a bin unless they straddle an edge (odds ~1e-16 * 2**32 ~ 5e-7 per group), and far
 #: narrower than any importance difference a truncation should act on.
@@ -199,7 +185,7 @@ def _tie_bins(scores):
 def collective_mass_cutoff(scores, budget, comm):
     """Largest cutoff whose tail ``sum(score <= cutoff)`` stays within ``budget``, across all ranks.
 
-    The mass-weighted sibling of :func:`collective_amplitude_cutoff`: where that one bounds the
+    The mass-weighted sibling of :func:`collective_top_k_bounds`: where that one bounds the
     *number* of entries above the cutoff, this bounds the *summed importance* of the entries at or
     below it. Retaining everything strictly above the returned cutoff therefore leaves out a set
     whose global score sum is at most ``budget`` -- the error bound a CIPSI selection round
@@ -287,7 +273,7 @@ class _LocalBasisView:
     retained nothing still paid a full materialization at its peak -- measured at 83-96
     B/det on a 400k-determinant basis, against 0 for the streaming walk, which is also
     faster (26.1 ms vs 30.9 ms) because building the list is itself work. That cost landed
-    on every site that walks the basis: ``build_local_operator_list``,
+    on every site that walks the basis: ``iter_local_operator_images``,
     ``build_distributed_vector``, the restriction scan, the GF unit split and CIPSI's
     cold-start block.
 
@@ -502,7 +488,6 @@ class Basis:
         # the rank-local sorted determinant list, its state -> global-index dict, and the
         # rank-partition bookkeeping. States are hash-distributed across ranks; lookups and
         # retrievals use sparse point-to-point communication (graph_alltoall).
-        self.rng = np.random.default_rng()
         self._keys = ManyBodyState(width=0)
         self.offset = 0
         self.size = 0
@@ -510,7 +495,6 @@ class Basis:
         self.generation = 0
         self.local_indices = range(0, 0)
         self.index_bounds = [None] * comm.size if self.is_distributed else [None]
-        self.state_bounds = [None] * comm.size if self.is_distributed else [None]
         self.add_states(initial_basis)
 
     def clone(self, initial_basis=None, restrictions=INHERIT, weighted_restrictions=INHERIT, verbose=None, comm=None):
@@ -651,7 +635,7 @@ class Basis:
             state = state[: self.n_bytes]
         return self.type.from_bytes(state.ljust(self.n_bytes, b"\x00"))
 
-    def add_states(self, new_states: Iterable[bytes], unique_sorted=False) -> None:
+    def add_states(self, new_states: Iterable[bytes]) -> None:
         """
         Extend the current basis by adding the new_states to it.
         """
@@ -686,8 +670,8 @@ class Basis:
     def _refresh_partition(self) -> None:
         """Recompute the global size and this rank's index range from the local key store.
 
-        Collective on a distributed basis (one ``allgather`` plus the boundary lookup); every
-        rank must call it together, whatever its own key count.
+        Collective on a distributed basis (one ``allgather``): every rank must call it together,
+        whatever its own key count.
         """
         self.generation += 1
         if not self.is_distributed:
@@ -701,16 +685,6 @@ class Basis:
         self.offset = np.sum(size_arr[: self.comm.rank])
         self.local_indices = range(self.offset, self.offset + len(self._keys))
         self.index_bounds = [np.sum(size_arr[: r + 1]) if size_arr[r] > 0 else None for r in range(self.comm.size)]
-        state_bounds = list(self._getitem_sequence([i for i in self.index_bounds if i is not None and i < self.size]))
-        self.state_bounds = state_bounds + [None] * (self.comm.size - len(state_bounds))
-        self.state_bounds = [
-            (
-                self.state_bounds[r]
-                if r < self.comm.size - 1 and self.state_bounds[r] != self.state_bounds[r + 1]
-                else None
-            )
-            for r in range(self.comm.size)
-        ]
 
     def redistribute_psis(self, *blocks):
         """Redistribute one or more ``ManyBodyState`` blocks across MPI ranks by
@@ -843,7 +817,7 @@ class Basis:
             for _ in range(max_inner_loops):
                 images = set()
                 for state in frontier:
-                    images.update(applyOp_test(op, ManyBodyState({state: 1}), cutoff=slaterWeightMin).keys())
+                    images.update(applyOp(op, ManyBodyState({state: 1}), cutoff=slaterWeightMin).keys())
                 fresh = self.new_owned_keys(images, exclude=pending)
                 if global_count(len(fresh)) == 0:
                     break
@@ -1157,7 +1131,6 @@ class Basis:
         self.size = 0
         self.local_indices = range(0, 0)
         self.index_bounds = [None] * self.comm.size if self.is_distributed else [None]
-        self.state_bounds = [None] * self.comm.size if self.is_distributed else [None]
         self.add_states([])
 
     @property

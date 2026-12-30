@@ -189,7 +189,7 @@ def total_weight(r_add, r_rem, es, e0, tau):
 # --------------------------------------------------------------------------- #
 
 
-def check_spectral_sum_rule(r_IPS_list, r_PS_list, es, e0, tau, block_dim, rtol: float = 1e-6) -> Diagnostic:
+def check_spectral_sum_rule(r_IPS_list, r_PS_list, block_dim, rtol: float = 1e-6) -> Diagnostic:
     r"""Exact anticommutator sum rule per thermal state: addition + removal weight = orbitals.
 
     For every thermal state :math:`|s\rangle` and orbital :math:`i` in the block,
@@ -202,8 +202,6 @@ def check_spectral_sum_rule(r_IPS_list, r_PS_list, es, e0, tau, block_dim, rtol:
 
     Args:
         r_IPS_list, r_PS_list: Per-thermal-state QR seed factors for addition / removal.
-        es: Thermal-state energies (only their count/order must match the seed lists).
-        e0, tau: Ground energy and temperature scale (unused except for signature symmetry).
         block_dim: Number of orbitals in the block (the expected per-state weight sum).
         rtol: Relative tolerance on the deviation from ``block_dim``.
 
@@ -790,8 +788,3 @@ def kms_pole_check(
             else "a sector's ensemble weight c_s is off or a thermally relevant sector was dropped; check the members"
         ),
     )
-
-
-def addition_removal_peak_check(*args, **kwargs):
-    r"""Superseded by :func:`kms_pole_check` (kept so the old name fails with a pointer)."""
-    raise NotImplementedError("use gf_diagnostics.kms_pole_check (pole-residue form, sector ensembles only)")

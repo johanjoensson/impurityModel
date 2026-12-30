@@ -6,40 +6,16 @@ subset charges, occupation-window restrictions (including the ``S_z``-weighted a
 frozen-shell flavors), impurity/bath occupation classification, and the impurity and
 Green's-function block structures used to deduplicate and sectorize the GF/RIXS solves.
 
-The algebraic primitives (tensor extraction/rotation, symmetry discovery, Cartan
-reduction, Casimirs) live in :mod:`impurityModel.ed.lie_algebra` and are re-exported
-here for backward compatibility.
+The coefficient tensors of an operator and the one-body symmetry algebra live in
+:mod:`impurityModel.ed.lie_algebra`.
 """
-
-from collections import namedtuple
 
 import numpy as np
 from mpi4py import MPI
 
 import impurityModel.ed.product_state_representation as psr
 from impurityModel.ed.block_structure import build_block_structure, get_equivalent_orbs
-from impurityModel.ed.lie_algebra import (  # noqa: F401  -- most names re-exported for backward compat
-    ComponentReduction,
-    SymmetryRotationCache,
-    apply_reconstructed_casimir,
-    cartan_subalgebra,
-    component_symmetry_reduction,
-    discover_one_body_symmetries,
-    discover_rotation,
-    expect_reconstructed_casimir,
-    extract_tensors,
-    hermitian_algebra_basis,
-    in_span,
-    is_abelian,
-    joint_diagonalize,
-    rotate_hamiltonian,
-    rotate_one_body,
-    rotate_two_body,
-    structure_constants,
-    symmetry_adapted_transformation,
-    tensors_to_operator,
-    weights_are_01,
-)
+from impurityModel.ed.lie_algebra import extract_tensors
 
 
 def _one_body_matrix(op, n_orb=None, h0_matrix=None, must_span=None):
@@ -96,8 +72,7 @@ def check_kramers_degeneracy(h_dense, rtol=None):
     rtol : float, optional
         Eigenvalues within ``rtol * max(abs(eigenvalues))`` of each other are one cluster.
         Defaults to :data:`h0_format.DEFAULT_DROP_TOLERANCE`, the format's own noise floor
-        (the same 1e-12 relative scale used to drop matrix elements and by
-        ``rotate_hamiltonian``'s default tolerance) -- reused rather than a new literal.
+        (the same 1e-12 relative scale used to drop matrix elements).
 
     Returns
     -------
@@ -236,58 +211,6 @@ def restrictions_from_charges(charges, occupations, slack=0):
         hi = min(len(subset), occ + slack)
         restrictions[frozenset(subset)] = (lo, hi)
     return restrictions
-
-
-def subset_occupations(charges, occupied_orbitals):
-    """Count electrons of a Slater determinant (set of occupied orbitals) in each subset."""
-    occupied = set(occupied_orbitals)
-    return [len(subset & occupied) for subset in charges]
-
-
-def group_orbitals_by_charges(op, impurity_orbitals, valence_orbitals, conduction_orbitals, n_orb=None):
-    r"""Group flat impurity / valence / conduction orbital lists into conserved-charge blocks.
-
-    The many-body ``Basis`` is built from ``{group: [orbital-block, ...]}`` dictionaries whose
-    keys pair each impurity block with its valence and conduction baths. Given **flat** orbital
-    lists, this reconstructs that grouping from the **full-Hamiltonian** conserved charges
-    (:func:`conserved_subset_charges`): each conserved subset that contains impurity orbitals
-    becomes one group, holding the impurity, valence and conduction orbitals that fall in it.
-    Because a bath orbital is fused into the conserved charge of the impurity orbital it
-    hybridises with, each bath lands in the group of the impurity it couples to.
-
-    Groups are keyed by a 0-based integer sorted by their smallest impurity orbital, giving a
-    deterministic keying that ``nominal_occ`` / ``mixed_valence`` can match.
-
-    Parameters
-    ----------
-    op : ManyBodyOperator or dict
-        The full Hamiltonian (1- and 2-body).
-    impurity_orbitals, valence_orbitals, conduction_orbitals : sequence of int
-        Flat spin-orbital index lists.
-    n_orb : int, optional
-        Number of spin-orbitals (inferred if ``None``).
-
-    Returns
-    -------
-    impurity_orbitals : dict[int, list[list[int]]]
-        ``{group: [impurity orbital block]}``.
-    bath_states : tuple(dict, dict)
-        ``(valence_baths, conduction_baths)``, each ``{group: [bath orbital block]}`` with the
-        same keys as ``impurity_orbitals``.
-    """
-    imp_set = set(impurity_orbitals)
-    val_set = set(valence_orbitals)
-    con_set = set(conduction_orbitals)
-
-    charges = conserved_subset_charges(op, n_orb=n_orb)
-    groups = sorted((c for c in charges if c & imp_set), key=lambda c: min(c & imp_set))
-
-    impurity_dict, valence_dict, conduction_dict = {}, {}, {}
-    for g, subset in enumerate(groups):
-        impurity_dict[g] = [sorted(subset & imp_set)]
-        valence_dict[g] = [sorted(subset & val_set)]
-        conduction_dict[g] = [sorted(subset & con_set)]
-    return impurity_dict, (valence_dict, conduction_dict)
 
 
 def impurity_two_body_tensor(op, impurity_orbitals):
@@ -544,12 +467,11 @@ def group_orbitals_by_blocks(
 
     Crucially, because :func:`block_structure.get_equivalent_orbs` folds the spin-degenerate
     (``identical``) partners into one block, **each group holds both spins of its manifold**.
-    Grouping this way therefore does *not* pin ``S_z`` (unlike
-    :func:`group_orbitals_by_charges`, which splits the impurity into per-spin conserved
-    charges and, with a fixed per-group occupation, confines the basis to one ``S_z`` sector
-    and destroys spin-multiplet degeneracy). The occupation window that ties the groups
-    together is applied to the impurity *as a whole* by the restriction machinery, not per
-    group, so the manifolds ``eg``/``t2g`` are free to redistribute charge without leaking it.
+    Grouping this way therefore does *not* pin ``S_z``; one group per spin with a fixed
+    occupation would confine the basis to one ``S_z`` sector and destroy the degeneracy of
+    the spin multiplets. The occupation window that ties the groups together is applied to
+    the impurity *as a whole* by the restriction machinery, not per group, so the manifolds
+    ``eg``/``t2g`` are free to redistribute charge without leaking it.
 
     Each bath orbital is placed in the group of the impurity orbital it couples to most
     strongly (largest ``|h[b, o]| + |h[o, b]|``). A bath orbital with **no** direct impurity
@@ -563,7 +485,7 @@ def group_orbitals_by_blocks(
     A bath component (bath orbitals joined by hoppings, :func:`_bath_components`) that couples directly to the
     impurity orbitals of more than one group joins those groups into one: the groups are the blocks the basis
     windows are set per, and a bath reachable from two of them carries charge between them, so no per-group
-    window can hold. The merged group's impurity orbitals are one block, like :func:`group_orbitals_by_charges`'s.
+    window can hold. The merged group's impurity orbitals are one block.
     ``merged`` (when a list is passed) receives each merge as the sorted list of the original groups' impurity
     orbitals.
 
@@ -719,8 +641,7 @@ def classify_bath_occupation(op, impurity_orbitals, n_orb=None, h0_matrix=None, 
     of deep levels makes its on-site energy negative.
 
     The block is the bath alone, so the split does not depend on where the impurity levels sit (double
-    counting) and an impurity-only basis change (such as :func:`impurity_symmetry_rotation`) leaves it
-    unchanged.
+    counting) and a basis change among the impurity orbitals leaves it unchanged.
 
     This is only the fallback for a model that carries no split: a supplied split (``bath_split`` of
     :func:`solver_basis.prepare_solver_basis`) always wins.
@@ -889,45 +810,6 @@ def two_sz_weights(spin):
     return weights
 
 
-def auto_block_structure(op, n_orb=None, orbitals=None):
-    r"""Auto-derive a full ``BlockStructure`` from the one-body Hamiltonian.
-
-    Replaces a hand-coded ``block_structure``: extracts the one-body tensor and runs the
-    existing :func:`block_structure.build_block_structure` on it, which returns both the
-    orbital blocks (connectivity / symmetry sectors) **and** the equivalences
-    (``identical_blocks``, ``transposed_blocks``, ``particle_hole_blocks``, …) used to
-    skip redundant transition-operator evaluations in the spectra loop (Phase 4.2).
-
-    .. warning::
-
-       This inspects **only the one-body sub-block** ``h[orbitals, orbitals]``. When
-       ``orbitals`` is the impurity set, the resulting partition can be **strictly finer**
-       than the interacting Green's-function block structure: two impurity orbitals with
-       ``h_ij = 0`` still have a nonzero ``G_ij`` if they couple through a shared bath
-       orbital (bath-mediated hybridization) or a two-body term. Use
-       :func:`impurity_block_structure` (which folds in the full-Hamiltonian conserved
-       charges) for the GF / self-energy paths; keep this only where the one-body
-       connectivity is known to be complete.
-
-    Parameters
-    ----------
-    op : ManyBodyOperator or dict
-        The Hamiltonian (only its one-body part is used).
-    n_orb : int, optional
-        Number of spin-orbitals (inferred if ``None``).
-    orbitals : sequence of int, optional
-        Restrict to this sub-block (e.g. the impurity orbitals) before analysing.
-
-    Returns
-    -------
-    BlockStructure
-    """
-    h = _one_body_matrix(op, n_orb=n_orb, must_span=orbitals)
-    if orbitals is not None:
-        h = h[np.ix_(list(orbitals), list(orbitals))]
-    return build_block_structure(None, mat=h)
-
-
 def impurity_block_structure(
     op, impurity_orbitals, n_orb=None, h0_matrix=None, interaction_merges_blocks=True, report=None
 ):
@@ -951,8 +833,8 @@ def impurity_block_structure(
     makes the partition correct:
 
     * ``V†V`` **merges bath-mediated pairs**: two impurity orbitals with ``h_ij = 0`` but a
-      common bath neighbour acquire ``(V†V)_{ij} \neq 0`` and are grouped together — the case
-      :func:`auto_block_structure` gets wrong (strictly too fine).
+      common bath neighbour acquire ``(V†V)_{ij} \neq 0`` and are grouped together. The blocks
+      of ``h[imp, imp]`` alone are too fine in that case.
     * ``V†V`` carries the **symmetry cancellation**, so it does *not* over-merge: for a bath
       that respects the impurity symmetry, ``(V†V)`` between different irreps
       (e.g. ``eg``/``t2g``) vanishes even though individual ``V`` elements do not. This avoids
@@ -963,10 +845,9 @@ def impurity_block_structure(
     invariant — it carries higher symmetry than the one-body part, so ``U`` never couples
     orbitals that the one-body + hybridization symmetry keeps separate.
 
-    In a symmetry-adapted single-particle basis (impurity one-body block diagonalised, as
-    the caller supplies it or :func:`impurity_symmetry_rotation` constructs it) ``M`` is diagonal and this yields the
-    maximally-split structure — for a cubic d-shell, ten ``1x1`` blocks with the ``eg`` and ``t2g`` orbitals detected as
-    *identical* (one inequivalent Green's function per irrep and spin).
+    When the model is given in a symmetry-adapted single-particle basis (impurity one-body block diagonal), ``M``
+    is diagonal and this yields the maximally-split structure — for a cubic d-shell, ten ``1x1`` blocks with the
+    ``eg`` and ``t2g`` orbitals detected as *identical* (one inequivalent Green's function per irrep and spin).
 
     Blocks are returned in the **local** impurity index convention (``0 .. n_imp-1`` over the
     sorted ``impurity_orbitals``), matching what
@@ -1065,170 +946,6 @@ def _reconciled(block_structure, op, imp, m, merge=True, report=None):
     return block_structure
 
 
-def _spin_consistent_rotation(h_imp, rot_to_spherical, tol=1e-6):
-    """Joint eigenbasis of the spin partners of ``h_imp``, or ``None`` when the pairing is not clean.
-
-    See :func:`impurity_symmetry_rotation`. ``h_imp`` is the sorted impurity block; the pairs are
-    positions in it.
-    """
-    from impurityModel.ed.spin_pairs import _pairs_from_rotated_splus
-
-    n = h_imp.shape[0]
-    if rot_to_spherical is None or not isinstance(rot_to_spherical, np.ndarray) or rot_to_spherical.shape != (n, n):
-        return None
-    pairs = _pairs_from_rotated_splus(list(range(n)), rot_to_spherical)
-    if pairs is None:
-        return None
-    dn = np.array([d for d, _ in pairs])
-    up = np.array([u for _, u in pairs])
-    if np.abs(h_imp[np.ix_(dn, up)]).max(initial=0.0) > tol:
-        return None  # the spins mix (spin-orbit coupling): there is no spin-diagonal rotation
-    h_avg = 0.5 * (h_imp[np.ix_(dn, dn)] + h_imp[np.ix_(up, up)])
-    import scipy.sparse as sp
-
-    n_comp, labels = sp.csgraph.connected_components(np.abs(h_avg) > 1e-10, directed=False)
-    u_imp = np.zeros((n, n), dtype=complex)
-    for comp in range(n_comp):
-        idx = np.where(labels == comp)[0]
-        _, sub_u = np.linalg.eigh(h_avg[np.ix_(idx, idx)])
-        u_imp[np.ix_(dn[idx], dn[idx])] = sub_u
-        u_imp[np.ix_(up[idx], up[idx])] = sub_u
-    return u_imp
-
-
-def impurity_symmetry_rotation(op, impurity_orbitals, n_orb=None, h0_matrix=None, rot_to_spherical=None):
-    r"""Full-space rotation that diagonalises the impurity one-body block (crystal field / SOC).
-
-    Returns the unitary that takes the impurity single-particle Hamiltonian ``h[imp, imp]`` to
-    its eigenbasis, obtained by a plain Hermitian eigendecomposition. This is the physical
-    single-particle basis: without spin-orbit coupling it is the crystal-field basis (e.g.
-    cubic ``eg`` / ``t2g``), and with SOC it is the ``j, m_j`` basis. Degenerate eigenvalues
-    stay degenerate (adjacent, equal), so the impurity Green's-function block structure
-    (:func:`impurity_block_structure`) collapses to its finest form with the degenerate
-    orbitals detected as identical.
-
-    .. note::
-
-       Use a straight eigendecomposition, **not** ``discover_one_body_symmetries`` +
-       ``joint_diagonalize``: a degenerate ``h_imp`` (e.g. six-fold ``t2g``xspin, four-fold
-       ``eg``xspin) has a huge ``U(6)xU(4)`` one-body commutant, and jointly diagonalising a
-       *random* element of it picks an arbitrary spin/orbital-scrambling basis that densifies
-       the (spherical-harmonic-sparse) Coulomb interaction ~7x. Diagonalising the physical
-       ``h_imp`` keeps that basis (and hence ``U``) as sparse as the crystal field allows.
-
-    .. warning::
-
-       With SOC the ``j, m_j`` eigenbasis genuinely densifies the Coulomb tensor (the Gaunt
-       sparsity holds only in the spherical spin-orbital basis), so rotating into it is not
-       free — weigh the finer block structure against the denser matvec before enabling it.
-
-    The rotation acts **only within the impurity block** (identity on the bath), matching the
-    existing ``rot_to_spherical`` convention (``selfenergy`` uses ``eye(n_imp)``): the bath
-    layout and the impurity-bath hybridization ``get_hcorr_v_hbath`` consumes are preserved,
-    the hybridization is simply expressed in the rotated impurity basis.
-
-    Parameters
-    ----------
-    op : ManyBodyOperator or dict
-        The Hamiltonian (only its one-body impurity block is used to build the rotation).
-    impurity_orbitals : sequence of int
-        The impurity spin-orbital indices.
-    n_orb : int, optional
-        Number of spin-orbitals (inferred if ``None``).
-    h0_matrix : ndarray, optional
-        Pre-extracted one-body matrix of ``op``; pass it to avoid re-walking the operator.
-    rot_to_spherical : ndarray, optional
-        The spherical -> input rotation of the (single, complete) impurity shell. When the
-        rotated ``S_+`` is a clean dn -> up permutation and ``h_imp`` does not mix the spins,
-        the two spin partners are rotated **jointly**: the spin-summed block
-        ``(h_dn + h_up) / 2`` is diagonalised per connected component and the same eigenvectors
-        are used for both spins. Diagonalising each spin on its own gives a spin-polarised
-        impurity (collinear antiferromagnet) different eigenvectors for dn and up, which
-        destroys the ``S_+`` permutation structure and with it the spin pairing. Without a
-        rotation, or when the pairing is not clean, each component is diagonalised on its own.
-
-    Returns
-    -------
-    W : ndarray, shape (n_orb, n_orb)
-        The full-space unitary (``u_imp`` embedded on the impurity orbitals, identity on the
-        bath). Rotate the Hamiltonian with :func:`rotate_hamiltonian`.
-    u_imp : ndarray, shape (n_imp, n_imp)
-        The impurity-block rotation, in the sorted-``impurity_orbitals`` order (columns are the
-        eigenvectors of ``h[imp, imp]``).
-    """
-    imp = sorted(impurity_orbitals)
-    h = _one_body_matrix(op, n_orb=n_orb, h0_matrix=h0_matrix, must_span=imp)
-    n = h.shape[0]
-    h_imp = h[np.ix_(imp, imp)]
-    h_imp = 0.5 * (h_imp + h_imp.conj().T)  # symmetrise away round-off before eigh
-
-    # Block-diagonalize h_imp first to prevent eigh from unnecessarily scrambling
-    # uncoupled degenerate orbitals (which densifies the Coulomb tensor).
-    import scipy.sparse as sp
-
-    mask = np.abs(h_imp) > 1e-10
-    n_components, labels = sp.csgraph.connected_components(mask, directed=False)
-
-    u_imp = _spin_consistent_rotation(h_imp, rot_to_spherical)
-    if u_imp is not None:
-        W = np.eye(n, dtype=complex)
-        W[np.ix_(imp, imp)] = u_imp
-        return W, u_imp
-
-    u_imp = np.zeros_like(h_imp, dtype=complex)
-    for comp in range(n_components):
-        idx = np.where(labels == comp)[0]
-        sub_h = h_imp[np.ix_(idx, idx)]
-        _, sub_u = np.linalg.eigh(sub_h)
-        u_imp[np.ix_(idx, idx)] = sub_u
-
-    W = np.eye(n, dtype=complex)
-    W[np.ix_(imp, imp)] = u_imp
-    return W, u_imp
-
-
-def gf_sector_restrictions(charges, gs_occupations, orbital, kind, slack=0):
-    r"""Conserved-charge restrictions for an addition/removal Green's-function run.
-
-    The GF :math:`G_{jj}(\omega)` has an **addition** part (``c_j^\dagger|\psi\rangle``,
-    sector ``q_ψ + w_j``) and a **removal** part (``c_j|\psi\rangle``, sector
-    ``q_ψ - w_j``). They live in *different* sectors, so each Lanczos run can be confined
-    to its own sector before it starts (`tOp.set_restrictions`), preventing
-    Hilbert-space explosion — Phase 4.3. The conserved charge containing ``orbital``
-    shifts by ``+1`` (addition) or ``-1`` (removal); all other charges stay at the
-    ground-state value.
-
-    Parameters
-    ----------
-    charges : sequence of frozenset of int
-        Conserved subset charges (from :func:`conserved_subset_charges`).
-    gs_occupations : sequence of int
-        Ground-state occupation of each charge (from :func:`measure_conserved_charges`).
-    orbital : int
-        The Green's-function orbital ``j``.
-    kind : {"addition", "removal"}
-        Whether ``c_j^\dagger`` (addition) or ``c_j`` (removal) acts.
-    slack : int, optional
-        Neighbour-sector slack passed to :func:`restrictions_from_charges`.
-
-    Returns
-    -------
-    dict of frozenset to (int, int)
-        ``Basis.restrictions`` confining the run to the target sector.
-    """
-    if kind not in ("addition", "removal"):
-        raise ValueError(f"kind must be 'addition' or 'removal', got {kind!r}")
-    delta = 1 if kind == "addition" else -1
-    occupations = list(gs_occupations)
-    for k, subset in enumerate(charges):
-        if orbital in subset:
-            occupations[k] += delta
-            break
-    else:
-        raise ValueError(f"orbital {orbital} is not in any conserved charge subset")
-    return restrictions_from_charges(charges, occupations, slack=slack)
-
-
 def operator_charge_shift(op, charges, tol=1e-9):
     r"""Net occupation change each conserved subset undergoes under a transition operator.
 
@@ -1283,8 +1000,7 @@ def operator_charge_shift(op, charges, tol=1e-9):
 def transition_sector_restrictions(charges, gs_occupations, op, slack=0, tol=1e-9):
     r"""Conserved-charge restrictions confining ``op|\psi\rangle`` to its target sector.
 
-    Generalises :func:`gf_sector_restrictions` from a single ladder operator to an arbitrary
-    (many-term) transition operator. The seed ``T|\psi\rangle`` occupies the sector
+    ``op`` may have many terms. The seed ``T|\psi\rangle`` occupies the sector
     ``q_ψ + Δq`` where ``Δq`` is the common per-subset shift of ``T``
     (:func:`operator_charge_shift`). Because the Hamiltonian preserves every conserved subset,
     the whole Krylov space stays in that sector, so the excited basis can be pinned to it --
@@ -1295,7 +1011,7 @@ def transition_sector_restrictions(charges, gs_occupations, op, slack=0, tol=1e-
     charges : sequence of frozenset of int
         Conserved subset charges of the **full** Hamiltonian.
     gs_occupations : sequence of int
-        Ground-state occupation of each charge (from :func:`measure_conserved_charges`).
+        Ground-state occupation of each charge (from :func:`definite_conserved_charges`).
     op : ManyBodyOperator or dict
         The transition operator.
     slack : int, optional
@@ -1318,229 +1034,6 @@ def transition_sector_restrictions(charges, gs_occupations, op, slack=0, tol=1e-
     return restrictions_from_charges(charges, occupations, slack=slack)
 
 
-def green_function_block_structure(op, n_orb=None):
-    r"""Orbital blocks of the one-body Green's function implied by the symmetry of ``op``.
-
-    The retarded GF :math:`G_{ij}(\omega) = \langle\psi| c_i (\omega - H + E)^{-1}
-    c_j^\dagger |\psi\rangle + (\text{removal})` is **symmetry-forbidden** (zero for all
-    :math:`\omega`) unless orbitals ``i`` and ``j`` carry the same conserved-charge
-    signature: ``c_j^\dagger|\psi\rangle`` lives in the sector ``q_ψ + w_j`` and
-    ``c_i^\dagger|\psi\rangle`` in ``q_ψ + w_i``, and since :math:`H` preserves every
-    conserved charge, *every* moment ``<ψ|c_i H^n c_j†|ψ>`` vanishes when the sectors
-    differ. With subset charges that means ``i`` and ``j`` must lie in the same conserved
-    subset, so the GF block structure is exactly :func:`conserved_subset_charges`.
-
-    This replaces a hand-coded ``block_structure``: pairs across different returned blocks
-    need not be computed (Phase 4.1).
-
-    Parameters
-    ----------
-    op : ManyBodyOperator or dict
-        The Hamiltonian (1- and 2-body).
-    n_orb : int, optional
-        Number of spin-orbitals (inferred if ``None``).
-
-    Returns
-    -------
-    list of frozenset of int
-        The GF orbital blocks; ``G_ij`` can be nonzero only within a block.
-    """
-    return conserved_subset_charges(op, n_orb=n_orb)
-
-
-def green_function_allowed_mask(op, n_orb):
-    """Boolean ``(n_orb, n_orb)`` mask: ``True`` where ``G_ij`` is symmetry-allowed.
-
-    ``mask[i, j]`` is ``True`` iff ``i`` and ``j`` are in the same
-    :func:`green_function_block_structure` block.
-    """
-    blocks = green_function_block_structure(op, n_orb=n_orb)
-    label = np.full(n_orb, -1, dtype=int)
-    for b, block in enumerate(blocks):
-        for orb in block:
-            label[orb] = b
-    return label[:, None] == label[None, :]
-
-
-ImpurityBlockConsistency = namedtuple(
-    "ImpurityBlockConsistency",
-    ["impurity_only_blocks", "gf_blocks", "consistent", "missing_pairs"],
-)
-
-
-def impurity_gf_block_consistency(op, impurity_orbitals, n_orb=None):
-    r"""Compare the impurity-only block structure against the true Green's-function blocks.
-
-    The spectra / self-energy paths historically derived their Green's-function block
-    structure from :func:`auto_block_structure` with ``orbitals=impurity_orbitals``, which
-    inspects **only** the impurity sub-block ``h[imp, imp]`` of the one-body Hamiltonian.
-    That can be *strictly too fine*: two impurity orbitals with ``h_ij = 0`` still have a
-    nonzero ``G_ij`` when they are coupled through a **shared bath orbital** (bath-mediated
-    hybridization ``Δ_ij(ω) ≠ 0``). The correct GF block structure is that of the
-    hybridization-dressed impurity matrix ``h[imp, imp] + V†V`` (``V = h[bath, imp]``) — see
-    :func:`impurity_block_structure` — whose ``V†V`` term supplies the bath-mediated coupling
-    (with its symmetry cancellation) that ``h[imp, imp]`` alone misses.
-
-    This diagnostic computes both partitions (as sets of *global* orbital indices) and reports
-    whether the impurity-only structure reproduces the dressed one, listing every impurity
-    pair ``(i, j)`` that the impurity-only structure wrongly separates (same dressed block,
-    different impurity-only block).
-
-    Parameters
-    ----------
-    op : ManyBodyOperator or dict
-        The full Hamiltonian (1- and 2-body).
-    impurity_orbitals : sequence of int
-        The impurity spin-orbital indices.
-    n_orb : int, optional
-        Number of spin-orbitals (inferred from ``op`` if ``None``).
-
-    Returns
-    -------
-    ImpurityBlockConsistency
-        ``impurity_only_blocks`` and ``gf_blocks`` are lists of ``frozenset`` of global
-        orbital indices; ``consistent`` is ``True`` iff they are the same partition;
-        ``missing_pairs`` lists the impurity pairs the impurity-only structure drops.
-    """
-    imp = sorted(impurity_orbitals)
-
-    # Impurity-only partition: connected components of h[imp, imp] (auto_block_structure with
-    # orbitals=imp), mapped from local matrix indices back to global orbital indices.
-    imp_set = set(imp)
-    h = _one_body_matrix(op, n_orb=n_orb, must_span=imp)
-    n = h.shape[0]
-    bath = [o for o in range(n) if o not in imp_set]
-    h_imp = h[np.ix_(imp, imp)]
-    imp_only_local = build_block_structure(None, mat=h_imp).blocks
-    impurity_only_blocks = [frozenset(imp[k] for k in block) for block in imp_only_local]
-
-    # Dressed partition: connectivity of h[imp, imp] + V†V (bath-mediated coupling),
-    # mapped from local matrix indices back to global orbital indices.
-    m = h_imp + (h[np.ix_(bath, imp)].conj().T @ h[np.ix_(bath, imp)] if bath else 0.0)
-    gf_blocks = [frozenset(imp[k] for k in block) for block in build_block_structure(None, mat=m).blocks]
-
-    def _sorted_partition(blocks):
-        return sorted((frozenset(b) for b in blocks), key=min)
-
-    impurity_only_blocks = _sorted_partition(impurity_only_blocks)
-    gf_blocks = _sorted_partition(gf_blocks)
-    consistent = impurity_only_blocks == gf_blocks
-
-    # Which impurity orbital is in which impurity-only block.
-    imp_only_label = {}
-    for b, block in enumerate(impurity_only_blocks):
-        for orb in block:
-            imp_only_label[orb] = b
-    missing_pairs = []
-    for block in gf_blocks:
-        orbs = sorted(block)
-        for a in range(len(orbs)):
-            for b in range(a + 1, len(orbs)):
-                if imp_only_label[orbs[a]] != imp_only_label[orbs[b]]:
-                    missing_pairs.append((orbs[a], orbs[b]))
-
-    return ImpurityBlockConsistency(impurity_only_blocks, gf_blocks, consistent, missing_pairs)
-
-
-def discovered_orbital_blocks(op, n_orb=None):
-    r"""Orbital block decomposition implied by the one-body symmetry of ``op``.
-
-    Two orbitals lie in the same block iff the one-body Hamiltonian connects them
-    (the connected components of ``h``). Equivalently, this is the orbital partition
-    induced by the **diagonal part of the discovered Cartan**: orbitals in different
-    blocks carry distinct conserved one-body quantum numbers, so their Green's-function
-    cross terms are symmetry-forbidden. (A diagonal operator commutes with ``h`` iff it
-    is constant on each connected component, so the finest diagonal conserved charge is
-    exactly the component indicator.)
-
-    Implemented by extracting the one-body tensor and reusing
-    :func:`conserved_subset_charges` on the one-body operator.
-
-    Parameters
-    ----------
-    op : ManyBodyOperator or dict
-        The Hamiltonian (only its one-body part is used).
-    n_orb : int, optional
-        Number of spin-orbitals (inferred if ``None``).
-
-    Returns
-    -------
-    list of frozenset of int
-        The orbital blocks (a partition of ``range(n_orb)``).
-    """
-    h, _, _ = extract_tensors(op, n_orb=n_orb, two_body=False)
-    one_body = tensors_to_operator(h)
-    return conserved_subset_charges(one_body, n_orb=h.shape[0])
-
-
-def blocks_refine_or_match(discovered, reference):
-    r"""Whether ``discovered`` blocks **match or refine** the ``reference`` blocks.
-
-    True iff every discovered block is a subset of some reference block (the discovered
-    partition is at least as fine). This is the cross-phase acceptance condition: the
-    auto-discovered orbital structure must reproduce or strictly refine a hand-coded
-    ``BlockStructure`` — never coarsen it (which would merge orbitals the manual
-    structure keeps separate).
-
-    Parameters
-    ----------
-    discovered, reference : sequence of iterable of int
-        Orbital block partitions (e.g. ``frozenset``s, or ``BlockStructure.blocks``).
-
-    Returns
-    -------
-    bool
-    """
-    reference_sets = [set(block) for block in reference]
-    return all(any(set(block) <= ref for ref in reference_sets) for block in discovered)
-
-
-def measure_conserved_charges(psi, charges, n_orb, comm=None, round_to_int=True):
-    r"""Measure the conserved subset-charge occupations of a state, ``<psi|N_S|psi>``.
-
-    Because each ``N_S = Σ_{i∈S} n_i`` is **diagonal** in the determinant basis, this is
-    a weighted sum of determinant occupations — no operator application, so it is safe on
-    a hash-distributed ``ManyBodyState`` (sum locally, then ``Allreduce``). For a genuine
-    eigenstate each charge has a definite (integer) value; ``round_to_int`` rounds the
-    weighted average to that value.
-
-    Parameters
-    ----------
-    psi : ManyBodyState
-        The state. Its local determinants are summed; pass ``comm`` to combine ranks.
-    charges : sequence of frozenset of int
-        Conserved orbital subsets (e.g. from :func:`conserved_subset_charges`).
-    n_orb : int
-        Number of spin-orbitals (for decoding determinant bit patterns).
-    comm : MPI.Comm, optional
-        If given, the local sums are reduced across ranks.
-    round_to_int : bool, optional
-        Round each charge to the nearest integer (default True).
-
-    Returns
-    -------
-    list
-        ``<N_S>`` for each charge (ints if ``round_to_int``, else floats).
-    """
-    totals = np.zeros(len(charges))
-    norm2 = 0.0
-    for det, amp in psi.items():
-        weight = abs(amp[0]) ** 2
-        norm2 += weight
-        occupied = {k for k, bit in enumerate(psr.bytes2bitarray(bytes(det.to_bytearray()), n_orb)) if bit}
-        for i, subset in enumerate(charges):
-            totals[i] += weight * len(subset & occupied)
-    if comm is not None:
-        totals = comm.allreduce(totals)
-        norm2 = comm.allreduce(norm2)
-    if norm2 == 0:
-        return [0 for _ in charges]
-    averages = totals / norm2
-    if round_to_int:
-        return [int(round(x)) for x in averages]  # noqa: RUF046  (np.float64 round() returns float, cast is needed)
-    return list(averages)
-
-
 #: Largest charge variance ``<N_S^2> - <N_S>^2`` a state may carry and still count as having a
 #: definite charge: roundoff on a normalized state, far below any genuine sector mixing (an
 #: admixture of weight ``w`` from a neighbouring sector contributes ``~w``).
@@ -1550,14 +1043,14 @@ DEFINITE_CHARGE_VARIANCE_TOL = 1e-8
 def definite_conserved_charges(psi, charges, n_orb, comm=None, tol=DEFINITE_CHARGE_VARIANCE_TOL):
     r"""The conserved subset charges of ``psi`` if every one is definite, else ``None``.
 
-    :func:`measure_conserved_charges` rounds ``<N_S>`` to an integer, which names *a* sector
-    even for a state that has none: an eigensolver may return any rotation inside a degenerate
-    multiplet whose members sit in different ``(N_up, N_down)`` sectors, and an equal mix of
-    two sectors averages to a half-integer that rounds to a sector the state does not occupy.
-    Confining a Krylov space to that sector then prunes every seed component outside it --
-    measured (review ledger C7): the whole seed, and a spectrum of 0.
+    Rounding ``<N_S>`` to an integer names *a* sector even for a state that has none: an
+    eigensolver may return any rotation inside a degenerate multiplet whose members sit in
+    different ``(N_up, N_down)`` sectors, and an equal mix of two sectors averages to a
+    half-integer that rounds to a sector the state does not occupy. Confining a Krylov space
+    to that sector then removes every part of the seed outside it: measured, the whole seed,
+    and a spectrum of 0.
 
-    This checks the variance ``<N_S^2> - <N_S>^2`` of each charge and returns the integer
+    So this checks the variance ``<N_S^2> - <N_S>^2`` of each charge and returns the integer
     charges only when all of them vanish to ``tol``; otherwise ``None``, and the caller must
     not confine by sector.
 

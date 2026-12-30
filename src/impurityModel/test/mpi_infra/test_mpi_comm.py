@@ -21,7 +21,7 @@ from impurityModel.ed.basis_transcription import build_sparse_matrix
 from impurityModel.ed.density_matrices import build_density_matrices
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant
-from impurityModel.ed.mpi_comm import empty_clone, get_job_tasks, graph_alltoall, is_empty
+from impurityModel.ed.mpi_comm import empty_clone, graph_alltoall, is_empty
 from impurityModel.test.support.testtol import inner_atol
 
 # ---------------------------------------------------------------------------
@@ -632,12 +632,6 @@ def test_density_matrix_mpi_vs_serial():
 # state is a block, p == 1 an ordinary case -- see test_block_state.py for the
 # serial-copy / ring-exchange / empty-contributor coverage)
 # ---------------------------------------------------------------------------
-
-
-def test_get_job_tasks():
-    tasks = [0, 1, 2, 3, 4]
-    assert get_job_tasks(0, 2, tasks) == (0, 1, 4)
-    assert get_job_tasks(1, 2, tasks) == (2, 3)
 
 
 # ---------------------------------------------------------------------------

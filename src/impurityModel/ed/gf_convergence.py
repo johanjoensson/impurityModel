@@ -96,7 +96,7 @@ _GF_NEAR_FACTOR = 2.0
 # feeding either to the monitor verbatim would multiply the continued-fraction cost above -- which
 # is already the largest single cost of the recurrence -- by more than an order of magnitude. The
 # monitor only has to decide *whether* G has stopped moving, so it subsamples. Matches the 64
-# points _gf_sample_mesh uses for its spectral-edge fallback, so the cost is unchanged.
+# points of the spectral-edge fallback (_gf_mesh_from_range), so the cost is unchanged.
 _GF_MONITOR_POINTS = 64
 
 
@@ -485,7 +485,7 @@ def _greens_function_change(alphas, betas, block_widths, delta, omegaP=None, cac
         B = [np.asarray(betas[i]) for i in range(len(betas))]
     if omegaP is None:
         # Default (back-compat / standalone use): sample at the current Ritz values. The
-        # convergence loop should instead pass a *frozen* mesh (see _gf_sample_mesh): the
+        # convergence loop should instead pass a *frozen* mesh (_gf_mesh_from_range): the
         # Ritz set grows every step, so each new block adds a pole at a fresh sample point
         # and the change never decays — measuring on a fixed mesh is what converges.
         n0 = A[0].shape[0]
@@ -569,20 +569,6 @@ def _lanczos_convergence_summary(alphas_list, betas_list, delta, tol=DEFAULT_GF_
         if d_g >= tol:
             all_converged = False
     return all_converged, worst, max_blocks
-
-
-def _gf_sample_mesh(alphas, delta, n_points=64):
-    r"""Frozen real-frequency mesh for the block-Lanczos Green's-function convergence test.
-
-    Spans the current Ritz range (the diagonal entries of the ``alphas`` blocks — Lanczos
-    resolves the spectral *edges* within a few blocks) padded by a margin, on the line
-    :math:`\omega + i\,\mathrm{sign}(\delta)\,\lvert\delta\rvert`.  The caller builds this
-    once and reuses it, so the convergence measure is evaluated at *fixed* frequencies and
-    actually decays as the spectrum fills in.
-    """
-    ws = np.concatenate([np.real(np.diagonal(np.asarray(a))) for a in alphas])
-    mesh, _, _ = _gf_mesh_from_range(float(np.min(ws)), float(np.max(ws)), delta, n_points)
-    return mesh
 
 
 def _gf_mesh_from_range(lo, hi, delta, n_points=64):

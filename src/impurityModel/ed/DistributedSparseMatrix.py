@@ -90,15 +90,6 @@ def _no_columns(packed):
     return np.zeros(1, dtype=np.int64), packed, np.zeros(0, dtype=complex)
 
 
-def _is_identity(goff, ptab):
-    """Whether ``ptab`` maps every K row to the P slot of the same number (nothing outside P, nothing dead):
-    the translation is then skipped, which saves one random read per stored entry."""
-    if not len(ptab):
-        return True
-    starts = np.repeat(goff, np.diff(np.append(goff, len(ptab))))
-    return bool(np.array_equal(ptab, np.arange(len(ptab), dtype=np.int64) - starts))
-
-
 class _Layout:
     """What one matvec needs: the exchange plan (``None`` on one rank) and the row-index tables. With ``reads`` the
     product reads its input instead: from ``vector``, the node's shared copy, or on one rank (``None``) from the
@@ -843,7 +834,6 @@ class DistributedSparseMatrix:
             plan = MatvecExchangePlan(
                 self.comm,
                 col_counts,
-                None,
                 flags,
                 int(width),
                 config.GS_MATVEC_EXCHANGE_BYTES.get(),

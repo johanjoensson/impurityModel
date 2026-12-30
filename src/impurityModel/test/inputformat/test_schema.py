@@ -131,7 +131,7 @@ def test_tagged_unions_are_sub_tables_not_string_tags():
     """R10/U5: switching a string tag leaves the old arm's keys behind, valid and ignored."""
     for root, expected in (
         ("hamiltonian", schema.HAMILTONIAN_SOURCES),
-        ("interaction", schema.INTERACTION_KINDS),
+        ("interaction", ("slater", "kanamori", "density_density", "terms", "u4_file", "none")),
         ("double_counting", schema.DC_SCHEMES),
     ):
         variants = schema.variants_of(root)

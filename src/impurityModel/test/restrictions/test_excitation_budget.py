@@ -481,7 +481,8 @@ def test_the_chain_zones_are_the_windows_in_data_form():
     assert {o for k in mid for o in k} == set(z.intermediate)
     assert all(z.a[o] >= z.a_head for o in z.head) and all(z.a[o] < z.a_head for o in z.intermediate + z.deep)
     assert all(z.a[o] < z.a_deep for o in z.deep) and all(z.a[o] >= z.a_deep for o in z.intermediate)
-    assert z.p_deep == 0.0 and z.p_intermediate == 0.0, "a perfectly filled chain has no excitation weight"
+    weights = (z.p_intermediate, *(z.excitation_weight[o] for o in z.deep))
+    assert not any(weights), "a perfectly filled chain has no excitation weight"
     one = format_chain_zones(zones)
     assert f"head {len(z.head)} sites" in one and f"deep {len(z.deep)} sites" in one and "deep boundary a <" in one
     detail = format_chain_zones(zones, verbose=True)
@@ -522,5 +523,6 @@ def test_a_zone_record_weighs_each_window_by_its_own_direction_and_lists_only_em
     assert filled.kind == "filled" and filled.head == (1,) and filled.partial == ()
     assert empty.kind == "empty" and empty.head == () and empty.intermediate == (4,) and empty.deep == (5,)
     assert filled.p_intermediate == pytest.approx(0.001 + 0.002)
-    assert empty.p_intermediate == pytest.approx(0.01) and empty.p_deep == pytest.approx(0.02)
+    assert empty.p_intermediate == pytest.approx(0.01)
+    assert sum(empty.excitation_weight[o] for o in empty.deep) == pytest.approx(0.02)
     assert empty.a[5] == pytest.approx(np.exp(-10.5)) and empty.a[5] < empty.a_deep <= empty.a[4]

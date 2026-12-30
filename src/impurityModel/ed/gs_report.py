@@ -35,6 +35,7 @@ from impurityModel.ed.gs_statistics import (
     print_gs_statistics,
     save_gs_statistics,
 )
+from impurityModel.ed.lie_algebra import extract_tensors
 from impurityModel.ed.ManyBodyUtils import ManyBodyState
 from impurityModel.ed.mpi_root import on_root
 from impurityModel.ed.observable_reports import (
@@ -66,7 +67,6 @@ from impurityModel.ed.observables import (
     thermal_observable_value,
 )
 from impurityModel.ed.spin_pairs import spin_layout as resolve_spin_layout
-from impurityModel.ed.symmetries import extract_tensors
 from impurityModel.ed.utils import (
     V_DETAIL,
     V_SUMMARY,

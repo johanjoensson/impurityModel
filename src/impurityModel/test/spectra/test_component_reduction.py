@@ -21,12 +21,9 @@ import numpy as np
 import pytest
 
 from impurityModel.ed import lie_algebra
+from impurityModel.ed.lie_algebra import component_symmetry_reduction, extract_tensors
 from impurityModel.ed.operator_algebra import c2i
 from impurityModel.ed.spectra import dipole_operators
-from impurityModel.ed.symmetries import (
-    component_symmetry_reduction,
-    extract_tensors,
-)
 
 nBaths = OrderedDict({1: 0, 2: 0})  # core p (l=1) + d (l=2), no baths
 N_ORB = 2 * (3 + 5)

@@ -1,9 +1,8 @@
 """Sector confinement needs a state with a definite conserved charge (ledger row C7).
 
-``spectra._sector_restrictions_per_top`` (and RIXS's intermediate-state confinement) used to
-measure each thermal state's conserved charges with ``symmetries.measure_conserved_charges``,
-which *rounds* the weighted average to an integer and never checks that the state actually has
-a definite charge. A vector mixing two sectors -- what an eigensolver may return inside a
+``spectra._sector_restrictions_per_top`` (and RIXS's intermediate-state confinement) once
+rounded the weighted average of each conserved charge to an integer, without checking that the state
+actually has a definite charge. A vector mixing two sectors -- what an eigensolver may return inside a
 degenerate multiplet whose members span different ``(N_up, N_down)`` sectors -- got a sector it
 does not have (0.5 rounds to 0), and the seeds were confined to it: measured, the whole seed was
 pruned and the spectrum came out 0. ``symmetries.definite_conserved_charges`` checks the charge

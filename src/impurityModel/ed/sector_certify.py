@@ -949,7 +949,7 @@ def _image_keys(keys, sp, n_orb, n_bytes):
 
     A width-0 block, like ``Basis._keys``, of determinants at the basis's canonical width ``n_bytes``
     (``to_bytearray`` is eight times wider, so its length is not the width to rebuild at). Rank-local,
-    as :func:`_spin_partner_keys` is: ``add_states`` routes the images to their owners afterwards.
+    as :func:`_spin_partner_rows` is: ``add_states`` routes the images to their owners afterwards.
     """
     dets = list(keys.keys())
     if not dets:

@@ -28,7 +28,6 @@ from impurityModel.ed.gf_convergence import (  # noqa: F401  -- re-exported for 
     _gf_axis_tols,
     _gf_eval_meshes,
     _gf_rel_tol,
-    _gf_sample_mesh,
     _gf_signed_axes,
     _greens_function_change,
     _lanczos_convergence_summary,
@@ -795,7 +794,7 @@ def _gf_assemble(plan, results, blocks, matsubara_mesh, omega_mesh, es, tau, del
             n_c = len(block)
             if widths[block_i] != n_c:
                 r_add, r_rem = ([r[:, :n_c] for r in rs] for rs in (r_add, r_rem))
-            diags.insert(0, _gfd.check_spectral_sum_rule(r_add, r_rem, es, e0, tau, n_c))
+            diags.insert(0, _gfd.check_spectral_sum_rule(r_add, r_rem, n_c))
             lanczos_tol = min(axis_tols)
             # The solver's own runtime verdict (block_Green_sparse/block_green_impl's
             # `converged_fn`, tested on the caller's actual eval_meshes) -- not a recompute.

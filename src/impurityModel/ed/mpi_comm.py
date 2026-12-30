@@ -3,11 +3,8 @@ This module contains help functions for MPI communication.
 """
 
 import hashlib
-import math
 import pickle
-import time
 from collections import OrderedDict
-from itertools import islice
 
 import numpy as np
 from mpi4py import MPI
@@ -166,90 +163,6 @@ def forget_comm(comm):
     entry = _node_group_cache.pop(id(comm), None)
     if entry is not None and not entry[1].one_node:
         entry[1].node.Free()
-
-
-def dict_chunks_from_one_MPI_rank(data, comm, chunk_maxsize=1 * 10**6, root=0):
-    """
-    Divide up data in chunks for one MPI rank.
-
-    Yields chunks of data.
-    Each chunk will contain a maximum number of elements,
-    which is determined by the user.
-    The other MPI ranks yields the same number of chunks,
-    but each such chunk is equal to None.
-
-    Parameters
-    ----------
-    data : dict
-    comm : MPI.Comm
-        Communicator ``root`` belongs to. **Collective on** ``comm`` (the chunk count is broadcast).
-    chunk_maxsize : int
-    root : int
-
-    """
-    rank = comm.rank
-    if rank == root:
-        it = iter(data)
-        n_chunks = math.ceil(len(data) / chunk_maxsize)
-    else:
-        n_chunks = None
-    n_chunks = comm.bcast(n_chunks, root=root)
-    for _ in range(n_chunks):
-        if rank == root:
-            yield {k: data[k] for k in islice(it, chunk_maxsize)}
-        else:
-            yield None
-
-
-def allgather_dict(data, total, comm, chunk_maxsize=1 * 10**6):
-    """
-    Distribute data from all ranks to all ranks into variable total.
-
-    The function performs "Allgather".
-    However, since Allgather requires the same amount of data
-    for all MPI ranks, it's done through simpler communications.
-
-    Parameters
-    ----------
-    data : dict
-        Contains different information for each MPI rank.
-        Unique keys for each rank, i.e.
-        a key for rank r does not exist as a key in data
-        for any other rank other than rank r.
-        Neither does it exist in the variable total.
-    total : dict
-        Will be updated with data from all MPI ranks.
-    comm : MPI.Comm
-        Communicator to gather over. **Collective on** ``comm``.
-    chunk_maxsize : int
-        The maximum number of dictionary elements to send at once.
-
-    """
-    # Measure time for constructing H in matrix form
-    t0 = time.perf_counter()
-    rank = comm.rank
-    ranks = comm.size
-    # Number of elements for each rank.
-    n_ps_new = np.zeros(ranks, dtype=np.int64)
-    comm.Allgather(np.array([len(data)], dtype=np.int64), n_ps_new)
-    # Determine here if we can use a simple Allgather or need
-    # to send the data in chunks.
-    if max(n_ps_new) <= chunk_maxsize:
-        if rank == 0:
-            print("Allgather everything at once...")
-        for r in range(ranks):
-            total.update(comm.bcast(data, root=r))
-    else:
-        if rank == 0:
-            print("Allgather chunks...")
-        # MPI do not allow to messages bigger than about 2 GB.
-        # Therefore we send the data in chunks.
-        for r in range(ranks):
-            # Data in rank r is broadcasted in chunks to all the other ranks.
-            for chunk in dict_chunks_from_one_MPI_rank(data, comm, chunk_maxsize, r):
-                total.update(comm.bcast(chunk, root=r))
-    if rank == 0:
-        print("time(Allgather H_dict) = {:.5f} seconds.".format(time.perf_counter() - t0))
 
 
 def is_empty(x):
@@ -705,37 +618,6 @@ def gather_distributed_results(
         return None
 
 
-def get_job_tasks(rank, ranks, tasks_tot):
-    """
-    Return a tuple of job task indices for a particular rank.
-
-    This function distribute the job tasks in tasks_tot
-    over all the ranks.
-
-    Note
-    ----
-    This is a primerly a MPI help function.
-
-    Parameters
-    ----------
-    rank : int
-        Current MPI rank/worker.
-    ranks : int
-        Number of MPI ranks/workers in total.
-    tasks_tot : list
-        List of task indices.
-        Length is the total number of job tasks.
-
-    """
-    n_tot = len(tasks_tot)
-    nj = n_tot // ranks
-    rest = n_tot % ranks
-    tasks = [tasks_tot[i] for i in range(nj * rank, nj * rank + nj)]
-    if rank < rest:
-        tasks.append(tasks_tot[n_tot - rest + rank])
-    return tuple(tasks)
-
-
 # ---------------------------------------------------------------------------------------------
 # Sparse reduce-scatter for the distributed array matvec
 # ---------------------------------------------------------------------------------------------
@@ -816,7 +698,7 @@ class MatvecExchangePlan:
     :meth:`self_slot` and is the first term of :meth:`accumulate`.
     """
 
-    def __init__(self, comm, counts, offsets, dest_flags, width, budget_bytes, row_counts=None):
+    def __init__(self, comm, counts, dest_flags, width, budget_bytes, row_counts=None):
         self.comm = comm
         self.rank = comm.rank
         size = comm.size
@@ -873,13 +755,6 @@ class MatvecExchangePlan:
         """The whole ``(total_send_rows, w)`` send buffer, every destination's slot in order
         (``send_row_offsets``): a column-scatter matvec fills all of them in one pass."""
         return self._send_view(w)
-
-    def send_slot(self, i, w):
-        """C-contiguous ``(counts[destinations[i]], w)`` block to fill with this rank's contribution
-        to destination ``i``'s rows for the current ``w`` columns."""
-        r0 = int(self.send_row_offsets[i])
-        r1 = int(self.send_row_offsets[i + 1])
-        return self._send_view(w)[r0:r1]
 
     def self_slot(self, w):
         """C-contiguous ``(N_local, w)`` block for this rank's own rows from its own columns."""

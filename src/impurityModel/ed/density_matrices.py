@@ -26,7 +26,6 @@ from impurityModel.ed.ManyBodyUtils import ManyBodyState
 from impurityModel.ed.mpi_comm import graph_alltoall
 
 _DEFAULT_MAX_BYTES = 256 * 1024**2
-_MASK = np.uint64(0xFFFFFFFFFFFFFFFF)
 
 
 def _as_block(psis):

@@ -34,7 +34,7 @@ SPEC_VERSION = 1
 MAGIC_RE = re.compile(r"^#\s*impurityModel-h0\s+v(\d+)\s*$")
 
 #: Default relative threshold below which a matrix element pair is dropped. Matches the
-#: solver's own noise floor (BREAKDOWN_TOL, rotate_hamiltonian's tol).
+#: solver's own noise floor (BREAKDOWN_TOL).
 DEFAULT_DROP_TOLERANCE = 1e-12
 
 #: Hermiticity check tolerance, relative to max|H|. Two ULP of a float64 mantissa.

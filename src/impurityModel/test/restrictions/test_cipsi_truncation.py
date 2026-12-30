@@ -12,7 +12,6 @@ from impurityModel.ed.eigensolvers import Within
 from impurityModel.ed.gs_calc import calc_gs
 from impurityModel.ed.manybody_basis import (
     Basis,
-    collective_amplitude_cutoff,
     collective_first_keys,
     collective_mass_cutoff,
     collective_top_k_bounds,
@@ -74,25 +73,30 @@ def _all_retained(basis):
 
 
 # ---------------------------------------------------------------------------
-# collective_amplitude_cutoff
+# collective_top_k_bounds: the cutoff that leaves out a group of near-ties
 # ---------------------------------------------------------------------------
+
+
+def _cutoff(scores, k, comm):
+    """The cutoff above which at most ``k`` scores lie: no member of a near-tie group that does not fit whole."""
+    return collective_top_k_bounds(scores, k, comm)[0]
 
 
 def test_collective_cutoff_serial_top_k():
     scores = np.array([0.1, 0.7, 0.3, 0.9, 0.5])
-    cutoff = collective_amplitude_cutoff(scores, 2, None)
+    cutoff = _cutoff(scores, 2, None)
     assert np.count_nonzero(scores > cutoff) == 2
     assert set(scores[scores > cutoff]) == {0.9, 0.7}
 
 
 def test_collective_cutoff_underfull_keeps_all_nonzero():
     scores = np.array([0.4, 0.2, 0.0])
-    cutoff = collective_amplitude_cutoff(scores, 10, None)
+    cutoff = _cutoff(scores, 10, None)
     assert np.count_nonzero(scores > cutoff) == 2  # exact zeros are never "above"
 
 
 def test_collective_cutoff_empty_scores():
-    assert collective_amplitude_cutoff(np.array([]), 3, None) == 0.0
+    assert _cutoff(np.array([]), 3, None) == 0.0
 
 
 @pytest.mark.mpi
@@ -102,7 +106,7 @@ def test_collective_cutoff_mpi_agrees_and_caps():
     # request stays well-defined even at -n 1); interleaved so the top 3 span >= 2 ranks
     # when size > 1. Values are 1 .. 3*size with no duplicates across ranks.
     scores = np.array([float(comm.rank + 1 + comm.size * i) for i in range(3)])
-    cutoff = collective_amplitude_cutoff(scores, 3, comm)
+    cutoff = _cutoff(scores, 3, comm)
     assert all(c == cutoff for c in comm.allgather(cutoff))
     n_above = comm.allreduce(int(np.count_nonzero(scores > cutoff)), op=MPI.SUM)
     assert n_above == 3
@@ -121,7 +125,7 @@ def test_collective_cutoff_rounding_noise_does_not_pick_members_of_a_near_tie():
     chosen = []
     for _ in range(3):
         noisy = base * (1.0 + rng.integers(-4, 5, size=base.size) * np.finfo(float).eps)
-        cutoff = collective_amplitude_cutoff(noisy, 2, None)
+        cutoff = _cutoff(noisy, 2, None)
         admitted = np.flatnonzero(noisy > cutoff)
         assert len(admitted) <= 2
         chosen.append(tuple(admitted))
@@ -132,7 +136,7 @@ def test_collective_cutoff_rounding_noise_does_not_pick_members_of_a_near_tie():
 def test_collective_cutoff_separates_scores_a_bin_apart():
     """The tie bins are far narrower than any real importance difference: 1e-8 apart is not a tie."""
     scores = np.array([1.0, 1.0 - 1e-8, 0.5])
-    cutoff = collective_amplitude_cutoff(scores, 1, None)
+    cutoff = _cutoff(scores, 1, None)
     assert np.flatnonzero(scores > cutoff).tolist() == [0]
 
 
@@ -143,7 +147,7 @@ def test_collective_cutoff_same_set_whatever_the_rank_split():
     base = np.array([0.9, 0.5, 0.5 * (1 + 2 * np.finfo(float).eps), 0.5 * (1 - np.finfo(float).eps), 0.3])
     # Every rank holds a strided share; rank 0 holds the whole list on a one-rank run.
     mine = base[comm.rank :: comm.size]
-    cutoff = collective_amplitude_cutoff(mine, 2, comm)
+    cutoff = _cutoff(mine, 2, comm)
     admitted = sorted(x for part in comm.allgather(mine[mine > cutoff].tolist()) for x in part)
     assert admitted == [0.9]
 

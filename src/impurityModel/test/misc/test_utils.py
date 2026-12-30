@@ -16,7 +16,6 @@ from impurityModel.ed.utils import (
     V_SUMMARY,
     Reporter,
     _float_field_width,
-    matrix_connectivity_print,
     matrix_print,
     matrix_to_string,
     partition,
@@ -99,7 +98,7 @@ def test_matrix_to_string_offset_indents_every_row():
 
 
 # --------------------------------------------------------------------------- #
-# matrix_print / matrix_connectivity_print (stdout side effects)
+# matrix_print (stdout side effects)
 # --------------------------------------------------------------------------- #
 def test_matrix_print_vector_branch(capsys):
     matrix_print(np.array([1.0, 2.0]), n_prec=1)
@@ -110,28 +109,6 @@ def test_matrix_print_label_is_printed(capsys):
     matrix_print(np.eye(2), label="M", n_prec=1)
     out = capsys.readouterr().out
     assert out.startswith("M\n")
-
-
-def test_connectivity_diagonal_only_O(capsys):
-    matrix_connectivity_print(np.eye(3))
-    out = capsys.readouterr().out
-    assert "O" in out
-    assert "X" not in out
-
-
-def test_connectivity_offdiagonal_gets_X(capsys):
-    m = np.array([[1.0, 1.0], [1.0, 1.0]])
-    matrix_connectivity_print(m)
-    out = capsys.readouterr().out
-    assert "O" in out and "X" in out
-
-
-def test_connectivity_block_size_folds_offdiagonals_into_O(capsys):
-    # A fully dense 2x2 read as a single 2-block is entirely "diagonal".
-    m = np.ones((2, 2))
-    matrix_connectivity_print(m, block_size=2)
-    out = capsys.readouterr().out
-    assert "X" not in out and "O" in out
 
 
 # --------------------------------------------------------------------------- #

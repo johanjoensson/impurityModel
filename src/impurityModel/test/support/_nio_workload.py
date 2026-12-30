@@ -246,14 +246,10 @@ def build_ground_state_workload(
     """
     from impurityModel.ed import atomic_physics
     from impurityModel.ed.groundstate import solve_ground_state
+    from impurityModel.ed.lie_algebra import extract_tensors
     from impurityModel.ed.ManyBodyUtils import ManyBodyOperator
     from impurityModel.ed.selfenergy import _per_group_occupation
-    from impurityModel.ed.symmetries import (
-        classify_bath_occupation,
-        extract_tensors,
-        group_orbitals_by_blocks,
-        impurity_block_structure,
-    )
+    from impurityModel.ed.symmetries import classify_bath_occupation, group_orbitals_by_blocks, impurity_block_structure
 
     inputs = build_selfenergy_inputs(nBaths=nBaths, truncation_threshold=truncation_threshold, verbose=verbose)
 

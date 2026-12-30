@@ -206,29 +206,17 @@ report does not flag it `[cap-bound]`.
 ## Block structure
 
 ```text
-Block structure:
- 0   +   +   +   +   +   +   +   +   +
- +   0   +   +   +   +   +   +   +   +
- +   +   2   +   +   +   +   +   +   +
- ...
+Block structure: 10 block(s), 2 inequivalent: 4 x 1-orbital, 6 x 1-orbital
 ```
+
+How the impurity orbitals split into blocks that do not couple, neither directly, nor through the
+bath, nor through the interaction. Blocks that are equal by symmetry are solved once. Here the ten
+$3d$ spin-orbitals are ten blocks of one orbital, of which two have to be solved: one for the four
+$e_g$ and one for the six $t_{2g}$ spin-orbitals.
 
 `impurity spin-orbitals` (in the overview above) is the sorted list of impurity
 spin-orbital indices in the computational basis — the order in which every
 impurity-block matrix in this report (density matrices, spherical rotation) is sliced.
-
-The matrix (`block_structure.print_block_structure`) shows the symmetry blocking of the
-impurity one-particle space used by the Green's-function machinery. Entry $(i,j)$ is:
-
-- an integer — orbitals $i$ and $j$ belong to a common symmetry block, and the number
-  labels the *inequivalent parent* block: blocks related by symmetry (identical,
-  transposed, or particle-hole conjugated) print the same number, so the set of distinct
-  integers is the set of blocks that actually have to be solved;
-- `+` — coupling between $i$ and $j$ is forbidden by symmetry.
-
-In the example the ten $3d$ spin-orbitals split into ten $1\times 1$ blocks with only
-two inequivalent labels, 0 ($e_g$-type) and 2 ($t_{2g}$-type): cubic symmetry with
-spin degeneracy leaves two independent orbital flavours.
 
 ## Thermal expectation values
 

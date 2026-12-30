@@ -163,7 +163,6 @@ def test_clone_from_keys_matches_a_clone_built_from_determinants(n_states):
     assert adopted.offset == reference.offset
     assert adopted.local_indices == reference.local_indices
     assert adopted.index_bounds == reference.index_bounds
-    assert adopted.state_bounds == reference.state_bounds
     assert list(adopted.index(states)) == list(reference.index(states))
     # A copy, not an alias: growing the source mask must not grow the adopted basis.
     owned.merge_keys(ManyBodyState.from_keys([SlaterDeterminant.from_bytes(b"\xff" * N_BYTES)]))

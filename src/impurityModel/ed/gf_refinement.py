@@ -107,21 +107,6 @@ def _pslots_of(matrix, keys):
     return np.where(slots >= 0, k_to_p[np.maximum(slots, 0)], -1)
 
 
-def seed_block_on_p_slots(matrix, states):
-    """The seed states (this rank's determinants, as a list of ``ManyBodyState`` columns) as the ``(n_p_local, m)``
-    block on the matrix's P slots; every seed key must be in ``P``. Rank-local."""
-    block = np.zeros((matrix.n_p_local, len(states)), dtype=complex)
-    for j, state in enumerate(states):
-        keys = list(state.keys())
-        if not keys:
-            continue
-        pslots = _pslots_of(matrix, keys)
-        if (pslots < 0).any():
-            raise ValueError("a seed determinant is not in the matrix's P")
-        block[pslots, j] = np.asarray(state)[:, 0]
-    return block
-
-
 # --- swap refinement of a capped unit ------------------------------------------------------------------------
 
 #: Defaults of the refinement (not environment knobs).

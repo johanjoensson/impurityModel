@@ -530,7 +530,7 @@ def test_ground_state_basis_reports_its_sector_because_the_basis_cannot():
         slaterWeightMin=1e-12,
     )
     per_det = {
-        sum(1 for o in psr.bytes2tuple(bytes(state.to_bytearray()), model.n_spin_orbitals) if o in imp_idx)
+        sum(psr.bytes2bitarray(bytes(state.to_bytearray()), model.n_spin_orbitals)[o] for o in imp_idx)
         for state in gs.basis
     }
     assert len(per_det) > 1, f"fixture no longer mixes occupations ({per_det}); the test is moot"
@@ -596,12 +596,12 @@ def test_a_refused_ensemble_at_a_trial_shift_is_a_flagged_point_under_auto(monke
     monkeypatch.setattr(gs_ensemble, "member_refusal", held)
     ctx = dc_occupation._prepare_occupation_context(kwargs["model"], basis, kwargs["solver"], comm=kwargs["comm"])
     mus = [0.0, 1.5, 1.75]  # 1.5 and 1.75 sit on the crossing (n = 1.25 -> 1.98): two members
-    free = [dc_occupation._evaluate_occupation_and_energy_at_mu(ctx, mu, False, 0)[0] for mu in mus]
+    free = [dc_occupation._evaluate_occupation_and_energy_at_mu(ctx, mu, False)[0] for mu in mus]
     assert ctx.refused_at == {} and not any(ctx.cap_bound_at.values())
     refuse["on"] = True
     ctx.cap_bound_at.clear()
     capsys.readouterr()
-    got = [dc_occupation._evaluate_occupation_and_energy_at_mu(ctx, mu, False, 0)[0] for mu in mus]
+    got = [dc_occupation._evaluate_occupation_and_energy_at_mu(ctx, mu, False)[0] for mu in mus]
     assert sorted(ctx.refused_at) == [1.5, 1.75], ctx.refused_at
     # a memory-guard refusal is not the cap's doing: the cap ladder must not be asked to halve it away (review MV2)
     assert [mu for mu, flag in sorted(ctx.cap_bound_at.items()) if flag] == []
@@ -611,7 +611,7 @@ def test_a_refused_ensemble_at_a_trial_shift_is_a_flagged_point_under_auto(monke
     # the per-trial warning is silenced: the search reports the refusal once, in the DC record
     assert "keeps the single N_imp" not in capsys.readouterr().out
     refuse["on"] = False  # a re-measure of an unrefused point forgets its old refusal (the pop in the evaluator)
-    dc_occupation._evaluate_occupation_and_energy_at_mu(ctx, 1.5, False, 0)
+    dc_occupation._evaluate_occupation_and_energy_at_mu(ctx, 1.5, False)
     assert sorted(ctx.refused_at) == [1.75], ctx.refused_at
 
 
@@ -644,7 +644,7 @@ def test_the_ensemble_occupation_is_monotone_in_mu_across_the_sector_crossing_on
     )
     tau = kwargs["basis"].tau
     mus = [1.3 + k * tau / 5 for k in range(round(0.5 / (tau / 5)) + 1)]
-    n = np.array([dc_occupation._evaluate_occupation_and_energy_at_mu(ctx, float(mu), False, 0)[0] for mu in mus])
+    n = np.array([dc_occupation._evaluate_occupation_and_energy_at_mu(ctx, float(mu), False)[0] for mu in mus])
     assert np.all(np.diff(n) >= -1e-9), np.round(n, 4)
     assert n[0] < 1.1 and n[-1] > 1.9, np.round(n, 4)  # the grid spans the whole crossing
     assert np.max(np.diff(n)) < 0.5, "a smooth ensemble average has no sector-sized jump"
@@ -2513,7 +2513,7 @@ def test_the_occupation_context_records_a_cap_verdict_per_mu():
     assert ctx.cap_bound_at == {}, "a fresh context has measured nothing and must claim nothing"
 
     for mu in (0.0, 0.1):
-        _evaluate_occupation_and_energy_at_mu(ctx, mu, verbose=False, rank=0)
+        _evaluate_occupation_and_energy_at_mu(ctx, mu, verbose=False)
     assert sorted(ctx.cap_bound_at) == [0.0, 0.1]
     assert all(isinstance(v, bool) for v in ctx.cap_bound_at.values())
 
@@ -2858,7 +2858,7 @@ def test_a_dc_trial_does_not_print_the_neighbour_gap_note(monkeypatch, capsys):
     )
     ctx = dc_occupation._prepare_occupation_context(kwargs["model"], basis, kwargs["solver"], comm=kwargs["comm"])
     capsys.readouterr()
-    dc_occupation._evaluate_occupation_and_energy_at_mu(ctx, 1.5, False, 0)
+    dc_occupation._evaluate_occupation_and_energy_at_mu(ctx, 1.5, False)
     assert "a neighbouring sector lies within the thermal window" not in capsys.readouterr().out
 
 

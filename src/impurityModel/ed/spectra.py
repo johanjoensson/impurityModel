@@ -14,15 +14,14 @@ from impurityModel.ed.basis_restrictions import intersect_sector_window
 from impurityModel.ed.basis_transcription import comm_support_filter
 from impurityModel.ed.gf_convergence import _gf_eval_meshes
 from impurityModel.ed.gf_engine import lanczos_unit_kernel, states_by_group
-from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, inner
-from impurityModel.ed.ManyBodyUtils import applyOp as applyOp_test
+from impurityModel.ed.lie_algebra import ComponentReduction
+from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, applyOp, inner
 from impurityModel.ed.operator_algebra import c2i
 from impurityModel.ed.options import DEFAULT_GF_PRUNE_TOL
 
 # The RIXS drivers live in their own module; re-exported here for callers.
 from impurityModel.ed.rixs import calc_map, calc_tensor_map  # noqa: F401
 from impurityModel.ed.symmetries import (
-    ComponentReduction,
     conserved_subset_charges,
     definite_conserved_charges,
     transition_sector_restrictions,
@@ -104,8 +103,7 @@ def _sector_restrictions_per_top(hOp, tOps, psis, basis):
 
     Each Lanczos seed ``tOp|\psi\rangle`` lives in a definite conserved-charge sector
     (``q_ψ`` shifted by the operator's charge change). Confining the excited basis to that
-    sector prunes determinants the per-shell occupation window would otherwise admit -- the
-    spectra analogue of :func:`symmetries.gf_sector_restrictions` used by the self-energy.
+    sector prunes determinants the per-shell occupation window would otherwise admit.
 
     Returns a list aligned with ``tOps``; an entry is ``None`` when the operator has no
     definite sector (its terms disagree) so the caller falls back to the occupation window.
@@ -389,7 +387,7 @@ def _combine_component_ops(component_ops, coeffs):
     )
 
 
-def _component_seed_moments(hOp, comp_ops, psis, es, e0, tau, basis, slaterWeightMin):
+def _component_seed_moments(hOp, comp_ops, psis, es, tau, basis):
     r"""Thermal seed norms ``<seed|seed>`` and energies ``<seed|H|seed>`` per component.
 
     Used as the point-group-dedup safety net: symmetry predicts equal moments within a
@@ -405,7 +403,7 @@ def _component_seed_moments(hOp, comp_ops, psis, es, e0, tau, basis, slaterWeigh
     m1 = np.zeros(m)
     work = basis.clone(initial_basis=[], verbose=False, comm=comm)
     for psi, wgt in zip(psis, weights):
-        seeds = [applyOp_test(op, psi) for op in comp_ops]
+        seeds = [applyOp(op, psi) for op in comp_ops]
         # <seed_a|H|seed_a> reads H|seed_a> only on the seeds' supports: generate nothing else. The
         # filter is collective, built once per state on every rank.
         keep = comm_support_filter(seeds, comm if basis.is_distributed else None)
@@ -517,7 +515,7 @@ def calc_spectra_tensor(
     if diagonalizable and len(rep_ops) < m:
         all_rot_ops = [_combine_component_ops(component_ops, Q[:, a]) for a in range(m)]
         e0 = ThermalEnsemble(es, tau).e0
-        m0, m1 = _component_seed_moments(hOp, all_rot_ops, psis, es, e0, tau, basis, slaterWeightMin)
+        m0, m1 = _component_seed_moments(hOp, all_rot_ops, psis, es, tau, basis)
         if not _moments_consistent(m0, m1, reduction.group_of_column):
             diagonalizable = False
             Q = np.eye(m, dtype=complex)

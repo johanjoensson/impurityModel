@@ -75,7 +75,7 @@ _CSR_BYTES_PER_NNZ = 24
 # (`CIPSISolver.determine_new_Dj`'s `H|psi_ref>` block) -- a *different*, larger quantity than
 # `nnz_per_state` above: this is the raw H-connectivity a selection round explores, before the
 # pruning that produces the smaller, *stored* nnz. Measured directly on the SrMnO3 workload this
-# term exists for (`doc/plans/dc_smo_memory.md`): `build_local_operator_list` gives a mean raw
+# term exists for (`doc/plans/dc_smo_memory.md`): H applied to single determinants gives a mean raw
 # fan-out of 41.1 rows/determinant (max 47); the CIPSI cycles' own `H·psi_ref` row counts ranged
 # 16-35 rows/determinant early in the expansion (partial-overlap effects shrink it below the raw
 # figure as the basis grows). 40 sits at the conservative (raw-connectivity) end on purpose --
@@ -193,10 +193,6 @@ _SELECTION_BYTES_PER_PAIR = 50
 # (``GS_MEMORY_BUDGET_SAFETY``) and ``DEFAULT_MEMORY_SAFETY`` are what stand between a wrong
 # value here and an OOM; this constant is not a safety margin and should not be used as one.
 _PY_BASIS_OVERHEAD_BYTES = 161
-
-#: Fallback cap used by drivers when no memory probe is possible (matches the historical
-#: ``groundstate.calc_gs`` default).
-DEFAULT_TRUNCATION_THRESHOLD = 1_000_000
 
 #: Fraction of the available per-rank RAM the sizing helpers budget by default; the rest
 #: absorbs transient matvec fanout, allocator slack, unmodeled overheads (MPI buffers), and
@@ -409,12 +405,8 @@ def _retains_krylov(reort):
     return bool(reort)
 
 
-def _krylov_itemsize(reort, krylov_dtype):
-    """Bytes per stored Krylov coefficient for a (reort mode, dtype) pair.
-
-    ``complex64`` halves the store (``reort`` is kept for the call signature; every mode that
-    stores a Krylov basis may use it).
-    """
+def _krylov_itemsize(krylov_dtype):
+    """Bytes per stored Krylov coefficient: ``complex64`` halves the store."""
     if krylov_dtype is None:
         return _COMPLEX_BYTES
     import numpy as _np
@@ -668,7 +660,7 @@ def estimate_gf_peak_bytes(
     if _retains_krylov(reort):
         if n_blocks is None:
             n_blocks = ceil(n_dets / max(1, block_width))
-        itemsize = _krylov_itemsize(reort, krylov_dtype)
+        itemsize = _krylov_itemsize(krylov_dtype)
         store_bytes = local_rows * (itemsize * block_width * n_blocks + 2 * key_heap + _KRYLOV_NODE_BYTES)
     return basis_bytes + live_bytes + fanout_bytes + store_bytes
 

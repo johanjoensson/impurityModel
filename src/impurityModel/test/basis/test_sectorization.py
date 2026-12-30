@@ -9,7 +9,6 @@ from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, Slat
 from impurityModel.ed.symmetries import (
     conserved_subset_charges,
     restrictions_from_charges,
-    subset_occupations,
 )
 
 
@@ -118,9 +117,7 @@ def test_restrictions_from_charges_and_occupations():
     """Mapping charges + a reference determinant to Basis.restrictions format."""
     op = _hubbard_dimer()
     charges = conserved_subset_charges(op, n_orb=4)
-    # reference determinant: one electron per spin (orbital 0 up, orbital 2 down)
-    occ = subset_occupations(charges, {0, 2})
-    assert occ == [1, 1]
+    occ = [1, 1]  # one electron per spin
 
     restr = restrictions_from_charges(charges, occ)
     assert restr == {frozenset({0, 1}): (1, 1), frozenset({2, 3}): (1, 1)}
@@ -224,21 +221,6 @@ def test_restrictions_refuse_out_of_sector_in_expand():
     free = Basis(initial_basis=list(seed), restrictions=None, **_BASIS_KW)
     free.expand(cross)
     assert any(not in_sector(bytes(d.to_bytearray())) for d in free.local_basis)
-
-
-# ---------------------------------------------------------------------------
-# Phase 3.0: rough-CIPSI pre-scan -> identify GS sector -> refine
-# ---------------------------------------------------------------------------
-
-
-def test_measure_conserved_charges():
-    """<N_S> on hand-built states rounds to the correct integer sector."""
-    from impurityModel.ed.symmetries import measure_conserved_charges
-
-    charges = [frozenset({0, 2}), frozenset({1, 3})]
-    psi = ManyBodyState({_sd(o, 4): 0.5 for o in ([0, 1], [0, 3], [2, 1], [2, 3])})
-    assert measure_conserved_charges(psi, charges, 4) == [1, 1]
-    assert measure_conserved_charges(ManyBodyState({_sd([0, 2], 4): 1.0}), charges, 4) == [2, 0]
 
 
 def _siam_6(u=4.0):

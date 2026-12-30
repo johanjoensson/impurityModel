@@ -17,9 +17,9 @@ import pytest
 from mpi4py import MPI
 
 from impurityModel.ed import polarization, spectra
+from impurityModel.ed.lie_algebra import ComponentReduction
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant, applyOp, inner
-from impurityModel.ed.symmetries import ComponentReduction
 
 N_ORB = 4  # 0,1 core doublet; 2,3 impurity doublet.
 
@@ -340,7 +340,7 @@ def _seed_moments_oracle(op, comps, gs):
 
 
 def _seed_moments(op, comps, gs, e0, basis):
-    return spectra._component_seed_moments(op, comps, [gs], np.array([e0]), e0, 0.01, basis, 0.0)
+    return spectra._component_seed_moments(op, comps, [gs], np.array([e0]), 0.01, basis)
 
 
 def _seeds_leave_their_support(op, comps, gs):

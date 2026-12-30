@@ -1,17 +1,13 @@
-"""Tests for single-particle basis rotation of operators (symmetry plan, Phase 5.1)."""
+"""Rotating the single-particle basis: ``rotate_two_body``, and results that do not depend on the basis."""
 
 from itertools import combinations
 
 import numpy as np
 
 from impurityModel.ed.basis_transcription import build_dense_matrix
+from impurityModel.ed.lie_algebra import extract_tensors, rotate_two_body
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant, applyOp, inner
-from impurityModel.ed.symmetries import (
-    extract_tensors,
-    rotate_hamiltonian,
-    rotate_one_body,
-    rotate_two_body,
-)
+from impurityModel.test.support.basis_rotation import rotate_operator
 
 
 def _random_unitary(n, seed=0):
@@ -57,16 +53,12 @@ def _hubbard_dimer_operator():
     return ManyBodyOperator(terms)
 
 
-def test_python_basis_rotation_roundtrip():
-    """Rotating by U then by U† recovers the original tensors to 1e-12."""
-    op = _hubbard_dimer_operator()
+def test_rotating_back_recovers_the_two_body_tensor():
+    """Rotating by U and then by U† gives the original tensor; rotating by the identity changes nothing."""
+    _h, v, _const = extract_tensors(_hubbard_dimer_operator(), n_orb=4)
     u = _random_unitary(4, seed=1)
-    h, v, _const = extract_tensors(op, n_orb=4)
-
-    h2 = rotate_one_body(rotate_one_body(h, u), u.conj().T)
-    v2 = rotate_two_body(rotate_two_body(v, u), u.conj().T)
-    assert np.allclose(h2, h, atol=1e-12)
-    assert np.allclose(v2, v, atol=1e-12)
+    np.testing.assert_allclose(rotate_two_body(rotate_two_body(v, u), u.conj().T), v, atol=1e-12)
+    np.testing.assert_allclose(rotate_two_body(v, np.eye(4, dtype=complex)), v, atol=1e-14)
 
 
 def test_python_basis_rotation_spectrum_invariant():
@@ -77,80 +69,12 @@ def test_python_basis_rotation_spectrum_invariant():
     """
     op = _hubbard_dimer_operator()
     u = _random_unitary(4, seed=2)
-    op_rot = rotate_hamiltonian(op, u)
+    op_rot = rotate_operator(op, u)
 
     for n_elec in (1, 2, 3):
         ev = np.linalg.eigvalsh(_dense_matrix(op, 4, n_elec))
         ev_rot = np.linalg.eigvalsh(_dense_matrix(op_rot, 4, n_elec))
         np.testing.assert_allclose(ev, ev_rot, atol=1e-10)
-
-
-def test_identity_rotation_is_a_noop():
-    """Rotating by the identity leaves both tensors bit-for-bit unchanged."""
-    op = _hubbard_dimer_operator()
-    h, v, _ = extract_tensors(op, n_orb=4)
-    eye = np.eye(4, dtype=complex)
-    np.testing.assert_allclose(rotate_one_body(h, eye), h, atol=1e-14)
-    np.testing.assert_allclose(rotate_two_body(v, eye), v, atol=1e-14)
-
-
-def test_one_body_rotation_preserves_spectrum_and_hermiticity():
-    """A unitary rotation of the one-body tensor is a similarity transform: same
-    eigenvalues, and Hermiticity is preserved."""
-    op = _hubbard_dimer_operator()
-    h, _, _ = extract_tensors(op, n_orb=4)
-    u = _random_unitary(4, seed=7)
-    h_rot = rotate_one_body(h, u)
-    np.testing.assert_allclose(h_rot, h_rot.conj().T, atol=1e-12)
-    np.testing.assert_allclose(np.sort(np.linalg.eigvalsh(h)), np.sort(np.linalg.eigvalsh(h_rot)), atol=1e-12)
-
-
-def test_rotation_diagonalizes_discovered_generators():
-    """In the joint-eigenbasis U, the discovered abelian generators become diagonal."""
-    from impurityModel.ed.symmetries import (
-        cartan_subalgebra,
-        discover_one_body_symmetries,
-        joint_diagonalize,
-    )
-
-    # SU(2) Hubbard dimer one-body part (spin-diagonal hopping).
-    t = 0.7
-    hsite = np.array([[0.0, -t], [-t, 0.0]], dtype=complex)
-    h = np.kron(np.eye(2), hsite)
-
-    gens = discover_one_body_symmetries(h)
-    cartan = cartan_subalgebra(gens)
-    u, _ = joint_diagonalize(cartan)
-
-    for g in cartan:
-        g_rot = rotate_one_body(g, u)
-        off = g_rot - np.diag(np.diag(g_rot))
-        assert np.linalg.norm(off) < 1e-9
-
-
-def test_symmetry_adapted_transformation_bridges_to_phase3():
-    """discover -> rotate gives a basis where the Cartan generators are diagonal and
-    the many-body spectrum is preserved (the Phase 3 sectorization basis)."""
-    from impurityModel.ed.symmetries import symmetry_adapted_transformation
-
-    op = _hubbard_dimer_operator()
-    _u, rotated_op, cartan_rotated = symmetry_adapted_transformation(op, n_orb=4)
-
-    # Spectrum preserved (rotation is physical).
-    for n_elec in (1, 2, 3):
-        ev = np.linalg.eigvalsh(_dense_matrix(op, 4, n_elec))
-        ev_rot = np.linalg.eigvalsh(_dense_matrix(rotated_op, 4, n_elec))
-        np.testing.assert_allclose(ev, ev_rot, atol=1e-10)
-
-    # Every returned Cartan generator is diagonal in the symmetry-adapted basis.
-    assert len(cartan_rotated) == 4  # dimer one-body commutant has rank 4
-    for g_rot in cartan_rotated:
-        assert np.linalg.norm(g_rot - np.diag(np.diag(g_rot))) < 1e-9
-
-
-# ---------------------------------------------------------------------------
-# Phase 5.2: pipeline runs in the rotated basis (same physics)
-# ---------------------------------------------------------------------------
 
 
 def _full_fock(n_orb):
@@ -196,7 +120,7 @@ def test_pipeline_rotated_basis_matches_unrotated():
 
     op = _hubbard_dimer_operator()
     u = _random_unitary(4, seed=5)
-    op_rot = rotate_hamiltonian(op, u)
+    op_rot = rotate_operator(op, u)
 
     # Full many-body spectrum through the real Basis.build_dense_matrix machinery.
     all_dets = _full_fock(4)
@@ -215,34 +139,3 @@ def test_pipeline_rotated_basis_matches_unrotated():
         _trace_spectral_function(op_rot, 4, omegas),
         atol=1e-9,
     )
-
-
-def test_dmft_symmetry_cache():
-    """U is discovered once and reused while the symmetry structure is unchanged."""
-    from impurityModel.ed.symmetries import SymmetryRotationCache
-
-    def hubbard(t, u, extra=None):
-        terms = {}
-        for a, b in ((0, 1), (2, 3)):
-            terms[((a, "c"), (b, "a"))] = -t
-            terms[((b, "c"), (a, "a"))] = -t
-        for up, dn in ((0, 2), (1, 3)):
-            terms[((up, "c"), (dn, "c"), (dn, "a"), (up, "a"))] = u
-        if extra:
-            terms.update(extra)
-        return ManyBodyOperator(terms)
-
-    cache = SymmetryRotationCache()
-
-    # Iteration 1: discovery runs.
-    u1 = cache.get_rotation(hubbard(0.9, 2.3), 4)
-    assert cache.discovery_count == 1
-
-    # Iteration 2: same symmetry, different coefficients -> cache hit, no re-discovery.
-    u2 = cache.get_rotation(hubbard(1.5, 3.1), 4)
-    assert cache.discovery_count == 1
-    assert u2 is u1
-
-    # Iteration 3: a spin-flip term breaks the spin symmetry -> re-discovery.
-    cache.get_rotation(hubbard(0.9, 2.3, extra={((0, "c"), (2, "a")): 0.4, ((2, "c"), (0, "a")): 0.4}), 4)
-    assert cache.discovery_count == 2

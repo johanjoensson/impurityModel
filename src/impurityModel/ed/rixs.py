@@ -29,8 +29,7 @@ from impurityModel.ed.basis_restrictions import (
     intersect_sector_window,
 )
 from impurityModel.ed.gf_solvers import _freeze_bicgstab_support, solve_shifted_block
-from impurityModel.ed.ManyBodyUtils import ManyBodyState
-from impurityModel.ed.ManyBodyUtils import applyOp as applyOp_test
+from impurityModel.ed.ManyBodyUtils import ManyBodyState, applyOp
 from impurityModel.ed.mpi_root import collective_finally
 from impurityModel.ed.rational_sampling import barycentric_eval, greedy_next_samples, set_valued_aaa
 from impurityModel.ed.symmetries import (
@@ -523,7 +522,6 @@ def _rixs_map_flat(
     wIns,
     wLoss,
     delta1,
-    delta2,
     basis,
     verbose,
     slaterWeightMin,
@@ -609,7 +607,7 @@ def _rixs_map_flat(
     # leads to the same sector -- the components share one intermediate basis per unit, so a
     # sector read off in_ops[0] alone would prune the others' seeds (review ledger C7).
     charges = conserved_subset_charges(hOp, n_orb=basis.num_spin_orbitals)
-    psi1_per_e = [[applyOp_test(tin, psi_e) for tin in in_ops] for psi_e in psis]
+    psi1_per_e = [[applyOp(tin, psi_e) for tin in in_ops] for psi_e in psis]
     tmp_restrictions_per_e = []
     for psi_e in psis:
         tmp = excited_restrictions
@@ -877,7 +875,7 @@ def calc_map(
             # them; the diagonal (out-component j vs itself) reproduces the per-operator result.
             # Summed over the ranks before their keys enter the basis (routing is by owner, not by
             # membership): a row whose per-rank partials cancel is dropped, as a serial apply drops it.
-            psi3_all = green_basis.redistribute_psis(*[applyOp_test(tout, psi2_all[i]) for tout in tOpsOut])
+            psi3_all = green_basis.redistribute_psis(*[applyOp(tout, psi2_all[i]) for tout in tOpsOut])
             for psi3 in psi3_all:
                 green_basis.add_states(psi3.keys())
             r2_info = {}
@@ -917,7 +915,6 @@ def calc_map(
         wIns,
         wLoss,
         delta1,
-        delta2,
         basis,
         verbose,
         slaterWeightMin,
@@ -1031,7 +1028,7 @@ def calc_tensor_map(
     def eval_out(green_basis, psi2_all, E_e):
         # Flattened out-seed block s_{a,b} = Tout_b psi2_a; index kf = a * n_out + b. One
         # block-Green over all seeds gives the full resolvent matrix (every cross term).
-        seeds = [applyOp_test(out_component_ops[b], psi2_all[a]) for a in range(n_in) for b in range(n_out)]
+        seeds = [applyOp(out_component_ops[b], psi2_all[a]) for a in range(n_in) for b in range(n_out)]
         g_flat = r2_cache.try_eval(
             green_basis, hOp, seeds, wLoss + 1j * delta2 + E_e, slaterWeightMin=slaterWeightMin, verbose=verbose
         )
@@ -1083,7 +1080,6 @@ def calc_tensor_map(
             wIn_subset,
             wLoss,
             delta1,
-            delta2,
             basis,
             verbose,
             slaterWeightMin,

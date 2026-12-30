@@ -1,16 +1,16 @@
-"""Tests for symmetry-related ground-state observables (symmetry plan, Phase 1)."""
+"""The observables of the ground-state report: spin-orbit, spin and orbital moments, term symbols, correlations."""
 
 import numpy as np
 import pytest
 
-from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant, inner
+from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant
 from impurityModel.ed.observables import (
     casimir_operator,
     casimir_to_quantum_number,
-    expect_casimir,
     get_LS_from_rho_spherical,
     make_spin_operators,
     manifold_observable_values,
+    spin_correlation_operator,
 )
 from impurityModel.ed.operator_algebra import c2i
 
@@ -28,6 +28,20 @@ def _state(terms, n_orbs=4):
     """Normalised ManyBodyState from [(occupied_orbs, amplitude), ...]."""
     psi = ManyBodyState({_sd(occ, n_orbs): amp for occ, amp in terms})
     return psi / psi.norm()
+
+
+def _expectation(psi, op):
+    """``<psi|op|psi>`` of one normalised state, by the manifold machinery the report uses."""
+    block = ManyBodyState.from_states([psi])
+    return float(np.real(manifold_observable_values(block, np.array([0.0]), lambda b: op.apply_block(b, 0, None))[0]))
+
+
+def expect_casimir(psi, j_plus, j_minus, j_z):
+    return _expectation(psi, casimir_operator(j_plus, j_minus, j_z))
+
+
+def expect_spin_correlation(psi, ops_a, ops_b, z_only=False):
+    return _expectation(psi, spin_correlation_operator(ops_a, ops_b, z_only=z_only))
 
 
 def _index(l, ml, spin):
@@ -110,41 +124,6 @@ def test_S2_observable():
     assert np.isclose(casimir_to_quantum_number(max(plus, minus)), 1.0, atol=1e-9)
 
 
-def test_L2_J2_observable():
-    """<L^2>, <S^2>, <J^2> on a stretched single d-electron state |ml=2, up>.
-
-    Layout (n_orbs=10): spin-down block indices 0..4 (ml=-2..2),
-    spin-up block indices 5..9 (ml=-2..2).
-    """
-    from impurityModel.ed.observables import make_orbital_angular_momentum_operators
-
-    n_orbs = 10
-    down = [0, 1, 2, 3, 4]  # ml = -2..2, spin down
-    up = [5, 6, 7, 8, 9]  # ml = -2..2, spin up
-    spin_pairs = list(zip(down, up))  # (dn, up) per spatial orbital
-
-    # Single electron in |ml=+2, up> -> orbital index 9. This is the stretched
-    # state |j=5/2, mj=5/2>, an exact eigenstate of L^2, S^2 and J^2.
-    psi = _state([([9], 1.0)], n_orbs=n_orbs)
-
-    s_plus, s_minus, s_z = make_spin_operators(spin_pairs)
-    l_plus, l_minus, l_z = make_orbital_angular_momentum_operators([down, up])
-
-    S2 = expect_casimir(psi, s_plus, s_minus, s_z)
-    L2 = expect_casimir(psi, l_plus, l_minus, l_z)
-    # J = L + S
-    j_plus = l_plus + s_plus
-    j_minus = l_minus + s_minus
-    j_z = l_z + s_z
-    J2 = expect_casimir(psi, j_plus, j_minus, j_z)
-
-    assert np.isclose(S2, 0.75, atol=1e-12)  # S = 1/2
-    assert np.isclose(L2, 6.0, atol=1e-12)  # L = 2 -> l(l+1) = 6
-    assert np.isclose(J2, 35.0 / 4, atol=1e-12)  # j = 5/2 -> 35/4
-    assert np.isclose(casimir_to_quantum_number(L2), 2.0, atol=1e-9)
-    assert np.isclose(casimir_to_quantum_number(J2), 2.5, atol=1e-9)
-
-
 def test_degenerate_manifold_observable():
     """S^2 on an accidentally-degenerate singlet+triplet manifold.
 
@@ -198,8 +177,6 @@ def test_thermal_observable():
 
 def test_kondo_correlation():
     """<S_imp . S_bath> on a two-spin model: singlet screened, triplet positive."""
-    from impurityModel.ed.observables import expect_spin_correlation
-
     # Orbital A = "impurity" (dn=0, up=1); orbital B = "bath" (dn=2, up=3).
     ops_imp = make_spin_operators([(0, 1)])
     ops_bath = make_spin_operators([(2, 3)])
@@ -221,13 +198,13 @@ def test_kondo_correlation():
 
 def test_spin_z_correlation():
     """<Sz_A Sz_B> (longitudinal part) matches analytic two-spin values."""
-    from impurityModel.ed.observables import apply_spin_z_correlation, get_Sz_from_rho_pairs
+    from impurityModel.ed.observables import get_Sz_from_rho_pairs
 
     ops_imp = make_spin_operators([(0, 1)])
     ops_bath = make_spin_operators([(2, 3)])
 
     def expect_z(psi):
-        return np.real(inner(psi, apply_spin_z_correlation(psi, ops_imp, ops_bath)))
+        return expect_spin_correlation(psi, ops_imp, ops_bath, z_only=True)
 
     # Both singlet and Sz=0 triplet are built from |up,dn> components: <Sz_A Sz_B> = -1/4.
     singlet = _state([([1, 2], 1.0), ([0, 3], -1.0)])
@@ -260,8 +237,6 @@ def test_spin_correlation_operator_matches_sequential_application_everywhere():
     ``test_operator_algebra_cy.test_product_is_composition_not_its_reverse``.
     """
     import itertools
-
-    from impurityModel.ed.observables import spin_correlation_operator
 
     ops_a = make_spin_operators([(0, 5)])
     ops_b = make_spin_operators([(1, 6)])
@@ -458,7 +433,7 @@ def test_impurity_casimir_operators_rotated():
 
     Stretched single d-electron |ml=2, up> = |j=5/2, mj=5/2>: L^2=6, S^2=3/4, J^2=35/4.
     """
-    from impurityModel.ed.observables import expect_casimir, make_impurity_casimir_operators
+    from impurityModel.ed.observables import make_impurity_casimir_operators
 
     imp = {0: [list(range(10))]}  # one d-shell, layout [down(ml=-2..2), up(ml=-2..2)]
 
@@ -548,7 +523,6 @@ def _derive(h_op, impurity_orbitals, rot, n_orb):
 
 def test_bath_spin_pairs_and_consistency():
     """bath_spin_pairs + the S_z / S_+ gates validate/skip the spin assignment."""
-    from impurityModel.ed.observables import expect_spin_correlation, make_spin_operators
     from impurityModel.ed.spin_pairs import bath_spin_pairs, impurity_spin_pairs
 
     # 4-orbital Anderson: imp 0=dn,1=up ; bath 2=dn,3=up. Spin-diagonal hopping.
@@ -1038,7 +1012,7 @@ def test_whole_shell_casimir_aggregation_dshell():
     on the known high-spin d8 determinant (t2g^6 eg-up^2, S=1 Ms=1), give <S^2> = 2 exactly.
     """
     from impurityModel.ed.atomic_physics import get_spherical_2_cubic_matrix
-    from impurityModel.ed.observables import apply_casimir, make_impurity_casimir_operators
+    from impurityModel.ed.observables import make_impurity_casimir_operators
 
     Rot = get_spherical_2_cubic_matrix(spinpol=True, l=2)
     # Per-manifold build raises (the case that made calc_gs skip the Casimirs before the fix).
@@ -1058,7 +1032,7 @@ def test_whole_shell_casimir_aggregation_dshell():
 
     # cubic order: eg dn 0,1 ; t2g dn 2,3,4 ; eg up 5,6 ; t2g up 7,8,9. d8 Ms=1: t2g^6 + eg-up^2.
     psi = _sd10([2, 3, 4, 5, 6, 7, 8, 9])
-    s2 = float(np.real(inner(psi, apply_casimir(psi, *s_ops))))
+    s2 = expect_casimir(psi, *s_ops)
     assert np.isclose(s2, 2.0, atol=1e-9)  # S=1
 
 
@@ -1392,14 +1366,6 @@ def test_old_concatenated_inference_was_wrong_on_the_two_shell_fixture():
     assert lz_old == pytest.approx(-3.0, abs=1e-12)
     assert not np.isclose(sz_old, 0.5)
     assert not np.isclose(lz_old, 2.0)
-
-
-def _expectation(psi, op):
-    """``<psi|op|psi>`` of one normalised state, by the manifold machinery the report uses."""
-    from impurityModel.ed.observables import manifold_observable_values
-
-    block = ManyBodyState.from_states([psi])
-    return float(np.real(manifold_observable_values(block, np.array([0.0]), lambda b: op.apply_block(b, 0, None))[0]))
 
 
 def test_compute_shell_observables_matches_many_body_casimir_path():

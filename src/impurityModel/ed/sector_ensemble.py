@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from numbers import Integral
-from typing import Any, Callable, Protocol
+from typing import Any, Callable
 
 import numpy as np
 
@@ -203,18 +203,6 @@ def winner_plan(solved, winner_total: int, tau: float) -> EnsemblePlan:
         float(energy_cut(tau)),
         solved_totals=tuple(sorted({r.total for r in solved})),
     )
-
-
-class MemberVisitor(Protocol):
-    """What a driver does with one ensemble member (level 3 of ``solve_charge_sector_ensemble``).
-
-    ``visit(member, state)`` runs once per member, in plan order, after the member's solver and Krylov store have
-    been dropped; ``state`` is a :class:`~impurityModel.ed.gs_ensemble.MemberState` (raw ``psis``). It is
-    collective on the
-    ensemble's communicator, on every rank, and its return value is collected in ``EnsembleResult.visited``.
-    """
-
-    def visit(self, member: EnsembleMember, state: Any) -> Any: ...
 
 
 def _members(admitted, tau) -> tuple:

@@ -38,8 +38,8 @@ import scipy.linalg as la
 from impurityModel.ed.BlockLanczosCore import (
     block_lanczos,
 )
+from impurityModel.ed.gf_convergence import _gf_mesh_from_range
 from impurityModel.ed.greens_function import (
-    _gf_sample_mesh,
     _greens_function_change,
     _sanitize_continued_fraction,
     _trim_blocks,
@@ -50,6 +50,12 @@ from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, Slat
 from impurityModel.test.support.lanczos_fixtures import MockBasis
 
 SQRT_EPS = np.sqrt(np.finfo(float).eps)
+
+
+def _gf_sample_mesh(alphas, delta):
+    """A fixed mesh over the range of the diagonal entries of ``alphas``, as the convergence monitor builds it."""
+    ritz = np.concatenate([np.real(np.diagonal(a)) for a in alphas])
+    return _gf_mesh_from_range(ritz.min(), ritz.max(), delta)[0]
 
 
 def _ill_conditioned_block(n, p, sep, rng):

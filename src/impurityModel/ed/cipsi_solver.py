@@ -1324,7 +1324,7 @@ class CIPSISolver:
                 # Memory holds this class below its ranking cap. Nothing is swapped at a cap while a class is only
                 # ranked, so this is as far as it gets, and what the round has just picked stays out.
                 discarded_total += self._refuse_admission()
-                guard.note_truncation(self.basis.size + n_new)
+                guard.note_truncation()
                 residual_current = True
                 break
 
@@ -1335,7 +1335,7 @@ class CIPSISolver:
                 # re-diagonalizes and the cycle repeats until the energy stabilizes.
                 cap_cycles += 1
                 truncated = True
-                guard.note_truncation(self.basis.size + n_new)
+                guard.note_truncation()
                 keep = max(int(guard.threshold) - n_new, int(guard.threshold) // 2, 1)
                 psi_refs = self.truncate(psi_refs, e_ref, target=keep, slaterWeightMin=slaterWeightMin)
                 if self.basis.verbose and (self.basis.comm is None or self.basis.comm.rank == 0):
@@ -1380,7 +1380,7 @@ class CIPSISolver:
         if guard.capped and not self.stop_at_cap and self.basis.size > guard.threshold and self.psi_refs is not None:
             # Enforce the hard threshold on exit. `e_ref` must describe the *current* `psi_refs`: after a
             # restore that is the best cycle's, not the last one's.
-            guard.note_truncation(self.basis.size)
+            guard.note_truncation()
             self.psi_refs = self.truncate(self.psi_refs, e_ref, slaterWeightMin=slaterWeightMin)
             residual_current = False
             basis_cap_bound = basis_cap_bound or self.last_truncation["discarded_weight"] > _discard_weight_tol(

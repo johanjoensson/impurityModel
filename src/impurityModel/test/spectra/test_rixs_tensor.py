@@ -24,7 +24,7 @@ from mpi4py import MPI
 from impurityModel.ed import polarization, rixs, spectra
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant, applyOp, inner
-from impurityModel.ed.symmetries import impurity_symmetry_rotation, rotate_hamiltonian
+from impurityModel.test.support.basis_rotation import impurity_eigenbasis, rotate_operator
 from impurityModel.test.support.gf_switches import set_gf_switches
 
 # orbitals 0,1 = impurity "3d" (block key 2); orbital 2 = core "2p" (block key 1)
@@ -164,10 +164,10 @@ def test_rixs_component_sum_is_rotation_invariant():
     base = _run_rixs(op, psis, es, tin, tout, dets).sum(axis=(0, 1))
 
     # Rotate the impurity block (0,1); rotate H, the operators and re-solve the states.
-    W, _ = impurity_symmetry_rotation(op, [0, 1], n_orb=N_ORB)
-    op_rot = rotate_hamiltonian(op, W)
-    tin_rot = [rotate_hamiltonian(ManyBodyOperator(t) if isinstance(t, dict) else t, W) for t in tin]
-    tout_rot = [rotate_hamiltonian(ManyBodyOperator(t) if isinstance(t, dict) else t, W) for t in tout]
+    W = impurity_eigenbasis(op, [0, 1], N_ORB)
+    op_rot = rotate_operator(op, W)
+    tin_rot = [rotate_operator(ManyBodyOperator(t) if isinstance(t, dict) else t, W) for t in tin]
+    tout_rot = [rotate_operator(ManyBodyOperator(t) if isinstance(t, dict) else t, W) for t in tout]
     psis_rot, es_rot, dets_rot, _, _ = _thermal_states(op_rot, 2)
     rot = _run_rixs(op_rot, psis_rot, es_rot, tin_rot, tout_rot, dets_rot).sum(axis=(0, 1))
 
@@ -268,10 +268,10 @@ def test_rixs_tensor_is_rotation_invariant():
     tin, tout = _tin_tout()
     base = _run_rixs_tensor(op, psis, es, tin, tout, dets, ident, ident).sum(axis=(0, 1))
 
-    W, _ = impurity_symmetry_rotation(op, [0, 1], n_orb=N_ORB)
-    op_rot = rotate_hamiltonian(op, W)
-    tin_rot = [rotate_hamiltonian(ManyBodyOperator(t) if isinstance(t, dict) else t, W) for t in tin]
-    tout_rot = [rotate_hamiltonian(ManyBodyOperator(t) if isinstance(t, dict) else t, W) for t in tout]
+    W = impurity_eigenbasis(op, [0, 1], N_ORB)
+    op_rot = rotate_operator(op, W)
+    tin_rot = [rotate_operator(ManyBodyOperator(t) if isinstance(t, dict) else t, W) for t in tin]
+    tout_rot = [rotate_operator(ManyBodyOperator(t) if isinstance(t, dict) else t, W) for t in tout]
     psis_rot, es_rot, dets_rot, _, _ = _thermal_states(op_rot, 2)
     rot = _run_rixs_tensor(op_rot, psis_rot, es_rot, tin_rot, tout_rot, dets_rot, ident, ident).sum(axis=(0, 1))
 

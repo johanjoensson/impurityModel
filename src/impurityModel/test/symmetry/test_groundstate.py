@@ -28,7 +28,7 @@ def ground_state_support(basis, h_op, dense_cutoff=10):
     # The state is defined on the whole basis, so iterating it yields every determinant
     # including the ones with zero amplitude; the support is the ones actually carrying weight.
     local = {
-        psr.bytes2tuple(bytes(state.to_bytearray())[:8], 64)
+        tuple(i for i, bit in enumerate(psr.bytes2bitarray(bytes(state.to_bytearray())[:8], 64)) if bit)
         for state, amplitude in (psis.column(0) if hasattr(psis, "width") else psis[0]).items()
         if np.linalg.norm(amplitude) > 1e-8
     }
