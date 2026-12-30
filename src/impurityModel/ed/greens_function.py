@@ -397,8 +397,9 @@ class GFPlan:
     Lanczos path and everything needed to run any subset of them and to put their results back together.
 
     ``units`` / ``unit_seeds`` / ``unit_restrictions`` / ``unit_weights`` are positional over the global unit
-    order; ``group_meta[g] = (block_i, side_i)`` and ``widths[block_i]`` describe the operator groups;
-    ``axis_tols`` are the resolved ``(Matsubara, real)`` convergence tolerances."""
+    order; ``group_meta[g] = (block_i, side_i)``, ``op_groups[g] = (operators, signed delta)`` and
+    ``widths[block_i]`` describe the operator groups; ``axis_tols`` are the resolved ``(Matsubara, real)``
+    convergence tolerances."""
 
     axis_tols: tuple
     excited_weighted_restrictions: object
@@ -408,6 +409,7 @@ class GFPlan:
     unit_restrictions: list
     unit_weights: list
     group_meta: list
+    op_groups: list
     widths: list
     slater_weight_min: float = 0.0
 
@@ -516,9 +518,34 @@ def _gf_lanczos_plan(
         unit_restrictions,
         unit_weights,
         group_meta,
+        op_groups,
         widths,
         slaterWeightMin,
     )
+
+
+def _describe_units(plan, gf_refine):
+    """What tells each unit of ``plan`` from the others solved with the same options, for a restart to find it again.
+
+    The refinement settings are among it: a block that fails its check is solved a second time with finer ones. The
+    shifts it uses are left out: they follow from the Hamiltonian and the frequencies."""
+    refine = None
+    if gf_refine is not None:
+        refine = [
+            getattr(gf_refine, name)
+            for name in ("rounds", "tol", "swap", "stop_rtol", "weighted", "verify", "grow_tol")
+        ]
+    return [
+        {
+            "operators": plan.op_groups[unit.group_i][0],
+            "delta": unit.delta,
+            "states": unit.chunk,
+            "window": window,
+            "weighted window": plan.excited_weighted_restrictions,
+            "refine": refine,
+        }
+        for unit, window in zip(plan.units, plan.unit_restrictions)
+    ]
 
 
 def _gf_solve_units(
@@ -538,10 +565,13 @@ def _gf_solve_units(
     gf_first_shell_tol=None,
     gf_pt2_tol=None,
     gf_refine=None,
+    finished=None,
 ):
     """Run the plan's Lanczos work units through the distribution engine; the gathered per-unit results on
     the root rank, ``None`` elsewhere. ``subset`` (global unit indices, replicated) runs only those units;
-    the results are then positional over the subset, in its order. Collective."""
+    the results are then positional over the subset, in its order. ``finished(unit, result, cut_short)`` is called on
+    one rank for each unit (global index) as soon as it is done; ``cut_short``: the determinant cap or the memory
+    limit stopped it. Collective."""
     units, unit_seeds, unit_restrictions, unit_weights = (
         plan.units,
         plan.unit_seeds,
@@ -599,13 +629,21 @@ def _gf_solve_units(
         unit_ids=None if subset is None else list(subset),
     )
 
+    def solve_unit(split_basis, u, seeds):
+        result = kernel(split_basis, u, seeds)
+        if finished is not None and (split_basis.comm is None or split_basis.comm.rank == 0):
+            cap_stats = result[3]
+            cut_short = cap_stats.get("cap_hit") or cap_stats.get("memory_frozen")
+            finished(u if subset is None else subset[u], result, cut_short)
+        return result
+
     # This unit-level dump belongs at -vv (verbose_extra): the roots/per-color summary is
     # detail beyond the -v per-block roll-up the caller already prints.
     results = run_units_distributed(
         basis,
         unit_seeds,
         unit_weights,
-        kernel,
+        solve_unit,
         verbose=verbose_extra,
         reort=reort,
         unit_windows=unit_restrictions,
@@ -844,6 +882,7 @@ def get_Greens_function(
     gf_first_shell_tol: Optional[float] = None,
     gf_pt2_tol: Optional[float] = None,
     gf_refine=None,
+    finished_units=None,
 ):
     """
     Calculate interacting Greens function.
@@ -866,6 +905,9 @@ def get_Greens_function(
     ``ensemble_es`` is the whole thermal ensemble the eigensolver returned, when the caller passes
     only part of it in ``es`` (``SolverOptions.gf_min_weight``); the ensemble-truncation check
     judges the eigensolver's output, not the subset. ``None``: ``es``.
+
+    ``finished_units`` (a :class:`~impurityModel.ed.restart.FinishedUnits`) holds the results of the units an earlier
+    run of the same calculation finished; the others are solved and added to it one by one.
 
     ``operator_families`` is the self-energy estimator seam
     (:mod:`impurityModel.ed.sigma_estimators`): ``operator_families(block)`` returns
@@ -895,23 +937,29 @@ def get_Greens_function(
         operator_families,
         verbose_extra=verbose_extra,
     )
-    results = _gf_solve_units(
-        plan,
-        basis,
-        hOp,
-        matsubara_mesh,
-        omega_mesh,
-        es,
-        delta,
-        reort,
-        sparse,
-        slaterWeightMin,
-        verbose_extra,
-        gf_prune_tol=gf_prune_tol,
-        gf_first_shell_tol=gf_first_shell_tol,
-        gf_pt2_tol=gf_pt2_tol,
-        gf_refine=gf_refine,
-    )
+
+    def solve(subset=None, finished=None):
+        return _gf_solve_units(
+            plan,
+            basis,
+            hOp,
+            matsubara_mesh,
+            omega_mesh,
+            es,
+            delta,
+            reort,
+            sparse,
+            slaterWeightMin,
+            verbose_extra,
+            subset=subset,
+            gf_prune_tol=gf_prune_tol,
+            gf_first_shell_tol=gf_first_shell_tol,
+            gf_pt2_tol=gf_pt2_tol,
+            gf_refine=gf_refine,
+            finished=finished,
+        )
+
+    results = solve() if finished_units is None else finished_units.complete(_describe_units(plan, gf_refine), solve)
     return _gf_assemble(plan, results, blocks, matsubara_mesh, omega_mesh, es, tau, delta, ensemble_es, num_wanted)
 
 

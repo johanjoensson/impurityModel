@@ -108,6 +108,7 @@ def solve_valence_ground_state(
     report_dir=None,
     log="always",
     cap_label=None,
+    restart=None,
 ) -> GroundStateResult:
     """The first stage of a valence calculation: derive the solver basis, size the cap, solve the ground state.
 
@@ -115,7 +116,9 @@ def solve_valence_ground_state(
     ``report_dir``) before it returns. The model's ``operators`` (its spin ladder) reach the spin layout through
     :func:`~impurityModel.ed.solver_basis.solver_basis_for`. ``log``, ``cap_label`` and ``cap_ledger`` go to
     :func:`~impurityModel.ed.memory_estimate.resolve_cap_policy` (``cap_label`` defaults to ``cluster_label``).
-    The result's ``problem.context`` is a :class:`ValenceContext`.
+    With a ``restart`` (:class:`~impurityModel.ed.restart.RestartFolder`) the ground state is taken from there when
+    it holds the one of this calculation, else solved and stored there. The result's ``problem.context`` is a
+    :class:`ValenceContext`.
     """
     config.assert_uniform(comm)  # collective: a rank-divergent env knob is an error, not a deadlock
     rank = comm.rank if comm is not None else 0
@@ -152,9 +155,13 @@ def solve_valence_ground_state(
             report_dir=report_dir,
         ),
     )
+
+    def solve():
+        return solve_ground_state_stage(
+            problem, verbose=verbosity, report_files=ReportFiles.for_label(cluster_label, report_dir)
+        )
+
     t_phase = time.perf_counter()
-    result = solve_ground_state_stage(
-        problem, verbose=verbosity, report_files=ReportFiles.for_label(cluster_label, report_dir)
-    )
+    result = solve() if restart is None else restart.ground_state(problem, basis.truncation_threshold, solve)
     report(f"Wall time: ground state {time.perf_counter() - t_phase:.1f} s", level=V_SUMMARY, flush=True)
     return result

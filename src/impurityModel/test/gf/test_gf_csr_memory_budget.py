@@ -57,11 +57,10 @@ def test_the_decision_uses_the_csr_budget_the_gf_stage_put_on_the_basis(monkeypa
     assert fits["retained_fits_at_cap"] is True
 
 
-def test_clones_and_copies_carry_the_csr_budget():
+def test_clones_carry_the_csr_budget():
     """The kernels run on clones of the colour's basis (the excited basis, the frozen retained set)."""
     basis = _excited_basis(np.inf)
     basis.gf_csr_memory_budget = 12345
-    assert basis.clone().gf_csr_memory_budget == 12345
     assert basis.clone().gf_csr_memory_budget == 12345
 
 

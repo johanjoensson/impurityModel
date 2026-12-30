@@ -550,7 +550,7 @@ def calc_selfenergy(
     return selfenergy_from_ground_state(gs, meshes, solver, verbosity=verbosity, release=True)
 
 
-def selfenergy_from_ground_state(gs, meshes, solver, *, verbosity=0, release=False):
+def selfenergy_from_ground_state(gs, meshes, solver, *, verbosity=0, release=False, restart=None):
     """The self-energy of a finished valence ground state: the second stage of :func:`calc_selfenergy`.
 
     Collective on ``gs.problem.comm``. ``gs`` is :func:`~impurityModel.ed.gs_problem.solve_valence_ground_state`'s
@@ -561,6 +561,9 @@ def selfenergy_from_ground_state(gs, meshes, solver, *, verbosity=0, release=Fal
     ``release=True`` drops each member's states and basis (:meth:`GroundStateResult.release`) as soon as its
     Green's function, retry and moments are done, so at most one member's GF runs beside the others' held states.
     With ``release=False`` (the default) every member stays held for another consumer, at that memory cost.
+
+    With a ``restart`` (:class:`~impurityModel.ed.restart.RestartFolder`, the one ``gs`` came from) each finished
+    Green's-function calculation is stored there, and those already in it are not repeated.
 
     Returns the dict :func:`calc_selfenergy` returns. A self-energy that is not causal raises
     :class:`~impurityModel.ed.sigma.UnphysicalGreensFunctionError` on every rank, after rank 0 saved everything that
@@ -669,7 +672,7 @@ def selfenergy_from_ground_state(gs, meshes, solver, *, verbosity=0, release=Fal
         _report_phase_time(report, "self-energy moments", t_phase)
         return M
 
-    def member_gf(psis, es, ground_state_basis, truncation, convergence, label="", member_weight=None):
+    def member_gf(psis, es, ground_state_basis, truncation, convergence, label="", member_weight=None, finished=None):
         """The interacting Green's function and moments of one set of thermal states (a charge-sector member).
 
         Collective. Returns ``None`` when the drop rule removes every state of the member (a minority member
@@ -766,6 +769,7 @@ def selfenergy_from_ground_state(gs, meshes, solver, *, verbosity=0, release=Fal
                 gf_real_tol=gf_real_tol,
                 ensemble_es=ensemble_es,
                 operator_families=lambda block: estimator.operator_families(block, sb),
+                finished_units=finished,
             )
 
         gs_matsubara, gs_realaxis, gf_report = solve_gf(inequivalent_blocks, gf_refine)
@@ -840,6 +844,15 @@ def selfenergy_from_ground_state(gs, meshes, solver, *, verbosity=0, release=Fal
     gs_info = gs.gs_info
     thermal_rho = gs.thermal_rho
     member_results = [None] * len(gs.members)
+    # What the units depend on besides the ground state. Every solver option is among it, so that a new one cannot be
+    # forgotten, except the tolerance of the check made on the finished self-energy.
+    unit_settings = {
+        "solver": replace(solver, sigma_causality_tol=None),
+        "meshes": meshes,
+        "occ_cutoff": occ_cutoff,
+        "dN": dN,
+        "slater_weight_min": slaterWeightMin,
+    }
     for gs_member in sorted(gs.members, key=lambda m: m.visit_index):
         # The auto GF cap is sized once, by the first member's first stage, and every later member runs at the
         # same cap: a calculation has one cap, not one per member. The member's GF state lives in its own run
@@ -855,6 +868,7 @@ def selfenergy_from_ground_state(gs, meshes, solver, *, verbosity=0, release=Fal
                 gs_member.convergence,
                 label=f"[N_total = {gs_member.total}] ",
                 member_weight=gs_member.member.walk_weight,
+                finished=None if restart is None else restart.units(gs_member.total, unit_settings),
             )
         if release:
             gs.release(gs_member, by="selfenergy_from_ground_state")
@@ -968,9 +982,12 @@ def selfenergy_from_ground_state(gs, meshes, solver, *, verbosity=0, release=Fal
         "gs_ensemble": ensemble,
     }
     failures = [failure for failure in (real_failure, matsubara_failure) if failure is not None]
-    _save_and_raise(
-        comm,
-        [*failures, retry_note] if failures and retry_note else failures,
-        lambda message: save_failed(result, message),
-    )
+    if failures and retry_note:
+        failures.append(retry_note)
+    if failures and restart is not None and restart.writable:
+        failures.append(
+            f"To accept this self-energy, raise sigma_causality_tol and start the run again: the finished parts are in "
+            f"{restart.path}, so nothing is computed again."
+        )
+    _save_and_raise(comm, failures, lambda message: save_failed(result, message))
     return result
