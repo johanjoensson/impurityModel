@@ -691,7 +691,7 @@ _WINDOW_RANDOM_COLUMNS = 4
 #: ``gs_krylov_blocks`` columns (196 at a block of 7 and 13 retained) and the initial sweep's own basis
 #: holds the same again while the store is filled, so the phase costs 9.4 kB per determinant against
 #: 3.1 kB per copy.
-_WINDOW_KRYLOV_COPIES = 2
+WINDOW_KRYLOV_COPIES = 2
 
 
 def gs_krylov_blocks(n_dets, block_width, num_wanted):
@@ -848,7 +848,7 @@ def estimate_gs_peak_bytes(
         the window solve, whose start block is those states plus :data:`_WINDOW_RANDOM_COLUMNS` generic
         columns (the warm block capped at ``GS_MAX_BLOCK_WIDTH`` when set), retaining
         ``GS_NUM_WANTED`` or the states plus :data:`_WINDOW_EIGENSTATE_PAD`, with the Krylov basis held
-        :data:`_WINDOW_KRYLOV_COPIES` times. ``0`` prices the class expansions alone.
+        :data:`WINDOW_KRYLOV_COPIES` times. ``0`` prices the class expansions alone.
 
     Returns
     -------
@@ -892,7 +892,7 @@ def estimate_gs_peak_bytes(
     wanted = num_wanted if num_wanted is not None else window_states + _WINDOW_EIGENSTATE_PAD
     per_buffer = min(config.GS_MATVEC_EXCHANGE_BYTES.get(), degree * local * p_win * _COMPLEX_BYTES)
     window_replicated = local * p_win * _COMPLEX_BYTES + 2 * per_buffer
-    window_krylov = _WINDOW_KRYLOV_COPIES * local * _gs_krylov_columns(n_dets, p_win, wanted) * _COMPLEX_BYTES
+    window_krylov = WINDOW_KRYLOV_COPIES * local * _gs_krylov_columns(n_dets, p_win, wanted) * _COMPLEX_BYTES
     # The selection round's reference block is the kept manifold, not the Lanczos block: as wide as the
     # states the caller says it converges (`GS_NUM_WANTED`) or, failing that, the states found on the seed.
     selection_width = max(window_states, num_wanted or 0)

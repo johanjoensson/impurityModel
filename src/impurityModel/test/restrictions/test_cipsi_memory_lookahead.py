@@ -15,6 +15,7 @@ is far too small to trip anything.
 """
 
 import itertools
+import tracemalloc
 
 import numpy as np
 import pytest
@@ -28,6 +29,7 @@ from impurityModel.ed.groundstate import GS_DE2_MIN
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, SlaterDeterminant
 from impurityModel.test.support.comms import COMMS
+from impurityModel.test.support.cubic_d_shell import cubic_d_shell
 
 IMPURITY_ORBITALS = {0: [[0, 1]]}
 BATH_STATES = ({0: [[2, 3]]}, {0: [[4, 5]]})
@@ -177,6 +179,30 @@ def test_the_krylov_store_of_the_next_solve_is_priced_on_its_own():
     solves.start(held_bytes=100 * MiB, budget_bytes=1000 * MiB)
     solves.note(1000, 150 * MiB, krylov_bytes=100 * MiB)
     assert solves.largest_basis(1000, 0.1 * MiB) == pytest.approx(9000)
+
+
+def test_a_window_solve_takes_the_krylov_bytes_it_is_priced_at(monkeypatch):
+    """Two copies of its store, for one that starts from the states of the last cycle and has to restart. One that does
+    not restart takes less."""
+    _h, h_op, impurity, baths = cubic_d_shell(n_bath_sets=1)
+    basis = Basis(impurity, baths, nominal_impurity_occ={0: 7}, comm=None, verbose=False)
+    basis.add_states([_det(set(range(20)) - set(empty)) for empty in itertools.combinations(range(20), 3)])
+    solver, real, taken = CIPSISolver(basis), cipsi_solver.solve_window, []
+
+    def measured(*args, **kwargs):
+        tracemalloc.start()
+        try:
+            result = real(*args, **kwargs)
+            taken.append(tracemalloc.get_traced_memory()[1] / solver._krylov_held)
+        finally:
+            tracemalloc.stop()
+        return result
+
+    monkeypatch.setattr(cipsi_solver, "solve_window", measured)
+    states = None
+    for _ in range(2):
+        _es, states = solver.get_eigenvectors(h_op, Within(0.02), dense_cutoff=1, psi_refs=states)
+    assert 0.4 < taken[1] < 1.25
 
 
 def test_only_a_measured_round_makes_its_bound_the_cap():
