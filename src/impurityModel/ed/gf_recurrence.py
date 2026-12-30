@@ -48,7 +48,7 @@ from impurityModel.ed.gf_primitives import (
     calc_G,
 )
 from impurityModel.ed.ManyBodyUtils import ManyBodyState
-from impurityModel.ed.memory_estimate import format_bytes, resident_set_bytes
+from impurityModel.ed.memory_estimate import format_bytes, release_freed_heap, resident_set_bytes
 from impurityModel.ed.stage_timer import stage
 from impurityModel.ed.TSQR import DEFLATE_TOL_SEEDS, spectral_norm, tsqr
 
@@ -428,7 +428,7 @@ class _Admission:
         keep = amp2 > self.swm**2
         slots = f_slots[keep]
         norms2 = amp2[keep]
-        if d.over_memory_budget():
+        if d.over_memory_budget(self._to_come()):
             d.freeze_on_memory()
             return slots[:0]
         if sup.prunes:
@@ -438,6 +438,12 @@ class _Admission:
             d.global_count += n_new
             return slots
         return self._top_and_freeze(keys_of, slots, norms2)
+
+    def _to_come(self):
+        """Bytes this rank will hold more of once the growth is over: the columns the matrix has not stored, less what
+        goes before they come, the plan and the accumulator."""
+        scorer = self.support.scorer
+        return max(0, self.support.matrix.pending_bytes - (0 if scorer is None else scorer.nbytes))
 
     def _pruned(self, keys_of, slots, norms2):
         sup, d = self.support, self.d
@@ -1118,7 +1124,10 @@ def start_discovered(
     """
     comm = basis.comm if basis.is_distributed else None
     cps = (basis.n_bytes + 7) // 8
-    matrix = DistributedSparseMatrix(hop, cps, comm, keep_frontier=(mode == "discovered"))
+    # While the basis grows, only products over all of K are needed: the columns can wait (``_Admission._to_come``).
+    matrix = DistributedSparseMatrix(
+        hop, cps, comm, keep_frontier=(mode == "discovered"), plan_width=psi_dense_local.shape[1]
+    )
     decisions = SupportDecisions(comm, cap, int(basis.size), memory_budget=memory_budget, memory_policy=memory_policy)
     support = DiscoveredSupport(matrix, decisions, eta=eta, first_shell_tol=first_shell_tol, pt2=pt2)
     local = list(basis.local_basis)
@@ -1515,6 +1524,7 @@ def block_Green_discovered(
         return not over[0]
 
     if refining and (support.cap_hit or grow_room is not None) and not support.memory_frozen:
+        matrix.store_columns()  # the refinement reads them, on some paths before any product
         from impurityModel.ed.gf_refinement import scoring_plan
         from impurityModel.ed.gf_shift_recycling import ShiftedGalerkin
 
@@ -1562,6 +1572,7 @@ def block_Green_discovered(
             # report's |K|. Collective, on every rank or none.
             if support.prunes:
                 k_sizes = _global_k_and_p(matrix, comm)
+            release_freed_heap()  # what the growth has freed, before a matrix is built that did not store its columns
             matrix.drop_frontier()
         q0 = _seed_block_on_final_slots(matrix, *(seeds_initial if seeds_initial else (seed_keys, q0)))
         support.decisions.frozen = True

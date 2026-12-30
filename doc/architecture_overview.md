@@ -77,7 +77,8 @@ recurrence (`gf_recurrence.py`) grows it incrementally. The exchange is `mpi_com
 read off the stored column `j` (`SparseGather.h`), from one copy per node of the input block
 (`node_shared.NodeSharedVector`). The `K` rows a growing basis needs have no column to read. They are scattered, or with
 `MATVEC_APPLY_PLAN` (off by default) computed from the operator: a `SplitPlan` of the admitted determinants, made once
-per epoch, and an exchange of finished rows (`split_product.SplitProduct`). The same setting builds the stored columns
+per epoch, and an exchange of finished rows (`split_product.SplitProduct`). A growing unit
+then stores no columns until its basis is final (`plan_width`). The same setting builds the stored columns
 from plans, a batch of determinants at a time, instead of applying the operator to one after the other, and has a CIPSI
 selection round find its candidates with one (`split_product.rows_reached`), without a matrix.
 

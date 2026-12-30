@@ -55,3 +55,4 @@ def test_the_guard_hands_freed_memory_back_before_it_calls_a_unit_full(comm, fre
     assert len(calls) == 1
     held[0] = 99
     assert d.over_memory_budget() is False and len(calls) == 1, "under the budget nothing has to be handed back"
+    assert d.over_memory_budget(to_come=freed + 1 if rank == 0 else 0) is True, "what is to come counts"

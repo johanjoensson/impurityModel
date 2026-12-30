@@ -232,13 +232,14 @@ class SupportDecisions:
             return value
         return self.comm.allreduce(value, op=MPI.SUM)
 
-    def _worst_resident_set(self):
-        rss = resident_set_bytes()
+    def _worst_resident_set(self, to_come):
+        rss = resident_set_bytes() + int(to_come)
         return rss if self.comm is None or self.comm.size == 1 else self.comm.allreduce(rss, op=MPI.MAX)
 
-    def over_memory_budget(self):
+    def over_memory_budget(self, to_come=0):
         """Collective (on the color's comm) when the guard is on: is the color's MAX RSS at budget?
 
+        ``to_come`` counts as if it were there: what this rank will hold more of when the growth is over.
         Memory that was freed but not handed back to the system counts in what is measured, though the next step would
         use it again: before the answer is yes, every rank hands it back and is measured once more.
 
@@ -247,10 +248,10 @@ class SupportDecisions:
         """
         if self.memory_budget is None or self.memory_warned:
             return False
-        rss = self._worst_resident_set()
+        rss = self._worst_resident_set(to_come)
         if rss >= self.memory_budget:
             release_freed_heap()
-            rss = self._worst_resident_set()
+            rss = self._worst_resident_set(to_come)
         if rss < self.memory_budget:
             return False
         root = self.comm is None or self.comm.rank == 0

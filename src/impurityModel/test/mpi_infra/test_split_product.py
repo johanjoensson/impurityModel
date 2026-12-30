@@ -262,3 +262,161 @@ def test_what_the_products_keep_is_counted_and_freed_when_the_growth_is_over(com
     matrix.matvec(_block(matrix, 4), rows="P")
     assert matrix._split is None and matrix._buffers.nbytes == 0
     _agree(_both(matrix, 2, monkeypatch))  # and made anew should it go on after all
+
+
+def _pair(comm, sizes, monkeypatch, words=1, limits=None, width=3):
+    """``(stored, bare)``: a matrix that stores its columns and one that grows without, on the same determinants."""
+    monkeypatch.setenv("MATVEC_APPLY_PLAN", "1")
+    op = _operator()
+    op.set_restrictions(limits)
+    stored, bare = (DistributedSparseMatrix(op, words, comm, plan_width=w) for w in (0, width))
+    for n in sizes:
+        for matrix in (stored, bare):
+            matrix.grow(_determinants(n, comm, words))
+    return stored, bare
+
+
+def _k(matrix):
+    return {tuple(map(int, det)) for det in matrix.keys_of(np.arange(matrix.n_k_local))}
+
+
+def _same_rows(stored, bare, product):
+    """``product(matrix, block)`` of both agrees, determinant by determinant: each numbers ``K`` in its own way."""
+    x = _block(stored, 3)
+    of_stored = stored.key_slots(bare.p_keys())
+    want, got = product(stored, x), product(bare, x[stored.k_to_p_slot()[of_stored]])
+    same = stored.key_slots(bare.keys_of(np.arange(len(got)) if len(got) == bare.n_k_local else bare.p_to_k_slot()))
+    same = same if len(want) == stored.n_k_local else stored.k_to_p_slot()[same]
+    np.testing.assert_allclose(got, want[same], rtol=0, atol=1e-13)
+    assert stored.comm is None or stored.comm.allreduce(float(np.abs(want).sum())) > 1.0
+
+
+@pytest.mark.parametrize("comm", COMMS)
+@pytest.mark.parametrize("words, limits", [(1, None), (2, LIMITS)], ids=["free", "limited"])
+def test_a_matrix_can_grow_without_its_columns(comm, words, limits, monkeypatch):
+    """Every rank knows the same ``K`` and gets the same product, and no element is stored."""
+    for sizes in ((40,), (40, 90), (40, 90, 0, 200)):
+        stored, bare = _pair(comm, sizes, monkeypatch, words, limits)
+        assert _k(bare) == _k(stored) and bare.n_k_local == stored.n_k_local
+        assert bare.columns_pending and bare.nnz == 0 and not stored.columns_pending
+        np.testing.assert_array_equal(np.sort(bare.key_slots(bare.p_keys())), np.sort(bare.p_to_k_slot()))
+        _same_rows(stored, bare, lambda m, x: m.matvec(x, rows="all"))
+        assert bare.columns_pending, "a product over all of K needs no column"
+        assert stored.pending_bytes == 0
+        with monkeypatch.context() as patch:
+            patch.setattr(matrix_module, "_ELEMENT_BYTES", 10**6)  # the plan is larger than so few columns are
+            to_come = 10**6 * stored.nnz - bare._split.nbytes - bare._buffers.nbytes
+            assert bare.pending_bytes >= max(0, to_come), "the memory guard has to see the columns coming"
+
+
+ASKS_FOR_COLUMNS = {
+    "a product within P": lambda m: m.matvec(_block(m, 2), rows="P"),
+    "squared elements": lambda m: m.matvec(_block(m, 2), rows="all", squared=True),
+    "a layout": lambda m: m.exchange_plan(2, rows="all"),
+    "a scipy matrix": lambda m: m.to_scipy(),
+    "a count": lambda m: m.p_nnz(),
+    "the request": lambda m: m.store_columns(),
+}
+
+
+@pytest.mark.parametrize("comm", COMMS)
+@pytest.mark.parametrize("ask", ASKS_FOR_COLUMNS.values(), ids=list(ASKS_FOR_COLUMNS))
+def test_the_columns_come_when_something_needs_them(comm, ask, monkeypatch):
+    stored, bare = _pair(comm, (40, 150), monkeypatch)
+    with pytest.raises(RuntimeError, match="stored columns"):
+        bare.diagonal()
+    ask(bare)
+    assert not bare.columns_pending and bare.pending_bytes == 0
+    want, got = _columns(stored), _columns(bare)
+    assert got.keys() == want.keys() and len(got) == bare.n_p_local
+    for det, column in want.items():
+        assert got[det].keys() == column.keys()
+        assert max((abs(got[det][row] - element) for row, element in column.items()), default=0) < 1e-14
+    for matrix in (stored, bare):
+        matrix.grow(_determinants(200, comm))
+    assert bare.nnz == stored.nnz, "from then on it stores what it grows by"
+    for rows in ("all", "P"):
+        _same_rows(stored, bare, lambda m, x, rows=rows: m.matvec(x, rows=rows))
+
+
+@pytest.mark.parametrize("comm", COMMS)
+@pytest.mark.parametrize("words, limits", [(1, None), (2, LIMITS)], ids=["free", "limited"])
+def test_the_end_of_the_growth_builds_the_columns_within_the_basis(comm, words, limits, monkeypatch):
+    stored, bare = _pair(comm, (40, 150), monkeypatch, words, limits)
+    order = bare.p_keys()
+    looked_up = []
+    real = DistributedSparseMatrix._gather_tables
+    monkeypatch.setattr(
+        DistributedSparseMatrix, "_gather_tables", lambda m, rows: looked_up.append(m is bare) or real(m, rows)
+    )
+    assert stored.drop_frontier() and bare.drop_frontier()
+    assert not any(looked_up), "no table as long as all of K on every rank"
+    assert not bare.columns_pending and bare._buffers.nbytes == 0
+    assert bare.p_keys() == order and bare.n_k_local == bare.n_p_local
+    assert bare.nnz == stored.nnz > 0 or bare.n_p_local == 0
+    for rows in ("P", "all"):
+        _same_rows(stored, bare, lambda m, x, rows=rows: m.matvec(x, rows=rows))
+    kept = dict(zip(map(tuple, stored.p_keys()), stored.diagonal(), strict=True))
+    np.testing.assert_allclose(bare.diagonal(), [kept[tuple(det)] for det in bare.p_keys()], atol=1e-13)
+
+
+@pytest.mark.parametrize("comm", COMMS)
+def test_a_matrix_without_columns_follows_every_change_of_the_basis(comm, monkeypatch):
+    stored, bare = _pair(comm, (40, 120), monkeypatch)
+    mine = _determinants(200, comm)
+    changes = {
+        "columns dropped": lambda m: m.drop_columns(m.k_to_p_slot()[m.key_slots(sorted(m.p_keys())[::3])]),
+        "readmitted": lambda m: m.grow(mine[::2]),
+        "compacted": lambda m: m.compact_p_slots(),
+        "sorted": lambda m: m.sort_p_slots(),
+        "another basis": lambda m: m.set_p_keys(sorted(mine[1::2])),
+    }
+    for name, change in changes.items():
+        for matrix in (stored, bare):
+            change(matrix)
+        assert bare.columns_pending and _k(bare) == _k(stored), name
+        if name not in ("columns dropped", "readmitted"):  # a dead slot has no row to compare
+            _same_rows(stored, bare, lambda m, x: m.matvec(x, rows="all"))
+    _same_rows(stored, bare, lambda m, x: m.matvec(x, rows="P"))
+
+
+@pytest.mark.parametrize("comm", COMMS)
+def test_an_operator_without_plans_grows_with_columns(comm, monkeypatch):
+    real = split_product.SplitPlan
+
+    def refusing(*args):
+        if comm is None or comm.rank == comm.size - 1:
+            raise ValueError("too many different impurity parts")
+        return real(*args)
+
+    monkeypatch.setattr(split_product, "SplitPlan", refusing)
+    stored, bare = _pair(comm, (40, 150), monkeypatch)
+    assert not bare.columns_pending and bare.nnz == stored.nnz and _k(bare) == _k(stored)
+    _same_rows(stored, bare, lambda m, x: m.matvec(x, rows="all"))
+
+
+@pytest.mark.mpi
+@needs_two_ranks
+@pytest.mark.parametrize("without", ["first", "last", "all but one"])
+def test_a_rank_without_determinants_grows_without_columns(without, monkeypatch):
+    comm = MPI.COMM_WORLD
+    empty = {"first": [0], "last": [comm.size - 1], "all but one": list(range(1, comm.size))}[without]
+    monkeypatch.setenv("MATVEC_APPLY_PLAN", "1")
+    stored, bare = (DistributedSparseMatrix(_operator(), 1, comm, plan_width=w) for w in (0, 3))
+    for n in (40, 200):
+        for matrix in (stored, bare):
+            matrix.grow([] if comm.rank in empty else _determinants(n, comm))
+    assert (bare.n_p_local == 0) == (comm.rank in empty) and _k(bare) == _k(stored) and bare.columns_pending
+    _same_rows(stored, bare, lambda m, x: m.matvec(x, rows="all"))
+    for matrix in (stored, bare):
+        assert matrix.drop_frontier()
+    _same_rows(stored, bare, lambda m, x: m.matvec(x, rows="P"))
+
+
+@pytest.mark.parametrize("comm", COMMS)
+def test_a_matrix_stores_its_columns_without_the_switch(comm, monkeypatch):
+    monkeypatch.setenv("MATVEC_APPLY_PLAN", "0")
+    matrix = DistributedSparseMatrix(_operator(), 1, comm, plan_width=3)
+    matrix.grow(_determinants(60, comm))
+    assert not matrix.columns_pending and (matrix.nnz > 0 or matrix.n_p_local == 0)
+    assert not DistributedSparseMatrix(_operator(), 1, comm, keep_frontier=False, plan_width=3).columns_pending
