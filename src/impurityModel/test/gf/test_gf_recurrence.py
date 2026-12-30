@@ -17,9 +17,14 @@ from impurityModel.ed.gf_recurrence import block_Green_discovered as _block_Gree
 from impurityModel.test.gf.test_gf_support_freeze import _exact_sector_g, _g
 from impurityModel.test.support.comms import COMMS
 from impurityModel.test.support.gf_chain_fixtures import run_chain
+from impurityModel.test.support.testtol import ORACLE_GF_TOL, solver_atol
 
 #: The recurrence with the discovered-key matrix (``"auto"`` takes the cheaper retained mode without a consumer).
 block_Green_discovered = functools.partial(_block_Green_discovered, matrix_mode="discovered")
+
+#: Two recurrences that both stop at ``ORACLE_GF_TOL`` (``run_chain``) are each 1e-9 to 6e-9 from the exact resolvent,
+#: and rounding decides at which block they stop; so they agree to a few times that tolerance, not to it.
+STOPPED_ATOL = solver_atol(ORACLE_GF_TOL)
 
 
 @pytest.fixture(autouse=True)
@@ -41,7 +46,7 @@ def _both(comm, **kw):
 @pytest.mark.parametrize("cap", [10**9, 2500, 900])
 def test_the_continued_fraction_equals_the_sparse_kernels(comm, cap):
     (a0, b0, r0, i0), (a1, b1, r1, i1) = _both(comm, cap=cap)
-    np.testing.assert_allclose(_g((a1, b1, r1, i1)), _g((a0, b0, r0, i0)), atol=1e-9)
+    np.testing.assert_allclose(_g((a1, b1, r1, i1)), _g((a0, b0, r0, i0)), atol=STOPPED_ATOL)
     assert i1["retained_size"] == i0["retained_size"]
     assert i1["cap_hit"] == i0["cap_hit"]
     assert i1["engine"] == "discovered"
@@ -124,7 +129,7 @@ def test_growing_by_the_operator_gives_the_same_green_function(comm, kw, monkeyp
     assert stages["split_sum"] >= stages["matvec_all"] > 0 and "scatter_all" not in stages
     # One plan for each basis; the last one is final once the cap has cut it, and may see no such product.
     assert 0 < stages["split_plan"] <= stages["matvec_all"] + got[3]["cap_hit"]
-    np.testing.assert_allclose(_g(got), _g(ref), atol=1e-9)
+    np.testing.assert_allclose(_g(got), _g(ref), atol=STOPPED_ATOL)
     assert got[3]["retained_size"] == ref[3]["retained_size"] and got[3]["cap_hit"] == ref[3]["cap_hit"]
 
 
