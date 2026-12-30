@@ -122,7 +122,7 @@ cdef object _apply_through(object H, object V, double cutoff, object keep):
 
 
 # Opt-in matvec stage timer (``IMPMOD_MATVEC_PROF=1``, via ``config``): per-process seconds and call counts per stage of
-# ``apply_and_redistribute``, printed by ``matvec_prof_report``. Measurement aid only -- no collective inside.
+# ``apply_and_redistribute``, printed to stderr every 30 s. Measurement aid only -- no collective inside.
 cdef dict _MATVEC_PROF = {}
 
 
@@ -156,14 +156,6 @@ cdef void _matvec_prof_dump(Py_ssize_t rows_in, Py_ssize_t rows_out) except *:
     for k, v in sorted(_MATVEC_PROF.items(), key=lambda kv: -kv[1][0]):
         print(f"PROF {k:20s} {v[0]:12.2f} {v[1]:7d} {100.0 * v[0] / tot:6.1f}%", file=sys.stderr, flush=True)
     print("PROF ----", file=sys.stderr, flush=True)
-
-
-def matvec_prof_report(reset=True):
-    """Return (and by default clear) ``{stage: (seconds, calls)}`` of the opt-in matvec timer."""
-    out = {k: (v[0], v[1]) for k, v in _MATVEC_PROF.items()}
-    if reset:
-        _MATVEC_PROF.clear()
-    return out
 
 
 def apply_and_redistribute(

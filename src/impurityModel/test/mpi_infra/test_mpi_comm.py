@@ -679,9 +679,8 @@ def test_unpack_block_fused_matches_a_sorted_arrival_order_oracle():
         expected.setdefault(tuple(keys[e]), np.zeros(width, dtype=complex))
         expected[tuple(keys[e])] += amps[e]
 
-    # Read the chunks straight off the determinant. `to_bytearray` is not the way in here:
-    # it writes each chunk big-endian and over-allocates 8x, so a `frombuffer` round trip
-    # produces a different key and the test would fail against correct code.
+    # Read the chunks straight off the determinant: `to_bytearray` writes each chunk big-endian, so a
+    # plain `frombuffer` would swap its bytes.
     got_keys = [tuple(k[c] for c in range(len(k))) for k in out.keys()]
     assert len(got_keys) == len(expected)
     assert got_keys == list(expected)

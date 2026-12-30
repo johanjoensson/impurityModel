@@ -17,6 +17,7 @@ from impurityModel.ed.density_matrices import occupations as state_occupations
 from impurityModel.ed.eigensolvers import Lowest, Within
 from impurityModel.ed.ManyBodyUtils import ManyBodyState, SlaterDeterminant
 from impurityModel.ed.mpi_root import on_root
+from impurityModel.ed.orbits import _bits, _keys_of
 from impurityModel.ed.sector_truncation import _aligned_weights
 from impurityModel.ed.spin_pairs import _spin_symmetric, bath_spin_pairs, impurity_spin_pairs
 from impurityModel.ed.spin_pairs import spin_layout as resolve_spin_layout
@@ -201,14 +202,6 @@ class CertificationPlan:
     #: ``{orbital: +-1}`` 2 S_z signs of the labels (``None`` when the labels carry no ``S_z``). Not derived
     #: from ``pairs``: a spin-polarised bath can be labelled without being paired.
     sz_weights: dict | None = None
-
-
-def _bits(dets, n_orb):
-    """``(n, n_orb)`` 0/1 occupations of ``dets`` (``SlaterDeterminant``; MSB-first bytes)."""
-    if not dets:
-        return np.zeros((0, n_orb), dtype=np.uint8)
-    raw = np.frombuffer(b"".join(bytes(d.to_bytearray()) for d in dets), dtype=np.uint8).reshape(len(dets), -1)
-    return np.unpackbits(raw, axis=1)[:, :n_orb]
 
 
 def _respects_sz(sp, sign):
@@ -947,16 +940,11 @@ def _thermal_union_order(winner, inside, mirrored):
 def _image_keys(keys, sp, n_orb, n_bytes):
     """This rank's share of the determinants the signed permutation ``sp`` maps ``keys`` onto.
 
-    A width-0 block, like ``Basis._keys``, of determinants at the basis's canonical width ``n_bytes``
-    (``to_bytearray`` is eight times wider, so its length is not the width to rebuild at). Rank-local,
+    A width-0 block, like ``Basis._keys``, of determinants at the basis's canonical width ``n_bytes``. Rank-local,
     as :func:`_spin_partner_rows` is: ``add_states`` routes the images to their owners afterwards.
     """
     dets = list(keys.keys())
-    if not dets:
-        return ManyBodyState.from_keys([])
-    packed = np.packbits(sp.map_bits(_bits(dets, n_orb)), axis=1)
-    packed = np.pad(packed, ((0, 0), (0, n_bytes - packed.shape[1])))
-    return ManyBodyState.from_keys([SlaterDeterminant.from_bytes(bytes(row)) for row in packed])
+    return ManyBodyState.from_keys(_keys_of(sp.map_bits(_bits(dets, n_orb)), n_bytes) if dets else [])
 
 
 def sector_lower_bound(verdicts):

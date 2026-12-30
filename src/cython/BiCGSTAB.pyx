@@ -150,11 +150,6 @@ class _SupportTracker:
         if self.mpi:
             self.comm.Allreduce(MPI.IN_PLACE, self.global_seen_size, op=MPI.SUM)
 
-    @property
-    def seen_size(self):
-        """Global count of determinants the solve has touched (the Krylov-dimension bound)."""
-        return self.global_seen_size[0]
-
 
 def block_bicgstab(A, x0, y, basis, double slaterWeightMin, atol=1e-8, rtol=1e-12, max_iter=np.inf, info=None):
     """
@@ -391,7 +386,7 @@ def _block_bicgstab_core(
         return xi, 0, last_norms, True
 
     # Determinant bookkeeping (sparse path): the shared width-0 mask tracker feeds the
-    # `it * n < seen_size` Krylov-exhaustion bound and offers newly discovered
+    # `it * n < global_seen_size` Krylov-exhaustion bound and offers newly discovered
     # determinants to the basis. Dense solves have no support to track and an infinite
     # exhaustion bound.
     if not is_arr:

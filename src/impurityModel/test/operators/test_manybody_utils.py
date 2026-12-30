@@ -175,7 +175,17 @@ def test_SlaterDeterminant_extra():
     assert ba[1] == 2
     assert ba[7] == 1
     assert all(x == 0 for x in ba[2:7])
-    assert all(x == 0 for x in ba[8:])
+
+
+@pytest.mark.parametrize("words", [(), (1,), (0x0102030405060708,), (0, 1 << 63), (1 << 63, 0), (3, 5, 7)])
+def test_a_determinant_survives_the_round_trip_through_its_bytes(words):
+    """Eight bytes per word, no more: a longer string would come back as a determinant with extra empty words,
+    which compares unequal to the original and is owned by another rank."""
+    det = SlaterDeterminant(words)
+    raw = bytes(det.to_bytearray())
+    assert len(raw) == 8 * len(words)
+    assert raw == np.array(words, dtype=">u8").tobytes()
+    assert SlaterDeterminant.from_bytes(raw) == det
 
 
 def test_ManyBodyOperator_extra():

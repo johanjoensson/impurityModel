@@ -620,12 +620,8 @@ class Basis:
             return state
         if len(state) > self.n_bytes:
             # Over-wide input is accepted only when the excess carries no occupation, which
-            # makes the trim lossless. This is not hypothetical: `SlaterDeterminant.to_bytearray`
-            # returns eight bytes per chunk-byte (`_slater_state.pxi:44` allocates
-            # `8 * n_bytes * len(self)` and fills an eighth of it), so any caller that
-            # round-trips `from_bytes(to_bytearray())` hands us a determinant eight times too
-            # wide -- which, unnormalized, is a key that compares unequal to the same
-            # occupation built any other way.
+            # makes the trim lossless. It occurs: `SlaterDeterminant.to_bytearray` returns whole
+            # 8-byte words, and `n_bytes` need not be a multiple of 8.
             if any(state[self.n_bytes :]):
                 raise ValueError(
                     f"determinant of {len(state)} bytes exceeds this basis's width of "

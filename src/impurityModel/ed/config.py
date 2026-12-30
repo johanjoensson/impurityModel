@@ -273,8 +273,7 @@ IMPMOD_MATVEC_PROF = Knob(
     uniform=False,
     doc="""Opt-in stage timer of the Green's-function recurrence (seconds, calls and the resident-set
     high-water per stage, printed to stderr every 30 s). A measurement aid: it has no collective inside
-    and nothing reads its result back, so ranks may legitimately differ. The Cython kernel and
-    DistributedSparseMatrix read the raw environment variable (any non-empty value switches it on).""",
+    and nothing reads its result back, so ranks may legitimately differ.""",
 )
 
 GF_KRYLOV_RECYCLE_MAX_BYTES = Knob(
