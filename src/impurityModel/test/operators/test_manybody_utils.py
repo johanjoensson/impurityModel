@@ -299,8 +299,9 @@ def _determinants(n_orb, n_dets, seed):
     return out
 
 
-@pytest.mark.parametrize("seed", [0, 1, 2])
-def test_diagonal_matches_applying_to_each_determinant_alone(seed):
+@pytest.mark.parametrize("restricted", [False, True])
+@pytest.mark.parametrize("n_orb, n_terms, seed", [(12, 60, 0), (12, 60, 1), (12, 60, 2), (40, 500, 3), (150, 500, 4)])
+def test_diagonal_matches_applying_to_each_determinant_alone(n_orb, n_terms, seed, restricted):
     """`diagonal` must return exactly what reading row D out of `op({D: 1})` returns.
 
     Not approximately: a term maps D to itself only when its created and annihilated
@@ -308,10 +309,14 @@ def test_diagonal_matches_applying_to_each_determinant_alone(seed):
     term can ever contribute to that row. `diagonal` therefore accumulates the identical
     contributions in the identical term order, and the equality is bit-for-bit. Asserting
     `approx` here would let a reordering through, and CIPSI's candidate ranking is
-    sensitive to exactly that.
+    sensitive to exactly that. The large operators spread the density terms over several
+    64-term words, which the summation order depends on; 150 orbitals take three words
+    per determinant.
     """
-    op = _random_operator(n_orb=12, n_terms=60, seed=seed)
-    dets = _determinants(n_orb=12, n_dets=40, seed=seed + 100)
+    op = _random_operator(n_orb=n_orb, n_terms=n_terms, seed=seed)
+    dets = _determinants(n_orb=n_orb, n_dets=40, seed=seed + 100)
+    if restricted:
+        op.set_restrictions({frozenset(range(10)): (4, 5)})
     block = ManyBodyState(dict.fromkeys(dets, 1.0 + 0j), width=1)
 
     got = op.diagonal(block)
@@ -323,6 +328,8 @@ def test_diagonal_matches_applying_to_each_determinant_alone(seed):
         row = op(ManyBodyState({key: 1.0 + 0j}, width=1), 0).get(key)
         expected.append(0j if row is None else row[0])
     assert got.tobytes() == np.array(expected, dtype=complex).tobytes()
+    if restricted:
+        assert 0 < np.count_nonzero(got) < len(got), "the restriction must exclude some rows and keep others"
 
 
 def test_diagonal_ignores_amplitudes_and_reads_only_the_keys():

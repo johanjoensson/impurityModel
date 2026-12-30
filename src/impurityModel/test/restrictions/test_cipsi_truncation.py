@@ -486,11 +486,10 @@ def test_de2_denominator_uses_energy_gap_for_candidates_above_ref():
     solver = CIPSISolver(basis)
 
     hpsi = ManyBodyState({d1: v, d2: v})  # H|psi_ref> projected onto the candidates
-    from impurityModel.ed.cipsi_solver import _score_candidates
+    from impurityModel.ed.cipsi_solver import _score_reached
 
-    local_Djs, overlaps, e_Dj = solver._candidate_overlaps_and_energies(H, ManyBodyState.from_states([hpsi]))
-    scores = _score_candidates(overlaps, np.array([e0]), e_Dj, [[0]])
-    score = {det: float(scores[j]) for j, det in enumerate(local_Djs)}
+    scores = _score_reached(reached := solver._candidates_of(H, [hpsi]), np.array([e0]), [[0]])
+    score = {det: float(scores[j]) for j, det in enumerate(reached.candidates)}
 
     # Finite and set by the gap: closer candidate (|dE|=1) scores twice the farther (|dE|=2).
     assert score[d1] == pytest.approx(v**2 / abs(e0 - e1), rel=1e-9)
@@ -506,7 +505,7 @@ def _oracle_candidate_overlaps_and_energies(solver, H, hpsi_states, slaterWeight
     ``hpsi_states`` is a plain ``list[ManyBodyState]`` (width-1 states, the historical
     representation): builds ``local_Djs`` via the sorted-set-comprehension union and the
     ``overlaps`` matrix via a nested ``.items()`` loop, exactly as
-    ``_candidate_overlaps_and_energies`` did before it was rewritten to read the merged
+    ``_candidates_of`` did before it was rewritten to read the merged
     block through the buffer protocol. Used as a ground truth the new implementation must
     match bit-for-bit -- the block-native rewrite touches ordering and zero-row handling,
     exactly the kind of change a green test suite alone would not catch (see Phase 7/9).
@@ -526,7 +525,7 @@ def _oracle_candidate_overlaps_and_energies(solver, H, hpsi_states, slaterWeight
 
 
 def test_candidate_overlaps_block_matches_oracle_serial():
-    """The block-native ``_candidate_overlaps_and_energies`` reproduces the old
+    """The block-native ``_candidates_of`` reproduces the old
     per-state algorithm bit-for-bit on a serial (non-distributed) round."""
     d0, d1 = _det([0]), _det([1])
     H = ManyBodyOperator(
@@ -552,17 +551,17 @@ def test_candidate_overlaps_block_matches_oracle_serial():
     Hpsi_blk = solver._apply_block_and_redistribute(H, psi_ref, 0.0)
     assert isinstance(Hpsi_blk, ManyBodyState)
 
-    local_Djs, overlaps, e_Dj = solver._candidate_overlaps_and_energies(H, Hpsi_blk, 0.0)
+    reached = solver._candidates_of(H, Hpsi_blk)
 
     # `_apply_block_and_redistribute` applies H first, so the oracle input is H|psi_i>
     # per reference column, not the raw psi_ref.
     hpsi_states_oracle = [applyOp_test(H, p, cutoff=0.0) for p in psi_ref]
     oracle_Djs, oracle_overlaps = _oracle_candidate_overlaps_and_energies(solver, H, hpsi_states_oracle, 0.0)
 
-    assert local_Djs == oracle_Djs
-    assert local_Djs == sorted(local_Djs)
-    np.testing.assert_array_equal(overlaps, oracle_overlaps)
-    assert e_Dj.shape == (len(local_Djs),)
+    assert list(reached.candidates) == oracle_Djs == sorted(oracle_Djs)
+    np.testing.assert_array_equal(reached.couplings[reached.rows].T, oracle_overlaps)
+    energies = [np.real(next(iter(applyOp_test(H, ManyBodyState({D: 1.0})).get(D, [0.0])))) for D in oracle_Djs]
+    np.testing.assert_allclose(reached.energies, energies, atol=1e-14)
 
 
 @pytest.mark.mpi
@@ -604,7 +603,7 @@ def test_candidate_overlaps_block_matches_oracle_mpi():
 
     Hpsi_blk = solver._apply_block_and_redistribute(H, psi_ref, 0.0)
     assert isinstance(Hpsi_blk, ManyBodyState)
-    local_Djs, overlaps, e_Dj = solver._candidate_overlaps_and_energies(H, Hpsi_blk, 0.0)
+    reached = solver._candidates_of(H, Hpsi_blk)
 
     # Oracle: apply H to each reference column locally, redistribute exactly as
     # _apply_block_and_redistribute does, then run the old per-state algorithm.
@@ -614,10 +613,10 @@ def test_candidate_overlaps_block_matches_oracle_mpi():
     hpsi_states_oracle = basis.redistribute_psis(*hpsi_states_oracle)
     oracle_Djs, oracle_overlaps = _oracle_candidate_overlaps_and_energies(solver, H, hpsi_states_oracle, 0.0)
 
-    assert local_Djs == oracle_Djs
-    assert local_Djs == sorted(local_Djs)
-    np.testing.assert_array_equal(overlaps, oracle_overlaps)
-    assert e_Dj.shape == (len(local_Djs),)
+    assert list(reached.candidates) == oracle_Djs == sorted(oracle_Djs)
+    np.testing.assert_array_equal(reached.couplings[reached.rows].T, oracle_overlaps)
+    energies = [np.real(next(iter(applyOp_test(H, ManyBodyState({D: 1.0})).get(D, [0.0])))) for D in oracle_Djs]
+    np.testing.assert_allclose(reached.energies, energies, atol=1e-14)
 
 
 def test_de2_min_selects_by_pt2_contribution():

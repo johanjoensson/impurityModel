@@ -227,7 +227,7 @@ def collective_mass_cutoff(scores, budget, comm):
         The cutoff; retain entries with ``score > cutoff``.
     """
     mpi = comm is not None and comm.size > 1
-    positive = scores[scores > 0.0] if scores.size else scores
+    positive = scores[scores > 0.0]  # a copy
 
     def global_sum(value):
         return comm.allreduce(float(value), op=MPI.SUM) if mpi else float(value)
@@ -240,14 +240,36 @@ def collective_mass_cutoff(scores, budget, comm):
     lo = comm.allreduce(local_min, op=MPI.MIN) if mpi else local_min
     # Floor just below the smallest nonzero score: its tail is empty, so it is always feasible.
     lo *= 0.5
+    # In ascending order with their running sum, a step looks its tail up and does not add up all scores again.
+    positive.sort()
+    tail = np.concatenate(([0.0], np.cumsum(positive)))
     for _ in range(45):
         mid = np.sqrt(lo * hi)
-        # `where=`, not `positive[positive <= mid]`: no filtered copy of the scores per step.
-        if global_sum(np.sum(positive, where=positive <= mid)) <= budget:
+        if global_sum(tail[np.searchsorted(positive, mid, side="right")]) <= budget:
             lo = mid
         else:
             hi = mid
     return lo
+
+
+class PackedKeys(Sequence):
+    """Determinants as an array, ``words[i]`` the ``uint64`` words of the ``i``-th. An object is made of one when it is
+    asked for, which is for few of the millions that a selection round looks at."""
+
+    __slots__ = ("words",)
+
+    def __init__(self, words):
+        self.words = words
+
+    def __len__(self):
+        return len(self.words)
+
+    def __getitem__(self, i):
+        return SlaterDeterminant(tuple(self.words[i].tolist()))
+
+    def take(self, rows):
+        """Those at ``rows`` (indices or a mask)."""
+        return PackedKeys(self.words[rows])
 
 
 class _LocalBasisView:
@@ -575,6 +597,15 @@ class Basis:
     @local_basis.setter
     def local_basis(self, states) -> None:
         self._keys = ManyBodyState.from_keys(states)
+
+    @property
+    def chunks_per_state(self) -> int:
+        """The ``uint64`` words of one determinant."""
+        return (self.n_bytes + 7) // 8
+
+    def packed_keys(self):
+        """This rank's determinants in order, packed back to back (a copy)."""
+        return self._keys.packed_keys(self.chunks_per_state)
 
     def _as_determinant(self, state):
         """Convert ``state`` to this basis's determinant type at its canonical width.

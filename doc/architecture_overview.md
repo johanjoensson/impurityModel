@@ -62,17 +62,25 @@ itself (`doc/lanczos_invariants.md`). The partial/selective/periodic modes, IRLM
 fallback and the Chebyshev filter were deleted; `doc/lanczos_invariants.md` keeps the
 invariants that survive and marks the historical sections.
 
-**`DistributedSparseMatrix`** (`ed/DistributedSparseMatrix.py`, scatter kernels in `SparseScatter.pyx`) is the
-one sparse-matrix type of the codebase: this rank's columns of an operator `H` over a hash-distributed
-determinant set. `K` is every determinant any admitted column's image has reached (hash-owned, append-only slots),
-`P ⊆ K` the admitted set whose columns are stored; rows are packed `owner << bits | slot`, so the row partition
-need not equal the column partition and nothing is renumbered when `K` grows. The Lanczos/eigensolver contract is
-`shape`, `nnz`, `apply`/`exchange_plan` (the `P` rows), `diagonal`, `to_scipy`, `toarray`,
-`from_scipy`/`from_dense`/`coerce` (keyless: `K = P`, rank-contiguous rows); `build_sparse_matrix(basis, op)` is the
-`keep_frontier=False` constructor (`P H P`, P slots in the basis's key order). CIPSI keeps one `keep_frontier`
-matrix per `(H, restrictions)` across its cycles and `set_p_keys` grows, truncates and renumbers it; the GF
-recurrence (`gf_recurrence.py`) grows it incrementally. The exchange is `mpi_comm.MatvecExchangePlan`
-(`Neighbor_alltoallv`); one rank takes a plan-less path through the same scatter kernel.
+**`DistributedSparseMatrix`** (`ed/DistributedSparseMatrix.py`, scatter kernels in `SparseScatter.pyx`) is the one
+sparse-matrix type of the codebase: this rank's columns of an operator `H` over a hash-distributed determinant set.
+`K` is every determinant any admitted column's image has reached (hash-owned, append-only slots), `P ⊆ K` the admitted
+set whose columns are stored; rows are packed `owner << bits | slot`, so the row partition need not equal the column
+partition and nothing is renumbered when `K` grows. The Lanczos/eigensolver contract is `shape`, `nnz`,
+`apply`/`exchange_plan` (the `P` rows), `diagonal`, `to_scipy`, `toarray`, `from_scipy`/`from_dense`/`coerce`
+(keyless: `K = P`, rank-contiguous rows); `build_sparse_matrix(basis, op)` is the `keep_frontier=False` constructor
+(`P H P`, P slots in the basis's key order). CIPSI keeps one `keep_frontier` matrix per `(H, restrictions)` across its
+cycles and `set_p_keys` grows, truncates and renumbers it; the GF recurrence (`gf_recurrence.py`) grows it
+incrementally. The exchange is `mpi_comm.MatvecExchangePlan` (`Neighbor_alltoallv`); one rank takes a plan-less path
+through the same scatter kernel. With `MATVEC_DIRECT_READS` (on by default) the `P` rows are computed without sending
+partial sums: the stored `P H P` is Hermitian, so row `j` is read off the stored column `j` (`SparseGather.h`), from
+one copy per node of the input block (`node_shared.NodeSharedVector`). The `K` rows a growing basis needs have no
+column to read. With `MATVEC_APPLY_PLAN` (on by default) they are computed from the operator, else scattered: a
+`SplitPlan` of the admitted determinants, made once per epoch, and an exchange of finished rows
+(`split_product.SplitProduct`). A growing unit then stores no columns until its basis is final (`plan_width`). The
+same setting builds the stored columns from plans, a batch of determinants at a time, instead of applying the operator
+to one after the other, and has a CIPSI selection round find its candidates with one (`split_product.rows_reached`),
+without a matrix.
 
 The restart logic (thick restart, locking, energy-window mode, result assembly) lives in `ed/trlm.py`
 (`trlm`), on distributed dense blocks only.
@@ -110,8 +118,20 @@ modules; `setup.py` lists them in each Extension's `depends=` so edits trigger a
   `_block_ops.pxi` (representation-dispatching block primitives, `DenseKrylovStore`) +
   `_lanczos_step.pxi` (`lanczos_step`, `_lanczos_loop`, the two front ends). `TSQR` is its only
   upstream dependency.
-- `ManyBodyUtils.pyx` = `_slater_state.pxi` + `_operator.pxi` + `_mpi_pack.pxi` +
+- `ManyBodyUtils.pyx` = `_slater_state.pxi` + `_operator.pxi` + `_split_apply.pxi` + `_key_index.pxi`
+  (`KeyIndex`: determinants numbered in the order in which they come, `KeyIndex.h`) + `_mpi_pack.pxi` +
   `_krylov_store.pxi` (`SparseKrylovDense`) + `_block_state.pxi` (`ManyBodyState`).
+
+### Two ways to apply an operator
+
+`ManyBodyOperator.apply_block` takes one block, finds every determinant it leads to, and forgets everything it worked
+out. `SplitPlan` (`SplitApply.cpp`) is for many determinants, the more so if they are multiplied more than once: which
+rows the operator connects, with which sign and coefficient, and which rank owns each row of the output are worked out
+once, and a product then only adds up amplitudes. The plan is small because a determinant is split into its leading
+orbitals (the impurity) and the rest (the bath): the interaction is worked out once per distinct impurity
+configuration, and a hop takes 8 bytes per pair of rows it connects. `SplitPlan.columns` writes the same contributions
+out as matrix elements, and `split_diagonal` gets `<D|H|D>` from the same split. Both ways apply the operator's
+restrictions to every row of the output.
 
 ## Python Codebase (`src/impurityModel/ed/`)
 
@@ -120,7 +140,8 @@ CLIs sit strictly on top. **Physics/operator-algebra modules never import solver
 
 ```
 Layer 0: average, utils, config, polarization, product_state_representation, op_parser,
-         h0_format, mpi_comm, solver_trace, dc_record, ManyBodyUtils (Cython)
+         h0_format, mpi_comm, node_shared, split_product, solver_trace, stage_timer, dc_record,
+         ManyBodyUtils (Cython)
 Layer 1: operator_algebra, dc_search
 Layer 2: atomic_physics, lie_algebra, symmetries, block_structure,
          transition_operators
@@ -150,6 +171,7 @@ and is what both the CLIs and embedded callers (the RSPt interface) build to pas
 - **`product_state_representation.py`** — conversions between bit/bytes/tuple/string encodings of product states.
 - **`op_parser.py`** — parsing of operator files for the CLIs.
 - **`mpi_comm.py`** — the MPI communication primitives: sparse graph-alltoall of determinants and states, chunked broadcast/allgather of dicts, task partitioning (`get_job_tasks`); `MatvecExchangePlan`, the sparse reduce-scatter the array-path matvec kernels run under `GS_MATVEC_EXCHANGE=graph` (neighbourhood read from the CSR row pointers, one `Neighbor_alltoallv` per column round, fixed-order accumulation).
+- **`node_shared.py`** — one copy per node of a block vector whose rows are spread over the ranks (`NodeSharedVector`): every rank of the node maps the same memory (`/dev/shm`, freed with the last reference, no collective free), writes its own rows and reads the others'; rows from other nodes arrive once per node (`mpi_comm.NodeGroup`).
 - **`solver_trace.py`** — opt-in accounting of where a solve spends its wall clock: `tracing()` opens a collection block, `timed(kind)` / `note(kind)` record events, `labelled(**fields)` tags everything recorded underneath (which is how a sector solve three frames deep knows which trial `mu` it belongs to). Imports nothing from the package, so any layer may write into it — `groundstate.solve_sector` records the build/expand/eigensolve split of one sector solve, the DC criteria record one `dc_evaluation` per trial shift. Every hook is a single `is None` test when no block is open, so the production path pays nothing. Kinds **nest**, so summing across them double-counts. Traces are rank-local and issue no collective; a caller wanting a cross-rank comparison reduces the count itself, having first broadcast the decision to trace.
 - **`polarization.py`** — numpy-only polarization vectors and tensor contractions (`contract_spectra_tensor`, `contract_rixs_tensor`, dichroism/isotropic helpers) that turn the tensor quantities `spectra.py` computes into polarization-resolved intensities; used both by `spectra.py`'s projector code paths and by the `plot_spectra`/`plot_RIXS` CLIs as a post-processing step, so no MPI or solver imports.
 - **`operator_algebra.py`** — algebra on second-quantized operator dicts (`addOps`, `daggerOp`, `combineOp`, …) and the `(l, s, m)` label ↔ flat-index conversions (`c2i`, `i2c`). These serve the *pre-conversion* path only: operators keyed by `(l, s, m)` labels cannot be `ManyBodyOperator`s, which need integer orbital indices. Once an operator is integer-indexed, use the `ManyBodyOperator` algebra instead. Note `combineOp` is a single-particle *matrix* product, not `ManyBodyOperator.__mul__`.
@@ -182,7 +204,7 @@ and is what both the CLIs and embedded callers (the RSPt interface) build to pas
 - **`gs_stage.py`** — the ground-state stage, the first of a calculation's two stages: `solve_ground_state_stage(GroundStateProblem)` runs the ensemble to completion, prints the report, writes the report files and returns a `GroundStateResult` holding every member (`GroundStateMember`: its thermal states on its own basis, `es`/`es_ref`, the sharpening manifolds, visit and realised index, realised `e0`/`z`/`c_s`), the union energies, the density matrices and the report data. Nothing of the search (handoff certificates, measurement tapes) outlives it. `GroundStateResult.release(member)` drops a member's states and basis once the consumer is done with it (rank-local, no collective; a later read raises `ReleasedMemberError` naming who released it). `GroundStateProblem` is the Hamiltonian, an `OrbitalLayout`, the `GroundStateSpec`, the amplitude floor and the communicator, plus a driver `context` the stage does not read. Imports `groundstate`, `gs_ensemble`, `gs_report`.
 - **`gs_problem.py`** — the valence ground state every valence driver solves: `build_valence_problem(sb, basis, solver, ...)` (spec, layout and seed window from a `SolverBasis`) and `solve_valence_ground_state(model, basis, solver, *, comm, ...)` (solver basis via `solver_basis.solver_basis_for`, cap via `resolve_cap_policy`, then the stage; the result's `problem.context` is a `ValenceContext` carrying the solver basis, the options and the cap's memory log to the second stage). Sits on `gs_stage`, `solver_basis`, `memory_estimate`.
 - **`gs_ensemble.py`** / **`gs_calc.py`** — split out of `groundstate.py`. `gs_ensemble` is the charge-sector ensemble (`solve_charge_sector_ensemble`, `MemberState`, `member_refusal`, the truncation roll-up); `gs_calc.calc_gs` is the single-sector view of the stage (the dominant member's states, its energies and basis) for tests and diagnostics. Both import downward from `groundstate` (`find_ground_state_sector`, `solve_ground_state`).
-- **`cipsi_solver.py`** — selected-CI (CIPSI) iterative basis expansion; **`cipsi_budget.py`** holds its memory guard and fixed-budget refinement (`MemoryGuard`, `CapRefiner`).
+- **`cipsi_solver.py`** — selected-CI (CIPSI) iterative basis expansion; **`cipsi_budget.py`** holds its memory guard and fixed-budget refinement (`MemoryGuard`, `SolveMemory`, `CapRefiner`).
 - **`sector_solver.py`** — certified fixed-N sector solves. A CIPSI expansion never leaves the symmetry class of its reference, and the seed's lowest state is in the wrong class whenever hybridization reorders the multiplets (every NiO 10-bath sector d5-d9). `certification_plan` detects the labels that are exact on determinants (`S_z` when conserved, the occupation parities of `symmetries.conserved_parities`; only the smallest `|S_z|` under SU(2)) and partitions each label's seed into soft classes (`seed_sectors.seed_class_plan`); `certify_sector` expands every class, held by `seed_sectors.ClassPenalty`, and the lowest unpenalized energy wins. `SectorPlanStore` lets a search over the double-counting shift certify each sector once and, at other shifts, expand only the classes its Hellmann-Feynman tangents say can still win. No symmetry is assumed. Called from `groundstate.solve_sector` (`GS_SECTOR_CERTIFY`); never imports `groundstate`.
 - **`sector_certify.py`** / **`sector_truncation.py`** — split out of `sector_solver.py`: the certification plan and `certify_sector` with its bound/error helpers, and the cap/orbit truncation selection. `sector_solver` (`solve_certified`, the thermal union) imports downward from both.
 - **`seed_sectors.py`** — the symmetry classes of a seed basis, found without knowing the group: a generic combination of `P H P` and `P H Q H P` on the seed, joined where they couple; plus the class penalty `lambda Pi_other` and the class-weight check.

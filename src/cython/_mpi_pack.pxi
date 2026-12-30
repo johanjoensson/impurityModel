@@ -66,6 +66,21 @@ def pack_determinants_ordered_cy(list dets, int64_t[:] order, size_t chunks_per_
     return out
 
 
+def packed_owners(const uint64_t[::1] buf, size_t chunks_per_state, int comm_size):
+    """The rank that owns each determinant packed flat in ``buf`` (``routing_hash() % comm_size``), as ``int64``."""
+    cdef Py_ssize_t n = 0 if chunks_per_state == 0 else buf.shape[0] // <Py_ssize_t>chunks_per_state
+    out = np.empty(n, dtype=np.int64)
+    cdef int64_t[::1] view = out
+    cdef Py_ssize_t i
+    with nogil:
+        for i in range(n):
+            view[i] = <int64_t>(
+                SlaterDeterminant_cpp[uint64_t].routing_hash_of(&buf[i * <Py_ssize_t>chunks_per_state], chunks_per_state)
+                % <uint64_t>comm_size
+            )
+    return out
+
+
 def unpack_determinants_cy(int comm_size, int64_t[:] recv_counts, uint64_t[:] state_buf, size_t chunks_per_state):
     cdef vector[int64_t] c_recv_counts
     cdef vector[uint64_t] c_state_buf

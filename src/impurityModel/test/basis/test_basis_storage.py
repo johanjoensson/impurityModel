@@ -7,6 +7,7 @@ no matter how many ranks ``pytest`` is launched with; one MPI-marked check cover
 the distributed size/lookup path.
 """
 
+import numpy as np
 import pytest
 from mpi4py import MPI
 
@@ -196,6 +197,29 @@ def test_routed_index_lookup_rejects_a_zero_chunk_width():
 
     with pytest.raises(ValueError, match="chunks_per_state"):
         routed_index_lookup([], 0, lambda buf: None, MPI.COMM_SELF)
+
+
+@pytest.mark.mpi
+def test_routed_index_lookup_answers_packed_keys_and_objects_alike():
+    """Every query is answered by the rank that owns it, in the caller's order, repeats included. One rank asks nothing
+    and still takes part."""
+    from impurityModel.ed.mpi_comm import routed_index_lookup
+
+    comm = MPI.COMM_WORLD
+    rng = np.random.default_rng(comm.rank)
+    n = 0 if comm.rank == comm.size - 1 and comm.size > 1 else 200
+    words = rng.integers(0, 50, size=(n, 2), dtype=np.uint64)
+
+    def resolve(buf):
+        mine = buf.reshape(-1, 2)
+        for low, high in mine:
+            assert SlaterDeterminant((int(low), int(high))).routing_hash() % comm.size == comm.rank
+        return (1000 * mine[:, 0] + mine[:, 1]).astype(np.int64)
+
+    expected = (1000 * words[:, 0] + words[:, 1]).astype(np.int64)
+    np.testing.assert_array_equal(routed_index_lookup(words.ravel(), 2, resolve, comm), expected)
+    objects = [SlaterDeterminant((int(low), int(high))) for low, high in words]
+    np.testing.assert_array_equal(routed_index_lookup(objects, 2, resolve, comm), expected)
 
 
 # --------------------------------------------------------------------------- #

@@ -5,8 +5,14 @@
 #include "SlaterDeterminant.h"
 #include <complex>
 #include <cstdint>
+#include <memory>
 #include <utility>
 #include <vector>
+
+namespace split_apply {
+class Plan;
+class Splitter;
+} // namespace split_apply
 
 /**
  * @brief True when compiled with the opt-in threaded apply
@@ -205,11 +211,10 @@ public:
    * @p block, in row order. Amplitudes and width are ignored: only the keys
    * are read.
    *
-   * Exactly the `diag_accum` half of apply(): the same term loop in the same
-   * order, keeping only the terms that map a determinant to itself (the
-   * density terms and the general strings flagged m_flat_diagonal; a one-body
-   * hop has i != j and is never diagonal), and emitting no rows at all. So the
-   * result is bit-identical to reading back row D of `apply()` applied to the
+   * Exactly the `diag_accum` half of apply(): the same sums in the same order,
+   * over only the terms that map a determinant to itself (the density terms
+   * and the other strings flagged m_flat_diagonal), and emitting no rows at
+   * all. So the result is bit-identical to reading back row D of `apply()` applied to the
    * single-determinant state {D: 1} -- no off-diagonal term can contribute to
    * that row, because a term maps D to D for one determinant only if its
    * created and annihilated multisets agree, which makes it diagonal for every
@@ -218,11 +223,28 @@ public:
    * This exists because Epstein-Nesbet PT2 needs <D|H|D> and nothing else,
    * while obtaining it from apply() costs the whole off-diagonal image: the
    * CIPSI selection round measured a 10:1 ratio of rows built to rows read
-   * (doc/plans/dc_smo_memory.md round 9). Cost is O(rows x terms) time and
-   * O(rows) memory, with no accumulator and no hashing.
+   * (doc/plans/dc_smo_memory.md round 9). Cost is O(rows x diagonal terms)
+   * time and O(rows) memory, with no accumulator and no hashing.
    */
   [[nodiscard]] std::vector<std::complex<double>>
   diagonal(const ManyBodyBlockState &block) const;
+
+  /**
+   * @brief What this operator, restrictions included, makes of `n` determinants of `n_words` words each, worked out
+   * once for any amplitudes (SplitApply.h).
+   *
+   * The determinants come in any order, no two alike; the output's rows are owned by `n_ranks` ranks, and with @p keep
+   * those it rules out are left out. Throws `split_apply::Unsupported` where only apply() will do.
+   */
+  [[nodiscard]] std::unique_ptr<split_apply::Plan> split_plan(const std::uint64_t *keys, std::size_t n,
+                                                              std::size_t n_words, std::size_t n_ranks,
+                                                              const KeyBloom *keep = nullptr) const;
+
+  /**
+   * @brief diagonal() for `n` determinants of `n_words` words each, in any order: many times faster, and with other
+   * rounding. Throws `split_apply::Unsupported` for an operator that split_plan() does not take.
+   */
+  void split_diagonal(const std::uint64_t *keys, std::size_t n, std::size_t n_words, std::complex<double> *out) const;
 
   [[nodiscard]] size_type size() const noexcept;
   [[nodiscard]] bool empty() const noexcept;
@@ -502,17 +524,6 @@ private:
   mutable std::vector<uint8_t> m_flat_density;
   mutable std::vector<SLATER> m_density_mask;
   mutable std::vector<std::complex<double>> m_density_coeff;
-  // Per-term flag (1 = off-diagonal one-body hop c^d_i c_j, i != j). These get
-  // a masked kernel: occupancy/vacancy bit tests + the fermion sign as
-  // (-1)^popcount(state & m_onebody_between), where the between-mask marks the
-  // orbitals strictly between i and j -- one popcount instead of the two prefix
-  // scans inside create/annihilate. m_onebody_i = created orbital, m_onebody_j
-  // = annihilated orbital.
-  mutable std::vector<uint8_t> m_flat_onebody;
-  mutable std::vector<size_t> m_onebody_i;
-  mutable std::vector<size_t> m_onebody_j;
-  mutable std::vector<SLATER> m_onebody_between;
-
   void build_flat_representation() const;
 
   // Restrictions as linear forms for the block apply: form f is sum_g w_g * popcount(state & mask_g), required
@@ -530,29 +541,50 @@ private:
   // Firing masks for the block apply, for determinants of `m_fire_nc` words (cached; reset when the flat terms
   // change). A term acts on a determinant iff `(state & occ) == occ` and `(state & vac) == 0`, where `occ`/`vac`
   // are the orbitals the operator string finds occupied / empty when it first touches them -- exactly the
-  // condition under which the create/annihilate sequence returns a nonzero sign. A one-body hop c^d_i c_j has
+  // condition under which applying the operators one by one gives a nonzero sign. A one-body hop c^d_i c_j has
   // occ = {j}, vac = {i}; a density term has occ = its mask, vac = 0. The masks are stored structure-of-arrays,
   // `m_fire_occ[c * m_fire_tpad + t]` for chunk c and term t, with the term count padded to a multiple of 64
   // (`m_fire_tpad`), so one row's firing test over ALL terms is a branch-free, vectorisable sweep that yields a
   // bitmap; apply then visits only the set bits, in term order. A term that can never fire here (an inconsistent
   // string, or an orbital beyond the determinant's width) and every padding slot holds occ = vac = ~0 in word 0,
   // which no state satisfies.
-  // `m_term_kind`: 0 general off-diagonal string, 1 general diagonal string, 2 density, 3 one-body hop.
-  // `m_between_flat` is the hops' between-masks, `m_fire_nc` words per term (zero for other kinds).
+  // `m_term_kind`: 0 off-diagonal string, 1 diagonal string that is no density term, 2 density.
+  // What a firing string (kinds 0 and 1) does to a determinant takes no walk over its operators either. The output is
+  // `state ^ m_flip`. Every operator contributes the parity of the occupied orbitals below its own, and an operator
+  // toggles one orbital, so the parities of the whole string combine into one mask and a constant:
+  // sign = (-1)^popcount(state & m_sign_mask), with the constant in `m_signed_coeff` (see `term_sign`).
+  // `m_flip` and `m_sign_mask` hold `m_fire_nc` words per term, back to back.
   // Not safe for concurrent `apply` calls on one operator (the lazy builders write these), as before.
   mutable std::size_t m_fire_nc{0};
   mutable std::size_t m_fire_tpad{0};
   mutable std::vector<uint64_t> m_fire_occ;
   mutable std::vector<uint64_t> m_fire_vac;
   mutable std::vector<uint8_t> m_term_kind;
-  mutable std::vector<uint64_t> m_between_flat;
+  mutable std::vector<uint64_t> m_flip;
+  mutable std::vector<uint64_t> m_sign_mask;
+  mutable std::vector<std::complex<double>> m_signed_coeff;
   // Density terms (kind 2) apart from the rest: their coefficients (`m_density_coeff`, sign folded in) split into
   // real and imaginary arrays indexed by term, and a bitmap of which terms they are, so the diagonal contribution
   // of every firing density term is one tight sum over the set bits and one multiply per amplitude column.
   mutable std::vector<double> m_dens_re;
   mutable std::vector<double> m_dens_im;
   mutable std::vector<uint64_t> m_dens_words;
+  // The firing masks of the density terms once more, without the other kinds in between, for `diagonal()`: entry k is
+  // term `m_only_dens_term[k]` (ascending), laid out and padded as `m_fire_occ`. `m_other_diagonal` lists the
+  // diagonal terms that are no density term; normal ordering leaves none.
+  mutable std::size_t m_only_dens_tpad{0};
+  mutable std::vector<std::size_t> m_only_dens_term;
+  mutable std::vector<uint64_t> m_only_dens_occ;
+  mutable std::vector<uint64_t> m_only_dens_vac;
+  mutable std::vector<std::size_t> m_other_diagonal;
   void build_fire_masks(std::size_t n_chunks) const;
+  // The operator as split_plan() needs it, and for determinants of how many words. Made on first use, and dropped by
+  // the two builders above that clear the dirty flags: whichever runs first has seen the change.
+  const split_apply::Splitter &splitter(std::size_t n_words) const;
+  mutable std::shared_ptr<const split_apply::Splitter> m_splitter;
+  mutable std::size_t m_splitter_words{0};
+  // The state-dependent sign (+1.0 or -1.0) of string `t` on a determinant of `m_fire_nc` words it fires on.
+  [[nodiscard]] double term_sign(const uint64_t *state, std::size_t t) const noexcept;
 
   [[nodiscard]] bool
   state_is_within_restrictions(const SLATER &) const noexcept;

@@ -5,6 +5,7 @@
 
 
 from ManyBodyBlockState cimport (
+    FlatKeyStore as FlatKeyStore_cpp,
     ManyBodyBlockState as ManyBodyBlockState_cpp,
     block_inner as c_block_inner,
     block_add_scaled as c_block_add_scaled,
@@ -17,13 +18,19 @@ from ManyBodyOperator cimport (
     commutator as commutator_cpp,
     anticommutator as anticommutator_cpp,
 )
+from KeyIndex cimport KeyIndex as KeyIndex_cpp, make_key_index
 from SlaterDeterminant cimport SlaterDeterminant as SlaterDeterminant_cpp
+from SplitApply cimport (
+    Plan as SplitPlan_cpp,
+    add_rows as add_rows_cpp,
+)
+from libcpp.memory cimport unique_ptr
 from libcpp.pair cimport pair
 from libcpp.vector cimport vector
 from cython.operator cimport dereference, preincrement
 from libcpp.algorithm cimport sort, unique, lower_bound
 from libcpp.map cimport map as cpp_map
-from libc.stdint cimport uint8_t, uint64_t, int64_t
+from libc.stdint cimport uint8_t, uint64_t, int32_t, int64_t
 from libc.string cimport memcpy
 from libcpp.complex cimport complex as complex_cpp
 
@@ -48,6 +55,8 @@ cdef extern from "<utility>" namespace "std" nogil:
 
 include "_slater_state.pxi"
 include "_operator.pxi"
+include "_split_apply.pxi"
+include "_key_index.pxi"
 include "_mpi_pack.pxi"
 include "_krylov_store.pxi"
 include "_block_state.pxi"

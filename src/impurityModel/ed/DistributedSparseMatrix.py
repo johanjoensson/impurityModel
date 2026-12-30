@@ -15,6 +15,22 @@ nothing is renumbered when ``K`` grows. ``rows="all"`` returns the ``K`` rows; `
 only the rows that are in ``P`` (the frozen recurrence's ``P H P``), translated through a per-epoch
 table of every rank's ``K -> P slot`` map.
 
+**Reading instead of sending** (``MATVEC_DIRECT_READS``, on by default; ``rows="P"`` only). ``P H P`` is Hermitian, so
+row ``j`` of the product is ``sum_i conj(H_ij) x_i`` over the stored column ``j``: a rank computes its own rows from
+its own columns, given ``x``. The ranks of a node hold one copy of ``x`` together
+(:class:`~impurityModel.ed.node_shared.NodeSharedVector`) and no partial sum is ever sent. While the frontier is
+stored, the entries of each column with a row in ``P`` are moved to its front once per epoch, with a 4-byte note of
+where each one reads, so that the product never walks over the others. The rows of ``K`` outside ``P`` have no column
+to read, so ``rows="all"`` never reads.
+
+**The operator instead of the columns** (``MATVEC_APPLY_PLAN``, on by default; ``rows="all"`` only). While the frontier
+is stored, a product over all of ``K`` is ``H x`` itself, so it can come from the operator: from a plan of what ``H``
+does to the determinants of ``P``, made once per epoch (:class:`~impurityModel.ed.split_product.SplitProduct`). Each
+rank sums what its determinants contribute to a row before it sends that row, and sends no others; the stored columns
+send a partial sum for every row of ``K``, reached or not. A matrix made with ``plan_width`` does not even store the
+columns while it grows: the plan says which determinants they reach, and they are built once, when the growth is over
+(:meth:`DistributedSparseMatrix.drop_frontier`) or something else asks for them.
+
 **Collective contract.** :meth:`grow`, :meth:`drop_columns`, :meth:`compact_p_slots`,
 :meth:`exchange_plan`, :meth:`matvec` and :meth:`to_scipy` are called on every rank, in the same
 order, each with its own (possibly empty) arguments. The first three advance ``epoch``, which
@@ -24,67 +40,54 @@ matching epochs.
 ``comm`` is ``None`` (or of size 1) for a matrix on one rank.
 """
 
-import contextlib
-import sys
-import time
-
 import numpy as np
 import scipy.sparse as sps
 from mpi4py import MPI
 
 from impurityModel.ed import config
 from impurityModel.ed.ManyBodyUtils import (
+    KeyIndex,
     ManyBodyState,
     SlaterDeterminant,
+    SplitPlan,
     applyOp,
     pack_determinants_ordered_cy,
 )
-from impurityModel.ed.mpi_comm import MatvecExchangePlan, routed_index_lookup
+from impurityModel.ed.mpi_comm import MatvecExchangePlan, agreed_block_width, routed_index_lookup
+from impurityModel.ed.node_shared import NodeSharedVector
 from impurityModel.ed.solver_trace import note as _trace_note
-from impurityModel.ed.SparseScatter import scatter_discovered
+from impurityModel.ed.SparseScatter import gather_discovered, scatter_discovered, split_discovered
+from impurityModel.ed.split_product import Buffers, split_product
+from impurityModel.ed.stage_timer import stage
 from impurityModel.ed.work_queue import queue_progress
 
-#: Matrix elements per collective key lookup in :meth:`DistributedSparseMatrix.grow` (~80 MiB of transient).
+#: Matrix elements per collective key lookup in :meth:`DistributedSparseMatrix.grow` (30-50 MiB of transient).
 _GROW_BATCH = 1 << 19
 
+#: Determinants in the first plan a matrix builds columns from, which shows how many elements a column has.
+_FIRST_PLAN = 256
+
 _SLOT_MASK = (1 << 32) - 1
+
+#: What a stored matrix element takes: its row (int32) and its value.
+_ELEMENT_BYTES = 4 + 16
+
+#: How far the stored ``P H P`` may be from Hermitian, relative to the size of the products it is tested with, for a
+#: product that reads (:meth:`DistributedSparseMatrix._stored_hermitian`). Rounding leaves about 1e-16.
+_HERMITIAN_TOL = 1e-13
+
+#: Rows a vector may have to be read: ``split_discovered`` numbers them in int32.
+_MAX_READ_ROWS = 1 << 31
 
 #: Kets between two answers to the GF unit queue while a column batch is built (``work_queue.queue_progress``): a
 #: build runs for minutes with no Lanczos block in it, and the rank hosting the queue must still serve the other
 #: colours' fetches.
 _QUEUE_POKE_KETS = 4096
 
-#: Opt-in stage timer (``IMPMOD_MATVEC_PROF=1``): seconds, calls and the resident-set high-water per stage of the
-#: Green's-function recurrence, printed to stderr every 30 s (a killed run still leaves numbers). Measurement
-#: aid only: no collective inside, nothing read back.
-_PROF = config.IMPMOD_MATVEC_PROF.get()
-_STAGES: dict = {}
-_LAST_DUMP = [0.0]
 
-
-@contextlib.contextmanager
-def _timed(name):
-    t0 = time.perf_counter()
-    try:
-        yield
-    finally:
-        from impurityModel.ed.memory_estimate import current_rss_bytes
-
-        now = time.perf_counter()
-        entry = _STAGES.setdefault(name, [0.0, 0, 0])
-        entry[0] += now - t0
-        entry[1] += 1
-        entry[2] = max(entry[2], current_rss_bytes())
-        if now - _LAST_DUMP[0] >= 30.0:
-            _LAST_DUMP[0] = now
-            for key, (sec, calls, rss) in sorted(_STAGES.items(), key=lambda kv: -kv[1][0]):
-                print(f"STAGE {key:16s} {sec:10.2f} s {calls:7d} calls  rss<= {rss / 2**30:.2f} GiB", file=sys.stderr)
-            print("STAGE ----", file=sys.stderr, flush=True)
-
-
-def stage(name):
-    """A context manager that records the time spent inside it under ``name`` (a no-op without the env knob)."""
-    return _timed(name) if _PROF else contextlib.nullcontext()
+def _no_columns(packed):
+    """``columns`` of :meth:`DistributedSparseMatrix._images` when there are none."""
+    return np.zeros(1, dtype=np.int64), packed, np.zeros(0, dtype=complex)
 
 
 def _is_identity(goff, ptab):
@@ -96,28 +99,31 @@ def _is_identity(goff, ptab):
     return bool(np.array_equal(ptab, np.arange(len(ptab), dtype=np.int64) - starts))
 
 
-class _PSlotKeys:
-    """The determinants of a matrix' P slots, in slot order, as a sequence that makes each one on access."""
-
-    def __init__(self, matrix):
-        self._m = matrix
-        self._n = matrix.n_p_local
-
-    def __len__(self):
-        return self._n
-
-    def __getitem__(self, i):
-        m = self._m
-        return m._kstore.key_at(int(m._pos_of_slot[m._p_kslot[i]]))
-
-
 class _Layout:
-    """What one matvec needs: the exchange plan (``None`` on one rank) and the row-index tables."""
+    """What one matvec needs: the exchange plan (``None`` on one rank) and the row-index tables. With ``reads`` the
+    product reads its input instead: from ``vector``, the node's shared copy, or on one rank (``None``) from the
+    input itself; ``inside`` names the stored entries it reads (``None``: all of them)."""
 
-    __slots__ = ("base", "epoch", "goff", "n_rows", "plan", "ptab", "rows", "send_rows", "use_ptab")
+    __slots__ = (
+        "base",
+        "epoch",
+        "goff",
+        "inside",
+        "n_rows",
+        "plan",
+        "ptab",
+        "reads",
+        "rows",
+        "send_rows",
+        "use_ptab",
+        "vector",
+    )
 
-    def __init__(self, rows, plan, base, goff, ptab, n_rows, epoch, use_ptab):
+    def __init__(self, rows, plan, base, goff, ptab, n_rows, epoch, use_ptab, reads=False, vector=None, inside=None):
         self.rows = rows
+        self.reads = reads
+        self.vector = vector
+        self.inside = inside
         self.plan = plan
         self.base = base
         self.goff = goff
@@ -150,9 +156,16 @@ class DistributedSparseMatrix:
         A filter that rules out image rows as they are generated (``keep_frontier=False`` builds: most rows outside
         the basis are never produced). It must admit every determinant of ``P``; the stored elements are
         bit-identical to the unfiltered build's.
+    plan_width : int
+        Not 0: the matrix may grow without storing its columns (``MATVEC_APPLY_PLAN``), and its products have blocks of
+        up to this many columns. For a caller that needs only ``rows="all"`` products while the basis grows, and whose
+        memory guard adds :attr:`pending_bytes` to what it measures: the columns are built when something else asks
+        for them.
     """
 
-    def __init__(self, hop=None, chunks_per_state=0, comm=None, batch=_GROW_BATCH, keep_frontier=True, keep=None):
+    def __init__(
+        self, hop=None, chunks_per_state=0, comm=None, batch=_GROW_BATCH, keep_frontier=True, keep=None, plan_width=0
+    ):
         self.hop = hop
         self._keyless = False
         self._shape = None
@@ -166,10 +179,9 @@ class DistributedSparseMatrix:
         # Entries store their row as int32 ``owner << slot_bits | slot`` while every slot fits (20 B per
         # element, as the old matrix), else as int64 ``owner << 32 | slot``; a segment's dtype says which.
         self._slot_bits = 31 - (self.size - 1).bit_length()
-        # K store: sorted unique keys; slots are append-only, positions are the sorted order.
-        self._kstore = ManyBodyState.from_keys([])
-        self._slot_of_pos = np.zeros(0, dtype=np.int64)
-        self._pos_of_slot = np.zeros(0, dtype=np.int64)
+        # K: a determinant's slot is its number in the index, and keeps it.
+        self._index = KeyIndex(self.cps) if self.cps else None
+        self._sorted = None  # what sorted_k returned
         self._k_pslot = np.zeros(0, dtype=np.int64)  # K slot -> P slot, -1 outside P
         self._k_diag = np.zeros(0, dtype=complex)  # <D|H|D> of the K slots computed so far (see k_diagonal)
         # P columns: segments (col_begin, indptr, packed rows, data), one per grow batch.
@@ -178,15 +190,25 @@ class DistributedSparseMatrix:
         self._p_kslot = np.zeros(0, dtype=np.int64)  # P slot -> K slot of the column's own key
         self.epoch = 0
         self.n_applied = 0  # hop applications, one per admitted key (tests count it)
+        self._images_per_plan = _FIRST_PLAN  # determinants to plan the images of at once: about ``batch`` elements
         self._tables = None
         self._flags = None
         self._segment_owner_cache = {}
+        self._node_memory = None  # where the node's copy of x goes; kept between layouts, freed with the matrix
+        self._reads_checked = (-1, False)  # (epoch, whether a rows="P" product may read its input)
+        self._inside = None  # split_discovered's list for this epoch, made by the first layout that reads
+        self._split = None  # this epoch's SplitProduct, made by the first rows="all" product that uses one
+        self._split_refused = False  # this operator is not for a SplitPlan
+        self._buffers = Buffers()
+        self._plan_width = int(plan_width)
+        #: No column of ``P`` is stored (yet): all of them are or none, the same on every rank.
+        self.columns_pending = self._plan_width > 0 and self.keep_frontier and bool(config.MATVEC_APPLY_PLAN.get())
 
     # -- sizes ----------------------------------------------------------------------------------
 
     @property
     def n_k_local(self):
-        return int(self._slot_of_pos.shape[0])
+        return int(self._k_pslot.shape[0])
 
     @property
     def n_p_local(self):
@@ -199,26 +221,41 @@ class DistributedSparseMatrix:
 
     @property
     def nnz(self):
+        """Elements stored on this rank: none while :attr:`columns_pending`."""
         return int(sum(len(packed) for _, _, packed, _ in self._segments))
 
     @property
     def nbytes(self):
+        """Bytes this rank holds. What the first reading product adds (at most 4 per stored element, and this rank's
+        share of the node's copy of the input) counts once it exists."""
         seg = sum(ip.nbytes + pk.nbytes + d.nbytes for _, ip, pk, d in self._segments)
         return int(
             seg
-            + self._kstore.memory_bytes()
-            + self._slot_of_pos.nbytes
-            + self._pos_of_slot.nbytes
+            + (self._index.nbytes if self._index is not None else 0)
+            + (self._sorted[0].memory_bytes() + self._sorted[1].nbytes if self._sorted is not None else 0)
             + self._k_pslot.nbytes
             + self._k_diag.nbytes
             + self._p_kslot.nbytes
             + self._alive.nbytes
             + (self._tables[1][3].nbytes if self._tables is not None else 0)
+            + (self._node_memory.n_bytes // self._node_memory.ranks if self._node_memory is not None else 0)
+            + sum(row_ptr.nbytes + where.nbytes for row_ptr, where in self._inside or ())
+            + (self._split.nbytes if self._split is not None else 0)
+            + self._buffers.nbytes
         )
+
+    @property
+    def pending_bytes(self):
+        """How much more this rank may hold once the columns are stored (:attr:`columns_pending`): all elements the plan
+        knows of, less the plan itself, which goes first. Rank-local."""
+        if self._split is None or not self.columns_pending:
+            return 0
+        return max(0, _ELEMENT_BYTES * self._split.plan.n_elements - self._split.nbytes - self._buffers.nbytes)
 
     def p_nnz(self):
         """Stored entries that are an operator element: live column, row in ``P`` (``nnz`` also counts the frontier
         rows of a ``keep_frontier`` matrix and the columns of dropped slots). **Collective** on a table-cache miss."""
+        self.store_columns()
         _rc, _cc, goff, ptab, use_ptab = self._gather_tables("P")
         if not use_ptab:
             return self.nnz
@@ -242,70 +279,68 @@ class DistributedSparseMatrix:
 
     # -- the K store ------------------------------------------------------------------------------
 
-    def _append_keys(self, new):
-        """Append the keys of the sorted, unique, absent block ``new`` as fresh K slots (in key order)."""
-        m = len(new)
-        if m == 0:
-            return
-        n_old = self.n_k_local
-        self._kstore.merge_keys(new)
-        pos_new = self._kstore.find_rows(new.keys())
-        slot_of_pos = np.empty(n_old + m, dtype=np.int64)
-        is_old = np.ones(n_old + m, dtype=bool)
-        is_old[pos_new] = False
-        slot_of_pos[is_old] = self._slot_of_pos
-        slot_of_pos[pos_new] = n_old + np.arange(m, dtype=np.int64)
-        pos_of_slot = np.empty(n_old + m, dtype=np.int64)
-        pos_of_slot[slot_of_pos] = np.arange(n_old + m, dtype=np.int64)
-        self._slot_of_pos = slot_of_pos
-        self._pos_of_slot = pos_of_slot
-        self._k_pslot = np.concatenate((self._k_pslot, np.full(m, -1, dtype=np.int64)))
-
     def _slots_of_packed(self, buf, append=True):
-        """K slot of every determinant packed in ``buf`` (``uint64`` chunks), appending the absent ones
-        (``append=False``: ``-1`` for an absent one)."""
+        """K slot of every determinant packed in ``buf`` (``uint64`` chunks). One that is not in ``K`` gets the next
+        slot (``append=False``: ``-1``)."""
         buf = np.ascontiguousarray(buf, dtype=np.uint64)
-        cps = self.cps
-        rows = self._kstore.find_rows_packed(buf, cps)
-        miss = rows == len(self._kstore)
         if not append:
-            out = np.full(len(rows), -1, dtype=np.int64)
-            out[~miss] = self._slot_of_pos[rows[~miss]]
-            return out
-        if miss.any():
-            chunks = buf.reshape(-1, cps)[miss]
-            self._append_keys(
-                ManyBodyState.from_keys([SlaterDeterminant(tuple(int(c) for c in row)) for row in chunks])
-            )
-            rows = self._kstore.find_rows_packed(buf, cps)
-        return self._slot_of_pos[rows]
+            return self._index.find(buf)
+        slots = self._index.add(buf)
+        new = len(self._index) - self.n_k_local
+        if new:
+            self._k_pslot = np.concatenate((self._k_pslot, np.full(new, -1, dtype=np.int64)))
+        return slots
 
     def _lookup(self, keys, append=True):
-        """Packed ``owner << 32 | slot`` of every key, appending the new ones to their owner's K store
-        (``append=False``: ``-1`` for a key that is not in ``K``). Collective."""
+        """Packed ``owner << 32 | slot`` of every determinant in ``keys`` (``uint64`` chunks, flat), appending the new
+        ones to their owner's K store (``append=False``: ``-1`` for one that is not in ``K``). Collective."""
 
         def resolve(buf):
             slots = self._slots_of_packed(buf, append)
             return np.where(slots >= 0, (np.int64(self.rank) << 32) | np.maximum(slots, 0), -1)
 
         if self.comm is None:
-            order = np.arange(len(keys), dtype=np.int64)
-            return resolve(pack_determinants_ordered_cy(keys, order, self.cps))
+            return resolve(keys)
         return routed_index_lookup(keys, self.cps, resolve, self.comm)
 
     def key_slots(self, keys):
         """K slot of each local ``key`` (this rank owns them all), ``-1`` for one not in K. Not collective."""
         self._need_keys("key_slots")
-        pos = self._kstore.find_rows(keys)
-        out = np.full(len(keys), -1, dtype=np.int64)
-        hit = pos < len(self._kstore)
-        out[hit] = self._slot_of_pos[pos[hit]]
-        return out
+        keys = list(keys)
+        packed = pack_determinants_ordered_cy(keys, np.arange(len(keys), dtype=np.int64), self.cps)
+        return self._index.find(packed)
+
+    def slots_of(self, state):
+        """K slot of each determinant of the :class:`ManyBodyState` ``state``, ``-1`` for one not in K. Rank-local."""
+        self._need_keys("slots_of")
+        return self._index.find(state.packed_keys(self.cps))
+
+    def _packed_keys(self, kslots):
+        """The determinants at K slots ``kslots``, packed."""
+        return self._index.take(np.ascontiguousarray(kslots, dtype=np.int64))
 
     def keys_of(self, kslots):
         """The determinants at K slots ``kslots``."""
         self._need_keys("keys_of")
-        return [self._kstore.key_at(int(self._pos_of_slot[s])) for s in np.asarray(kslots, dtype=np.int64)]
+        packed = self._packed_keys(kslots).reshape(-1, max(self.cps, 1))
+        return [SlaterDeterminant(tuple(words)) for words in packed.tolist()]
+
+    def sorted_k(self):
+        """``(keys, slots)``: the determinants of ``K`` in key order, as a :class:`ManyBodyState` without columns, and
+        the K slot of each. Kept until ``K`` changes. Rank-local."""
+        self._need_keys("sorted_k")
+        if self._sorted is None or len(self._sorted[1]) != self.n_k_local:
+            self._sorted = None
+            self._sorted = self._in_key_order(np.arange(self.n_k_local))
+        return self._sorted
+
+    def _in_key_order(self, kslots):
+        """The determinants at ``kslots`` (no two alike) as a width-0 :class:`ManyBodyState`, and ``order``: row ``i``
+        is the one at ``kslots[order[i]]``."""
+        keys, rows = ManyBodyState.from_packed_keys(self._packed_keys(kslots), self.cps)
+        order = np.empty(len(rows), dtype=np.int64)
+        order[rows] = np.arange(len(rows), dtype=np.int64)
+        return keys, order
 
     def p_keys(self):
         """The determinant of every P slot, in slot order (dead slots included)."""
@@ -326,79 +361,119 @@ class DistributedSparseMatrix:
         if self._keyless:
             raise TypeError(f"{what} needs determinant keys; this matrix was built from scipy/dense data")
 
-    def _new_keys(self, keys):
-        """The determinants of ``keys`` that are not in ``P``, in ascending key order, registered in ``K``."""
+    def _new_kslots(self, keys):
+        """The K slots of the determinants of ``keys`` that are not in ``P``, in ascending key order. One that is new
+        to ``K`` is registered there."""
         keys = list(keys)
         for key in keys:
             if self.size > 1 and key.routing_hash() % self.size != self.rank:
                 raise ValueError("this takes determinants the rank owns")
-        todo = ManyBodyState.from_keys(keys).keys() if keys else []
-        if todo:
-            slots = self.key_slots(todo)
-            fresh = slots < 0
-            if fresh.any():
-                self._append_keys(ManyBodyState.from_keys([k for k, f in zip(todo, fresh) if f]))
-                slots = self.key_slots(todo)
-            keep = self._k_pslot[slots] < 0
-            todo = [k for k, kp in zip(todo, keep) if kp]
-        return todo
+        if not keys:
+            return np.zeros(0, dtype=np.int64)
+        kslots = self._slots_of_packed(ManyBodyState.from_keys(keys).packed_keys(self.cps))
+        return kslots[self._k_pslot[kslots] < 0]
 
-    def _batches(self, todo):
-        """Apply the operator to each of ``todo`` and look the images up, a batch of about ``batch`` matrix
-        elements at a time. Yields ``(batch_keys, counts, packed, vals)``. **Collective**: every rank runs
-        the same number of batches (``allreduce(not exhausted, LOR)``), a rank with nothing left enters each
-        one empty."""
-        i = 0
+    def _images(self, kslots):
+        """The operator applied to the first ``n`` determinants of ``kslots``, one after the other: about ``batch``
+        matrix elements.
+
+        Returns ``(n, keys, columns)``: the packed determinants to look up, and a function that takes where each is
+        (packed ``owner << 32 | slot``, ``-1``: left out) and gives the columns as ``(indptr, packed, values)``."""
         unit = ManyBodyState()
+        sizes, keys, values = [0], [np.zeros(0, dtype=np.uint64)], [np.zeros(0, dtype=complex)]
+        elements = 0
+        for i in range(len(kslots)):
+            if elements >= self._batch:
+                break
+            if i % _QUEUE_POKE_KETS == 0:
+                queue_progress()  # see _QUEUE_POKE_KETS
+                some = self.keys_of(kslots[i : i + _QUEUE_POKE_KETS])  # objects for these only
+            key = some[i % _QUEUE_POKE_KETS]
+            unit[key] = 1.0
+            image = (
+                applyOp(self.hop, unit, cutoff=0) if self._keep is None else self.hop.apply_block(unit, 0.0, self._keep)
+            )
+            unit.erase(key)
+            sizes.append(len(image))
+            if len(image):
+                keys.append(image.packed_keys(self.cps))
+                values.append(np.asarray(image)[:, 0].copy())
+            elements += len(image)
+        n = len(sizes) - 1
+        indptr, values = np.cumsum(sizes, dtype=np.int64), np.concatenate(values)
+
+        def columns(packed):
+            hit = packed >= 0
+            if hit.all():
+                return indptr, packed, values
+            kept = np.concatenate(([0], np.cumsum(hit)))
+            return kept[indptr], packed[hit], values[hit]
+
+        return n, np.concatenate(keys), columns
+
+    def _planned_images(self, kslots):
+        """:meth:`_images` by a :class:`~impurityModel.ed.ManyBodyUtils.SplitPlan` of the first ``n`` determinants of
+        ``kslots``: one that several of them reach is looked up once. ``None``: it is not for this operator."""
+        n = min(len(kslots), self._images_per_plan)
+        queue_progress()  # see _QUEUE_POKE_KETS
+        try:
+            plan = SplitPlan(self.hop, self._packed_keys(kslots[:n]), self.cps, self.size, self._keep)
+        except ValueError as refusal:
+            _trace_note("split_plan_refused", why=str(refusal))
+            return None
+        if n:
+            self._images_per_plan = max(1, self._batch * n // max(plan.n_elements, 1))
+        rows = plan.counts(0, len(plan))
+        keys = np.empty(int(rows.sum()) * self.cps, dtype=np.uint64)
+        plan.keys(0, len(plan), np.cumsum(rows) - rows, keys)
+        return n, keys, plan.columns
+
+    def _batches(self, kslots):
+        """Apply the operator to each of the determinants at ``kslots`` and look the images up, a batch of about
+        ``batch`` matrix elements at a time. Yields ``(batch_kslots, indptr, packed, values)``. **Collective**: every
+        rank runs the same number of batches, a rank with nothing left enters each one empty, and every rank raises
+        when one has no memory left to apply the operator."""
+        done, planned = 0, config.MATVEC_APPLY_PLAN.get()
         while True:
-            batch_keys, counts, out_keys, vals = [], [], [], []
-            elements = 0
-            while i < len(todo) and elements < self._batch:
-                if i % _QUEUE_POKE_KETS == 0:
-                    queue_progress()  # see _QUEUE_POKE_KETS
-                unit[todo[i]] = 1.0
-                image = (
-                    applyOp(self.hop, unit, cutoff=0)
-                    if self._keep is None
-                    else self.hop.apply_block(unit, 0.0, self._keep)
-                )
-                unit.erase(todo[i])
-                self.n_applied += 1
-                ks = image.keys()
-                counts.append(len(ks))
-                if ks:
-                    out_keys.extend(ks)
-                    vals.append(np.asarray(image)[:, 0].copy())
-                elements += len(ks)
-                batch_keys.append(todo[i])
-                i += 1
-            packed = self._lookup(out_keys, append=self.keep_frontier)
-            data = np.concatenate(vals) if vals else np.zeros(0, dtype=complex)
-            if not self.keep_frontier and len(packed):
-                hit = packed >= 0
-                if not hit.all():
-                    col = np.repeat(np.arange(len(counts)), counts)
-                    counts = np.bincount(col[hit], minlength=len(counts))
-                    packed, data = packed[hit], data[hit]
-            yield batch_keys, counts, packed, data
-            if self.size == 1:
-                if i >= len(todo):
-                    break
-            elif not self.comm.allreduce(i < len(todo), op=MPI.LOR):
+            error = None
+            try:
+                images = self._planned_images(kslots[done:]) if planned else None
+                planned = images is not None  # refused once: that will not change
+                n, keys, columns = images or self._images(kslots[done:])
+            except MemoryError as e:  # the other ranks are on their way to the exchange and hear of it after that
+                error, n, keys, columns = e, 0, np.empty(0, dtype=np.uint64), _no_columns
+            self.n_applied += n
+            packed = self._lookup(keys, append=self.keep_frontier)
+            yield kslots[done : done + n], *columns(packed)
+            done += n
+            state = 2 if error is not None else int(done < len(kslots))  # no memory, or something left, or nothing
+            if self.size > 1:
+                state = self.comm.allreduce(state, op=MPI.MAX)
+            if state == 2:
+                raise error if error is not None else MemoryError("another rank has no memory left for its columns")
+            if not state:
                 break
 
     def grow(self, keys):
         """Admit ``keys`` (determinants this rank owns) to ``P``: store each one's complete image as a
         column and (``keep_frontier``) add every key the images reach to ``K``. A key already in ``P`` is
         skipped, one that was dropped is re-admitted as a new column. Returns the P slots of the keys
-        admitted, in the order of their columns (ascending key order). **Collective**."""
+        admitted, in the order of their columns (ascending key order). While :attr:`columns_pending` the plan of the
+        products to come is made instead of the columns, and says what they reach. **Collective**."""
         self._need_keys("grow")
-        todo = self._new_keys(keys)
+        self._split = None  # stale after this: its memory goes before the new columns come
         admitted = []
-        for batch_keys, counts, packed, data in self._batches(todo):
-            admitted.extend(self._append_columns(batch_keys, counts, packed, data))
-        self.epoch += 1
-        self._tables = None
+        with stage("grow"):
+            kslots = self._new_kslots(keys)
+            if self.columns_pending:
+                admitted = self._append_slots(kslots)
+                self._new_epoch()
+                if self._operator_product(self._plan_width) is None:  # which has added what the images reach to K
+                    self.store_columns()
+                return np.asarray(admitted, dtype=np.int64)
+            for batch in self._batches(kslots):
+                admitted.extend(self._append_columns(*batch))
+        self._new_epoch()
         return np.asarray(admitted, dtype=np.int64)
 
     def admit_keys(self, keys):
@@ -407,10 +482,10 @@ class DistributedSparseMatrix:
         store, the live mask) and build it once at the freeze. Returns the new P slots. Not collective in
         itself, but advances the epoch: every rank calls it, each with its own keys."""
         self._need_keys("admit_keys")
-        todo = self._new_keys(keys)
-        out = self._append_columns(todo, [0] * len(todo), np.zeros(0, dtype=np.int64), np.zeros(0, dtype=complex))
-        self.epoch += 1
-        self._tables = None
+        kslots = self._new_kslots(keys)
+        empty = np.zeros(len(kslots) + 1, dtype=np.int64)
+        out = self._append_columns(kslots, empty, np.zeros(0, dtype=np.int64), np.zeros(0, dtype=complex))
+        self._new_epoch()
         return np.asarray(out, dtype=np.int64)
 
     def sort_p_slots(self):
@@ -420,13 +495,12 @@ class DistributedSparseMatrix:
         order, so the sorted numbering is the cache-friendly one (the basis' own). **Collective** (epoch)."""
         if not self.alive().all():
             raise ValueError("sort_p_slots needs every P slot live (compact_p_slots first)")
-        order = np.argsort(self._pos_of_slot[self._p_kslot], kind="stable")
+        _keys, order = self._in_key_order(self._p_kslot)
         if self.nnz:
             self._permute_columns(order)
         self._p_kslot = self._p_kslot[order]
         self._k_pslot[self._p_kslot] = np.arange(len(order), dtype=np.int64)
-        self.epoch += 1
-        self._tables = None
+        self._new_epoch()
         return order
 
     def _permute_columns(self, order):
@@ -479,23 +553,34 @@ class DistributedSparseMatrix:
         columns :meth:`admit_keys` left empty. Rows outside ``K`` are dropped when ``keep_frontier`` is off
         (``K = P``: the ``P H P`` matrix). **Collective.**"""
         self._need_keys("build_columns")
-        alive = self.alive()
-        if not alive.all():
+        if not self.alive().all():
             raise ValueError("build_columns needs every P slot live (compact_p_slots first)")
-        keys = _PSlotKeys(self)  # one determinant object at a time, not a list of every P key
+        self._build_columns()
+
+    def store_columns(self):
+        """Build the columns of a matrix that has grown without (:attr:`columns_pending`); otherwise nothing happens.
+        Everything that reads them on all ranks calls this itself. **Collective.**"""
+        if self.columns_pending:
+            self._split = None  # its memory goes first
+            self._build_columns()
+
+    def _need_columns(self, what):
+        if self.columns_pending:
+            raise RuntimeError(
+                f"{what} reads the stored columns, and this matrix has grown without: store_columns() first"
+            )
+
+    def _build_columns(self):
+        self.columns_pending = False
         self._segments = []
         self._segment_owner_cache = {}
         col_begin = 0
         with stage("build_columns"):
-            for batch_keys, counts, packed, data in self._batches(keys):
-                n = len(batch_keys)
-                if n:
-                    indptr = np.zeros(n + 1, dtype=np.int64)
-                    np.cumsum(np.asarray(counts, dtype=np.int64), out=indptr[1:])
+            for kslots, indptr, packed, data in self._batches(self._p_kslot):
+                if len(kslots):
                     self._segments.append((col_begin, indptr, self._compact(packed), data))
-                    col_begin += n
-        self.epoch += 1
-        self._tables = None
+                    col_begin += len(kslots)
+        self._new_epoch()
 
     def _compact(self, packed):
         """``packed`` (int64 ``owner << 32 | slot``) as int32 ``owner << slot_bits | slot`` when every slot fits."""
@@ -520,15 +605,17 @@ class DistributedSparseMatrix:
             return wide >> self._slot_bits, wide & ((1 << self._slot_bits) - 1)
         return packed >> 32, packed & _SLOT_MASK
 
-    def _append_columns(self, batch_keys, counts, packed, data):
-        n = len(batch_keys)
+    def _append_columns(self, kslots, indptr, packed, data):
+        if len(kslots):
+            self._segments.append((self.n_p_local, indptr, self._compact(packed), data))
+        return self._append_slots(kslots)
+
+    def _append_slots(self, kslots):
+        """Give the determinants at ``kslots`` the next P slots, which are returned."""
+        n = len(kslots)
         if n == 0:
             return []
-        indptr = np.zeros(n + 1, dtype=np.int64)
-        np.cumsum(np.asarray(counts, dtype=np.int64), out=indptr[1:])
         col_begin = self.n_p_local
-        kslots = self.key_slots(batch_keys)
-        self._segments.append((col_begin, indptr, self._compact(packed), data))
         if col_begin + n > self._alive.shape[0]:
             grown = np.zeros(max(2 * self._alive.shape[0], col_begin + n), dtype=np.int8)
             grown[:col_begin] = self._alive[:col_begin]
@@ -550,8 +637,7 @@ class DistributedSparseMatrix:
             pslots = pslots[live]
             self._alive[pslots] = 0
             self._k_pslot[self._p_kslot[pslots]] = -1
-        self.epoch += 1
-        self._tables = None
+        self._new_epoch()
 
     def compact_p_slots(self):
         """Drop the dead P slots for good and renumber the live ones in order. Returns the old P slots
@@ -582,8 +668,7 @@ class DistributedSparseMatrix:
         self._k_pslot[:] = -1
         self._k_pslot[self._p_kslot] = np.arange(len(keep), dtype=np.int64)
         self._alive = np.ones(max(16, len(keep)), dtype=np.int8)
-        self.epoch += 1
-        self._tables = None
+        self._new_epoch()
         return keep
 
     def drop_frontier(self):
@@ -594,14 +679,41 @@ class DistributedSparseMatrix:
         ``rows="all"`` returns the P rows from here on, and the matrix is ``P H P`` (``keep_frontier`` is off).
 
         Needs every P slot live on every rank; otherwise nothing changes and ``False`` is returned (replicated).
-        The P slots, and so every dense block over them, are unchanged. **Collective** (epoch)."""
+        The P slots, and so every dense block over them, are unchanged. A matrix that has grown without its columns
+        builds them here, with their rows in ``P`` only. **Collective** (epoch)."""
         self._need_keys("drop_frontier")
         all_live = np.array([bool(self.alive().all())], dtype=np.int64)
         if self.comm is not None:
             self.comm.Allreduce(MPI.IN_PLACE, all_live, op=MPI.MIN)
         if not all_live[0]:
             return False
+        if not self.columns_pending:
+            self._leave_out_the_frontier()
+        n_p = self.n_p_local
+        index = KeyIndex(self.cps)
+        index.add(self._packed_keys(self._p_kslot))  # K slot = P slot
+        self._index, self._sorted = index, None
+        if len(self._k_diag) == self.n_k_local:
+            k_diag = np.array(self._k_diag[self._p_kslot])
+            k_diag.flags.writeable = False
+            self._k_diag = k_diag
+        else:
+            self._k_diag = np.zeros(0, dtype=complex)  # recomputed on the next k_diagonal()
+        self._p_kslot = np.arange(n_p, dtype=np.int64)
+        self._k_pslot = np.arange(n_p, dtype=np.int64)
+        self.keep_frontier = False
+        self._segment_owner_cache = {}
+        self._flags = None
+        self._new_epoch()
+        if self.columns_pending:  # K is P by now, so only the rows in P are stored
+            self._buffers = Buffers()
+            self._build_columns()
+        return True
+
+    def _leave_out_the_frontier(self):
+        """Keep of the stored columns only the rows in ``P``, as P slots. **Collective**."""
         _rc, _cc, goff, ptab, use_ptab = self._gather_tables("P")
+        self._inside = None
         if use_ptab:
             # One segment at a time, its entries in chunks: the transient is a chunk's decode, not the matrix twice.
             chunk = _GROW_BATCH
@@ -622,31 +734,15 @@ class DistributedSparseMatrix:
                 new_ptr = np.zeros(n + 1, dtype=np.int64)
                 np.cumsum(counts, out=new_ptr[1:])
                 self._segments[i] = (c0, new_ptr, self._compact(np.concatenate(kept_packed)), np.concatenate(kept_data))
-        # The K store holds the P keys in key order; K slot = P slot.
-        n_p = self.n_p_local
-        old_pos = self._pos_of_slot[self._p_kslot]
-        order = np.argsort(old_pos, kind="stable")  # P slots in key order
-        kstore = self._kstore
-        self._kstore = ManyBodyState.from_keys([kstore.key_at(int(q)) for q in old_pos[order]])
-        if len(self._k_diag) == self.n_k_local:
-            k_diag = np.array(self._k_diag[self._p_kslot])
-            k_diag.flags.writeable = False
-            self._k_diag = k_diag
-        else:
-            self._k_diag = np.zeros(0, dtype=complex)  # recomputed on the next k_diagonal()
-        self._slot_of_pos = order.astype(np.int64)
-        self._pos_of_slot = np.empty(n_p, dtype=np.int64)
-        self._pos_of_slot[order] = np.arange(n_p, dtype=np.int64)
-        self._p_kslot = np.arange(n_p, dtype=np.int64)
-        self._k_pslot = np.arange(n_p, dtype=np.int64)
-        self.keep_frontier = False
-        self._segment_owner_cache = {}
-        self._flags = None
-        self.epoch += 1
-        self._tables = None
-        return True
 
     # -- the exchange layout ------------------------------------------------------------------------
+
+    def _new_epoch(self):
+        """The columns or their numbering changed: what was derived from the old ones is stale, and freed here."""
+        self.epoch += 1
+        self._tables = None
+        self._inside = None
+        self._split = None
 
     def _gather_tables(self, rows):
         """``(row_counts, col_counts, goff, ptab, use_ptab)`` for ``rows``; cached per ``(rows, epoch)``. Collective
@@ -730,8 +826,13 @@ class DistributedSparseMatrix:
         """The layout for blocks up to ``width`` columns wide returning ``rows`` (``"P"``, the default: the P
         rows, an operator's own; ``"all"``: every K row). **Collective** (three tiny collectives, plus the table
         gather when the epoch changed); build one per kernel call. ``site`` labels the trace note."""
+        self.store_columns()
         with stage("plan_tables"):
             row_counts, col_counts, goff, ptab, use_ptab = self._gather_tables(rows)
+        if rows == "P" and config.MATVEC_DIRECT_READS.get():
+            layout = self._reading_layout(width, site, col_counts, goff, ptab, use_ptab)
+            if layout is not None:
+                return layout
         if self.comm is None:
             return _Layout(
                 rows, None, np.zeros(1, dtype=np.int64), goff, ptab, int(row_counts[0]), self.epoch, use_ptab
@@ -754,6 +855,62 @@ class DistributedSparseMatrix:
         base[self.rank] = plan.total_send_rows
         _trace_note("matvec_exchange", site=site, **plan.describe())
         return _Layout(rows, plan, base, goff, ptab, int(row_counts[self.rank]), self.epoch, use_ptab)
+
+    def _reading_layout(self, width, site, counts, goff, ptab, use_ptab):
+        """The layout of a ``rows="P"`` product that reads its input, or ``None`` when it has to be scattered: no
+        memory to share, or a stored matrix that is not Hermitian (:meth:`_stored_hermitian`). The same answer on
+        every rank. **Collective**."""
+        checked, usable = self._reads_checked
+        if (checked == self.epoch and not usable) or int(counts.sum()) > _MAX_READ_ROWS:
+            return None
+        vector = None
+        if self.comm is not None:
+            agreed_block_width(self.comm, int(width))
+            vector = NodeSharedVector(
+                self.comm, counts, width, config.GS_MATVEC_EXCHANGE_BYTES.get(), memory=self._node_memory
+            )
+            self._node_memory = vector.memory
+            if vector.memory is None:
+                self._reads_checked = (self.epoch, False)
+                return None
+        if use_ptab and self._inside is None:
+            start = np.zeros(1, dtype=np.int64) if vector is None else vector.start
+            with stage("split_columns"):
+                self._inside = split_discovered(self._segments, start, goff, ptab, self._slot_bits)
+        n_rows = self.n_p_local
+        layout = _Layout("P", None, None, goff, ptab, n_rows, self.epoch, use_ptab, True, vector, self._inside)
+        if checked != self.epoch:
+            with stage("reads_check"):
+                usable = self._stored_hermitian(layout)
+            self._reads_checked = (self.epoch, usable)
+            if not usable:
+                self._node_memory = None
+                self._inside = None
+                _trace_note("matvec_reads_refused", site=site)
+                return None
+        rounds = 1 if vector is None else len(vector.rounds(width))
+        _trace_note("matvec_reads", site=site, rounds=rounds)
+        return layout
+
+    def _stored_hermitian(self, layout):
+        """Whether the stored ``P H P`` is Hermitian, which reading relies on: it multiplies by the conjugate of column
+        ``j`` where row ``j`` is meant. The operator is Hermitian, but the stored columns need not be: a determinant
+        of ``P`` outside the operator's restrictions has a column and no row, and without the frontier a column
+        lacks the rows of determinants admitted after it. Tested on the product itself with random vectors ``U``:
+        ``U^H (M U)`` is Hermitian for every ``U`` only if ``M`` is. The tolerance is relative to ``|U| |M U|``, so in
+        a basis of ``N`` determinants one lone element below about ``N * _HERMITIAN_TOL`` times ``H`` passes. The cases
+        above are far from that: they miss every coupling of a determinant. One product. **Collective**, replicated."""
+        probe = np.random.default_rng((71, self.rank)).standard_normal((self.n_p_local, 4)).view(complex)
+        image = self._read_product(probe, layout, np.empty_like(probe), False)
+        sums = np.empty((3, 2), dtype=complex)
+        sums[:2] = probe.conj().T @ image
+        sums[2] = np.vdot(probe, probe), np.vdot(image, image)
+        if self.comm is not None:
+            self.comm.Allreduce(MPI.IN_PLACE, sums, op=MPI.SUM)
+        gram = sums[:2]
+        size = np.sqrt(sums[2, 0].real * sums[2, 1].real)
+        hermitian = bool(np.abs(gram - gram.conj().T).max() <= _HERMITIAN_TOL * size)
+        return hermitian if self.comm is None else self.comm.allreduce(hermitian, op=MPI.LAND)
 
     # -- the matvec -------------------------------------------------------------------------------
 
@@ -780,6 +937,17 @@ class DistributedSparseMatrix:
         if X.ndim != 2 or X.shape[0] != self.n_p_local:
             raise ValueError(f"block has {X.shape} rows, the matrix has {self.n_p_local} P slots")
         p = X.shape[1]
+        if rows == "P":
+            self._split, self._buffers = None, Buffers()  # the basis has stopped growing
+        elif plan is None and not squared:
+            product = self._operator_product(p)
+            if product is not None:
+                if out is None:
+                    out = np.empty((self.n_k_local, p), dtype=complex)
+                alive = self.alive()
+                product(X if alive.all() else X[alive], out)
+                return out
+        self.store_columns()
         if plan is None:
             with stage("plan_P" if rows == "P" else "plan_all"):
                 plan = self.exchange_plan(p, "block_apply", rows=rows)
@@ -787,6 +955,8 @@ class DistributedSparseMatrix:
             raise ValueError("the layout is stale or was built for other rows")
         if out is None:
             out = np.empty((plan.n_rows, p), dtype=complex)
+        if plan.reads:
+            return self._read_product(X, plan, out, squared)
         alive = self._alive[: self.n_p_local]
         if plan.plan is None:
             out[...] = 0.0
@@ -834,6 +1004,58 @@ class DistributedSparseMatrix:
                 ex.accumulate(out[:, c0:c1], wc)
         return out
 
+    def _operator_product(self, width):
+        """The :class:`~impurityModel.ed.split_product.SplitProduct` over the live columns, for blocks of ``width``
+        columns; ``None`` when the stored columns have to do: it is not for this operator, or reaches a determinant
+        that no stored column does (one that reaches it first adds it to ``K`` while no column is stored). Made once
+        per epoch. The same answer on every rank. **Collective**."""
+        if not (config.MATVEC_APPLY_PLAN.get() and self.keep_frontier) or self._keyless or self._split_refused:
+            return None
+        if self._split is None or self._split.width < width:
+            self._split = None
+            with stage("split_plan"):
+                self._split = split_product(
+                    self.hop,
+                    self._packed_keys(self._p_kslot[self.alive()]),
+                    self.cps,
+                    self.comm,
+                    width,
+                    lambda rows: self._slots_of_packed(rows, append=self.columns_pending).astype(np.int32),
+                    self._buffers,
+                )
+            if self._split is not None and self._agreed_any(self._split.left_out):
+                _trace_note("split_plan_refused", why=f"{self._split.left_out} rows outside K")
+                self._split = None
+            self._split_refused = self._split is None
+        return self._split
+
+    def _agreed_any(self, here):
+        """Whether ``here`` holds on any rank. **Collective**."""
+        return bool(here) if self.comm is None else self.comm.allreduce(bool(here), op=MPI.LOR)
+
+    def _read_product(self, X, plan, out, squared):
+        """The ``rows="P"`` product by reading (see the module docstring). ``out`` is overwritten and returned."""
+        alive = self._alive[: self.n_p_local]
+        if sum(len(indptr) - 1 for _, indptr, _, _ in self._segments) < self.n_p_local:
+            out[...] = 0.0  # the kernel writes the rows of stored columns only
+
+        def gather(x, start, c0):
+            with stage("gather_P"):
+                gather_discovered(
+                    self._scatter_segments(squared), plan.inside, alive, x, start, out, c0, self._slot_bits
+                )
+
+        if plan.vector is None:
+            gather(X, np.zeros(1, dtype=np.int64), 0)
+            return out
+        for c0, c1 in plan.vector.rounds(X.shape[1]):
+            with stage("share"):
+                x = plan.vector.share(X[:, c0:c1])
+            gather(x, plan.vector.start, c0)
+            with stage("share"):
+                plan.vector.done()
+        return out
+
     # -- the sparse-operator contract (what the eigensolvers and the array kernels read) ------------
 
     @property
@@ -861,6 +1083,7 @@ class DistributedSparseMatrix:
     def diagonal(self):
         """The stored diagonal entry of every P column, ``(n_p_local,)`` complex (0 for a dead or empty column):
         the entry whose row is the column's own determinant. Rank-local."""
+        self._need_columns("diagonal")
         diag = np.zeros(self.n_p_local, dtype=complex)
         for c0, indptr, packed, data in self._segments:
             n = len(indptr) - 1
@@ -882,11 +1105,10 @@ class DistributedSparseMatrix:
             # last call are computed (the growth rule asks at every scored decision; all of K each time was a quarter
             # of the growth's wall time on SMO).
             m = len(self._k_diag)
-            pos = np.sort(self._pos_of_slot[m:])
-            new = ManyBodyState.from_keys([self._kstore.key_at(int(q)) for q in pos]) if m else self._kstore
+            new, order = self._in_key_order(np.arange(m, n))
             diag = np.empty(n, dtype=complex)
             diag[:m] = self._k_diag
-            diag[self._slot_of_pos[pos]] = self.hop.diagonal(new)
+            diag[m + order] = self.hop.diagonal(new)
             diag.flags.writeable = False
             self._k_diag = diag
         return self._k_diag
@@ -927,8 +1149,6 @@ class DistributedSparseMatrix:
         packed = (owner << 32) | (rows - offsets[owner])
         self._keyless = True
         self._shape = (n_rows, n_cols)
-        self._slot_of_pos = np.arange(n_cols, dtype=np.int64)
-        self._pos_of_slot = np.arange(n_cols, dtype=np.int64)
         self._k_pslot = np.arange(n_cols, dtype=np.int64)
         self._p_kslot = np.arange(n_cols, dtype=np.int64)
         self._alive = np.ones(max(16, n_cols), dtype=np.int8)
@@ -969,6 +1189,7 @@ class DistributedSparseMatrix:
         """This rank's live columns as a scipy CSC of shape ``(total rows, n_p_local)``; global row
         ``r`` is the rows of rank 0, then rank 1, ... (K slots or P slots in order). Dead columns are
         empty. **Collective** on a distributed matrix."""
+        self.store_columns()
         row_counts, _cc, goff, ptab, use_ptab = self._gather_tables(rows)
         roff = np.concatenate(([0], np.cumsum(row_counts)))
         n_rows = int(roff[-1])

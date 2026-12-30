@@ -32,7 +32,7 @@ from scipy.linalg.blas import zgemm as _zgemm
 from impurityModel.ed import BlockLanczosCore, config, gf_growth_score
 from impurityModel.ed.basis_transcription import comm_support_filter
 from impurityModel.ed.BlockLanczosCore import apply_and_redistribute, divergence_guard
-from impurityModel.ed.DistributedSparseMatrix import DistributedSparseMatrix, stage
+from impurityModel.ed.DistributedSparseMatrix import DistributedSparseMatrix
 from impurityModel.ed.gf_convergence import (
     _gf_monitor_tol,
     _make_gf_convergence_monitor,
@@ -48,7 +48,8 @@ from impurityModel.ed.gf_primitives import (
     calc_G,
 )
 from impurityModel.ed.ManyBodyUtils import ManyBodyState
-from impurityModel.ed.memory_estimate import format_bytes, resident_set_bytes
+from impurityModel.ed.memory_estimate import format_bytes, release_freed_heap, resident_set_bytes
+from impurityModel.ed.stage_timer import stage
 from impurityModel.ed.TSQR import DEFLATE_TOL_SEEDS, spectral_norm, tsqr
 
 #: Fields of :class:`DiscoveredSupport` that live on its :class:`SupportDecisions` (the names callers read).
@@ -154,8 +155,8 @@ K_OVER_P_ESTIMATE = 2.5
 #: the factor 10 priced at the cap: every one ran matrix-free and refused the second-order rule); a unit that
 #: outgrows the price freezes on the memory guard, reported as such.
 GROWTH_PRICE_FACTOR = 4
-#: Bytes per stored element (a 16 B value and an 8 B packed row) and per K row (key, two slot arrays, the
-#: ``K -> P`` map and slack).
+#: Bytes per stored element (a 16 B value and an 8 B packed row) and per K row (the determinant, its place in the
+#: index, the ``K -> P`` map and slack).
 _ELEMENT_BYTES = 24
 _K_ROW_BYTES = 36
 
@@ -427,7 +428,7 @@ class _Admission:
         keep = amp2 > self.swm**2
         slots = f_slots[keep]
         norms2 = amp2[keep]
-        if d.over_memory_budget():
+        if d.over_memory_budget(self._to_come()):
             d.freeze_on_memory()
             return slots[:0]
         if sup.prunes:
@@ -437,6 +438,12 @@ class _Admission:
             d.global_count += n_new
             return slots
         return self._top_and_freeze(keys_of, slots, norms2)
+
+    def _to_come(self):
+        """Bytes this rank will hold more of once the growth is over: the columns the matrix has not stored, less what
+        goes before they come, the plan and the accumulator."""
+        scorer = self.support.scorer
+        return max(0, self.support.matrix.pending_bytes - (0 if scorer is None else scorer.nbytes))
 
     def _pruned(self, keys_of, slots, norms2):
         sup, d = self.support, self.d
@@ -588,17 +595,17 @@ class _ApplyEngine:
         Once the support is frozen the output is read on ``P`` only, so the operator is applied through a filter
         of ``P`` and never generates the other rows (as the ManyBodyState kernel's frozen support does)."""
         matrix = self.matrix
-        k_to_p = matrix.k_to_p_slot()
-        by_pos = np.zeros((matrix.n_k_local, x.shape[1]), dtype=complex)
-        live = k_to_p[matrix._slot_of_pos] >= 0
-        by_pos[live] = x[k_to_p[matrix._slot_of_pos[live]]]
-        block = ManyBodyState.from_keys_and_amps(matrix._kstore, by_pos)
+        keys, kslots = matrix.sorted_k()
+        p_slot = matrix.k_to_p_slot()[kslots]
+        amps = np.zeros((matrix.n_k_local, x.shape[1]), dtype=complex)
+        amps[p_slot >= 0] = x[p_slot[p_slot >= 0]]
+        block = ManyBodyState.from_keys_and_amps(keys, amps)
         redistribute = matrix.comm is not None
         policy = self.basis
         if self.admission.d.frozen and redistribute:
             if self._filter is None:
                 # Collective, entered on the same step by every rank: ``frozen`` is replicated.
-                self._filter = _FrozenFilter(self.basis, comm_support_filter([matrix._kstore], matrix.comm))
+                self._filter = _FrozenFilter(self.basis, comm_support_filter([keys], matrix.comm))
             policy = self._filter
         return apply_and_redistribute(self.hop, block, policy, 0.0, redistribute, self._n_chunks if redistribute else 1)
 
@@ -656,7 +663,7 @@ class _ApplyEngine:
         probe = np.exp(2j * np.pi * rng.random((matrix.n_p_local, 1)))
         probe[~matrix.alive()] = 0.0
         applied = self._applied(probe)
-        outside = int(np.count_nonzero(applied.find_rows_in(matrix._kstore) >= matrix.n_k_local))
+        outside = int(np.count_nonzero(matrix.slots_of(applied) < 0))
         return not int(self.admission.d.allreduce_sum(outside))
 
     def apply(self, x):
@@ -677,12 +684,12 @@ class _ApplyEngine:
             applied = self._applied(x)
         with stage("grow_keys"):
             amps = np.asarray(applied)
-            pos = applied.find_rows_in(matrix._kstore)
-        in_p = pos < matrix.n_k_local
+            kslots = matrix.slots_of(applied)
+        in_p = kslots >= 0
         k_to_p = matrix.k_to_p_slot()
         w_p = np.zeros((matrix.n_p_local, x.shape[1]), dtype=complex)
         in_rows = np.flatnonzero(in_p)
-        p_slot = k_to_p[matrix._slot_of_pos[pos[in_rows]]]
+        p_slot = k_to_p[kslots[in_rows]]
         live = p_slot >= 0
         w_p[p_slot[live]] = amps[in_rows[live]]
         if d.frozen:
@@ -1117,7 +1124,10 @@ def start_discovered(
     """
     comm = basis.comm if basis.is_distributed else None
     cps = (basis.n_bytes + 7) // 8
-    matrix = DistributedSparseMatrix(hop, cps, comm, keep_frontier=(mode == "discovered"))
+    # While the basis grows, only products over all of K are needed: the columns can wait (``_Admission._to_come``).
+    matrix = DistributedSparseMatrix(
+        hop, cps, comm, keep_frontier=(mode == "discovered"), plan_width=psi_dense_local.shape[1]
+    )
     decisions = SupportDecisions(comm, cap, int(basis.size), memory_budget=memory_budget, memory_policy=memory_policy)
     support = DiscoveredSupport(matrix, decisions, eta=eta, first_shell_tol=first_shell_tol, pt2=pt2)
     local = list(basis.local_basis)
@@ -1514,6 +1524,7 @@ def block_Green_discovered(
         return not over[0]
 
     if refining and (support.cap_hit or grow_room is not None) and not support.memory_frozen:
+        matrix.store_columns()  # the refinement reads them, on some paths before any product
         from impurityModel.ed.gf_refinement import scoring_plan
         from impurityModel.ed.gf_shift_recycling import ShiftedGalerkin
 
@@ -1561,6 +1572,7 @@ def block_Green_discovered(
             # report's |K|. Collective, on every rank or none.
             if support.prunes:
                 k_sizes = _global_k_and_p(matrix, comm)
+            release_freed_heap()  # what the growth has freed, before a matrix is built that did not store its columns
             matrix.drop_frontier()
         q0 = _seed_block_on_final_slots(matrix, *(seeds_initial if seeds_initial else (seed_keys, q0)))
         support.decisions.frozen = True

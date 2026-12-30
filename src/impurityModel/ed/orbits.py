@@ -30,6 +30,7 @@ import numpy as np
 from mpi4py import MPI
 
 from impurityModel.ed import label_symmetries
+from impurityModel.ed.manybody_basis import PackedKeys
 from impurityModel.ed.ManyBodyUtils import ManyBodyState, SlaterDeterminant
 from impurityModel.ed.mpi_root import on_root
 from impurityModel.ed.spin_pairs import _spin_symmetric, bath_spin_pairs, impurity_spin_pairs
@@ -50,7 +51,10 @@ def _bits(dets, n_orb):
     """``(n, n_orb)`` 0/1 occupations of ``dets`` (MSB-first bytes)."""
     if not len(dets):
         return np.zeros((0, n_orb), dtype=np.uint8)
-    raw = np.frombuffer(b"".join(bytes(d.to_bytearray()) for d in dets), dtype=np.uint8).reshape(len(dets), -1)
+    if isinstance(dets, PackedKeys):
+        raw = dets.words.astype(">u8").view(np.uint8)
+    else:
+        raw = np.frombuffer(b"".join(bytes(d.to_bytearray()) for d in dets), dtype=np.uint8).reshape(len(dets), -1)
     return np.unpackbits(raw, axis=1)[:, :n_orb]
 
 

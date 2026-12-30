@@ -42,6 +42,7 @@ buffers) are absorbed by ``DEFAULT_MEMORY_SAFETY``.
 
 import math
 import os
+import weakref
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from itertools import pairwise
@@ -142,7 +143,7 @@ _GF_MATVEC_ROW_FANOUT_DEFAULT = 8.1
 #: one-shot path bit-for-bit -- so the model reads it rather than assuming the default.
 _GF_CHUNK_DIVISOR_ANCHORS = ((1, 1.0), (2, 1.3), (4, 1.9), (8, 3.4))
 # Per (determinant, reference-column) pair, the CIPSI selection round's own temporaries
-# (`CIPSISolver._apply_block_and_redistribute`, `_candidate_overlaps_and_energies`,
+# (`CIPSISolver._apply_block_and_redistribute`, `_candidates_of`,
 # `_score_candidates`) hold at once, summed from the arrays that survive Phase 2's rewrite
 # (`doc/plans/dc_smo_memory.md`): the redistributed H|psi_ref> block and the derived coupling
 # matrix `overlaps` (complex128, 16 B each -- roughly equal-sized and briefly coexistent, so
@@ -690,7 +691,7 @@ _WINDOW_RANDOM_COLUMNS = 4
 #: ``gs_krylov_blocks`` columns (196 at a block of 7 and 13 retained) and the initial sweep's own basis
 #: holds the same again while the store is filled, so the phase costs 9.4 kB per determinant against
 #: 3.1 kB per copy.
-_WINDOW_KRYLOV_COPIES = 2
+WINDOW_KRYLOV_COPIES = 2
 
 
 def gs_krylov_blocks(n_dets, block_width, num_wanted):
@@ -792,7 +793,7 @@ def estimate_gs_peak_bytes(
     5 GiB/rank budget -- 15-23x too optimistic across every plausible choice of its other
     inputs, because nothing here charged for ``CIPSISolver.determine_new_Dj``'s own
     per-cycle arrays (``_apply_block_and_redistribute``'s redistributed ``H|psi_ref>``
-    block, ``_candidate_overlaps_and_energies``'s coupling matrix, ``_score_candidates``'s
+    block, ``_candidates_of``'s coupling matrix, ``_score_candidates``'s
     Epstein-Nesbet temporaries), which scale with the *raw* candidate connectivity, not
     with the basis or the stored Hamiltonian this function already counted.
 
@@ -847,7 +848,7 @@ def estimate_gs_peak_bytes(
         the window solve, whose start block is those states plus :data:`_WINDOW_RANDOM_COLUMNS` generic
         columns (the warm block capped at ``GS_MAX_BLOCK_WIDTH`` when set), retaining
         ``GS_NUM_WANTED`` or the states plus :data:`_WINDOW_EIGENSTATE_PAD`, with the Krylov basis held
-        :data:`_WINDOW_KRYLOV_COPIES` times. ``0`` prices the class expansions alone.
+        :data:`WINDOW_KRYLOV_COPIES` times. ``0`` prices the class expansions alone.
 
     Returns
     -------
@@ -873,7 +874,7 @@ def estimate_gs_peak_bytes(
     # approximates the stored CSR nnz above -- a different, larger quantity (raw connectivity
     # before pruning), times `block_width` reference columns, times the per-pair cost that
     # survives Phase 2's rewrite of `_apply_block_and_redistribute` /
-    # `_candidate_overlaps_and_energies` / `_score_candidates`.
+    # `_candidates_of` / `_score_candidates`.
     # Calibrated against the one-shot apply; the row-chunked default (APPLY_ROW_CHUNKS=4)
     # holds ~1/2.8 of that on the step that set the constant, so this is now an upper bound
     # (deliberately: the model's failure mode was optimism, see GS_MEMORY_BUDGET_SAFETY).
@@ -891,7 +892,7 @@ def estimate_gs_peak_bytes(
     wanted = num_wanted if num_wanted is not None else window_states + _WINDOW_EIGENSTATE_PAD
     per_buffer = min(config.GS_MATVEC_EXCHANGE_BYTES.get(), degree * local * p_win * _COMPLEX_BYTES)
     window_replicated = local * p_win * _COMPLEX_BYTES + 2 * per_buffer
-    window_krylov = _WINDOW_KRYLOV_COPIES * local * _gs_krylov_columns(n_dets, p_win, wanted) * _COMPLEX_BYTES
+    window_krylov = WINDOW_KRYLOV_COPIES * local * _gs_krylov_columns(n_dets, p_win, wanted) * _COMPLEX_BYTES
     # The selection round's reference block is the kept manifold, not the Lanczos block: as wide as the
     # states the caller says it converges (`GS_NUM_WANTED`) or, failing that, the states found on the seed.
     selection_width = max(window_states, num_wanted or 0)
@@ -1688,18 +1689,35 @@ def node_shmem_bytes():
 _SHARED_MEMORY_RANKS = [None]
 
 
+#: The live :class:`~impurityModel.ed.node_shared.NodeSharedMemory` of this process.
+_NODE_SHARED: weakref.WeakSet = weakref.WeakSet()
+
+
+def charge_once_per_node(memory):
+    """Have the memory guards charge this rank its share of ``memory`` (``touched`` bytes over ``ranks`` ranks) from now
+    until it is freed. Every rank of the node maps all of it, so ``VmRSS`` holds the whole of it on each of them."""
+    _NODE_SHARED.add(memory)
+
+
+def _others_share_bytes():
+    """The part of this rank's ``VmRSS`` that is the other ranks' share of our own node-shared memory."""
+    excess = sum(memory.touched - memory.touched // memory.ranks for memory in _NODE_SHARED)
+    return min(excess, _proc_status_bytes("RssShmem:")) if excess else 0
+
+
 def resident_set_bytes():
     """The resident set the memory guards measure: the ground-state (CIPSI) guards and the Green's-function guard
     and fit checks. Rank-local; no collective.
 
-    ``VmRSS`` (:func:`current_rss_bytes`), unless a :func:`shared_memory_accounting` block is active
+    ``VmRSS`` (:func:`current_rss_bytes`) with our own node-shared memory charged once per node
+    (:func:`charge_once_per_node`), unless a :func:`shared_memory_accounting` block is active
     (``GF_SHARED_MEMORY_PER_NODE``): then ``RssAnon + RssFile`` plus the node's ``Shmem`` over the ranks on the node,
     so the node's ranks together are charged its shared pool once instead of once each. Falls back to ``VmRSS``
     where ``/proc/self/status`` has no breakdown.
     """
     ranks = _SHARED_MEMORY_RANKS[0]
     if ranks is None:
-        return current_rss_bytes()
+        return current_rss_bytes() - _others_share_bytes()
     parts = rss_breakdown()
     if not (parts["anon"] or parts["file"] or parts["shmem"]):
         return current_rss_bytes()
@@ -1709,16 +1727,21 @@ def resident_set_bytes():
 def peak_resident_set_bytes():
     """The high-water mark in the measure of :func:`resident_set_bytes`. Rank-local; no collective.
 
-    ``VmHWM`` (:func:`peak_rss_bytes`) outside a :func:`shared_memory_accounting` block. Inside one, ``VmHWM`` has
-    no anon/shmem split, so the shared pages this rank holds *now* (``RssShmem``) are taken out of it and the
-    node's share put back: ``VmHWM - RssShmem + Shmem / ranks``, and never below :func:`resident_set_bytes`.
+    ``VmHWM`` (:func:`peak_rss_bytes`) outside a :func:`shared_memory_accounting` block, less the other ranks' share
+    of our own node-shared memory while it is alive (never below the peak from before it existed). Inside one,
+    ``VmHWM`` has no anon/shmem split, so the shared pages this rank holds *now* (``RssShmem``) are taken out of it
+    and the node's share put back: ``VmHWM - RssShmem + Shmem / ranks``, and never below :func:`resident_set_bytes`.
     Shared pages are not handed back while the MPI library keeps its transport pool mapped, so ``RssShmem`` now is
     at least what the peak held; where it grew after the peak, the estimate is low by that growth, and the floor
     at the current resident set bounds the error.
     """
     ranks = _SHARED_MEMORY_RANKS[0]
     if ranks is None:
-        return peak_rss_bytes()
+        excess = _others_share_bytes()
+        if not excess:
+            return peak_rss_bytes()
+        before = max((memory.peak_before for memory in _NODE_SHARED), default=0)
+        return max(peak_rss_bytes() - excess, before, resident_set_bytes())
     parts = rss_breakdown()
     if not (parts["anon"] or parts["file"] or parts["shmem"]):
         return peak_rss_bytes()

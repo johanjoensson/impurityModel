@@ -31,6 +31,8 @@ class MemoryGuard:
         ``True``: the mechanisms may lower the cap (a cap derived from memory, or none). ``False`` (policy
         ``"warn"``): the user's cap is final; the first time the budget is exceeded a warning is recorded in
         :attr:`warning` and printed, nothing is limited.
+    memory_cap : int or None
+        A cap that memory has already set, in an earlier expansion of this basis: in force from the start.
 
     Attributes
     ----------
@@ -48,7 +50,7 @@ class MemoryGuard:
         not set it: it can fire on a basis that was never going to grow, which withheld nothing.
     """
 
-    def __init__(self, basis: Basis, budget_bytes, tighten: bool):
+    def __init__(self, basis: Basis, budget_bytes, tighten: bool, memory_cap=None):
         self.basis = basis
         self.budget_bytes = budget_bytes
         self.tighten = tighten
@@ -61,6 +63,8 @@ class MemoryGuard:
         self.warning = None
         self._tripped = False
         self._streak = 0
+        if memory_cap is not None:
+            self._lower(memory_cap)
 
     @property
     def _root(self):
@@ -77,9 +81,14 @@ class MemoryGuard:
         self.basis.truncation_threshold = self.threshold
         return previous, bool(self.threshold < previous)
 
+    @property
+    def tightened(self):
+        """Whether the cap in force is one that memory has set, below the one this expansion started with."""
+        return self.threshold < self.initial_threshold
+
     def note_truncation(self, size_before_truncation):
         """Record a truncation: memory withheld something if it truncates to a cap below the starting one."""
-        if self.threshold < self.initial_threshold:
+        if self.tightened:
             self.withheld = True
 
     @staticmethod
@@ -99,18 +108,21 @@ class MemoryGuard:
         (candidates above ``de2_min``, ``admit_target``, itself). One binding round already limited *that*
         round's admission; a permanent tightening needs two in a row, so one noisy transient cannot freeze
         the basis. A cap of zero affordable growth locks in at once: that round admitted nothing, so the
-        expansion ends before a second could confirm it.
+        expansion ends before a second could confirm it. A bound predicted from the eigensolves is never permanent:
+        the next solve, closer to the limit, measures what it predicts, and :meth:`after_cycle` goes by that. It
+        withheld something only where it left nothing to admit, which ends the expansion.
         """
         memory_cap = sel.get("memory_admit_cap")
-        round_bound = (
+        bound = (
             self.tighten
             and memory_cap is not None
             and memory_cap < sel.get("n_candidates", 0)
             and (admit_target is None or memory_cap < admit_target)
         )
+        round_bound = bound and sel.get("memory_cap_reason") != "eigensolve"
         self._streak = self._streak + 1 if round_bound else 0
         self.observed = self.observed or round_bound
-        self.withheld = self.withheld or round_bound
+        self.withheld = self.withheld or round_bound or (bound and sel["n_admitted"] == 0)
         if self.bound or not round_bound or not (memory_cap == 0 or self._streak >= 2):
             return
         self.bound = True
@@ -193,6 +205,49 @@ class MemoryGuard:
     def limited(self):
         """Whether memory kept something out of the basis."""
         return self.withheld
+
+
+class SolveMemory:
+    """What the sparse eigensolves so far have taken, and how large a basis the next one may have.
+
+    A solve takes so many bytes per determinant on top of what the process holds when the expansion starts. How many
+    varies by a factor of two between solves on the same basis: with 22,331 determinants of CrI3 one took 38 MiB and
+    another 79, depending on how long it iterates. So the next one is priced at the most that any solve has taken on a
+    basis at least a third as large. (On a much smaller one, what does not grow with the basis would count as well.)
+
+    The expansions of one sector share an object. One that continues a class starts on a large basis and has only a
+    first solve of its own to go by.
+
+    What a solve took only shows if freed memory was handed back to the system before it. Otherwise the solve refills
+    that first, and seems to take nothing.
+
+    The Krylov store is left out of what was measured and priced on its own: it follows the number of states asked
+    for, which may multiply from one cycle to the next, and the matrix does not.
+
+    Every argument is the same on all ranks, and so is the answer.
+    """
+
+    def __init__(self):
+        self._held = 0
+        self._budget = np.inf
+        self._solves = []
+
+    def start(self, held_bytes, budget_bytes):
+        """An expansion starts, in a process that holds ``held_bytes`` and may take ``budget_bytes``."""
+        self._held, self._budget = held_bytes, budget_bytes
+
+    def note(self, n_dets, peak_bytes, krylov_bytes):
+        """Record a solve on ``n_dets`` determinants: the resident set it peaked at, and its Krylov store."""
+        self._solves.append((n_dets, (peak_bytes - krylov_bytes - self._held) / n_dets))
+
+    def largest_basis(self, n_dets, krylov_per_det):
+        """The largest basis whose solve is expected to stay inside the budget, seen from one of ``n_dets``
+        determinants and with a Krylov store of ``krylov_per_det`` bytes per determinant; ``inf`` when that cannot
+        be told."""
+        taken = [per_det for n, per_det in self._solves if 3 * n >= n_dets]
+        # A solve that did not need its whole store may have taken less than the store's price: count the store alone.
+        per_det = max(0.0, *taken) + krylov_per_det if taken else 0.0
+        return (self._budget - self._held) / per_det if per_det > 0 else np.inf
 
 
 class CapRefiner:

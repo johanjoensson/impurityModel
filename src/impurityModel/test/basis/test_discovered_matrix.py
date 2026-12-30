@@ -17,8 +17,8 @@ import pytest
 from mpi4py import MPI
 
 from impurityModel.ed.DistributedSparseMatrix import DistributedSparseMatrix
-from impurityModel.ed.ManyBodyUtils import ManyBodyState, applyOp
-from impurityModel.test.basis.test_sparse_matrix_build import _N_BYTES, _all_dets, _operator
+from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant, applyOp
+from impurityModel.test.basis.test_sparse_matrix_build import _N_BYTES, N_ORB, _all_dets, _operator
 from impurityModel.test.support.comms import COMMS
 
 WIDTH = 2
@@ -124,6 +124,65 @@ def test_one_application_per_admitted_key_in_any_arrival_order(comm):
     reference = _matrix(op, comm, mine)
     assert reference.n_applied == len(mine)
     assert mat.nnz == reference.nnz
+
+
+@pytest.mark.parametrize("comm", COMMS)
+def test_new_rows_take_the_next_slots_and_no_older_slot_moves(comm):
+    """One ``grow`` registers its own new columns first, in key order, and then what their images reach. A stored entry
+    names its row by slot, so a slot that moved would silently relabel old columns."""
+    op = _operator()
+    admitted = _admitted(30)
+    mat = DistributedSparseMatrix(op, chunks_per_state=1, comm=comm)
+    known = []
+    for part in (admitted[:3], admitted[3:11], admitted[11:]):
+        fresh = sorted(set(_owned(part, comm)) - set(known))
+        reached = {k for d in part for k in applyOp(op, ManyBodyState({d: 1.0}), cutoff=0).keys()}
+        mat.grow(_owned(part, comm))
+        now = mat.keys_of(np.arange(mat.n_k_local))
+        n = len(known) + len(fresh)
+        assert now[:n] == known + fresh
+        assert sorted(now[n:]) == sorted(set(_owned(sorted(reached), comm)) - set(now[:n]))
+        known = now
+        np.testing.assert_array_equal(mat.key_slots(known), np.arange(len(known)))
+
+
+def test_the_number_of_words_per_determinant_changes_nothing_but_the_keys(monkeypatch):
+    """The same operator with its orbitals spread over three words. The spread keeps their order, so key order, signs
+    and every slot stay as they are, and all tables must come out identical."""
+    monkeypatch.setenv("MATVEC_APPLY_PLAN", "0")  # a plan lists the elements of a column in an order of its own
+
+    def spread(o):
+        return o % 4 + 64 * (o // 4)
+
+    narrow = _operator()
+    wide = ManyBodyOperator({tuple((spread(o), k) for o, k in t): v for t, v in narrow.to_dict().items()})
+    dets = _admitted(40)
+    wide_dets = []
+    for d in dets:
+        words = [0, 0, 0]
+        for o in range(N_ORB):
+            if d[0] >> (63 - o) & 1:
+                words[spread(o) // 64] |= 1 << (63 - spread(o) % 64)
+        wide_dets.append(SlaterDeterminant(tuple(words)))
+    one = DistributedSparseMatrix(narrow, chunks_per_state=1, batch=50)
+    three = DistributedSparseMatrix(wide, chunks_per_state=3, batch=50)
+    for part in (slice(0, 15), slice(10, 40)):
+        one.grow(dets[part])
+        three.grow(wide_dets[part])
+    assert len(one._segments) > 4, "the fixture must span several batches"
+    for a, b in (
+        (one.sorted_k()[1], three.sorted_k()[1]),
+        (one._k_pslot, three._k_pslot),
+        (one._p_kslot, three._p_kslot),
+    ):
+        np.testing.assert_array_equal(a, b)
+    for (c0, indptr, packed, data), (c1, indptr_3, packed_3, data_3) in zip(
+        one._segments, three._segments, strict=True
+    ):
+        assert c0 == c1
+        np.testing.assert_array_equal(indptr, indptr_3)
+        np.testing.assert_array_equal(packed, packed_3)
+        np.testing.assert_array_equal(data, data_3)
 
 
 @pytest.mark.mpi
@@ -345,6 +404,8 @@ def test_dropping_the_frontier_keeps_the_p_rows_bitwise_and_needs_no_translation
     chunk boundaries; ``sorted_slots`` the single segment a freeze's sort leaves."""
     from impurityModel.ed import DistributedSparseMatrix as dsm
 
+    monkeypatch.setenv("MATVEC_APPLY_PLAN", "0")  # bitwise: the stored entries on both sides of the drop
+
     op = _operator()
     admitted = _admitted(150)
     mine = _owned(admitted, comm)
@@ -358,6 +419,7 @@ def test_dropping_the_frontier_keeps_the_p_rows_bitwise_and_needs_no_translation
     assert mat._gather_tables("P")[4], "the fixture must need the translation before the drop"
     X = _x_of(mat.p_keys())
     before = mat.matvec(X, rows="P").copy()
+    all_before = mat.matvec(X, rows="all")[mat.p_to_k_slot()]
     keys_before = [_key(k) for k in mat.p_keys()]
     diag_before = np.array(mat.k_diagonal()[mat.p_to_k_slot()])
     p_diag_before = mat.diagonal()
@@ -374,7 +436,7 @@ def test_dropping_the_frontier_keeps_the_p_rows_bitwise_and_needs_no_translation
     np.testing.assert_array_equal(mat.key_slots(mat.p_keys()), np.arange(mat.n_p_local))
     assert mat.nnz == p_nnz, "only the entries outside P may go"
     np.testing.assert_array_equal(mat.matvec(X, rows="P"), before)
-    np.testing.assert_array_equal(mat.matvec(X, rows="all"), before)
+    np.testing.assert_array_equal(mat.matvec(X, rows="all"), all_before)
     np.testing.assert_array_equal(mat.k_diagonal(), diag_before)
     np.testing.assert_array_equal(mat.diagonal(), p_diag_before)
 

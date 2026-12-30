@@ -14,8 +14,12 @@ import pytest
 from mpi4py import MPI
 
 from impurityModel.ed import config, groundstate, gs_ensemble
-from impurityModel.ed.cipsi_solver import _memory_growth_bound
+from impurityModel.ed.cipsi_budget import SolveMemory
+from impurityModel.ed.cipsi_solver import CIPSISolver, _memory_growth_bound
+from impurityModel.ed.eigensolvers import Within
 from impurityModel.ed.memory_estimate import DEFAULT_MEMORY_SAFETY
+from impurityModel.test.support.comms import COMMS
+from impurityModel.test.support.cubic_d_shell import cubic_d_shell
 
 
 @pytest.fixture(autouse=True)
@@ -79,6 +83,28 @@ def test_the_expand_call_site_passes_the_budget():
     # only warns. Omitting the argument would silently default to "tighten" on that path.
     n_policy = src.count("memory_policy=_memory_policy(truncation_threshold)")
     assert n_policy == 1, f"{n_policy} places pass the cap's memory policy; one is expected"
+
+
+@pytest.mark.parametrize("comm", COMMS)
+def test_the_expansions_of_a_sector_share_one_record_of_their_eigensolves(comm, monkeypatch):
+    """Each has few solves of its own to go by. Another sector is another operator, and gets a record of its own."""
+    records, real = [], CIPSISolver.expand
+
+    def spy(self, *args, **kwargs):
+        records[-1].append(kwargs.get("solve_memory"))
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(CIPSISolver, "expand", spy)
+    _h, h_op, impurity, baths = cubic_d_shell(n_bath_sets=1)
+    for _ in range(2):
+        records.append([])
+        groundstate.solve_sector(
+            h_op, impurity, baths, {0: 8}, tau=0, chain_restrict=False, dense_cutoff=1000, manifold=Within(1e-3),
+            comm=comm, verbose=False,
+        )  # fmt: skip
+    first, second = (set(map(id, of_sector)) for of_sector in records)
+    assert min(map(len, records)) > 2, "the classes and the thermal window"
+    assert isinstance(records[0][0], SolveMemory) and len(first) == len(second) == 1 and first != second
 
 
 # ---------------------------------------------------------------------------------------

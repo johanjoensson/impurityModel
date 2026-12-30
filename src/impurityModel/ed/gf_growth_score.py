@@ -267,6 +267,11 @@ class GrowthScorer:
         last = max(self.last_active or 0, self.last_rise or 0)
         return self.blocks - last >= max(PT2_QUIET_BLOCKS, last)
 
+    @property
+    def nbytes(self):
+        """What the accumulator holds on this rank."""
+        return 0 if self.acc is None else self.acc.nbytes
+
     def release(self):
         """Drop the accumulator, the stash, the queue and the coefficient lists (GBs on a large unit); the counters
         the report reads stay."""
