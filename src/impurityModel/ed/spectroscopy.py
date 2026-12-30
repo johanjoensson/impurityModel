@@ -19,7 +19,6 @@ import numpy as np
 
 from impurityModel.ed import config
 from impurityModel.ed.block_structure import BlockStructure
-from impurityModel.ed.causality import UnphysicalGreensFunctionError
 from impurityModel.ed.gf_units import gf_run_scope
 from impurityModel.ed.groundstate import GS_DE2_MIN, GS_E_PT2_TOL
 from impurityModel.ed.gs_connectivity import measure_gs_connectivity
@@ -38,7 +37,7 @@ from impurityModel.ed.memory_estimate import resolve_cap_policy
 from impurityModel.ed.model import load_model
 
 # Local stuff
-from impurityModel.ed.mpi_root import raise_together
+from impurityModel.ed.mpi_root import on_every_rank
 from impurityModel.ed.observables import shell_column_slices, shell_index_of_orbitals
 from impurityModel.ed.options import SolverOptions
 from impurityModel.ed.sector_ensemble import resolve_mixed_valence
@@ -660,23 +659,22 @@ def spectroscopy_from_ground_state(sgs, *, verbosity=V_RESULT, release=False):
         member_results[member.realised_index] = spectra_of(member.es, member.states, member.basis)
         if release:
             gs.release(member, by="spectroscopy_from_ground_state")
-    failure = None  # a rank-0 verdict: raising on rank 0 alone would leave the others in the Barrier below
-    if len(member_results) == 1:  # one member: its spectra are the file
-        datasets = member_results[0]
-    else:
-        datasets = {}
-        if rank == 0:
-            try:
-                weights = [m["weight"] for m in ensemble["members"]]
-                datasets = merge_spectra_datasets(member_results, weights)
-                if len(weights) > 1:  # one member: the file is the one-sector file, bit for bit
-                    datasets["ensemble/weights"] = np.asarray(weights)
-                    datasets["ensemble/e0"] = np.asarray([m["e0"] for m in ensemble["members"]])
-                    datasets["ensemble/total"] = np.asarray([m["total"] for m in ensemble["members"]])
-            except Exception as exc:
-                failure = f"merging the sector-ensemble spectra failed: {exc!r}"
 
-    raise_together(comm, failure, UnphysicalGreensFunctionError)
+    def merged():
+        """The spectra file's datasets on rank 0, ``{}`` elsewhere."""
+        if len(member_results) == 1:  # one member: its spectra are the file, bit for bit
+            return member_results[0]
+        if rank != 0:
+            return {}
+        weights = [m["weight"] for m in ensemble["members"]]
+        datasets = merge_spectra_datasets(member_results, weights)
+        if len(weights) > 1:
+            datasets["ensemble/weights"] = np.asarray(weights)
+            datasets["ensemble/e0"] = np.asarray([m["e0"] for m in ensemble["members"]])
+            datasets["ensemble/total"] = np.asarray([m["total"] for m in ensemble["members"]])
+        return datasets
+
+    datasets = on_every_rank(comm, merged)
     if comm is not None:
         comm.Barrier()
     report("\nDone.", level=V_RESULT)

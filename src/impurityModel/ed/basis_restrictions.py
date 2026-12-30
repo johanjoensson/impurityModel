@@ -49,10 +49,9 @@ from impurityModel.ed.symmetries import coupling_edge_weights, weighted_parts
 #     ``a(o) = exp(-dist(o))`` from :func:`_impurity_coupling_distance` (``dist`` accumulates
 #     ``-log(|h_ij|/h_max)`` along the chain, so ``a(o)`` is the product of couplings from the
 #     impurity to ``o`` -- built from the block off-diagonal hopping terms): a strongly-coupled
-#     HEAD (``a >= free_cutoff``, unrestricted), an INTERMEDIATE band capped at
+#     HEAD (``a >= coupling_cutoff``, unrestricted), an INTERMEDIATE band capped at
 #     ``CHAIN_INTERMEDIATE_MAX_EXCITATIONS`` excitations, and a DEEP zone (``a < freeze_cutoff``)
-#     capped at ``CHAIN_DEEP_MAX_EXCITATIONS``. ``free_cutoff`` is ``COUPLING_CUTOFF_DEFAULT``
-#     (today's freeze boundary); ``freeze_cutoff`` is auto-calibrated to the amplitude cutoff as
+#     capped at ``CHAIN_DEEP_MAX_EXCITATIONS``. ``freeze_cutoff`` is auto-calibrated to the amplitude cutoff as
 #     ``slater_weight_min ** CHAIN_FREEZE_WEIGHT_EXPONENT``. The GF/Lanczos path has no amplitude
 #     ranking of the determinants it generates, so this a-priori pruning is what keeps the deep
 #     chain out of its basis; see doc/plans/restrictions_redux.md.

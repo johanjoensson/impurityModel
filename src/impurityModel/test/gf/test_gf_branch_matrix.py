@@ -17,7 +17,7 @@ Factors
              the support freeze off (``gf_switches``): their sectors close, and the freeze would hand them to the
              array kernel the other value of this factor already covers
 ``group``    ``gf_units._EIGENSTATE_GROUP`` 1 or 2 (stack thermal states into one recurrence)
-``reort``    none / partial / full
+``reort``    local / full
 ``mesh``     Matsubara only / real axis only / both
 ``model``    ``nb1`` (small sectors: the dense <500 array branch) / ``nb2`` (792-det
              excited sectors: the array *operator* branch)
@@ -148,7 +148,6 @@ def _run_cell(cell):
             occ_cutoff=1e-12,
             slaterWeightMin=0.0,
             sparse=cell["sparse"],
-            num_wanted=N_STATES,
             # the sparse cells want the plain, unpruned sparse Lanczos kernel
             gf_prune_tol=0.0 if cell["sparse"] else None,
         )

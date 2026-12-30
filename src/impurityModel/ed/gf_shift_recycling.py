@@ -1,13 +1,12 @@
 """Sector-cache and shift-recycled Krylov resolvent solvers for the Green's-function chain.
 
-Split out of :mod:`greens_function` (which re-exports everything here for backwards
-compatibility): :class:`SectorResolventCache` (dense spectral cache over a closed H-sector)
+:class:`SectorResolventCache` (dense spectral cache over a closed H-sector)
 and :class:`KrylovShiftedResolvent` (one distributed block-Lanczos recurrence serving every
 shift of a fixed right-hand side) are the two tiers ahead of the per-point BiCGSTAB/GMRES
-fallback in the RIXS R1 solver chain (see ``spectra._R1SolverChain``) and are used directly
+fallback in the RIXS R1 solver chain (see ``rixs._R1SolverChain``) and are used directly
 by callers that need a resolvent over many shifts of the same seed block.
 
-Depends on :mod:`gf_primitives` (``_CappedBasisProxy``, ``_distributed_seed_qr``,
+Depends on :mod:`gf_primitives` (``SupportPolicy``, ``_distributed_seed_qr``,
 ``_trim_blocks``) but not on :mod:`greens_function` or :mod:`gf_convergence`.
 """
 
@@ -37,10 +36,9 @@ def _sector_dense_max(n_live_caches=1, comm=None):
     derived so the whole live set fits in a quarter of the available per-rank memory.
 
     ``n_live_caches`` is how many caches will be **alive at once**, which is not always one:
-    :func:`rixs.calc_map_cartesian` keeps one ``SectorResolventCache`` per thermal eigenstate in
+    :func:`rixs.calc_tensor_map` keeps one ``SectorResolventCache`` per thermal eigenstate in
     its ``r1_caches`` dict, plus ``r2_cache``, and none is ever evicted. Deriving the cap as if a
-    single cache existed therefore under-counts the live total by that factor -- with 10 retained
-    eigenstates the budget it is sized against is already spent ~3.5x over. The peak is
+    single cache existed would under-count the live total by that factor. The peak is
     ``(n_live - 1)`` retained eigenvector matrices plus the 3 arrays of the build in progress:
 
         N = sqrt(0.25 * available / ((n_live + 2) * 16))
@@ -642,7 +640,7 @@ class KrylovShiftedResolvent:
         contract as :func:`gf_solvers.block_Green_sparse`. ``retained_size`` is the global
         determinant count the recurrence ran on, or ``None`` when it was not tracked. That
         distinction matters here for the same reason it does there: the recurrence runs on
-        ``_CappedBasisProxy`` only under a finite cap, and only the proxy counts the
+        ``SupportPolicy`` only under a finite cap, and only the proxy counts the
         determinants the matvec discovers -- ``basis.size`` is left at the right-hand side's
         support, so reading it back would report the seed, not the Krylov space.
 

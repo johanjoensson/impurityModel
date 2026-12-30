@@ -120,7 +120,7 @@ class _OccupationContext:
     spin_layout: object = None
     #: As :class:`_SectorContext`.
     seed_window: object = None
-    #: As :class:`_SectorContext`: where the cap ladder records the cap it settled on (P10).
+    #: As :class:`_SectorContext`.
     cap_ledger: object = None
 
     def __post_init__(self):
@@ -180,9 +180,8 @@ def _prepare_occupation_context(model, basis, solver, *, comm, verbosity=0, cap_
     # solves (review J1; see the module warning).
 
     truncation_threshold = basis.truncation_threshold
-    # As `_prepare_sector_context`: provenance decides whether the cap may be recalibrated.
-    # Recalibration (the cap ladder) is only for a cap the caller left to memory; `unlimited` and
-    # a set number are instructions. Broadcast, though derived from a replicated input.
+    # As in `_prepare_sector_context`: only a cap left to memory is calibrated; `unlimited` and a set number
+    # are instructions. Broadcast, though derived from a replicated input.
     cap_from_memory = comm.bcast(CapPolicy.coerce(truncation_threshold).source == "auto", root=0)
     # The one resolver every driver uses: the same ground-state-only sizing, safety and
     # GS_NUM_WANTED as calc_selfenergy, so the dc is found at the determinant budget the
@@ -537,10 +536,7 @@ def fixed_occupation_dc(
         dc_rec["e_pt2_tol"] = ctx.e_pt2_tol
         with _dc_search_trace("fixed-occupation", comm, rank, width_tol=occ_width_tol, report=search_report):
             # Same calibration as the gap criterion, against this criterion's own tolerance. Only
-            # when the cap defaulted -- an explicit truncation_threshold is the caller's
-            # instruction. Measured on nio_5peeled, this criterion's answer was identical to six
-            # decimals across caps 500/2000/8000, so it should settle on the first rung -- the
-            # ladder costs a couple of cheap evaluations to establish that rather than assuming it.
+            # when the cap defaulted -- an explicit truncation_threshold is the caller's instruction.
             if ctx.cap_from_memory:
 
                 def _clear_occupation_caches():
@@ -561,15 +557,10 @@ def fixed_occupation_dc(
                     verbose=verbose,
                     rank=rank,
                 )
-                # Cleared unconditionally, unlike the gap criterion's cache-reuse fix -- there is
-                # nothing here to keep. `_evaluate_occupation_and_energy_at_mu` holds no cache of
-                # its own (every call solves the ground state afresh), and `occupation_at`/
-                # `sector_at` are written only by `occupation_observable`, which the ladder calls
-                # directly and bypasses. So the rung's ground state is already gone by the time
-                # this runs regardless of what these two dicts hold; left open deliberately
-                # (91109b8), since closing it would mean seeding `_solve_dc_shift`'s own cache
-                # with the ladder's last rung -- an API change on the search all three criteria
-                # share, not a decision local to this loop.
+                # Cleared unconditionally, unlike in the gap criterion: there is nothing here to keep.
+                # `_evaluate_occupation_and_energy_at_mu` holds no cache of its own (every call solves the
+                # ground state afresh), and `occupation_at`/`sector_at` are written only by
+                # `occupation_observable`, which the calibration bypasses.
                 _clear_occupation_caches()
 
             def search(width_tol, continuous):

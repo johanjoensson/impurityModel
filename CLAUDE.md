@@ -21,7 +21,7 @@ the mode, which is why there are none):
 
 | mode | what it is for |
 |---|---|
-| `release` (default) | `-O3 -march=native -ffast-math`. Fastest. Not portable off this CPU, and `-ffast-math` may let the compiler drop NaN/Inf guards. |
+| `release` (default) | `-O3 -march=native` and the reassociation part of `-ffast-math`, without `-ffinite-math-only`, so NaN/Inf guards stay. Fastest. Not portable off this CPU. |
 | `debug` | `boundscheck`/`initializedcheck` on at `-O1 -g`. **The only build that catches an out-of-bounds kernel access** — otherwise such a read just returns whatever is there (measured: `1.4e-309`, a subnormal that looks like a plausible number). |
 | `safe` | `-O3` only. For heterogeneous clusters, and to reproduce pre-2026-09 numerics. |
 
@@ -33,7 +33,7 @@ notice a directive change, so `setup.py` records the mode in `src/cython/.build-
 forces regeneration when it differs. Without that, switching modes silently keeps the old one.
 
 Editing anything under `src/cython/` requires re-running the pip install to recompile.
-Extras: `.[dev]` (pytest, pytest-mpi, black, ruff, mypy, cython-lint), `.[doc]` (Sphinx).
+Extras: `.[dev]` (pytest, pytest-mpi, black, ruff, mypy), `.[doc]` (Sphinx).
 
 ## Test gate
 
@@ -123,7 +123,7 @@ import Python modules at runtime.
   to 2048 B and dies from 2064 B up, and the non-`IN_PLACE` form passes everywhere.
   MPICH 4.2.2 passes every cell, so this reproduces on CI and on no local machine.
   Reduce into the destination buffer instead — it is both safe and one copy cheaper
-  (`DistributedSparseMatrix.pyx`'s `apply`, `_block_ops.pxi`'s `block_apply`).
+  (`DistributedSparseMatrix.apply`, `_block_ops.pxi`'s `block_apply`).
 - Env knobs are re-read on each rank, so a knob that differs between ranks steers ranks into different
   collectives. Every public entry calls `config.assert_uniform(comm)` on the comm its collectives run on
   (it raises on every rank, naming the knob); a new entry must too, and a knob that may legitimately differ
@@ -134,14 +134,13 @@ import Python modules at runtime.
 
 ## Conventions
 
-- Formatting: black (line length 120, target py311) + cython-lint via pre-commit;
+- Formatting: black (line length 120, target py311) via pre-commit;
   ruff/mypy via `make check` (configs in `pyproject.toml`/`setup.cfg`).
-- **Never write `x[-1]` in `src/cython/`.** Every kernel there carries a module-wide
-  `# cython: ... wraparound=False ...` header, which applies to plain `def` functions too:
+- **Never write `x[-1]` in `src/cython/`.** `setup.py` compiles every kernel there with
+  `wraparound=False`, which applies to plain `def` functions too:
   on an inferred ndarray, `x[-1]` reaches numpy as `-1 - len(x)` and raises `IndexError`
   (or, on a slice, silently addresses the wrong rows). Spell it `x[len(x) - 1]` /
-  `x[x.shape[0] - 1]` — the idiom the kernels already use. This has landed twice: once in
-  a perf pass, and again when `robust_svd` and `calculate_thermal_gs` took out 21 tests.
+  `x[x.shape[0] - 1]` — the idiom the kernels already use. This has landed twice.
 - Docstrings: numpy style (Sphinx napoleon).
 - Commits: small, single-concern steps (see the R-numbered history on this branch);
   refactors move code verbatim and keep every commit green on the test gate.

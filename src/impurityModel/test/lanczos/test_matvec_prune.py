@@ -16,7 +16,7 @@ from mpi4py import MPI
 from impurityModel.ed import spectra
 from impurityModel.ed.BiCGSTAB import _make_matmat, block_bicgstab
 from impurityModel.ed.BlockLanczosCore import apply_and_redistribute, block_apply, matvec_cut_after_sum
-from impurityModel.ed.gf_primitives import _CappedBasisProxy
+from impurityModel.ed.gf_primitives import SupportPolicy
 from impurityModel.ed.gf_solvers import block_Green
 from impurityModel.ed.gf_units import enumerate_gf_units
 from impurityModel.ed.greens_function import calc_G
@@ -29,13 +29,8 @@ _IMP = {0: [[0, 1]]}
 _BATHS = ({0: [[2, 3]]}, {0: [[4, 5]]})
 
 # Cutoffs at which this model's H v has rows whose per-rank partials fall below the cutoff while
-# their sums do not, at 2, 3 and 4 ranks and in both forms (before_sum then loses them; checked below).
+# their sums do not, at 2, 3 and 4 ranks and in both forms (a cut before the sum loses them; checked below).
 _CUTOFFS = (0.4, 0.7)
-
-
-@pytest.fixture(autouse=True)
-def _knob_unset(monkeypatch):
-    monkeypatch.delenv("MATVEC_PRUNE", raising=False)
 
 
 def _det(occupied):
@@ -153,7 +148,7 @@ def _initial_keys():
 def _capped_matvec(cutoff, cap, comm=None):
     """One matvec through a capping proxy (redistribute=True, as BiCGSTAB/GMRES
     call it on a capped unit), the input rows split over ``comm``'s ranks by position."""
-    proxy = _CappedBasisProxy(Basis(_IMP, _BATHS, initial_basis=_initial_keys(), verbose=False, comm=comm), cap=cap)
+    proxy = SupportPolicy(Basis(_IMP, _BATHS, initial_basis=_initial_keys(), verbose=False, comm=comm), cap=cap)
     states = _states() if comm is None else _my_share(_states(), comm)
     out = apply_and_redistribute(_siam_6(), ManyBodyState.from_states(states), proxy, cutoff, True)
     rows = _rows(out) if comm is None else _gathered(_rows(out), comm)
@@ -200,9 +195,9 @@ def test_a_capping_proxy_admits_the_same_rows_on_any_layout(cutoff, cap):
 
 
 def _frozen_matvec(cutoff, comm=None, n_chunks=1):
-    """One matvec through a proxy frozen at its initial content (the BiCGSTAB/GMRES ``_frozen_proxy`` shape)."""
+    """One matvec through a policy frozen at its initial content."""
     initial = _initial_keys()
-    proxy = _CappedBasisProxy(Basis(_IMP, _BATHS, initial_basis=initial, verbose=False, comm=comm), cap=len(initial))
+    proxy = SupportPolicy(Basis(_IMP, _BATHS, initial_basis=initial, verbose=False, comm=comm), cap=len(initial))
     assert proxy.frozen
     states = _states() if comm is None else _my_share(_states(), comm)
     out = apply_and_redistribute(_siam_6(), ManyBodyState.from_states(states), proxy, cutoff, True, n_chunks)
@@ -217,7 +212,7 @@ def test_a_frozen_proxy_applies_through_the_filter_of_its_support(monkeypatch, c
     comm = MPI.COMM_WORLD
     filtered, proxy = _frozen_matvec(cutoff, comm, n_chunks)
     assert proxy.apply_filter is not None
-    monkeypatch.setattr(_CappedBasisProxy, "apply_filter", property(lambda self: None, lambda self, v: None))
+    monkeypatch.setattr(SupportPolicy, "apply_filter", property(lambda self: None, lambda self, v: None))
     unfiltered, _ = _frozen_matvec(cutoff, comm, n_chunks)
     assert filtered
     _assert_rows_match(filtered, unfiltered)
@@ -359,7 +354,7 @@ def _many_term_op():
 
 
 def _seed_columns(comm, cutoff):
-    """Every unit's seed columns, summed over the ranks (so a before_sum run's partials add up too)."""
+    """Every unit's seed columns, summed over the ranks."""
     psis, basis = (_states(), None) if comm is None else (_my_share(_states(), comm), _distributed(comm))
     _units, unit_seeds, _windows = enumerate_gf_units(
         [([_many_term_op()], 0.1)], psis, [None], None, cutoff, basis=basis

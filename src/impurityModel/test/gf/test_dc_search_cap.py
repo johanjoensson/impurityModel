@@ -1,28 +1,13 @@
 """Unit tests for :func:`impurityModel.ed.dc_search.resolve_cap_at_max`.
 
-The DC criteria's own sector expansions saturate whatever determinant cap they are given (the
-``GS_DE2_MIN`` selection does not converge in size, it keeps admitting until the budget stops
-it), so cost is linear in the cap while the criterion's own answer is not. Ported from branch
-``DC_gap_perf`` (``f61bfaa``/``91109b8``, ``doc/plans/dc_smo_performance.md``'s Phase 5) as
-pure-Python synthetic-sequence tests: what is under test is the stopping rule, which has nothing
-to do with what a rung costs, so no eigensolver or MPI communicator is involved here.
+What is under test is the rule that picks the determinant cap: run at the ceiling, ask whether it
+stopped any sector, and if so run once more at half the cap. It has nothing to do with what an
+evaluation costs, so no eigensolver or MPI communicator is involved here.
 """
 
 import pytest
 
 from impurityModel.ed.dc_search import resolve_cap_at_max
-
-
-def _ladder(values):
-    """A ``quantity(cap)`` returning ``values`` in order, plus the caps it was asked for."""
-    seen = []
-
-    def quantity(cap):
-        seen.append(cap)
-        return values[min(len(seen) - 1, len(values) - 1)]
-
-    return quantity, seen
-
 
 # ---- run at the ceiling, ask whether it bound ------------------------
 
@@ -30,7 +15,7 @@ def _ladder(values):
 def test_an_unbound_expansion_needs_exactly_one_evaluation():
     """The whole point of the strategy: `truncation_report is None` means the expansion ran out of
     candidates above `de2_min`, not out of budget, so its basis is already the one any larger cap
-    would build. No ladder rung can move that answer, so none is paid for."""
+    would build. No other cap can move that answer, so none is tried."""
     seen = []
     cap, drift, rungs, status = resolve_cap_at_max(
         lambda c: (seen.append(c), 1.0)[1], 1e-2, memory_cap=512_000, bound_probe=lambda: False
@@ -42,7 +27,7 @@ def test_an_unbound_expansion_needs_exactly_one_evaluation():
 
 def test_a_bound_expansion_buys_one_half_rung_to_measure_the_drift():
     """When the cap *did* bind you learn "possibly unconverged" but not by how much -- so exactly
-    one extra rung at half the cap puts a measured number on it. Two evaluations, not a ladder."""
+    one extra evaluation at half the cap puts a measured number on it."""
     values = {512_000: 1.0, 256_000: 1.004}
     seen = []
     cap, drift, _rungs, status = resolve_cap_at_max(
@@ -72,7 +57,7 @@ def test_an_absent_probe_is_read_as_bound_not_as_converged():
 
 def test_the_cap_halves_when_the_ceiling_cannot_be_evaluated():
     """`memory_cap` is a prediction. A MemoryError retreats by halving rather than failing the
-    search outright -- the graceful-degradation property the ascending ladder had for free."""
+    search outright."""
     seen = []
 
     def quantity(cap):

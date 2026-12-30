@@ -41,7 +41,7 @@ from impurityModel.ed.gf_engine import (
     states_by_group,
 )
 from impurityModel.ed.gf_primitives import (  # noqa: F401  -- re-exported for backward compat
-    _CappedBasisProxy,
+    SupportPolicy,
     _distributed_seed_qr,
     _sanitize_continued_fraction,
     _trim_blocks,
@@ -665,7 +665,7 @@ def _merge_unit_convergence(cstats, conv_stats):
     cstats["n_blocks"] = max(cstats["n_blocks"], conv_stats.get("n_blocks", 0))
 
 
-def _gf_assemble(plan, results, blocks, matsubara_mesh, omega_mesh, es, tau, delta, ensemble_es, num_wanted):
+def _gf_assemble(plan, results, blocks, matsubara_mesh, omega_mesh, es, tau, delta):
     """Reassemble the per-unit results into the thermally averaged ``G`` per block and its diagnostics report.
 
     ``results`` is the full gathered list in global unit order (``None`` off the root rank, where the three
@@ -774,10 +774,7 @@ def _gf_assemble(plan, results, blocks, matsubara_mesh, omega_mesh, es, tau, del
                 gs_realaxis[block_i][:] = combined_real
 
             # --- per-block convergence / consistency diagnostics ---------------------------
-            ensemble = es if ensemble_es is None else ensemble_es
-            diags = [
-                _gfd.check_thermal_weight_cutoff(ensemble, e0, tau, n_returned=len(ensemble), num_wanted=num_wanted)
-            ]
+            diags = []
             block_cap = cap_acc.get(block_i)
             if block_cap is not None:
                 diags.append(
@@ -857,11 +854,9 @@ def get_Greens_function(
     occ_cutoff: float,
     slaterWeightMin: float,
     sparse: bool,
-    num_wanted: int | None = None,
     operator_families=None,
     gf_tol: Optional[float] = None,
     gf_real_tol: Optional[float] = None,
-    ensemble_es=None,
     gf_prune_tol: Optional[float] = None,
     gf_first_shell_tol: Optional[float] = None,
     gf_pt2_tol: Optional[float] = None,
@@ -873,8 +868,7 @@ def get_Greens_function(
 
     Returns ``(gs_matsubara, gs_realaxis, report)`` on the root rank, where ``report`` is a
     :class:`gf_diagnostics.DiagnosticReport` of per-block convergence/consistency checks
-    (``(None, None, None)`` on non-root ranks). ``num_wanted`` is the number of thermal states
-    the eigensolver was asked for, used by the ensemble-truncation check.
+    (``(None, None, None)`` on non-root ranks).
 
     ``gf_tol`` / ``gf_real_tol`` are the block-Lanczos convergence tolerances (relative change of
     ``G``) on every axis / on the real axis only (``None``:
@@ -885,10 +879,6 @@ def get_Greens_function(
     default, :data:`DEFAULT_GF_PRUNE_TOL`, first shell whole; ``0`` switches pruning off, so the unit grows until it
     closes or hits the determinant cap; see :class:`SolverOptions`). ``gf_pt2_tol`` (``None``: off) is the second-order
     growth rule, which replaces the amplitude rule (:class:`SolverOptions`).
-
-    ``ensemble_es`` is the whole thermal ensemble the eigensolver returned, when the caller passes
-    only part of it in ``es`` (``SolverOptions.gf_min_weight``); the ensemble-truncation check
-    judges the eigensolver's output, not the subset. ``None``: ``es``.
 
     ``finished_units`` (a :class:`~impurityModel.ed.restart.FinishedUnits`) holds the results of the units an earlier
     run of the same calculation finished; the others are solved and added to it one by one.
@@ -944,7 +934,7 @@ def get_Greens_function(
         )
 
     results = solve() if finished_units is None else finished_units.complete(_describe_units(plan), solve)
-    return _gf_assemble(plan, results, blocks, matsubara_mesh, omega_mesh, es, tau, delta, ensemble_es, num_wanted)
+    return _gf_assemble(plan, results, blocks, matsubara_mesh, omega_mesh, es, tau, delta)
 
 
 def impurity_operator_family(block):
@@ -1204,10 +1194,7 @@ def save_Greens_function(gs, omega_mesh, label, cluster_label, e_scale=1, tol=1e
     The files go to ``directory``, or the current directory when it is ``None`` -- which is
     where RSPt's interface reads them from, so that stays the default.
 
-    Caller contract: every in-tree caller invokes this only on rank 0 (selfenergy.py's
-    unphysical-result save and scripts/selfenergy.py's ``_save_results``, both already
-    inside a ``rank == 0`` guard), so the prints/file writes below are unconditional --
-    this function itself takes no ``comm`` to gate on.
+    Call it on one rank only: it prints and writes unconditionally.
     """
     n_orb = gs.shape[1]
     axis_label = "-realaxis"

@@ -139,7 +139,7 @@ def test_the_dense_bound_is_unchanged_for_a_single_cache(monkeypatch):
 
 
 def test_the_dense_bound_shrinks_as_more_caches_are_held_live():
-    """`calc_map_cartesian` keeps one `SectorResolventCache` per thermal eigenstate plus the R2
+    """A RIXS map keeps one `SectorResolventCache` per thermal eigenstate plus the R2
     one, and never evicts. Each retains an (N, N) complex eigenvector matrix, so the budget the
     bound was derived against is spent `n_live` times over -- with 10 eigenstates, ~3.5x.
 

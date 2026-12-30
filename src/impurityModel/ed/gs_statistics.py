@@ -717,7 +717,7 @@ def entanglement_partials(state_blocks, es, tau, degeneracy_tol=None):
     the weights). ``None`` (the memory guard tripped) in, ``None`` out.
 
     With ``degeneracy_tol`` the member's degenerate manifolds (:func:`~impurityModel.ed.degeneracy.degenerate_groups`)
-    also get the spectrum of their *mean* RDM, ``manifold_eigvals``: a state inside a manifold has no entropy of its
+    also get the spectrum of their *mean* RDM (``"manifolds"``): a state inside a manifold has no entropy of its
     own (it depends on the basis the solver happened to return), the manifold's mixture has.
     """
     if state_blocks is None:

@@ -1,7 +1,6 @@
 """One function per spectrum.
 
-``simulate_spectra`` used to compute PES, XPS, NIXS, XAS and RIXS in one body. Each is now a
-function of a :class:`SpectraTarget` (one ground-state member plus what every technique needs) and
+Each is a function of a :class:`SpectraTarget` (one ground-state member plus what every technique needs) and
 that technique's own options object, returning its datasets (``{}`` off the root rank):
 
 * :func:`pes_spectrum`  -> ``PS/spectra``

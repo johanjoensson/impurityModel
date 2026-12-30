@@ -112,22 +112,6 @@ def test_dropping_a_manifold_moves_sigma_by_the_order_of_its_weight():
             assert 0.0 < change < 10 * dropped_weight, f"{key}: relative change {change:.3e}"
 
 
-def test_the_truncation_check_judges_the_whole_ensemble(monkeypatch):
-    """With the filter on, ``get_Greens_function`` must still be handed the unfiltered energies."""
-    from impurityModel.ed import selfenergy
-
-    seen = {}
-    real = selfenergy.get_Greens_function
-
-    def recording(*args, **kwargs):
-        seen["es"], seen["ensemble_es"] = list(kwargs["es"]), list(kwargs["ensemble_es"])
-        return real(*args, **kwargs)
-
-    monkeypatch.setattr(selfenergy, "get_Greens_function", recording)
-    _run({"gf_min_weight": 1e-2})
-    assert len(seen["es"]) == 2 and len(seen["ensemble_es"]) == 4
-
-
 # --- the front ends ---------------------------------------------------------------------------------
 
 

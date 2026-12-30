@@ -157,7 +157,7 @@ def _ctx_spec(ctx):
     # `mixed_valence` is passed explicitly to `solve_charge_sector_ensemble`, never through this spec.
     """What decides which state a DC context's solves find, as a :class:`~impurityModel.ed.gs_stage.GroundStateSpec`.
 
-    Built at each solve (like :func:`_ctx_cap_policy`, which it carries) because the cap ladder moves
+    Built at each solve (like :func:`_ctx_cap_policy`, which it carries) because :func:`_calibrate_cap` moves
     ``ctx.truncation_threshold``. The weighted restrictions are the context's built list, passed beside it.
     """
     from impurityModel.ed.gs_stage import GroundStateSpec
@@ -175,7 +175,7 @@ def _ctx_spec(ctx):
 def _ctx_cap_policy(ctx):
     """The :class:`CapPolicy` a DC context's sector solves run under.
 
-    ``ctx.truncation_threshold`` is a plain number the search itself may move (the cap ladder),
+    ``ctx.truncation_threshold`` is a plain number the search itself may move (:func:`_calibrate_cap`),
     so the policy is built at each solve rather than stored: memory may hold the basis below it
     unless the caller set a finite cap, i.e. exactly when ``ctx.cap_from_memory`` or the cap is
     unlimited.
@@ -269,12 +269,10 @@ def _reject_if_memory_bound(ctx, dc_rec, *, rank, allow_memory_bound=False):
     record -- ``dc_cap_bound = yes``, per-sector truncation reports -- and none was wired to the
     verdict.
 
-    Why this and not ``dc_cap_drift`` against ``tol``: drift is the *cap-calibration ladder's*
-    spread, i.e. how far the controlled quantity moved between the rungs that certified the cap.
-    It is silent in exactly this failure -- a run pinned at its seed basis returns the same frozen
-    answer on every rung, so the rungs agree and drift goes to zero -- and it is not populated at
-    all when the cap is resolved at the ceiling. It stays in the record as
-    context; it is not the gate.
+    Why this and not ``dc_cap_drift`` against ``tol``: drift is how far the controlled quantity moved
+    between the cap and half the cap. It is silent in exactly this failure -- a run pinned at its seed
+    basis returns the same frozen answer at every cap, so drift goes to zero -- and it is not measured
+    when no sector was stopped by the cap. It stays in the record as context; it is not the gate.
 
     Why not the raw ``discarded_de2_mass``: ``_admit_top`` computes it as an unnormalized
     ``sum(scores[discarded])``, so it grows with how *many* candidates were dropped rather than
@@ -306,44 +304,28 @@ def _reject_if_memory_bound(ctx, dc_rec, *, rank, allow_memory_bound=False):
 
 
 def _calibrate_cap(ctx, evaluate_at_guess, clear_caches, tol, dc_rec, *, verbose, rank):
-    """Run :func:`dc_search.resolve_cap_at_max` against ``ctx``, and record the
-    result. Shared by :func:`fixed_gap_dc` and :func:`fixed_occupation_dc`, which differ only in
-    *what* they evaluate at ``mu = 0`` and in what a cache-reuse guard needs to clear -- the
-    ladder call itself, the ``dc_cap``/``dc_cap_drift``/``dc_cap_parity`` bookkeeping, and the
-    ``cached_cap`` tracking a cache-reuse guard verifies against were duplicated near-verbatim
-    between the two before this (review of ``6176c4f``, finding 4). Note what this does **not**
-    cover: the ``mu_tol_effective`` truthiness bug that same review found (finding 1/2) was in a
-    *different* duplicated block, ~150 lines further down in each function, where each criterion
-    decides whether its own zero-slope case is a measured answer or a missing one -- unrelated to
-    the cap-calibration bookkeeping this function consolidates. See :func:`_mu_tol_effective` for
-    that duplication instead.
+    """Run :func:`dc_search.resolve_cap_at_max` for ``ctx`` and record the result.
 
-    Only called when ``ctx.cap_from_memory``; an explicit ``truncation_threshold`` is the caller's
-    instruction, never a candidate for recalibration -- checked by the caller, not here, so that a
-    caller skipping this entirely never even imports the closures it would need.
+    Shared by :func:`fixed_gap_dc` and :func:`fixed_occupation_dc`, which differ only in *what* they
+    evaluate at ``mu = 0`` and in which caches they keep. Call it only when ``ctx.cap_from_memory``:
+    an explicit ``truncation_threshold`` is the caller's instruction.
 
     Parameters
     ----------
     evaluate_at_guess : callable
         ``() -> float or None``, the criterion's own controlled quantity at ``mu = 0`` under
-        whatever ``ctx.truncation_threshold`` is current when it is called -- this function sets
-        that before every rung, the callable only has to read it (indirectly, through ``ctx`` and
-        whatever local caches it closes over).
+        whatever ``ctx.truncation_threshold`` is current when it is called; this function sets
+        that before every evaluation.
     clear_caches : callable
-        ``() -> None``. Every cache the criterion keyed by ``mu`` (not by cap), cleared before
-        every rung -- a hit from the previous rung would otherwise answer with another cap's
-        energy. Called by this function on every rung; the caller applies it once more afterward
-        only if it wants an unconditional clear (:func:`fixed_occupation_dc`) rather than the
-        verified keep-or-clear :func:`fixed_gap_dc` applies via this function's return value.
+        ``() -> None``. Clears every cache the criterion keyed by ``mu`` (not by cap). Called before
+        every evaluation: a hit from the previous one would answer with another cap's energy.
 
     Returns
     -------
     (cap, cached_cap) : tuple
         ``cap`` is the accepted cap (already applied to ``ctx.truncation_threshold``).
-        ``cached_cap`` is the cap the caches described when the ladder last called
-        ``evaluate_at_guess`` -- compare it to ``cap`` before deciding whether they may be kept
-        (``cached_cap != cap`` means they must be cleared; verified, not assumed, per 91109b8's
-        history of a bug of exactly the opposite shape).
+        ``cached_cap`` is the cap the caches describe now. When the two differ (half the cap was
+        evaluated last) the caller must clear its caches before it goes on.
     """
     cached_cap = None
 
@@ -354,8 +336,6 @@ def _calibrate_cap(ctx, evaluate_at_guess, clear_caches, tol, dc_rec, *, verbose
         cached_cap = cap
         return evaluate_at_guess()
 
-    # The cap is chosen by running at the ceiling and asking the expansion whether the cap bound it
-    # (`dc_search.resolve_cap_at_max` for why an unbound expansion needs no ladder).
     cap, cap_drift, _rungs, cap_status = resolve_cap_at_max(
         quantity,
         tol,
@@ -423,8 +403,7 @@ class _SectorSolution:
     #: fixed-budget branch engaged (``CIPSISolver.truncation_report is not None``), i.e. the
     #: expansion was stopped by the cap rather than by running out of candidates above
     #: ``de2_min``. This is the exact, per-sector, single-run test for "is the cap the limiting
-    #: factor here", and it is what makes a cap ladder unnecessary in the common case: a sector
-    #: that did **not** bind has already found the basis any larger cap would give it, so its
+    #: factor here": a sector that did **not** bind has already found the basis any larger cap would give it, so its
     #: energy cannot move by raising the cap. Measured on SrMnO3: the N+1 sector self-limits at
     #: 88,164 determinants and returns a bit-identical energy at caps 128k, 256k and 512k, while
     #: N-1 binds at every one of them. Note what it does *not* say: an unbound sector is
@@ -494,7 +473,7 @@ class _SectorContext:
     rank: int
     verbose: bool
     #: The communicator every collective of the search runs on: the sector solves, the broadcasts that
-    #: make their results replicated, and the cap ladder. Set once by :func:`_prepare_sector_context`.
+    #: make their results replicated, and :func:`_calibrate_cap`. Set once by :func:`_prepare_sector_context`.
     comm: object
     #: The cap the memory budget would have allowed, and whether that is where
     #: :attr:`truncation_threshold` came from. Only a memory-derived cap is a candidate for
@@ -506,7 +485,7 @@ class _SectorContext:
     #: The memory sample the cap was resolved against (:class:`~impurityModel.ed.memory_estimate.MemoryBudget`):
     #: every sector solve's policy carries it, so the RSS guard is the same backstop the self-energy solves with.
     memory_budget: object = None
-    #: The calculation's :class:`~impurityModel.ed.memory_estimate.CapLedger`; the cap ladder records the cap it
+    #: The calculation's :class:`~impurityModel.ed.memory_estimate.CapLedger`; :func:`_calibrate_cap` records the cap it
     #: settled on, which is what a later call may not exceed (P10).
     cap_ledger: object = None
     n_center_at: dict | None = None
@@ -715,12 +694,8 @@ class _SectorContext:
         solution = _SectorSolution(
             energy=float(es[0]),
             occupation=float(occupations[0]),
-            # `_solve_sector_core` hangs its solver's `truncation_report` on the basis it returns
-            # (`occupation_search_truncation`) precisely so a caller that never sees the solver can
-            # still tell a cap-limited expansion from a converged one. Read as a bool here: the
-            # report's contents describe *how* the cap bound, which the cap strategy does not need
-            # -- only whether it did. Rank-local until the broadcast below, like everything else
-            # in this constructor.
+            # Read as a bool: the report's contents describe *how* the cap bound, which the choice of the cap
+            # does not need. Rank-local until the broadcast below, like everything else in this constructor.
             cap_bound=cap_ever_hit(sector_solver.truncation_report),
             memory_bound=bool((sector_solver.truncation_report or {}).get("memory_bound", False)),
             residual_pt2=_float_or_none((getattr(sector_solver, "convergence_report", None) or {}).get("residual_pt2")),
@@ -889,12 +864,8 @@ def _prepare_sector_context(
     # against the search's tolerance (:func:`dc_search.resolve_cap_at_max`, wired into
     # :func:`fixed_gap_dc` below). A cap the caller passed explicitly is an instruction.
     #
-    # Broadcast, though it is derived from a replicated input (``basis.truncation_threshold`` is
-    # the same object on every rank): this flag gates the whole cap ladder -- a dozen collective
-    # solves -- and CLAUDE.md's rule against gating a collective on rank-local state is categorical
-    # for a reason. One bool against a CIPSI expansion is a cheap place to honour it.
-    # Recalibration (the cap ladder) is only for a cap the caller left to memory; `unlimited` and
-    # a set number are instructions. Broadcast, though derived from a replicated input.
+    # (`unlimited` is one too.) Broadcast, though it is derived from a replicated input: this flag
+    # decides whether the collective solves of the calibration are run.
     cap_from_memory = comm.bcast(CapPolicy.coerce(truncation_threshold).source == "auto", root=0)
     # The one resolver every driver uses: the same ground-state-only sizing, safety and
     # GS_NUM_WANTED as calc_selfenergy, so the dc is found at the determinant budget the

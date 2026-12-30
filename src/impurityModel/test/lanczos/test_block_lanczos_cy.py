@@ -80,51 +80,6 @@ def test_block_lanczos_cy_eigenvalues_block1():
     np.testing.assert_allclose(np.sort(eigs_T), np.sort(eigvals), atol=1e-10)
 
 
-def create_tight_binding_h_and_basis():
-    import itertools
-
-    from impurityModel.ed.manybody_basis import Basis
-
-    n_sites = 8
-    n_particles = 4
-
-    indices = list(range(n_sites))
-    states = []
-    for c in itertools.combinations(indices, n_particles):
-        s = sum(1 << i for i in c)
-        states.append(s.to_bytes(8, "little"))
-
-    basis = Basis(
-        impurity_orbitals={0: [indices]},
-        bath_states=({0: [[]]}, {0: [[]]}),
-        initial_basis=states,
-        verbose=False,
-    )
-
-    hop = {}
-    for i in range(n_sites - 1):
-        hop[((i, "c"), (i + 1, "a"))] = -1.0
-        hop[((i + 1, "c"), (i, "a"))] = -1.0
-    h_op = ManyBodyOperator(hop)
-
-    return h_op, basis
-
-
-def get_exact_tight_binding_eigenvalues(h_op, basis):
-    """Build full H matrix and diagonalize."""
-    n = len(basis.local_basis)
-    basis_list = list(basis.local_basis)
-    H_mat = np.zeros((n, n), dtype=complex)
-    for j, bj in enumerate(basis_list):
-        psi_j = ManyBodyState()
-        psi_j[bj] = 1.0
-        h_psi_j = h_op.apply(psi_j)
-        for i, bi in enumerate(basis_list):
-            amp = h_psi_j.get(bi)
-            H_mat[i, j] = 0.0 if amp is None else amp[0]
-    return np.sort(np.linalg.eigvalsh(H_mat).real)
-
-
 def test_block_lanczos_cy_orthogonality_none():
     h_op, basis, states, _ = create_diagonal_h_and_basis(6)
 
@@ -233,12 +188,7 @@ def test_converged_views_equivalence():
 def test_block_lanczos_cy_store_krylov_false_matches_tail_of_stored_run():
     """``store_krylov=False``'s contract (_lanczos_step.pxi's budget-exhaustion branch):
     the returned ``Q_basis`` is exactly the last two blocks a ``store_krylov=True`` run
-    would have accumulated, not merely "some" two-block tail.
-
-    R0c gap: this path had no default-run assertion (only the env-gated
-    ``RUN_SLICING_PROBE=1`` probe exercises it, e.g. via ``spectral_bounds`` in
-    test_slicing_probe.py), yet R6 restructures exactly this branch.
-    """
+    would have accumulated, not merely "some" two-block tail."""
     h_op, basis, states, _ = create_diagonal_h_and_basis(6)
     n_iter = 3  # p=2 * 3 blocks = 6 = the fixture's dimension; more would hit invariant_subspace
 

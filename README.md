@@ -27,7 +27,7 @@ this way you can make changes to the code, and they will immediately be included
 
 Optional extras:
 ```bash
-pip install -e '.[dev]'   # test + lint toolchain (pytest, pytest-mpi, black, ruff, mypy, cython-lint)
+pip install -e '.[dev]'   # test + lint toolchain (pytest, pytest-mpi, black, ruff, mypy)
 pip install -e '.[doc]'   # Sphinx documentation toolchain
 ```
 You can also use pip to install directly from github, without cloning the repository (and without being able to edit the code)
@@ -59,12 +59,10 @@ pip install numpy scipy cython "setuptools>=77.0.3" setuptools-scm
 A plain `pip install -e .` (without `--no-build-isolation`) installs these automatically and needs no such preparation.
 
 ##### C++ standards and their implications
-Also, you can specify what
-C++ standard you want to compile with (the code requires at least C++17), for the GCC and Clang compilers the flag is `-std=c++17` (set by default). C++20 includes some
-useful potential optimizations that are turned on if you specify `-std=c++20` (or whatever flag your compiler requires). Finally, if you have access to C++23 the code
-will try to use the `std::flat_map` container (by default it uses the boost flat_map implementation).
+The code requires at least C++17, for the GCC and Clang compilers the flag is `-std=c++17` (set by default). You can ask for a newer standard with `CXXFLAGS`,
+e.g. `export CXXFLAGS=-std=c++20`; the results do not depend on it.
 
-For more detailed information of the code architecture please see [the architecture overiew](doc/architecture_overview.md)
+For more detailed information of the code architecture please see [the architecture overview](doc/architecture_overview.md)
 
 ### Testing
 The code comes with a test suite, to ensure that everything is running properly. To run the serial tests the command is simply `pytest`.
@@ -72,7 +70,7 @@ The code also contains tests that verify that the MPI parallelization is working
 ```bash
 mpiexec -n 2 python -m pytest --with-mpi
 ```
-(replace 2 with however many MPI ranks you want to use; CI runs the suite serially, with 1 rank, and with 2 ranks).
+(replace 2 with however many MPI ranks you want to use; CI runs the suite with 1, 2 and 3 ranks).
 
 Performance benchmarks (timing/profiling, not correctness) are marked `benchmark` and skipped by default. Run them explicitly with `pytest -m benchmark`.
 

@@ -17,7 +17,7 @@ C++/Cython layer needs Boost headers (set `BOOST_ROOT` for a non-standard locati
 C++17 compiler (`CXX` / `CXXFLAGS` are respected). Editing anything under `src/cython/` requires
 re-running the `pip install` to recompile.
 
-Optional extras: `.[dev]` (pytest, pytest-mpi, black, ruff, mypy, cython-lint), `.[doc]`
+Optional extras: `.[dev]` (pytest, pytest-mpi, black, ruff, mypy), `.[doc]`
 (Sphinx). A threaded operator-apply is a compile-time option — install with
 `IMPURITYMODEL_PARALLEL=1` (intended for few-rank-many-core nodes; do **not** combine it with
 one MPI rank per core, which oversubscribes).

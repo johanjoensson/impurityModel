@@ -47,15 +47,7 @@ Steps 3–4 are skipped once the support is frozen.
 
 Plain bases (no cap) get a null policy that only does step 1.
 
-### There is no support settle any more
-
-Earlier versions stopped a sparse unit's growth once the frontier amplitude stayed below a threshold for 16 blocks
-(`gf_settle`, `gf_settle_ratio`, `gf_settle_retry`, `FreezeRule`). It was removed in 2026-11: without pruning it
-degenerated into breadth-first filling of whatever room the cap left, and with pruning it never ran. Callers that
-used it (spectra, off-diagonal and susceptibility Green's functions, any run that did not
-ask for pruning) now get pruned growth at `DEFAULT_GF_PRUNE_TOL` (1e-3), which stops where the amplitude rule says
-the frontier no longer carries weight. `gf_prune_tol = 0` runs the unpruned growth to the cap or to closure. An input
-that still carries a removed option fails with the reader's unknown-key error.
+### A finer selection is no repair
 
 If a self-energy fails the causality check, its block is solved again with the improved estimator
 (`sigma_estimators.ImprovedEstimator`), not with a finer selection. Where the ground state limits the result a finer
@@ -79,15 +71,15 @@ These never add rows; they are left in place on purpose:
 ## Growth registered outside the policy
 
 BiCGSTAB `_SupportTracker.add_states`, RIXS `add_states` and the post-solve `psi2.prune`, and the raw-basis residual
-probes (`residual_blocks`, `boundary_residual`, `_next_shell`). `gf_shift_recycling._expand_to_closure` calls
+probe `boundary_residual`. `gf_shift_recycling._expand_to_closure` calls
 `apply_block` directly; it is serial-only (the caller declines `comm.size > 1`), where cutting before and after the
 sum agree.
 
 ## Where it lives
 
-`gf_primitives.SupportPolicy` (the old `_CappedBasisProxy` name is an alias) holds the three entry points; the one
-recurrence matvec is `apply_and_redistribute` (`src/cython/_block_ops.pxi`), which the block-Lanczos step, the
-BiCGSTAB/GMRES matvec all call. A plain basis is the null policy: redistribute, then cut.
+`gf_primitives.SupportPolicy` holds the three entry points; the one
+recurrence matvec is `apply_and_redistribute` (`src/cython/_block_ops.pxi`), which the block-Lanczos step and the
+BiCGSTAB/GMRES matvec call. A plain basis is the null policy: redistribute, then cut.
 The policy advertises `tracks_support` for callers to read; nothing tests its class. (The Green's-function
 recurrence's own policy, below, also advertises `prunes`.)
 
@@ -100,7 +92,7 @@ recurrence's own policy, below, also advertises `prunes`.)
 | TSQR `Q` prune, BiCGSTAB/GMRES `axpy`/residual/solution prunes | A | inside a step | never add rows |
 | `KrylovShiftedResolvent` `combine` | A | per column | deliberate |
 | BiCGSTAB `_SupportTracker.add_states`, RIXS `add_states`/`psi2.prune` | growth outside the policy | between solves | |
-| `residual_blocks`, `boundary_residual`, `_next_shell` | probes on the raw basis | | read, never register |
+| `boundary_residual` | probe on the raw basis | | reads, never registers |
 | `gf_shift_recycling._expand_to_closure` | direct `apply_block` | serial only | cut before and after the sum agree |
 
 ## The Green's-function recurrence on the discovered-key matrix
@@ -134,18 +126,11 @@ where breadth-first fails there.
 seeds then leaves the growth at once with the status `frozen` (`stop_at_freeze`): the driver restarts from the seeds
 on the final support (the exact block Lanczos of `P H P`) anyway, so the frozen continuation would only be discarded
 (LMO unit 5: 2,066 such blocks after a freeze at block 3, repeated by a 2,080-block restart). Otherwise the growth runs
-until one of the stops in "How every recurrence ends" below. The options `gf_growth_tol` (a looser tolerance for the
-growth monitor) and `gf_growth_quiet` (end the growth after a window of blocks that admitted nothing, default 64) were
-removed in 2026-11 as part of the redesign to one path; the PT2 rule's `quiet` stop and the `stalled` stop replace the
-latter. The unit line prints `growth=<blocks> blk/<s> s, restart=<blocks> blk/<s> s` so a run shows the split.
+until one of the stops in "How every recurrence ends" below. The unit line prints `growth=<blocks> blk/<s> s, restart=<blocks> blk/<s> s` so a run shows the split.
 
-**The admission rule.** One rule: a frontier determinant is admitted when one block's amplitude squared clears
-`gf_prune_tol**2`. The `accumulated` rule (the weight summed over the blocks that reach a determinant) and the `mass`
-rule (a fraction of the step's frontier weight), and the option `gf_prune_rule` that chose between them, were removed
-in 2026-11, as part of the redesign to one admission path. `accumulated` found the support earlier (so a short quiet
-window trimmed less) but is ω-blind like `amplitude`, so it did not address the resonance defect, and it cost a
-deferred-weight store per unit. A deferred determinant that matters at a pole of the bath is recovered by the grow mode
-of the refinement below.
+**The admission rule.** A frontier determinant is admitted when one block's amplitude squared clears
+`gf_prune_tol**2`. An amplitude does not know at which frequency a determinant matters: one that matters only at a
+pole of the bath can be deferred, and is then recovered by the grow mode of the refinement below.
 
 ### Second-order growth (`gf_pt2_tol`, default 1e-3)
 
@@ -204,9 +189,9 @@ the scoring solves are the expense (about 2.7x the breadth-first Green's-functio
 
 ### Defaults
 
-`SolverOptions` leaves both options unset, and an unset option is on
-(`model.DEFAULT_GF_PRUNE_TOL`, `DEFAULT_GF_REFINE_ROUNDS`); `0` is the explicit off. An archive written before the
-options existed reads as off, so a replay of an old run reproduces it.
+`SolverOptions` leaves the options unset, and an unset option is on
+(`options.DEFAULT_GF_PT2_TOL`, `DEFAULT_GF_REFINE_ROUNDS`); `0` is the explicit off. An archive records only the
+options that were set, so a replay runs with today's defaults for the others.
 
 ## The `exhausted` status
 

@@ -600,11 +600,9 @@ def fixed_gap_dc(
                     verbose=verbose,
                     rank=rank,
                 )
-                # Keep the ladder's last rung when it *is* the accepted cap (the normal case:
-                # `resolve_cap_at_max` returns the rung it last evaluated on every
-                # exit path) rather than re-solving mu = 0 for values already in hand. Verified,
-                # not assumed: keeping caches that describe a *different* cap would run the rest
-                # of the search on another cap's energies while the record named the accepted one.
+                # Keep what was solved at mu = 0 when it was solved at the accepted cap. It was not when a
+                # sector was stopped by the cap: half the cap was then evaluated last, and keeping those
+                # caches would run the rest of the search on another cap's energies.
                 if cached_cap != cap:
                     _clear_gap_caches()
 

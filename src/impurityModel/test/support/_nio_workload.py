@@ -42,10 +42,6 @@ def build_selfenergy_inputs(
 ):
     """Construct the ``calc_selfenergy`` keyword arguments for the NiO d-shell workload.
 
-    Mirrors the input construction inside ``selfenergy.get_selfenergy`` but calls
-    ``get_noninteracting_hamiltonian_operator`` with the correct keyword arguments
-    (``get_selfenergy`` currently mis-calls it with a stale positional order).
-
     Parameters
     ----------
     ls : int

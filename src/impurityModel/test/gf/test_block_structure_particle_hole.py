@@ -2,7 +2,7 @@
 
 ``block_structure`` used to mark block ``B`` as the particle-hole image of ``A`` when their first
 moments satisfy ``M_B = -conj(M_A)``, and ``build_full_greens_function`` then filled ``B`` from
-``A`` as ``-conj(G_A)``. Three things were wrong, all after ``_check_gf_physical`` had passed:
+``A`` as ``-conj(G_A)``. Three things were wrong, all after the causality check of ``G`` had passed:
 
 * the scan included the block itself, so a block with ``Re M = 0`` was its own "partner" and its
   G was overwritten with ``-conj(G)``;
@@ -14,7 +14,7 @@ moments satisfy ``M_B = -conj(M_A)``, and ``build_full_greens_function`` then fi
 The detector also only compared first moments and never checked that the interaction is
 particle-hole invariant. Now no block is its own partner, the solver's block structures carry no
 particle-hole relations (those blocks are computed directly), and ``build_full_greens_function``
-rejects them. No production archive in ``impmod_tests`` has a particle-hole pair.
+rejects them. No production run looked at has a particle-hole pair.
 """
 
 import numpy as np

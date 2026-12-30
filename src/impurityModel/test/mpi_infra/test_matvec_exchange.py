@@ -28,7 +28,7 @@ from impurityModel.test.support.lanczos_fixtures import _contiguous_counts_with_
 
 def dest_flags_from_csr_indptr(indptr, counts, offsets):
     """Which destination ranks a ``(global_N, N_local)`` CSR's rows reach, read from its row pointers
-    (a test oracle for the flags ``DistributedSparseMatrix.owner_flags`` reads off the column blocks)."""
+    (a test oracle for the flags ``DistributedSparseMatrix`` reads off its column blocks)."""
     indptr = np.asarray(indptr)
     counts = np.asarray(counts, dtype=np.int64)
     offsets = np.asarray(offsets, dtype=np.int64)

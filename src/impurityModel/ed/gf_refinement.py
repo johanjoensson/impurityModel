@@ -152,8 +152,7 @@ class RefineSpec:
     #: Reject a round whose estimated self-energy error (:func:`sigma_error`) grew on the check shifts; ``False`` keeps
     #: the rule that compares the estimated gain only.
     verify: bool = True
-    #: Grow mode's budget for the mass left out (``None``: :data:`GROW_TOL`). The one-shot re-solve of a block that
-    #: still fails the self-energy check passes a tighter one.
+    #: Grow mode's budget for the mass left out (``None``: :data:`GROW_TOL`).
     grow_tol: Optional[float] = None
     #: The unit's check shifts ``((z, weight, axis), ...)`` in the recurrence's frame (``axis`` 0: real, 1: Matsubara),
     #: filled per unit from ``check_tables``: one :func:`g0_check_shifts` result per block, unsigned.

@@ -1,8 +1,7 @@
 """``KrylovColumnStore``: the TRLM restart continuation's append-only Krylov basis.
 
-The store replaced a ``concat_cols`` of the whole basis per continuation block
-(``doc/plans/trlm_krylov_store_quadratic_copies.md``). These tests pin what that change
-must not lose: the stored columns are exactly the appended ones, in order; the basis is a
+Appending a block must not copy the whole basis (``doc/plans/trlm_krylov_store_quadratic_copies.md``).
+These tests pin the rest of the contract: the stored columns are exactly the appended ones, in order; the basis is a
 view (no per-block copy), and products against it are bit-identical to products against a
 contiguous copy; the buffer survives a same-size restart and grows correctly past its
 capacity; and

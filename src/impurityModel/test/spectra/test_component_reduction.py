@@ -21,14 +21,13 @@ import numpy as np
 import pytest
 
 from impurityModel.ed import lie_algebra
-from impurityModel.ed.lie_algebra import component_symmetry_reduction, extract_tensors
+from impurityModel.ed.lie_algebra import component_symmetry_reduction
 from impurityModel.ed.operator_algebra import c2i
 from impurityModel.ed.spectra import dipole_operators
 
 nBaths = OrderedDict({1: 0, 2: 0})  # core p (l=1) + d (l=2), no baths
 N_ORB = 2 * (3 + 5)
 COMPONENTS = dipole_operators(nBaths, [[1, 0, 0], [0, 1, 0], [0, 0, 1]], 1, 2)
-CTENSORS = [extract_tensors(op, n_orb=N_ORB)[0] for op in COMPONENTS]
 
 
 def _diag_h(energy_p, energy_d):

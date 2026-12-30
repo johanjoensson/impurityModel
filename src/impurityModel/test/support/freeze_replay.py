@@ -33,9 +33,6 @@ for _var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
 
 import numpy as np  # noqa: E402
 
-#: Per-orbital quantities :func:`grade` reports, in print order.
-GRADE_FIELDS = ("mats_abs", "real_abs", "real_vs_headroom", "g_real_rel", "g_mats_rel", "worst_im_ref", "worst_im_new")
-
 
 def headroom(sigma_ref, tol):
     r"""``h_i(w) = -Im Sigma_ref,ii(w) + tol * max_w |Im Sigma_ref,ii|`` -- the room the causality guard leaves.

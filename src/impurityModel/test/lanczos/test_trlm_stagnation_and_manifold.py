@@ -1,7 +1,7 @@
 """TRLM stops on stagnation, and converges the wanted manifold rather than the padding.
 
-Both behaviours come from one measured failure. On an SrMnO3 ground state
-(``impmod_tests/SMO/cubic``), a single TRLM solve burned all 100 restarts moving its max
+Both behaviours come from one measured failure. On a ground state of cubic
+SrMnO3, a single TRLM solve burned all 100 restarts moving its max
 residual from 6.9e-5 to 6.4e-5 -- three orders of magnitude above ``tol`` -- while the
 eigenvalue sat bit-identical for the last 61 of them and the Krylov basis stayed perfectly
 orthogonal (``||Q^H Q - I|| ~ 1e-14``, full rank). That one solve was ~10% of every Lanczos
@@ -9,10 +9,10 @@ restart in the run, and six more solves showed the same shape.
 
 Two things were wrong:
 
-* **The gate covered states nobody wanted.** ``get_eigenvectors`` asks for
-  ``num_wanted + _EIGENSTATE_PAD`` states so that one landing outside the thermal cut
+* **The gate covered states nobody wanted.** The solve is asked for more states than are kept,
+  so that one landing outside the thermal cut
   certifies the kept manifold is whole. Those extra states are bought for their *energies*;
-  ``_energy_cut_indices`` keeps a prefix of the sorted spectrum, so the pad is exactly the
+  ``_energy_cut_indices`` keeps a prefix of the sorted spectrum, so they are exactly the
   tail that gets discarded. Holding the whole solve to ``tol`` on the tail's residuals let one
   slow padding state stall a solve whose wanted states had long since converged.
   ``num_converge`` narrows the max-over-wanted test to the states the caller will keep.

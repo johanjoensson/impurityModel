@@ -16,7 +16,7 @@ from impurityModel.ed.cipsi_solver import (
 from impurityModel.ed.density_matrices import occupations as state_occupations
 from impurityModel.ed.eigensolvers import Lowest, Within
 from impurityModel.ed.ManyBodyUtils import ManyBodyState, SlaterDeterminant
-from impurityModel.ed.mpi_root import on_root
+from impurityModel.ed.mpi_root import from_root
 from impurityModel.ed.orbits import _bits, _keys_of
 from impurityModel.ed.sector_truncation import _aligned_weights
 from impurityModel.ed.spin_pairs import _spin_symmetric, bath_spin_pairs, impurity_spin_pairs
@@ -300,12 +300,8 @@ def certification_plan(h_op, basis, *, max_seed=1000, spin_layout=None):
                 orbit_of = label_symmetries.label_orbits(needed, generators, parities)
         return (labels, needed, pairs, su2, orbit_of, layout, sz_weights)
 
-    # A rank-0 failure is raised on every rank before the broadcast of the result.
-    head = on_root(comm, _plan_head)
-    if comm is not None:
-        head = comm.bcast(head, root=0)
-    # Decided on rank 0 and broadcast: which labels are expanded must be identical on every rank.
-    labels, needed, pairs, su2, orbit_of, layout, sz_weights = head
+    # Decided on rank 0: which labels are expanded must be identical on every rank.
+    labels, needed, pairs, su2, orbit_of, layout, sz_weights = from_root(comm, _plan_head)
     mirrors = [lab for lab in needed if lab in orbit_of and orbit_of[lab][0] != lab]
     class_plans, jobs = {}, []
     for lab in needed:

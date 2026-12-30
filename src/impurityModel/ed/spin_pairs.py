@@ -54,9 +54,8 @@ def bath_spin_pairs(bath_states):
     Same down-then-up convention as :func:`impurity_spin_pairs`, applied to each
     valence and conduction bath block independently (the ``get_CF_hamiltonian`` /
     ``c2i`` layout, where a bath block is ``[down(2l+1), up(2l+1)]``). Odd-sized blocks
-    are skipped. The result is only *trusted* after
-    :func:`spin_pairs_consistent_with_h` confirms the induced spin operators commute
-    with the one-body Hamiltonian.
+    are skipped. A caller must check the pairs against the Hamiltonian before it trusts them
+    (:func:`spin_layout` asks :func:`~impurityModel.ed.symmetries.conserves_sz`).
 
     Parameters
     ----------

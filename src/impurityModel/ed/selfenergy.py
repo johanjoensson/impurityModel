@@ -234,9 +234,8 @@ def calc_selfenergy(
         cap from available per-rank memory; ``np.inf`` disables capping), chain restrictions,
         spin-flip determinants, occupation cutoff, minimum Slater weight and temperature.
     solver : impurityModel.ed.model.SolverOptions
-        Green's-function convergence and truncation options,
-        reorthogonalization mode, dense cutoff and the sparse-Green flag. See
-        :func:`impurityModel.ed.greens_function.get_Greens_function`.
+        Green's-function convergence and truncation options, dense cutoff, the sparse-Green flag and how the
+        self-energy is computed and checked.
     comm : MPI.Comm or None
         MPI communicator.
     verbosity : int, optional
@@ -246,11 +245,19 @@ def calc_selfenergy(
     cap_ledger : impurityModel.ed.memory_estimate.CapLedger, optional
         Carries an auto ground-state cap between calls (P10): its ``ceiling`` lowers this call's auto cap and
         ``resolved`` receives the cap used. A cap the user set is never touched.
+    report_dir : str or Path, optional
+        Where the ground-state report files go; ``None``: the current directory.
 
     Returns
     -------
     dict
-        Dictionary containing self-energy, Green's function, thermal density matrix, and ground state info.
+        ``sigma``, ``sigma_real``, ``gs_matsubara``, ``gs_realaxis``: the self-energy and the impurity Green's
+        function on the two meshes, on rank 0 (``None`` elsewhere, and for a mesh that is ``None``).
+        ``sigma_static``, ``sigma_moment_1``, ``sigma_moment_2``: the static part and the first two moments of the
+        self-energy. ``thermal_rho``, ``rhos``, ``gs_energies``: the thermal density matrix, each thermal state's
+        and their energies. ``gs_ensemble``, ``gs_truncation``, ``gs_convergence``, ``gs_excitation_bounds``: what
+        the ground-state solve reports about itself. ``block_structure``, and ``improved_blocks`` (rank 0): the
+        blocks whose self-energy is the improved estimator's.
     """
     config.assert_uniform(comm)  # collective: a rank-divergent env knob is an error, not a deadlock
     gs = solve_valence_ground_state(
@@ -582,7 +589,6 @@ class _Calculation:
             gf_refine=refine,
             gf_tol=solver.gf_tol,
             gf_real_tol=solver.gf_real_tol,
-            ensemble_es=m.member.es,
             operator_families=lambda block: estimator.operator_families(block, self.sb),
             finished_units=finished,
         )

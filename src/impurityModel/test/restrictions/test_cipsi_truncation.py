@@ -714,7 +714,7 @@ def test_calc_gs_no_truncation_report_when_uncapped():
 def test_selection_cuts_the_summed_amplitude_not_each_chunks_partial(monkeypatch):
     """A candidate fed by reference rows in different chunks keeps the amplitude they add up to.
 
-    Rows a and b each send 0.6 x cutoff to D. Cut per chunk (the removed ``before_sum`` order), D vanishes
+    Rows a and b each send 0.6 x cutoff to D. Cut per chunk, D vanishes
     from both partials; how rows split into chunks (and over ranks) then decides which candidates exist,
     which made the CIPSI basis differ at 1, 2 and 3 ranks on CrI3. Cut after the sum, D survives at 1.2 x
     cutoff whatever the split.
@@ -743,7 +743,7 @@ def test_selection_candidates_do_not_depend_on_which_rank_owns_the_reference_row
     """Two reference rows owned by different ranks each send 0.6 x cutoff to the same candidate.
 
     Summed, the candidate carries 1.2 x cutoff and must be selected, as it is on one rank. Cut per
-    rank before the sum (the removed ``before_sum``) it vanished: the selected basis then changed with the rank
+    rank before the sum it vanished: the selected basis then changed with the rank
     count (CrI3 at a binding cap: a different basis at 1, 2, 3 and 4 ranks, E0 up to 3.7e-5 apart).
     """
     comm = MPI.COMM_WORLD

@@ -45,7 +45,7 @@ from impurityModel.ed.work_queue import queue_progress
 # above E0 while the meshes span |z| <= 4.7, so `G` is *constant* on the frequencies it is evaluated
 # at (relative variation 5.0e-08 across the whole Matsubara mesh). Its block counts mean nothing.
 #
-# Re-measured on the real workloads (the RSPt Hamiltonians in `impmod_tests/*/impurityModel_data.h5`,
+# Re-measured on the real workloads (Hamiltonians of RSPt calculations,
 # which have `max|Im G| = 19.9` in the window). NiO, 1 bath/orbital, 200 mesh points, reort=partial,
 # blocks summed over all (block, side, eigenstate) units:
 #
@@ -346,7 +346,7 @@ def _make_gf_convergence_monitor(delta, slaterWeightMin, eval_meshes=None):
             return False
         # B6 adaptive sampling. The resolvent-change test rebuilds an O(k)-level block continued
         # fraction every call, so running it on every block is O(k^2) per GF invocation and is the
-        # single largest cost for reort=NONE (~53% measured). But the test also *terminates* the
+        # single largest cost without full reorthogonalization (~53% measured). But the test also *terminates* the
         # recurrence, so simply running it less often delays convergence and adds (more expensive)
         # Lanczos steps that cancel the saving. Instead: during the long approach, where the change
         # is still far above tolerance and convergence is impossible, sample only every

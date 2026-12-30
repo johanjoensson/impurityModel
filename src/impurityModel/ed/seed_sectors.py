@@ -51,7 +51,7 @@ from mpi4py import MPI
 from impurityModel.ed import config
 from impurityModel.ed.DistributedSparseMatrix import DistributedSparseMatrix
 from impurityModel.ed.ManyBodyUtils import ManyBodyState, SlaterDeterminant, applyOp
-from impurityModel.ed.mpi_root import on_root
+from impurityModel.ed.mpi_root import from_root
 
 #: Relative size of an off-diagonal element, in the eigenbasis of ``X``, that joins two seed
 #: eigenvectors into one class. Exact symmetry zeros sit at roundoff (~1e-15 relative), genuine
@@ -293,10 +293,7 @@ def seed_class_plan(h_op, basis, *, max_seed=1000, verbose=False):
         penalty = PENALTY_FACTOR * max(width, window, 1e-6 * scale)
         return SeedClassPlan(seed, classes, window, penalty, ok)
 
-    # A rank-0 failure is raised on every rank before the broadcast of the plan.
-    plan = on_root(comm, _build_plan)
-    if comm is not None:
-        plan = comm.bcast(plan, root=0)
+    plan = from_root(comm, _build_plan)
     if verbose and rank == 0:
         print_plan(plan)
     return plan

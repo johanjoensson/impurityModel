@@ -76,9 +76,8 @@ def _resolvent_system(n=60, seed=0):
 def test_block_bicgstab_refines_a_good_warm_start(perturbation):
     """A warm start is refined to ``atol``, however good it already is.
 
-    ``_cholesky_or_deflate``'s rank floor is absolute (``evals > EPS**(2/3) * max(l_max, 1)``),
-    so before the Gram was normalized any initial residual block with ``||R0|| < ~6e-6``
-    deflated to rank 0 and ``block_bicgstab`` returned ``x0`` untouched -- silently, whatever
+    With an absolute rank test every initial residual block with ``||R0|| < ~6e-6`` deflated to
+    rank 0 and ``block_bicgstab`` returned ``x0`` untouched -- silently, whatever
     ``atol`` asked for. That is exactly the regime a frequency-swept warm start lives in.
     """
     A, Y, rng = _resolvent_system()

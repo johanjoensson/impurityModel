@@ -385,7 +385,3 @@ def test_constraint_validation():
         hf.hartree_fock_density_matrix(h, V, imp, 6, constraints=[([0, 1], 3)])
     with pytest.raises(ValueError, match="unconstrained orbitals"):
         hf.hartree_fock_density_matrix(h, V, imp, 2, constraints=[([0, 1], 2), ([2, 3], 2)])
-
-
-def _occ_set(b, n_orb):
-    return frozenset(i for i in range(n_orb) if b[i // 8] & (1 << (7 - i % 8)))

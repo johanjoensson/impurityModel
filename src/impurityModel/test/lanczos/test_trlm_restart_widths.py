@@ -1,14 +1,10 @@
 """Thick-restart block Lanczos: the retained Ritz block is not always ``nkeep`` wide.
 
-``_trlm_core`` retains ``nkeep = ceil(num_wanted / p) * p`` Ritz vectors per restart and
-addresses ``T_full`` and ``Q_basis`` by cumulative block offsets. Both thick-restart
-coefficient shortcuts -- ``diag(theta_keep)`` for the retained block and
-``beta_res @ Y_last`` for the arrowhead spike -- are derived from ``Q^H Q = I``. Under
-a recurrence without reorthogonalization loses orthogonality, spawns ghost copies of converged Ritz
-values, and the retained block ``X = Q_basis[:D] @ Y_k`` can be rank deficient, so
-``block_normalize`` deflates it to ``k_ret < nkeep`` columns.
+``trlm`` retains ``nkeep = ceil(num_wanted / p) * p`` Ritz vectors per restart and
+addresses ``T_full`` and ``Q_basis`` by cumulative block offsets. The retained block
+``X = Q_basis[:D] @ Y_k`` can be rank deficient, and is then deflated to ``k_ret < nkeep`` columns.
 
-The kernel used to record ``nkeep`` regardless. Two failures followed:
+The solver used to record ``nkeep`` regardless. Two failures followed:
 
 * ``sum(cur_widths)`` outran ``Q_basis``'s column count and the *next* restart's
   ``block_combine`` died with an opaque ``ValueError: matmul: ... size 120 is different
@@ -18,15 +14,11 @@ The kernel used to record ``nkeep`` regardless. Two failures followed:
   on a spectrum bounded by ``|E| <= 5``.
 
 These tests pin the invariant (widths track the stored columns) and the accuracy that
-falls out of restoring it. ``test_trlm_never_rebuilds_the_restart`` guards the other
-direction: TRLM always reorthogonalizes fully, so it must keep the free coefficient path.
-(The no-reorthogonalization setting that originally triggered the rank deficiency no longer
-exists, so these tests now pin the width bookkeeping on the full-reort path.)
+falls out of restoring it.
 """
 
 import contextlib
 import io
-import re
 
 import numpy as np
 import pytest
@@ -48,10 +40,8 @@ from impurityModel.test.support.lanczos_fixtures import (
     thick_restart_block_lanczos,
 )
 
-# A spectrum with three eigenvalues inside 2e-9 of each other. Under reort=NONE the
-# recurrence cannot keep them apart: the Krylov basis loses orthogonality entirely
-# (measured ||Q^H Q - I|| = 1.0 at the first restart) and ghost copies appear among the
-# lowest Ritz values, which is exactly what makes the retained block rank deficient.
+# A spectrum with three eigenvalues inside 2e-9 of each other, the case that strains the
+# restart most.
 _CLUSTER = [-5.0, -5.0 + 1e-9, -5.0 + 2e-9, -4.999]
 _NUM_WANTED = 10
 _BLOCK_WIDTH = 3
@@ -95,12 +85,6 @@ def _random_block(basis_states, rng, width):
             state += b * complex(rng.random() - 0.5, rng.random() - 0.5)
         block.append(state)
     return block
-
-
-def _restart_reports(captured):
-    """(orth_err, k_ret, nkeep) for every restart, from the verbose TRLM log."""
-    pattern = r"retained block \|\|Q\^H Q - I\|\| = ([0-9.e+-]+), rank (\d+)/(\d+)"
-    return [(float(a), int(b), int(c)) for a, b, c in re.findall(pattern, captured)]
 
 
 # --------------------------------------------------------------------------------------
@@ -163,12 +147,7 @@ def test_array_trlm_survives_a_rank_deficient_retained_ritz_block():
 
 
 # --------------------------------------------------------------------------------------
-# ManyBodyState path -- the same _trlm_core, driven with list[ManyBodyState] blocks
-# --------------------------------------------------------------------------------------
-
-
-# --------------------------------------------------------------------------------------
-# MPI: the rebuild branch issues four collectives behind a data-dependent condition
+# MPI
 # --------------------------------------------------------------------------------------
 
 
@@ -176,16 +155,12 @@ def test_array_trlm_survives_a_rank_deficient_retained_ritz_block():
 @pytest.mark.skipif(not _has_mpi, reason="mpi4py not available")
 @pytest.mark.parametrize("exchange", ["graph", "reduce"])
 def test_trlm_rank_deficient_restart_is_collective(exchange, monkeypatch):
-    # Both spellings of block_apply's reduce-scatter (GS_MATVEC_EXCHANGE) must keep the
-    # restart collective; they differ only in summation order.
-    monkeypatch.setenv("GS_MATVEC_EXCHANGE", exchange)
-    """Every rank must take the same branch, or the extra collectives deadlock.
-
-    ``k_ret`` and ``orth_err`` are read off an Allreduced Gram matrix, so the decision is
-    bit-identical on every rank. If it ever became rank-local this test hangs rather than
-    failing -- which is the point: a rank-local branch around ``block_apply`` /
-    ``block_inner`` / ``block_orthogonalize`` / ``block_normalize`` is a deadlock.
+    """Every rank must take the same branch: a rank-local decision around ``block_apply`` /
+    ``block_inner`` / ``block_orthogonalize`` / ``block_normalize`` is a deadlock, and this test
+    would hang. Both spellings of the matvec's reduce-scatter (``GS_MATVEC_EXCHANGE``) must keep the
+    restart collective; they differ only in summation order.
     """
+    monkeypatch.setenv("GS_MATVEC_EXCHANGE", exchange)
     comm = MPI.COMM_WORLD
     n = 200
     h, evals, rng = _clustered_hermitian(n)

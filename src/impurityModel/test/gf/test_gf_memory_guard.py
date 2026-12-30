@@ -1,4 +1,4 @@
-"""The Green's-function units' measured memory guard (``_CappedBasisProxy(memory_budget=...)``).
+"""The Green's-function units' measured memory guard (``SupportPolicy(memory_budget=...)``).
 
 The byte model behind an auto GF cap has never been validated at scale, so, like the ground state,
 the GF recurrence gets a guard on *measured* RSS: set per color by ``run_units_distributed``, it
@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 from mpi4py import MPI
 
-from impurityModel.ed.gf_primitives import _CappedBasisProxy
+from impurityModel.ed.gf_primitives import SupportPolicy
 from impurityModel.ed.greens_function import get_Greens_function
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant
@@ -88,7 +88,7 @@ def _basis_cap_messages(report):
 
 
 def test_the_proxy_guard_is_off_by_default():
-    proxy = _CappedBasisProxy(_basis(None, None), CAP)
+    proxy = SupportPolicy(_basis(None, None), CAP)
     assert proxy.memory_budget is None and not proxy._over_memory_budget()
 
 
@@ -190,7 +190,7 @@ def test_auto_gf_caps_are_pinned_per_kernel_and_clamped(monkeypatch):
     assert gu._pinned_auto_gf_cap(basis, [1], 1, None, 10**6) == narrow, "pinned"
     wide = gu._pinned_auto_gf_cap(basis, [1], 40, None, 0)
     assert wide < narrow, "a wider stage is clamped to what it can afford"
-    other = gu._pinned_auto_gf_cap(basis, [1], 1, "partial", 0)
+    other = gu._pinned_auto_gf_cap(basis, [1], 1, True, 0)
     assert set(gu.gf_run_state(basis).pins) == {False, True}
     assert other != narrow
 
@@ -208,12 +208,12 @@ def test_clones_carry_the_cap_policy_and_the_gf_guard():
 
 
 def test_guarded_proxy_proxies_for_a_cap_or_a_budget_only():
-    from impurityModel.ed.gf_primitives import _CappedBasisProxy, guarded_proxy
+    from impurityModel.ed.gf_primitives import SupportPolicy, guarded_proxy
 
     bare = _basis(None, None)
     assert guarded_proxy(bare, np.inf) is bare
-    assert isinstance(guarded_proxy(bare, 50), _CappedBasisProxy)
+    assert isinstance(guarded_proxy(bare, 50), SupportPolicy)
     bare.gf_memory_budget, bare.gf_memory_policy = 10**12, "warn"
     unlimited = guarded_proxy(bare, np.inf)
-    assert isinstance(unlimited, _CappedBasisProxy)
+    assert isinstance(unlimited, SupportPolicy)
     assert unlimited.memory_budget == 10**12 and unlimited.memory_policy == "warn"

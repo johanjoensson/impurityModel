@@ -744,7 +744,7 @@ def test_every_driver_sizes_the_auto_cap_through_the_one_ground_state_function()
     """`GS_NUM_WANTED` (and the rest of the ground-state sizing) must reach every driver's auto
     cap, not just the double-counting search's.
 
-    It was once wired in `dc_criteria` and missing from the self-energy path, so a production job
+    It was once wired in the double-counting criteria and missing from the self-energy path, so a production job
     exporting the variable saw it honoured during the search and silently ignored when the main
     solver chose its own cap -- the under-count behind the SrMnO3 crash's 20,358,272 cap
     (`doc/plans/dc_smo_memory.md`, round 9). Every driver now resolves through

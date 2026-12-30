@@ -915,7 +915,7 @@ def _reconciled(block_structure, op, imp, m, merge=True, report=None):
     detector only compares first moments, never checks that the interaction is particle-hole
     invariant, and the image cannot be applied to sampled values without knowing the axis
     (``greens_function.build_full_greens_function`` rejects them; review ledger C1). Measured
-    on every production archive in ``impmod_tests``, no particle-hole pair ever occurred, so
+    on every production run looked at, no particle-hole pair ever occurred, so
     this costs nothing there and at most one extra Green's function per pair elsewhere.
     """
     from impurityModel.ed.block_structure import BlockStructure, get_inequivalent_blocks

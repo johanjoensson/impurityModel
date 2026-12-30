@@ -1,18 +1,17 @@
-r"""Green's-function convergence reliability (block Lanczos, WS4).
+r"""Green's-function convergence reliability (block Lanczos).
 
-With partial reorthogonalization fixed (see ``test_reort_oracle.py``) the interacting
-Green's function must converge *reliably*:
+The interacting Green's function must converge *reliably*:
 
 * the frozen-mesh relative monitor stops a resolvable spectrum early — before the basis can
   degrade — so the pathological "run far past the effective rank" regime is never reached;
-* on a genuinely dense spectrum that needs (nearly) the full Krylov space, ``PARTIAL`` keeps
-  the basis orthonormal and the resulting ``G`` matches ``FULL`` and the dense Lehmann
-  reference (``NONE`` does not — lost orthogonality injects ghost weight);
+* on a genuinely dense spectrum that needs (nearly) the full Krylov space, ``G`` matches the dense
+  reference with full and with local reorthogonalization;
 * an absolute spectral-scale safeguard bounds gradual beta growth even when convergence is
   disabled, so a corrupted tail can never reach the continued fraction.
 """
 
 import numpy as np
+import pytest
 import scipy.linalg as la
 
 from impurityModel.ed.BlockLanczosCore import block_lanczos
@@ -77,9 +76,10 @@ def test_monitor_stops_resolvable_spectrum_early():
     assert max(np.linalg.norm(x, 2) for x in b) < 10 * np.linalg.norm(H, 2)
 
 
-def test_partial_matches_full_gf_on_dense_spectrum():
-    """A genuinely dense spectrum needs ~full space; PARTIAL must keep the basis clean so its
-    G matches FULL and the dense Lehmann reference (where NONE would be corrupted)."""
+@pytest.mark.parametrize("reort", [True, False], ids=["full", "local"])
+def test_a_dense_spectrum_matches_the_dense_resolvent(reort):
+    """A genuinely dense spectrum needs ~the full space. Local reorthogonalization loses global orthogonality
+    there, which duplicates poles but leaves ``G`` right (``doc/greens_function_theory.md``, 3.2)."""
     rng = np.random.default_rng(3)
     d = np.sort(rng.uniform(-30.0, 10.0, 300))
     H, Q0, r, U, S = _H_and_seed(d, seed=3)
@@ -87,42 +87,24 @@ def test_partial_matches_full_gf_on_dense_spectrum():
     Sd = U.conj().T @ S
     G_dense = np.einsum("wi,ia,ib->wab", 1.0 / (omega[:, None] + 1j * DELTA - d[None, :]), np.conj(Sd), Sd)
 
-    def gf(mode):
-        a, b, _, w = block_lanczos(
-            psi0=Q0.copy(),
-            h_op=H.astype(complex),
-            converged=_gf_monitor()[0],
-            reort=mode,
-            return_widths=True,
-            max_iter=300,
-        )
-        at, bt = _sanitize_continued_fraction(*_trim_blocks(a, b, w))
-        return calc_G(at, bt, r, omega, 0.0, DELTA)
-
-    err_partial = np.max(np.abs(gf(True) - G_dense))
-    err_full = np.max(np.abs(gf(True) - G_dense))
-
-    assert err_partial < 1e-8  # PARTIAL is accurate
-    assert err_partial < 5 * err_full + 1e-12  # ... matching FULL
-    # No "err_partial <= err_none" assertion here (dropped, was line 111): on a
-    # fully-spanned uniform-dense spectrum NONE's lost orthogonality only injects harmless
-    # duplicate poles, so its derived-G error legitimately sits at the same ~1e-11 floor as
-    # PARTIAL's -- observed ratios on real CI runs were 1.13-1.18x, not the "PARTIAL beats
-    # NONE" this used to assert with a flat 1e-12 margin that had no headroom at this
-    # scale. It also had no defect to catch that the absolute cap above doesn't already
-    # cover (a PARTIAL regression fails line 106 regardless of what NONE does). The
-    # orthogonality gap PARTIAL actually guards against is checked in test_reort_oracle.py.
+    a, b, _, w = block_lanczos(
+        psi0=Q0.copy(),
+        h_op=H.astype(complex),
+        converged=_gf_monitor()[0],
+        reort=reort,
+        return_widths=True,
+        max_iter=300,
+    )
+    at, bt = _sanitize_continued_fraction(*_trim_blocks(a, b, w))
+    assert np.max(np.abs(calc_G(at, bt, r, omega, 0.0, DELTA) - G_dense)) < 1e-8
 
 
 def test_absolute_safeguard_bounds_gradual_beta_growth():
     """Forcing the rank-~2 spectrum far past its effective rank (convergence disabled) must
     not let beta run away by ~10 orders of magnitude (~2.5e10 unguarded). Two healthy
     endings exist in this rounding-marginal regime and both are correct: the divergence
-    safeguard truncates a corrupted tail early, or PARTIAL keeps the recurrence clean
-    through the whole budget so there is nothing to truncate (the typical trajectory since
-    the W-estimator fix — the old over-triggering estimator projected q_next against
-    ~everything every step, collapsing the residual and forcing an early invariant-subspace
-    exit, which is what this test's original ``len(a) < max_iter`` assertion captured).
+    safeguard truncates a corrupted tail early, or the reorthogonalization keeps the recurrence clean
+    through the whole budget so there is nothing to truncate.
     Assert the outcome (no runaway), not the mechanism."""
     rng = np.random.default_rng(3)
     d = np.concatenate([rng.normal(0.0, 1e-3, 150), rng.normal(10.0, 1e-3, 150)])

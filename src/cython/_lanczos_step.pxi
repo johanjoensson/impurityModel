@@ -4,7 +4,7 @@
 # One three-term block step (lanczos_step) and the full recurrence driver
 # (block_lanczos) that serves the whole frequency mesh from a single recurrence. The
 # reorthogonalization (full against the stored basis, else local against the previous two blocks --
-# LOCAL_REORT) and the EA16 shrinking-block deflation policy are dispatched from here.
+# LOCAL_REORT) and the shrinking-block deflation are dispatched from here.
 
 def _keep_global_top(st, max_size, comm):
     """Keep the ``max_size`` largest-amplitude rows of the distributed width-1 state ``st``, in place.
@@ -293,12 +293,11 @@ def _block_lanczos_array(
     """
     reort = bool(reort)
 
-    # Whether to retain the accumulated Krylov basis. The historical default (True) stands:
-    # restart machinery (TRLM) and direct callers consume the returned Q regardless of
-    # the reort mode. Callers that only need the final residual block (the GF continued
-    # fraction with reort NONE) opt out explicitly, dropping the O(N * n * k) growth; any
-    # reort mode projects against the basis and the warm-start protocol slices its blocks,
-    # so opting out requires reort=False and a fresh start.
+    # Whether to retain the accumulated Krylov basis. The default is True: TRLM and direct
+    # callers read the returned Q whatever the reort mode. A caller that needs only the last
+    # blocks (the GF continued fraction without full reorthogonalization) opts out, which drops
+    # the O(N * n * k) growth. Full reorthogonalization projects against the basis and a resume
+    # from Q slices its blocks, so opting out requires reort=False and no Q (resume from `tail`).
     cdef bint keep_krylov
     if tail is not None:
         if reort or Q is not None or psi0 is not None or build_krylov_basis:
@@ -694,9 +693,10 @@ def _block_lanczos_mbs(
         betas_init: Warm-start off-diagonal block array of shape ``(k0, p, p)``.
             Default ``None``.
         Q_init: Warm-start Krylov basis: the ``SparseKrylovDense`` store returned
-            by a previous run (adopted as-is, zero-copy resume) or a legacy flat
-            list of ``ManyBodyState`` (length ``>= k0 * p``, ingested into a fresh
-            store).  Default ``None``.
+            by a previous run (adopted as-is, zero-copy resume), or one
+            ``ManyBodyState`` block or a flat list of ``ManyBodyState`` with the same
+            columns (copied into a fresh store).  With ``store_krylov=False`` the
+            two-block tail such a run returned.  Default ``None``.
         store_krylov: When ``False`` (requires ``reort=False`` and no
             ``locked`` set) the accumulated Krylov basis is *not* retained; see
             "Krylov store" in doc/lanczos_invariants.md.  Default ``True``.
@@ -779,9 +779,8 @@ def _block_lanczos_mbs(
                 q_curr = ManyBodyState.from_states(list(Q_init[q_prev_len:]))
         else:
             # Columnar retention: the store is the ONLY copy of the Krylov basis (shared
-            # determinant->row support + one dense coefficient buffer, ~16 B/coeff vs
-            # ~72 B/coeff for a list of flat_map states). A store from a previous run
-            # (the resume round-trip) is adopted as-is; a legacy list is ingested once.
+            # determinant->row support + one dense coefficient buffer, 16 B/coeff). A store
+            # from a previous run is adopted as-is; a block or a list of states is copied in.
             if isinstance(Q_init, SparseKrylovDense):
                 Q_basis = Q_init
             else:
@@ -792,12 +791,9 @@ def _block_lanczos_mbs(
                 if _local_basis is not None:
                     Q_basis.reserve_rows(len(_local_basis))
                 if isinstance(Q_init, ManyBodyState):
-                    # A caller (IRLM's restart continuation) resuming from its own
-                    # block-native Q_basis_new. list(Q_init) below is for the OTHER
-                    # branch only (a legacy flat list of ManyBodyState): iterating a
-                    # ManyBodyState yields its determinant KEYS, not states, so
-                    # append(list(Q_init)) would silently corrupt the store instead of
-                    # raising. append_block is the direct, no-round-trip ingestion.
+                    # The basis as one block. Not list(Q_init): iterating a ManyBodyState
+                    # yields its determinant KEYS, not states, and append would silently
+                    # corrupt the store.
                     if Q_init.width > 0:
                         Q_basis.append_block(Q_init)
                 elif len(Q_init) > 0:
@@ -814,12 +810,10 @@ def _block_lanczos_mbs(
     else:
         start_it = 0
 
-        # psi0 may already be a ManyBodyState (a caller with its own block-native
-        # seed, e.g. the TRLM entry points) or a legacy flat list of ManyBodyState --
-        # len()/list() on a block would read its ROW count / iterate its determinant KEYS,
-        # not its width/states, so the two must be told apart explicitly rather than
-        # funneled through one call. Either way, adopt the shared-support block
-        # representation for the live recurrence blocks.
+        # psi0 is one ManyBodyState block or a flat list of ManyBodyState. len()/list() on
+        # a block would read its ROW count / iterate its determinant KEYS, not its
+        # width/states, so the two must be told apart. Either way the live recurrence
+        # blocks are shared-support blocks.
         if isinstance(psi0, ManyBodyState):
             p = psi0.width
             q_curr = (basis.admit_seed if hasattr(basis, "admit_seed") else basis.redistribute_block)(psi0)
@@ -932,8 +926,8 @@ def block_lanczos(
     :data:`LOCAL_REORT`) is on, which keeps the consecutive blocks orthogonal that the block recurrence
     alone does not. ``alphas_init``/``betas_init``/``Q_init``/``block_widths_init`` resume
     a previous run (see "Warm-start / resume protocol" in doc/lanczos_invariants.md);
-    ``store_krylov=False`` (needs ``reort=False``, no ``locked`` set and a fresh start) keeps only the
-    last two blocks. The return is ``(alphas, betas, Q)`` plus ``block_widths`` (``return_widths``),
+    ``store_krylov=False`` (needs ``reort=False`` and no ``locked`` set) keeps only the last two blocks; such
+    a run is resumed from them, through ``tail`` for arrays and ``Q_init`` for ``ManyBodyState`` blocks. The return is ``(alphas, betas, Q)`` plus ``block_widths`` (``return_widths``),
     the termination string (``return_status``: ``"converged"``, ``"invariant_subspace"``,
     ``"diverged"``, ``"max_iter"`` or ``"frozen"``) and, for arrays, the resumable ``(q_prev, q_curr)``
     tail (``return_tail``).

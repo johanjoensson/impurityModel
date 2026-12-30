@@ -106,11 +106,9 @@ def deflating_start_block(n=40, seed=7):
     blocks at the reduced width, ending with a live residual block.
 
     That is *deflation*, not closure of the block-Krylov space -- ``m_actual == m`` and the
-    trailing residual block is present -- and both restarted solvers used to conflate the
-    two. It is the smallest shape that separates them, so it is shared: TRLM must route it
-    to its (width-aware) restart loop rather than extracting directly, and IRLM, whose
-    uniform-width purge/restart genuinely cannot continue such a factorization, must report
-    only the pairs it actually converged instead of whatever the last factorization held.
+    trailing residual block is present -- and the two are easily conflated. It is the smallest
+    shape that separates them: TRLM must route it
+    to its (width-aware) restart loop rather than extracting directly.
 
     ``exact`` is the full sorted spectrum; the lowest ``k`` of it is the answer for any
     ``num_wanted = k``.

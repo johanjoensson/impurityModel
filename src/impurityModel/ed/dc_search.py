@@ -1,11 +1,11 @@
-r"""The root find both double-counting criteria share, and its cost accounting.
+r"""The root find the double-counting criteria share, and its cost accounting.
 
 The double counting is parametrized as a uniform shift of the hybridising shells,
 ``dc(mu) = dc_guess + mu * P`` (``P`` the identity on a single shell);
 :func:`_solve_dc_shift` drives a caller-supplied scalar observable of ``mu`` onto a target with a
 sector-first bracketing and safeguarded secant/bisection refinement. Nothing here knows what the
-observable is -- :mod:`dc_criteria` supplies a peak position or an impurity occupation -- so this
-module carries no ED machinery and imports no solver.
+observable is -- the criteria supply a peak position (:mod:`dc_peak`), a gap centre (:mod:`dc_gap`) or an
+impurity occupation (:mod:`dc_occupation`) -- so this module carries no ED machinery and imports no solver.
 
 **What is monotone, and what is not.** The residual is not monotone in ``mu``: the criteria
 re-select both the CIPSI space and the charge sector at every ``mu``, and across a sector boundary
@@ -142,19 +142,12 @@ def _refine_bracket(residual, mu_low, g_low, mu_high, g_high, tol, width_tol, ma
 def resolve_cap_at_max(quantity, tol, *, memory_cap, bound_probe=None, verbose=False, rank=0, comm=None, min_cap=1):
     r"""The determinant cap, chosen by *running at the ceiling and asking whether it bound*.
 
-    The alternative to an ascending cap ladder (removed), and the default
-    (``DC_CAP_STRATEGY``). Same return shape, so the caller's bookkeeping is unchanged.
-
-    **Why this replaces climbing.** ``CIPSISolver.truncation_report`` is ``None`` (``cap_ever_hit`` false) exactly when
-    the
-    fixed-budget branch never engaged -- i.e. the expansion stopped because its residual PT2
-    energy reached ``e_pt2_tol`` (or a ``de2_min`` floor refused the rest), not because it hit the
-    cap. A sector that did not bind has
-    therefore already built the basis *any* larger cap would give it, and its energy cannot move
-    by raising the cap. That is an exact, per-sector test available from **one** evaluation, and
-    it makes the ladder unnecessary in the case the ladder was built to detect.
-
-    Measured on SrMnO3 cubic (the workload the ladder was tuned against), one gap-centre
+    ``CIPSISolver.truncation_report`` is ``None`` (``cap_ever_hit`` false) exactly when the
+    expansion stopped because its residual PT2 energy reached ``e_pt2_tol`` (or a ``de2_min``
+    floor refused the rest), not because it hit the cap. A sector that did not bind has therefore
+    already found the basis any larger cap would give it, and its energy cannot be improved by
+    raising the cap: an exact, per-sector test available from **one** evaluation. Climbing to the
+    ceiling through smaller caps buys nothing. Measured on SrMnO3 cubic, one gap-centre
     evaluation at 6 ranks:
 
     ==========  =========  ============================================
@@ -166,15 +159,11 @@ def resolve_cap_at_max(quantity, tol, *, memory_cap, bound_probe=None, verbose=F
     512,000      1890.1    N+1 unchanged, N-1 binds
     ==========  =========  ============================================
 
-    The full ladder costs 4299 s to conclude what the 1890 s top rung reports directly, and N+1's
-    energy is *bit-identical* at the last three caps. Note this also corrects a claim
-    the removed cap ladder's docstring made -- that the sector expansions
-    "saturate the cap at every cap tried". N+1 does not; only N-1 does.
+    N+1's energy is *bit-identical* at the last three caps, and the last line alone says so.
 
-    **What the ladder still had that this does not.** When a sector *does* bind you learn "the cap
-    is the limiting factor" but not *by how much* the answer would still move. So one extra rung
-    at half the cap is evaluated in that case, and only in that case, to give ``drift`` a
-    measured value. That is two evaluations rather than the ladder's many.
+    **When a sector binds** you learn "the cap is the limiting factor" but not *by how much* the
+    answer would still move. So one extra evaluation at half the cap is made in that case, and
+    only in that case, to give ``drift`` a measured value.
 
     **On failure to fit.** ``memory_cap`` is a prediction, so the ceiling can be unaffordable in
     practice. A :class:`MemoryError` from ``quantity`` is caught, **broadcast**, and the cap
@@ -197,7 +186,7 @@ def resolve_cap_at_max(quantity, tol, *, memory_cap, bound_probe=None, verbose=F
     bound_probe : callable, optional
         ``() -> bool or None``, asked after each evaluation: did the cap bind anything? ``None``
         means "cannot tell", which is treated exactly like ``True`` -- the conservative reading,
-        since it costs one extra rung rather than silently claiming convergence. Omitted entirely
+        since it costs one extra evaluation rather than silently claiming convergence. Omitted entirely
         (the default) behaves the same way, which is what lets a criterion that has not wired up a
         probe use this function without claiming a certainty it cannot support.
     min_cap : int
@@ -208,12 +197,12 @@ def resolve_cap_at_max(quantity, tol, *, memory_cap, bound_probe=None, verbose=F
     (cap, drift, rungs, status) : tuple
         ``(cap, drift, rungs, status)``: ``status`` is ``"unbound"`` (nothing bound: the
         answer is converged **in the cap**, and no further cap buys anything), ``"cap_bound"``
-        (something bound; ``drift`` is measured against the half-cap rung) or ``"memory_retreat"``
+        (something bound; ``drift`` is measured against the evaluation at half the cap) or ``"memory_retreat"``
         (the ceiling could not be evaluated and the cap was halved to fit).
 
-        ``cap`` is the accepted -- largest evaluated -- cap. Unlike the ladder's, it is **not**
-        necessarily ``rungs[-1][0]``: on the ``"cap_bound"`` path the half-cap rung is evaluated
-        last, so a caller reusing caches keyed on the evaluation must clear them. ``_calibrate_cap``
+        ``cap`` is the accepted -- largest evaluated -- cap, which is **not** necessarily
+        ``rungs[-1][0]``: on the ``"cap_bound"`` path half the cap is evaluated last, so a caller
+        reusing caches keyed on the evaluation must clear them. ``_calibrate_cap``
         does exactly that, comparing its own ``cached_cap`` against this ``cap``.
     """
     cap = memory_cap
@@ -437,8 +426,8 @@ def _solve_dc_shift(
 
     **Two stages, and neither of them scans both directions.**
 
-    *Stage A* (:func:`_bracket_nominal_sector`, when ``sector_of`` and ``nominal_sector`` are
-    given) bisects on the **integer charge sector**, which is a monotone step function of ``mu``
+    *Stage A* (:func:`_find_nominal_sector_point`, :func:`_bisect_into_sector`; when ``sector_of`` and
+    ``nominal_sector`` are given) bisects on the **integer charge sector**, which is a monotone step function of ``mu``
     because ``E_N(mu) = E_N(0) - mu n_N`` is affine and the winning sector is the lower envelope's
     argmin. That yields the ``mu``-interval on which the ground state sits in the nominal sector.
 
@@ -844,7 +833,7 @@ def _solve_in_interval(
         direction = -direction
     # First step from the *slope*, not from a blind grid. Inside a fixed charge sector the
     # criterion is smooth with a known sensitivity -- `slope` is d(observable)/d(mu), which
-    # `dc_criteria` knows analytically (-(delta+ + delta-)/2 ~ -1 for a peak or gap centre) or can
+    # the criteria know analytically (-(delta+ + delta-)/2 ~ -1 for a peak or gap centre) or can
     # estimate (chi = dn/dmu for the occupation). A Newton step lands near the root immediately,
     # so the geometric walk below only has to clean up; `initial_step` bounds it so a bad slope
     # estimate cannot fling the search across the whole range on its first move.

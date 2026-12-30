@@ -381,14 +381,11 @@ _CGROUP_UNLIMITED = 1 << 60
 
 #: Communicator attribute holding this communicator's ranks-per-node count.
 #:
-#: Not a module-level ``dict`` keyed by ``comm.py2f()``, which is what this used to be. That
-#: handle is an MPI *Fortran handle*, and MPI is free to **reuse it once the communicator is
-#: freed** -- which this stack does in several places (``manybody_basis.Basis.__del__``'s explicit
-#: free, ``mpi_comm``'s evictions, and ``available_bytes_per_rank``'s own ``shared.Free()``). A
-#: recycled handle would then read back the previous communicator's count, scaling every memory
-#: budget derived from it by the ratio of their ranks-per-node. Never observed in a log, but the
-#: budget is exactly what round 9 was about, so a latent factor-of-anything under it is not worth
-#: keeping.
+#: Not a module-level ``dict`` keyed by ``comm.py2f()``: that handle is an MPI *Fortran handle*, and MPI
+#: is free to **reuse it once the communicator is freed** -- which this stack does in several places
+#: (``manybody_basis.Basis.free_comm``, ``mpi_comm``'s evictions, and ``available_bytes_per_rank``'s own
+#: ``shared.Free()``). A recycled handle would read back the previous communicator's count, scaling every
+#: memory budget derived from it by the ratio of their ranks-per-node.
 #:
 #: An MPI attribute is destroyed with the communicator it is attached to, so staleness is
 #: impossible by construction. No copy function is registered, so a ``Dup`` re-derives its own
@@ -652,7 +649,7 @@ def estimate_gf_peak_bytes(
     #
     # Chunking always applies wherever this estimate is used: `_lanczos_step.pxi` chunks whenever
     # the step has a redistribute to bound, which is true for any basis under a finite
-    # `truncation_threshold` (a `_CappedBasisProxy` sets `caps_growth`, serial or not), and a
+    # `truncation_threshold` (a `SupportPolicy` sets `caps_growth`, serial or not), and a
     # finite cap is exactly the case this function is called to size.
     #
     fanout_bytes = ceil(local_rows * fanout / _gf_chunk_divisor(config.APPLY_ROW_CHUNKS.get())) * row_bytes

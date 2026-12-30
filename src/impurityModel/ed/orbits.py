@@ -32,7 +32,7 @@ from mpi4py import MPI
 from impurityModel.ed import label_symmetries
 from impurityModel.ed.manybody_basis import PackedKeys
 from impurityModel.ed.ManyBodyUtils import ManyBodyState, SlaterDeterminant
-from impurityModel.ed.mpi_root import on_root
+from impurityModel.ed.mpi_root import from_root
 from impurityModel.ed.spin_pairs import _spin_symmetric, bath_spin_pairs, impurity_spin_pairs
 from impurityModel.ed.spin_pairs import spin_layout as resolve_spin_layout
 from impurityModel.ed.symmetries import PARITY_TERM_TOL, conserves_sz, weighted_parts
@@ -451,11 +451,7 @@ def build_orbits(h_op, basis, *, spin_layout=None, comm=None):
             group = np.arange(columns, dtype=np.int64)[None, :]
         return (group, pair_array if closed else None, n_orb, notes)
 
-    # A rank-0 failure is raised on every rank before the broadcast of the result.
-    head = on_root(comm, _detect)
-    if comm is not None:
-        head = comm.bcast(head, root=0)
-    group, pair_array, n_orb, notes = head
+    group, pair_array, n_orb, notes = from_root(comm, _detect)
     two_sz_max = 0
     if pair_array is not None:
         # The largest |2 S_z| of the seed bounds the 2 S of every multiplet the solve holds.

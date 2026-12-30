@@ -168,7 +168,7 @@ def apply_and_redistribute(
     not depend on how ``V``'s rows are spread over the ranks or chunks. Collective when ``redistribute`` is set.
 
     ``basis`` is either a plain basis (the null policy: redistribute, then cut) or a support policy
-    (``gf_primitives._CappedBasisProxy``, recognised by ``decide``), which owns every decision on which rows
+    (``gf_primitives.SupportPolicy``, recognised by ``decide``), which owns every decision on which rows
     may carry amplitude: it is armed with ``begin_step``, each chunk goes through ``transport``, and the cut
     and the admission both happen in ``decide``, once, on the summed output
     (``doc/gf_support_pipeline.md``). A capping policy must admit on the cut rows, not on the sub-cutoff ones
@@ -346,32 +346,24 @@ cpdef object block_combine(object Q, object Y, double slaterWeightMin=0.0):
         return block_combine_array(Q, Y)
     elif isinstance(Q, SparseKrylovDense):
         # Columnar Krylov store: one zgemm over the dense buffer + scatter directly into
-        # ONE block over the union of nonzero rows (combine_block) — every current caller
-        # of this branch (selective_orthogonalize) immediately feeds the result into
-        # block_inner/block_add_scaled, which need a ManyBodyState, not a
-        # list[ManyBodyState] (see combine() vs combine_block() on SparseKrylovDense).
+        # ONE block over the union of nonzero rows (see combine() vs combine_block() on
+        # SparseKrylovDense).
         return Q.combine_block(Y, slaterWeightMin=slaterWeightMin)
     elif isinstance(Q, ManyBodyState):
-        # Already a shared-support block: combine_columns is the block-native "self @ Y"
-        # (bit-for-bit the same j-ascending accumulation as add_scaled_multi, see
-        # test_combine_columns_matches_dense_reference).
+        # Already a shared-support block: combine_columns is the block-native "self @ Y".
         out = Q.combine_columns(Y)
         if slaterWeightMin > 0:
-            # slaterWeightMin reaches this path from live TRLM callers (unlike
-            # combine_block's caller, which always passes 0.0), so the pruning semantics
-            # must be per-column, not per-row. prune_rows is row-granularity (a row
-            # survives if ANY column is above cutoff) -- not the same thing, see
-            # combine_block's docstring -- so we take the round trip through each output
-            # state's own per-column prune instead.
+            # Per column, not per row: prune_rows keeps a row if ANY column is above the
+            # cutoff -- not the same thing, see combine_block's docstring -- so take the
+            # round trip through each output state's own prune.
             pruned = out.to_states()
             for st in pruned:
                 st.prune(slaterWeightMin)
             out = ManyBodyState.from_states(pruned)
         return out
     else:
-        # Defensive only: TRLM's psi0 seed is converted to a ManyBodyState at the
-        # entry point before ever reaching this dispatcher, and the store_krylov=False
-        # Q_basis shape (list[ManyBodyState]) never reaches block_combine either.
+        # Defensive only: the store_krylov=False Q_basis shape (list[ManyBodyState]) never
+        # reaches block_combine.
         raise TypeError(f"block_combine: unsupported Q type {type(Q)!r}")
 
 cpdef tuple block_orthogonalize(object wp, object Q, object overlaps=None, bint mpi=False, object comm=None):
@@ -381,8 +373,7 @@ cpdef tuple block_orthogonalize(object wp, object Q, object overlaps=None, bint 
         return block_orthogonalize_array(wp, Q, overlaps, comm if mpi else None)
     elif isinstance(wp, ManyBodyState):
         # Both operands must be blocks (the caller's responsibility, same as every other
-        # block-native pairing in this module, e.g. selective_orthogonalize's ritz_blk/
-        # q_next): block_inner/block_add_scaled dispatch on their first argument only, so
+        # block-native pairing in this module): block_inner/block_add_scaled dispatch on their first argument only, so
         # a stray list Q here would silently reach inner_multi/add_scaled_multi with a
         # ManyBodyState instead of raising.
         if overlaps is None:
@@ -390,19 +381,18 @@ cpdef tuple block_orthogonalize(object wp, object Q, object overlaps=None, bint 
         wp = block_add_scaled(wp, Q, -overlaps)
         return wp, overlaps
     else:
-        # Defensive only: see the matching branch in block_combine -- TRLM's psi0
-        # is converted to a block at the entry point before reaching this dispatcher.
+        # Defensive only: every caller passes an array or a ManyBodyState.
         raise TypeError(f"block_orthogonalize: unsupported wp type {type(wp)!r}")
 
 
 class BlockBreakdown(ValueError):
     """The rank code came back non-positive: ``block_normalize`` could not orthonormalize.
 
-    A distinct type because the callers that *recover* from a breakdown (``irlm``'s three
-    lock/restart sites, ``cipsi_solver._normalize_start_block``'s cold-start fallback) all sit
-    around a **collective** call, and their recovery is only MPI-safe because this particular
-    failure is rank-symmetric: it is decided by ``block_tsqr``'s ``k``, which TSQR replicates
-    bitwise. A bare ``except ValueError`` there was wider than that argument. ``block_normalize``
+    A distinct type because the callers that *recover* from a breakdown (a warm start in
+    ``eigensolvers`` falls back to a cold one) sit around a **collective** call, and
+    their recovery is only MPI-safe because this particular failure is rank-symmetric: it is
+    decided by ``block_tsqr``'s ``k``, which TSQR replicates bitwise. A bare ``except ValueError``
+    is wider than that argument. ``block_normalize``
     also raises before ever reaching the collective -- ``ManyBodyState.from_states`` rejects a
     width-0 block, and *that* is a rank-local condition (a rank whose local support is empty
     builds the polymorphic zero while its peers do not). Caught, it would send one rank into the
@@ -420,9 +410,7 @@ cpdef tuple block_normalize(object wp, bint mpi=False, object comm=None, double 
     The columns here are already O(1) (a starting block, a restart block), so the
     breakdown reference is 1 rather than an operator norm; a block that collapses
     raises instead of returning a rank, because its callers have no shrinking-block
-    path to fall back on. Absorbs the former block_normalize_array (dense arrays) and
-    block_normalize_sparse (ManyBodyState / list[ManyBodyState], via block_tsqr's own
-    representation dispatch) into one function -- they were the same 5-line body twice.
+    path to fall back on.
     """
     if is_array(wp):
         q_next, beta_j, active_k, sv = tsqr(wp, comm if mpi else None, 1.0)
@@ -438,10 +426,8 @@ cdef str _block_normalize_failure(object wp, int active_k, object sv):
 
     ``tsqr`` distinguishes them deliberately -- ``k == 0`` is a numerically zero block (a
     genuine invariant subspace / closed Krylov space), ``k == -1`` is a **non-finite** factor,
-    i.e. a corrupted recurrence upstream -- and this raise used to flatten both into one
-    "Block collapsed to zero rank", which sent a production SrMnO3 double-counting crash
-    (:mod:`impurityModel.ed.dc_criteria`'s cap ladder, a 262-column warm-started CIPSI start
-    block) down the wrong diagnosis for want of one integer.
+    i.e. a corrupted recurrence upstream. The message must keep them apart: one text for both
+    sent a production SrMnO3 crash down the wrong diagnosis.
 
     ``active_k`` and ``sv`` are replicated (``block_tsqr`` returns the same ``k``/``sv`` on
     every rank), so every rank raises together: this builds a *message*, it never decides

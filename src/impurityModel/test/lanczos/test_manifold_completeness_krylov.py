@@ -7,12 +7,9 @@ the Green's-function seed support at the mercy of whichever rotation the eigenso
 and hence of the MPI rank count. That guarantee is the reason five separate loops in the
 ground-state search grow their eigenstate request.
 
-Every existing test of it runs the **dense** branch (``basis.size < dense_cutoff``):
-``test_ground_state_symmetry.py`` and ``test_groundstate.py`` both diagonalise exactly, and
-``test_eigenstate_cold_retry.py`` replaces the eigensolver with a fake. So the guarantee had
-never been exercised on the restarted-Lanczos path that production takes, which is also the only
-path where ``_energy_cut_indices`` runs at all -- the dense branch applies a hard
-``es - min(es) <= e_max`` mask (``eigensolvers.py``) with no manifold-absorbing step.
+``test_ground_state_symmetry.py`` and ``test_groundstate.py`` run the **dense** branch
+(``basis.size < dense_cutoff``) and diagonalise exactly. Here the guarantee is tested on the
+restarted-Lanczos path that production takes.
 
 Both the expansion and the final solve run at ``dense_cutoff=DENSE_CUTOFF`` here, so the whole
 CIPSI walk goes through TRLM. Expanding densely and only solving through Krylov would show that

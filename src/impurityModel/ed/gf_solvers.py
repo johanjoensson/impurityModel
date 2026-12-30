@@ -430,9 +430,8 @@ def _expansion_probe_columns(Q, widths, *, tail_only):
 #: Local determinants whose ``H`` images estimate the frozen CSR's fan-out for the memory check.
 _CSR_FANOUT_SAMPLE = 256
 #: Upper bound on the bytes one stored matrix element of the frozen ``P H P`` costs, held as the
-#: build's column blocks (``DistributedSparseMatrix``: a 16 B value and a 4 B row). Measured by
-#: ``test_the_column_operator_peak_stays_below_its_budget`` (20.5 B resident, 22.3 at the serial
-#: build's peak); a CSR cost ~50 at its peak.
+#: build's column blocks (``DistributedSparseMatrix``: a 16 B value and a 4 B row). Measured 20.5 B
+#: resident and 22.3 at the serial build's peak; a CSR cost ~50 at its peak.
 _CSR_BYTES_PER_ELEMENT = 24
 #: Upper bound on the bytes one element of a build batch holds before its lookup: the bra's key
 #: object plus its column and value. Measured ~104 on the distributed build.

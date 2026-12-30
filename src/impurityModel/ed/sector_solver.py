@@ -644,7 +644,7 @@ def _solve_window_per_label(
         del solver_l, union_l, psis_l, seed, sub
     es_all = np.concatenate(energies) if energies else np.zeros(0)
     order = np.argsort(es_all, kind="stable")
-    keep, _more = _energy_cut_indices(es_all, window, max(_degeneracy_tol(es_all, slater_weight_min), group_tol or 0.0))
+    keep = _energy_cut_indices(es_all, window, max(_degeneracy_tol(es_all, slater_weight_min), group_tol or 0.0))
     keep = sorted(keep, key=lambda j: (es_all[j], j))
     merged = basis.clone(initial_basis=list(basis.local_basis))
     for keys in key_sets:

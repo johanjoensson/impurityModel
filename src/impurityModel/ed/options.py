@@ -194,7 +194,7 @@ class SolverOptions:
         discovered determinants on the discovered matrix and swapping the least important retained for the most
         important discovered ones at a fixed cap, then one recurrence on the final support. ``None`` (default):
         :data:`DEFAULT_GF_REFINE_ROUNDS` (3); ``0``: off.
-        A unit the cap does not bind, one the memory guard froze, and a complex Hamiltonian are left alone. Needs
+        A unit the cap does not bind and one the memory guard froze are left alone. Needs
         the discovered matrix (more memory than the retained one) and costs minutes per capped unit.
     gf_refine_tol : float or None
         Stop refining when the estimated remaining first-order gain (the summed Epstein-Nesbet scores of the swap

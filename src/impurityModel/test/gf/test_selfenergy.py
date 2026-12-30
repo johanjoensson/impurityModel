@@ -400,8 +400,8 @@ def test_calc_selfenergy(mock_get_gf, mock_calc_gs, mock_moments):
 @patch("impurityModel.ed.gs_problem.solve_ground_state_stage")
 @patch("impurityModel.ed.selfenergy.get_Greens_function")
 def test_calc_selfenergy_solves_the_ground_state_once(mock_get_gf, mock_calc_gs, mock_moments):
-    """The ground-state solve returns every state inside the thermal window, certified, so a
-    diagnostics report asking for "more states" must not re-run ``calc_gs`` (the walk included)."""
+    """The ground-state solve returns every state inside the thermal window, certified, so nothing the
+    Green's-function report says runs it (the walk included) again."""
     mock_calc_gs.side_effect = _fake_calc_gs(
         [np.array([1.0])],
         [0.0],
@@ -411,8 +411,7 @@ def test_calc_selfenergy_solves_the_ground_state_once(mock_get_gf, mock_calc_gs,
     )
     mock_get_gf.return_value = _solved(np.array([[[-1j]]]), np.array([[[-1j]]]))
     report = mock_get_gf.return_value[2]
-    report.add("[0]", gd.check_thermal_weight_cutoff([0.0, 0.05], 0.0, 0.1, n_returned=10, num_wanted=10))
-    assert report.needs_more_states
+    report.add("[0]", gd.check_lanczos_convergence(False, 0.1, 50, 1e-9))
     mock_moments.return_value = _identity_moments()
 
     selfenergy.calc_selfenergy(**_selfenergy_args(verbosity=1), comm=None)

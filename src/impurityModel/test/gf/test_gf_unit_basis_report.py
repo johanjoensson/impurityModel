@@ -6,7 +6,7 @@ pair -- the largest basis that unit's recurrence ran on. That is the number the 
 ``-vv``.
 
 The defect these tests exist to pin: the sparse block-Lanczos recurrence's support is tracked
-**only** by :class:`gf_primitives._CappedBasisProxy`, which ``block_Green_sparse`` installs only
+**only** by :class:`gf_primitives.SupportPolicy`, which ``block_Green_sparse`` installs only
 under a finite cap. ``_block_green_group``'s ``excited_basis`` is the clone of the *seed* support
 and the matvec never adds to it, so falling back to ``len(excited_basis)`` on the uncapped path
 reports the seed size while claiming to report the Krylov support -- measured 1 vs 15

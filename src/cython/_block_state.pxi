@@ -991,9 +991,8 @@ cdef class ManyBodyState:
 
     def combine_columns(self, Y):
         """New block ``OUT = self @ Y`` on the same support: ``out[det, k] =
-        sum_j self[det, j] * Y[j, k]``. The j-ascending accumulation matches
-        ``add_scaled_multi`` bit-for-bit. Used for the Cholesky-QR normalization
-        ``q_next = wp @ beta_inv`` (the output width may shrink under deflation)."""
+        sum_j self[det, j] * Y[j, k]``, accumulated in ascending j. The output width may
+        differ from the block's."""
         Ya = np.ascontiguousarray(Y, dtype=complex)
         if Ya.ndim == 1:
             Ya = Ya[:, np.newaxis]

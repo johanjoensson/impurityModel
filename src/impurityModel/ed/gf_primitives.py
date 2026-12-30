@@ -207,7 +207,7 @@ class SupportDecisions:
     Everything here works on scalars, arrays and key bytes -- never on a ``ManyBodyState`` -- so the same
     decisions serve :class:`SupportPolicy` (which applies them to the matvec's block states) and the
     recurrence on a discovered-key matrix (``gf_recurrence``, which applies them to dense frontier rows).
-    :class:`SupportPolicy` holds one and forwards the attributes below under their old names.
+    :class:`SupportPolicy` holds one and forwards the attributes below.
 
     ``global_count`` is the replicated number of admitted determinants; ``frozen`` is whether the retained set
     is final (replicated: derived only from allreduced data).
@@ -694,21 +694,17 @@ def _allreduced_col_norms2(block, n_cols, comm):
     return out
 
 
-#: The pre-merge name; every capped or pruned GF support is one :class:`SupportPolicy`.
-_CappedBasisProxy = SupportPolicy
-
-
 def guarded_proxy(basis, cap):
     """``basis`` capped at ``cap`` and memory-guarded as the GF stage configured it.
 
     The guard's budget and policy are the ones ``gf_units.run_units_distributed`` puts on the
     split basis (``gf_memory_budget``/``gf_memory_policy``), which every clone carries. Returns a
-    :class:`_CappedBasisProxy` when there is a finite cap *or* a budget (an ``unlimited`` GF unit
+    :class:`SupportPolicy` when there is a finite cap *or* a budget (an ``unlimited`` GF unit
     keeps its guard, with an effectively infinite count cap), else ``basis`` itself.
     """
     budget = getattr(basis, "gf_memory_budget", None)
     if np.isfinite(cap) or budget is not None:
-        return _CappedBasisProxy(
+        return SupportPolicy(
             basis,
             cap if np.isfinite(cap) else 2**62,
             memory_budget=budget,

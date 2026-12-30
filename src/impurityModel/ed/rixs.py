@@ -467,11 +467,9 @@ class _R1SolverChain:
 def _n_live_sector_caches(psis):
     """How many :class:`greens_function.SectorResolventCache` objects are alive at once.
 
-    One R1 cache per thermal eigenstate (``calc_map_cartesian``'s ``r1_caches``, keyed by
-    eigenstate and never evicted) plus the single R2 cache. It is the *size bound* that needs
-    this: each retained cache holds an ``(N, N)`` complex eigenvector matrix, and
-    :func:`gf_shift_recycling._sector_dense_max` derived that bound as if one cache existed --
-    under-counting the live set by exactly this factor (``doc/plans/dc_smo_memory.md``, round 9).
+    One R1 cache per thermal eigenstate (:func:`calc_tensor_map`'s ``r1_caches``, keyed by
+    eigenstate and never evicted) plus the single R2 cache. :func:`gf_shift_recycling._sector_dense_max`
+    bounds the size of one cache by it: each retained cache holds an ``(N, N)`` complex eigenvector matrix.
 
     One definition, used by both the owner and the per-eigenstate call site, so the two cannot
     disagree about how much memory the run is committed to.

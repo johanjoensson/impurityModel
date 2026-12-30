@@ -74,9 +74,7 @@ cdef class SparseKrylovDense:
         """Storage dtype of the Krylov coefficients (``complex128`` or ``complex64``).
 
         ``complex64`` halves the store at the cost of representing each basis vector to
-        ~6e-8 relative accuracy. That is the same order as the semi-orthogonality target
-        ``REORT_TOL = sqrt(EPS) ~ 1.5e-8`` the reorthogonalization is aiming for, so the
-        projection quality is essentially unchanged; the overlaps and the residual are
+        ~6e-8 relative accuracy; the overlaps and the residual are
         still accumulated in complex128. Do not use it where the Krylov basis is read to
         *reconstruct* a vector (eigenvectors on the ground-state path) — only to project
         against.
@@ -215,18 +213,14 @@ cdef class SparseKrylovDense:
     def reort(self, ManyBodyState wp, object cols, int n_passes, object comm):
         """``n_passes`` of CGS2: ``O = Q[:,cols]^H wp`` (Allreduced); ``wp -= Q[:,cols] O``.
 
-        ``cols`` is a list of column indices (the flagged bad blocks) or ``None`` for all
+        ``cols`` is a list of column indices or ``None`` for all
         columns. Returns ``(out, O_last)``: the cleaned ``wp`` as a ``ManyBodyState``
-        and the FINAL pass's measured (Allreduced) overlap matrix ``(len(cols) x p)`` — an
-        upper bound on the residual overlap left after the projection, which the caller
-        uses as the honest post-reorthogonalization W-estimate (``None`` when nothing was
+        and the FINAL pass's measured (Allreduced) overlap matrix ``(len(cols) x p)``, an
+        upper bound on the residual overlap left after the projection (``None`` when nothing was
         done).
 
         Both gemms stream over the column chunks (:meth:`_plan_selection`) rather than
-        gathering ``Q[:, cols]`` into one dense buffer: the old ``_gather_columns`` +
-        ``np.conj(Qsel.T)`` pair held *two* ``(n_rows x len(cols))`` copies at once —
-        measured at 1.85x the whole store for a FULL sweep, which is the dominant
-        avoidable peak on the Green's-function path. The transient here is bounded by
+        gathering ``Q[:, cols]`` into one dense buffer. The transient here is bounded by
         ``n_rows * p`` (the residual ``Wd``) plus one chunk's columns.
 
         ``O`` is accumulated as ``conj(Q_c^T conj(Wd))`` so the large operand enters the

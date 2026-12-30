@@ -1668,7 +1668,7 @@ def block_Green_discovered(
                 comm.Allreduce(MPI.IN_PLACE, n_final, op=MPI.SUM)
             support.decisions.global_count = int(n_final[0])
             # Grow mode that ran out of room or memory is cap- or memory-bound exactly like a growth that froze there
-            # (replicated: the record's reason and the count are). The report, the re-solve and the advice read these.
+            # (replicated: the record's reason and the count are). The report and the advice read these.
             if outcome.record.get("stopped") == "the next admission would exceed the memory budget":
                 support.decisions.cap_hit = support.decisions.memory_frozen = True
             elif outcome.record.get("stopped") == "no room under the cap" or int(n_final[0]) >= cap:

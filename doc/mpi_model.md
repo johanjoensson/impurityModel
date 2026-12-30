@@ -59,8 +59,8 @@ These are load-bearing. Hold them when changing distributed code.
    non-master ranks, a `if gs is not None` that is only true on rank 0 — gating a collective on
    either makes some ranks skip it and the rest block forever. If a decision must gate a
    collective, broadcast it first (`comm.bcast(decision, root=0)`), then branch on the
-   broadcast value on every rank. See `_raise_together` in `selfenergy.py` for the canonical
-   fix (turn a rank-0-only verdict into a collective raise).
+   broadcast value on every rank. `mpi_root.from_root` does it for a value computed on rank 0, and turns an error
+   there into the same error on every rank.
 
    The same holds for errors: **no collective call in a plain `finally` or `except`**. A rank that failed alone would
    wait in it for the others, who never come, and its error would never be printed. Use

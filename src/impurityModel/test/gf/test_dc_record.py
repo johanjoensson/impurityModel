@@ -308,7 +308,7 @@ def test_mu_tol_effective_treats_a_measured_zero_slope_as_a_real_answer():
 
 
 def test_mu_tol_effective_reports_a_measured_zero_drift_rather_than_omitting_it():
-    """``dc_cap_drift == 0.0`` (a fully settled ladder) is a real answer too -- it must show the
+    """``dc_cap_drift == 0.0`` (no sector was stopped by the cap) is a real answer too -- it must show the
     truncation term, not silently drop the clause the way an unmeasured drift does."""
     settled = "\n".join(
         dc_record.format_record(
@@ -379,9 +379,10 @@ def test_the_record_distinguishes_an_unbound_cap_from_a_bound_one_and_a_retreat(
     assert len({unbound, bound, retreat}) == 3
 
 
-def test_a_record_without_a_status_still_reads_as_before():
-    """Records written by hand (as these tests do) and by any pre-``dc_cap_status`` caller."""
-    assert "calibrated against tol" in _cap_line({"dc_cap": 8000, "dc_cap_parity": 10**6})
+def test_a_record_without_a_status_claims_nothing_about_the_cap():
+    """Records written by hand, as these tests do: the line says what is known, not how the cap was chosen."""
+    assert _cap_line({"dc_cap": 8000, "dc_cap_parity": 10**6}).endswith("8000   (the memory budget allowed 1000000)")
+    assert _cap_line({"dc_cap": 8000}).endswith("= 8000")
 
 
 @pytest.mark.parametrize("criterion, call", CRITERIA[:3], ids=[name for name, _ in CRITERIA[:3]])

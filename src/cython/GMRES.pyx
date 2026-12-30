@@ -74,7 +74,7 @@ def block_gmres(A, x0, y, basis, double slaterWeightMin, atol=1e-8, restart=40, 
         Right-hand side block.
     basis : Basis
         The many-body state basis object (``None`` for the dense path). A
-        ``caps_growth`` basis (``_CappedBasisProxy``) bounds the solve's support exactly
+        ``caps_growth`` basis (``SupportPolicy``) bounds the solve's support exactly
         as it does for BiCGSTAB: post-freeze the solve is exact GMRES of ``P H P``.
     slaterWeightMin : float
         Slater determinant cutoff weight.

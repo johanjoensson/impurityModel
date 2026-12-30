@@ -1548,7 +1548,7 @@ def solve_member(
     # through the one inheritance step, `widen(floor(basis.weighted_restrictions))` (+1 on each). Collective
     # (one Allreduce) and unconditional on every rank. The list is REBOUND, never mutated: the caller's list is
     # shared by every ensemble member and every double-counting trial shift. (The occupation search of
-    # `dc_criteria` also passes through here, so it pays one basis scan per trial on a basis it then discards.)
+    # `dc_occupation` also passes through here, so it pays one basis scan per trial on a basis it then discards.)
     bounds = get_effective_excitation_bounds(basis, cap_bound=is_cap_bound(solver.truncation_report))
     basis.excitation_bounds = bounds
     if bounds is not None:

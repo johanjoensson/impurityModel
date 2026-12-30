@@ -14,7 +14,7 @@ Matsubara axis -- and the monitor tests there instead.
 Two properties these tests exist to protect, both of which a naive implementation gets wrong:
 
 * **Cost.** The production real mesh is ~2000 points and the Matsubara one ~375. The monitor's
-  continued-fraction rebuild is the single largest cost of the recurrence (~53% for reort=NONE),
+  continued-fraction rebuild was the single largest cost of the recurrence (~53%),
   so the meshes must be subsampled to `_GF_MONITOR_POINTS` per axis, not passed verbatim.
 * **One axis must not mask the other.** The measure is relative,
   :math:`\max|\Delta G| / \max|G|`. At :math:`T = 0.002`, :math:`|G| \sim 1/\pi T \approx 159` on

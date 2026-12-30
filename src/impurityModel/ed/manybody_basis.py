@@ -292,14 +292,14 @@ class _LocalBasisView:
     It is also **not symmetric across ranks**, which is the sharper half. Distributed
     ``add_states`` calls ``merge_keys`` only when that rank actually received new local
     determinants, so one rank can raise while another does not -- and every ``local_basis``
-    walk in this repo is followed by a collective (``basis_restrictions.py:114`` walks, then
-    ``:125`` allreduces). The raising rank would unwind past the collective and the others
+    walk in this repo is followed by a collective (the restriction scan walks, then
+    allreduces). The raising rank would unwind past the collective and the others
     would block: a hang, not a crash. That is the failure shape CLAUDE.md's MPI rules exist
     to prevent, so **do not rely on this check in anything collective**; it is a developer
     tripwire for the common in-place case, not a contract.
 
-    No production site mutates a basis while a walk is suspended (``expand_basis`` takes an
-    eager ``set`` on both sides; ``build_sparse_matrix`` and ``iter_local_operator_images``
+    No production site mutates a basis while a walk is suspended (:meth:`Basis.expand` takes an
+    eager ``set``; ``build_sparse_matrix`` and ``iter_local_operator_images``
     only read), which is why this is documented rather than made collective.
     """
 
@@ -543,7 +543,7 @@ class Basis:
         """A clone of this basis (window, settings, communicator) holding exactly ``keys``.
 
         ``keys`` is a sorted ``ManyBodyState`` key block holding the determinants **this rank
-        owns** (``routing_hash() % comm.size``), e.g. a :class:`_CappedBasisProxy` retained mask,
+        owns** (``routing_hash() % comm.size``), e.g. a :class:`SupportPolicy` retained mask,
         which is grown only from ``redistribute_block`` output. It is copied in as the key
         store with no per-determinant Python objects and no redistribution, which is what
         makes adopting a multi-million determinant set cheap. Collective on a distributed basis.

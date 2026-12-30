@@ -603,7 +603,7 @@ def test_a_refused_ensemble_at_a_trial_shift_is_a_flagged_point_under_auto(monke
     capsys.readouterr()
     got = [dc_occupation._evaluate_occupation_and_energy_at_mu(ctx, mu, False)[0] for mu in mus]
     assert sorted(ctx.refused_at) == [1.5, 1.75], ctx.refused_at
-    # a memory-guard refusal is not the cap's doing: the cap ladder must not be asked to halve it away (review MV2)
+    # a memory-guard refusal is not the cap's doing: the cap search must not be asked to halve it away (review MV2)
     assert [mu for mu, flag in sorted(ctx.cap_bound_at.items()) if flag] == []
     assert dc_sector_context._any_cap_bound(ctx) is False
     assert got[0] == free[0]  # the unrefused point is untouched
@@ -1430,10 +1430,10 @@ def test_dc_search_visits_the_same_mu_sequence_on_every_rank(monkeypatch, criter
 
         return real_solve(recording_observable, target, **kw)
 
-    # dc_criteria, not the double_counting shim: the shim's `from dc_search import
-    # _solve_dc_shift` is a *new binding*, so patching it there leaves the real call site reading
-    # its own and the stub never runs -- with `visited` empty on every rank, the comparison below
-    # succeeds vacuously. The non-empty assertion is what makes a dead patch fail loudly.
+    # Patched in the three criteria's own modules: `from dc_search import _solve_dc_shift` binds a new
+    # name in each, so patching it anywhere else leaves the call sites reading their own and the stub
+    # never runs -- with `visited` empty on every rank, the comparison below succeeds vacuously. The
+    # non-empty assertion is what makes a dead patch fail loudly.
     monkeypatch.setattr(dc_peak, "_solve_dc_shift", recording_solve)
     monkeypatch.setattr(dc_gap, "_solve_dc_shift", recording_solve)
     monkeypatch.setattr(dc_occupation, "_solve_dc_shift", recording_solve)
@@ -1562,14 +1562,13 @@ def test_explicit_threshold_skips_memory_probe(monkeypatch):
 
 
 def test_fixed_occupation_dc_calibrates_and_records_the_cap_when_threshold_is_none(monkeypatch):
-    """Phase 5 (3/3), doc/plans/dc_smo_performance.md: the cap ladder is wired in, and only when
-    the cap defaulted from the memory probe."""
+    """The cap search is wired in, and only when the cap defaulted from the memory probe."""
 
     calls = []
 
     def fake_ladder(quantity, tol, *, memory_cap, verbose, rank, comm, **kwargs):
         calls.append((tol, memory_cap))
-        value = quantity(memory_cap)  # a single rung, at the (stubbed) memory cap itself
+        value = quantity(memory_cap)  # one evaluation, at the (stubbed) memory cap itself
         return memory_cap, 0.0, [(memory_cap, value)], "settled"
 
     monkeypatch.setattr(dc_sector_context, "resolve_cap_at_max", fake_ladder)
@@ -1582,15 +1581,15 @@ def test_fixed_occupation_dc_calibrates_and_records_the_cap_when_threshold_is_no
     report = {}
     fixed_occupation_dc(occupation=1.0, report=report, **kwargs)
 
-    assert len(calls) == 1, "the cap ladder must run exactly once per search"
+    assert len(calls) == 1, "the cap search must run exactly once per search"
     assert report["dc_cap"] == 50
     assert report["dc_cap_drift"] == pytest.approx(0.0)
     assert report["dc_cap_parity"] == 50
 
 
-def test_fixed_occupation_dc_skips_the_cap_ladder_when_threshold_is_explicit(monkeypatch):
-    """An explicit ``truncation_threshold`` is the caller's instruction, never a candidate for
-    recalibration -- the ladder must not run, and the record must carry no cap fields at all."""
+def test_fixed_occupation_dc_skips_the_cap_search_when_threshold_is_explicit(monkeypatch):
+    """An explicit ``truncation_threshold`` is the caller's instruction: the cap search must not run, and
+    the record must carry no cap fields at all."""
 
     def exploding_ladder(*args, **kwargs):
         raise AssertionError("resolve_cap_at_max ran on an explicit truncation_threshold")
@@ -1629,7 +1628,7 @@ def test_fixed_gap_dc_calibrates_and_records_the_cap_when_threshold_is_none(monk
     assert report["dc_cap_parity"] == 50
 
 
-def test_fixed_gap_dc_skips_the_cap_ladder_when_threshold_is_explicit(monkeypatch):
+def test_fixed_gap_dc_skips_the_cap_search_when_threshold_is_explicit(monkeypatch):
 
     def exploding_ladder(*args, **kwargs):
         raise AssertionError("resolve_cap_at_max ran on an explicit truncation_threshold")
@@ -1643,10 +1642,10 @@ def test_fixed_gap_dc_skips_the_cap_ladder_when_threshold_is_explicit(monkeypatc
     assert "dc_cap" not in report and "dc_cap_drift" not in report and "dc_cap_parity" not in report
 
 
-def _run_gap_dc_with_a_fake_ladder(monkeypatch, accepted_cap, ladder_cap=700):
-    """``fixed_gap_dc`` with the cap ladder stubbed to solve exactly one rung (at ``ladder_cap``)
+def _run_gap_dc_with_a_fake_cap_search(monkeypatch, accepted_cap, evaluated_cap=700):
+    """``fixed_gap_dc`` with the cap search stubbed to evaluate once (at ``evaluated_cap``)
     and then accept ``accepted_cap``, recording every genuinely new (not cache-hit) sector solve
-    as ``(mu, n_trial, cap)`` -- the observable the cache-reuse guard (91109b8) is about.
+    as ``(mu, n_trial, cap)`` -- what the cache-reuse guard is about.
     """
 
     misses = []
@@ -1662,8 +1661,8 @@ def _run_gap_dc_with_a_fake_ladder(monkeypatch, accepted_cap, ladder_cap=700):
     monkeypatch.setattr(dc_sector_context._SectorContext, "sector_solve", counting_solve)
 
     def fake_ladder(quantity, tol, *, memory_cap, verbose, rank, comm, **kwargs):
-        value = quantity(ladder_cap)
-        return accepted_cap, 0.0, [(ladder_cap, value)], "settled"
+        value = quantity(evaluated_cap)
+        return accepted_cap, 0.0, [(evaluated_cap, value)], "cap_bound"
 
     monkeypatch.setattr(dc_sector_context, "resolve_cap_at_max", fake_ladder)
 
@@ -1676,34 +1675,32 @@ def _run_gap_dc_with_a_fake_ladder(monkeypatch, accepted_cap, ladder_cap=700):
     return misses
 
 
-def test_fixed_gap_dc_keeps_the_ladders_last_rung_when_it_is_the_accepted_cap(monkeypatch):
-    """91109b8: when the ladder's last-evaluated rung *is* the accepted cap, the caches it just
+def test_fixed_gap_dc_keeps_the_last_evaluation_when_its_cap_is_the_accepted_one(monkeypatch):
+    """When the cap search's last evaluation ran at the accepted cap, the caches it just
     filled must be kept -- the width-at-guess solve and the search's own mu=0 evaluation must
     read the two off-centre sectors from ``ctx.sector_at``, not re-solve them."""
-    misses = _run_gap_dc_with_a_fake_ladder(monkeypatch, accepted_cap=700, ladder_cap=700)
+    misses = _run_gap_dc_with_a_fake_cap_search(monkeypatch, accepted_cap=700, evaluated_cap=700)
 
     assert len(misses) >= 2 and misses[0][2] == 700 and misses[1][2] == 700
-    ladder_keys = {(mu, n_trial) for mu, n_trial, _cap in misses[:2]}
-    recomputed = [m for m in misses[2:] if (m[0], m[1]) in ladder_keys]
-    assert not recomputed, f"cache-reuse guard failed to keep the ladder's last rung: {recomputed}"
+    evaluated = {(mu, n_trial) for mu, n_trial, _cap in misses[:2]}
+    recomputed = [m for m in misses[2:] if (m[0], m[1]) in evaluated]
+    assert not recomputed, f"cache-reuse guard failed to keep the last evaluation: {recomputed}"
 
 
-def test_fixed_gap_dc_clears_caches_when_the_accepted_cap_differs_from_the_ladders_last_rung(monkeypatch):
-    """91109b8's guard the other way: when ``calibrate_truncation_threshold``'s return value does
-    NOT match the cap its own last call to ``quantity`` used (which should never happen from the
-    real ladder -- see its own contract -- but the guard must not simply trust it), the caches
-    must be cleared rather than kept, so the two off-centre sectors are re-solved at the cap the
+def test_fixed_gap_dc_clears_caches_when_the_last_evaluation_had_another_cap(monkeypatch):
+    """The guard the other way: a cap-bound search evaluates half the cap last and accepts the cap, so the
+    caches must be cleared rather than kept, and the two off-centre sectors are re-solved at the cap the
     context actually ends up with."""
-    misses = _run_gap_dc_with_a_fake_ladder(monkeypatch, accepted_cap=1400, ladder_cap=700)
+    misses = _run_gap_dc_with_a_fake_cap_search(monkeypatch, accepted_cap=1400, evaluated_cap=700)
 
     assert len(misses) >= 2 and misses[0][2] == 700 and misses[1][2] == 700
-    ladder_keys = {(mu, n_trial) for mu, n_trial, _cap in misses[:2]}
-    recomputed_at_new_cap = [m for m in misses[2:] if (m[0], m[1]) in ladder_keys and m[2] == 1400]
+    evaluated = {(mu, n_trial) for mu, n_trial, _cap in misses[:2]}
+    recomputed_at_new_cap = [m for m in misses[2:] if (m[0], m[1]) in evaluated and m[2] == 1400]
     assert len(recomputed_at_new_cap) == 2, f"cache-reuse guard kept a stale cache across a cap change: {misses}"
 
 
 def test_fixed_gap_dc_records_mu_tol_effective_from_delta_sum():
-    """The search-tolerance error bar in mu, independent of the cap ladder -- available whenever
+    """The search-tolerance error bar in mu, independent of the cap search -- available whenever
     delta_sum was measured (see test_the_two_estimators_of_delta_sum_agree)."""
     kwargs, _ = common_kwargs(v=0.01, tau=1e-3, dc_scale=0.5)
     report = {}
@@ -2458,7 +2455,7 @@ def test_the_sector_is_opt_in_so_existing_callers_keep_a_bare_matrix(criterion, 
 
 
 def test_fixed_gap_dc_runs_at_the_ceiling_and_records_whether_the_cap_bound(monkeypatch):
-    """The cap is resolved at the ceiling end to end: no ladder, and the record says whether the
+    """The cap is resolved at the ceiling end to end, and the record says whether the
     cap was the limiting factor.
 
     On this fixture the sectors are tiny and the stubbed memory cap is far above them, so nothing
@@ -2486,7 +2483,7 @@ def test_fixed_occupation_dc_probes_whether_the_cap_bound_it(monkeypatch):
     It solves no charge *sectors* -- it runs the whole ``solve_ground_state`` walk-and-refine at
     each ``mu`` -- so its verdict comes from that determination's truncation report, recorded per
     ``mu`` on the context. Before this was wired, every occupation search reported
-    ``dc_cap_bound = "unknown"`` and paid an extra half-cap rung it did not need.
+    ``dc_cap_bound = "unknown"`` and paid an extra half-cap evaluation it did not need.
     """
 
     monkeypatch.setattr(_memory_estimate, "suggest_gs_truncation_threshold", lambda n, **kw: 100_000)
@@ -2587,7 +2584,7 @@ def test_the_escape_hatch_downgrades_the_rejection_to_a_warning(capsys):
 
 
 def test_every_criterion_gates_its_own_return():
-    """Source-level, like `test_both_expand_call_sites_pass_the_budget`: the three criteria are
+    """Source-level: the three criteria are
     long collective functions that need a full solve to reach, and what would regress is the
     *call*, not the helper. All three -- peak, gap and occupation -- must check."""
     src = "".join(Path(m.__file__).read_text() for m in (dc_sector_context, dc_peak, dc_gap, dc_occupation))
@@ -2790,8 +2787,8 @@ def test_fixed_gap_dc_de2_min_reaches_the_sector_solves_and_is_recorded():
 
 
 @pytest.mark.parametrize("which", ["occupation", "gap"])
-def test_an_unlimited_cap_never_runs_the_cap_ladder(monkeypatch, which):
-    """``inf`` is an instruction, not a request to size from memory: the ladder halves a finite cap, so an
+def test_an_unlimited_cap_never_runs_the_cap_search(monkeypatch, which):
+    """``inf`` is an instruction, not a request to size from memory: the search halves a finite cap, so an
     infinite one reaching it would raise OverflowError (review of 8816783e)."""
 
     calls = []
@@ -2814,9 +2811,9 @@ def test_an_unlimited_cap_never_runs_the_cap_ladder(monkeypatch, which):
     assert not calls
 
 
-def test_the_ledger_records_the_cap_the_ladder_settled_on(monkeypatch):
+def test_the_ledger_records_the_cap_the_search_settled_on(monkeypatch):
     """The interface stamps ``ledger.resolved`` for the self-energy: it must be the cap the DC solved at,
-    not the one sized before the ladder lowered it (review of 8816783e)."""
+    not the one sized before the search lowered it."""
     from impurityModel.ed.memory_estimate import CapLedger
 
     def fake(quantity, tol, **kwargs):

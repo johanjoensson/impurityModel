@@ -31,7 +31,7 @@ orbitals, so a 2p + 3d model with sixteen impurity spin-orbitals reports:
 | `dc_reference._noninteracting_impurity_rho` | `np.ix_(impurity_indices, impurity_indices)` — slices the one-body matrix |
 | `dc_reference` saturation warning | `len(model.impurity_indices)` as the number of spin-orbitals |
 | `dc_static._model_u4_dense` | `n_imp = len(model.impurity_indices)` for the Coulomb tensor |
-| `dc_criteria` | inherits the same `n_imp` |
+| `dc_peak`, `dc_gap`, `dc_occupation` | inherit the same `n_imp` |
 
 So a fully-localized-limit double counting evaluated on a multi-shell model would build a
 2x2 matrix for a 16-orbital impurity and slice the wrong rows — silently, with no exception.

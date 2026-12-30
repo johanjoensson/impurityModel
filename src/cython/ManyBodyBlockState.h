@@ -1534,10 +1534,8 @@ inline void block_inner(const ManyBodyBlockState &A,
  * @brief OUT = A + B * C over the union support: out[det, j] = A[det, j] +
  * sum_i B[det, i] * C[i, j], with C row-major (B.width() x A.width()).
  *
- * The i-ascending accumulation per determinant matches `add_scaled_multi`'s
- * source-loop order bit-for-bit. Rows only in A are copied; rows only in B get
- * the pure B * C contribution (the scalar path creates those flat_map entries
- * the same way).
+ * The accumulation per determinant is in ascending i. Rows only in A are copied;
+ * rows only in B get the pure B * C contribution.
  */
 inline ManyBodyBlockState block_add_scaled(const ManyBodyBlockState &A,
                                            const ManyBodyBlockState &B,
@@ -1598,9 +1596,8 @@ inline ManyBodyBlockState block_add_scaled(const ManyBodyBlockState &A,
 
 /**
  * @brief OUT = A * Y on A's support: out[det, k] = sum_j A[det, j] * Y[j, k],
- * with Y row-major (A.width() x width_out). The j-ascending accumulation
- * matches `block_combine_sparse` (add_scaled_multi) bit-for-bit, including the
- * skip-exact-zero-coefficient behavior.
+ * with Y row-major (A.width() x width_out), accumulated in ascending j;
+ * exactly zero coefficients are skipped.
  */
 inline ManyBodyBlockState block_combine_cols(const ManyBodyBlockState &A,
                                              const ManyBodyBlockState::Value *Y,

@@ -80,8 +80,7 @@ def test_every_declared_knob_is_registered():
     unregistered knob is absent from the registry *and* from the table, and the two agree with
     each other while the knob is silently undocumented -- even though it is fully functional at
     its call site, because ``Knob.get`` reads the environment directly and never consults
-    ``KNOBS``. That is exactly what happened to ``DC_CAP_STRATEGY``: declared, wired into
-    ``dc_sector_context._calibrate_cap``, working, and in no document. This scans the module's own
+    ``KNOBS``. This scans the module's own
     globals instead, which is the only place the omission is visible, and makes ``dump``'s
     docstring claim -- "a knob declared here is documented by construction" -- actually true.
     """
@@ -105,8 +104,7 @@ def test_the_generated_configuration_doc_is_in_sync_with_the_registry():
     """``doc/configuration.md`` is generated from ``dump()``, so it must still equal it.
 
     ``test_dump_covers_every_knob`` above checks the *generator*, not the file, which is why the
-    file could and did drift: ``GS_MAX_BLOCK_WIDTH`` and ``SIGMA_CAUSALITY_TOL`` were declared and
-    registered but missing from the document until someone noticed and resynced it by hand. A
+    file could and did drift. A
     knob is only documented by construction if something asserts the construction was run.
 
     Regenerate with ``python -m impurityModel.ed.config > /tmp/tables.md`` and splice the tables

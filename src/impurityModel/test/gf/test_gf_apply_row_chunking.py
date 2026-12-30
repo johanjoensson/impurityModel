@@ -162,7 +162,7 @@ def test_more_chunks_than_rows_does_not_crash(monkeypatch):
 
 # A slaterWeightMin at which this model's matvec output has rows whose partial amplitudes (per
 # chunk, per rank) fall below the cutoff while their sums do not: cutting the partials
-# (the retired MATVEC_PRUNE=before_sum) moved G by up to 1.5 here, depending on the chunk count.
+# moved G by up to 1.5 here, depending on the chunk count.
 _SWM = (0.03, 0.1)
 
 

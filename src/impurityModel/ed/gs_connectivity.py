@@ -20,7 +20,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from impurityModel.ed.ManyBodyUtils import ManyBodyState
-from impurityModel.ed.mpi_root import on_root
+from impurityModel.ed.mpi_root import from_root
 
 #: Determinants the breadth-first closure grows to. The fan-out of a block *falls* with its size
 #: (SrMnO3: 13.3, 10.7, 8.1 at 5k, 20k, 100k determinants), so a probe smaller than the production basis
@@ -85,10 +85,9 @@ def measure_gs_connectivity(
     occupation, so its energy order is the same at every chemical-potential shift. ``frozen_occupations`` is the
     solve's own (a ``SeedWindow`` for a bath-less shell): the cap is priced on the seed the solve will use.
     """
-    result = on_root(
+    return from_root(
         comm, lambda: _probe(h_op, impurity_orbitals, bath_states, nominal_occ, target, frozen_occupations)
     )
-    return comm.bcast(result, root=0) if comm is not None and comm.size > 1 else result
 
 
 def _probe(h_op, impurity_orbitals, bath_states, nominal_occ, target, frozen_occupations=None):

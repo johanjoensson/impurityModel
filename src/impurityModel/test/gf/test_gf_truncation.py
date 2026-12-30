@@ -1,5 +1,5 @@
 """Tests for the truncation_threshold cap on the sparse-kernel Green's function
-(_CappedBasisProxy: freeze-growth + importance-ranked boundary admission).
+(SupportPolicy: freeze-growth + importance-ranked boundary admission).
 
 The strong oracle: once the cap freezes the recurrence support, the returned
 continued fraction must equal the dense resolvent of H projected onto the retained
@@ -11,7 +11,7 @@ from mpi4py import MPI
 
 from impurityModel.ed.basis_transcription import build_dense_matrix
 from impurityModel.ed.gf_solvers import block_Green_sparse
-from impurityModel.ed.greens_function import _CappedBasisProxy, calc_G
+from impurityModel.ed.greens_function import SupportPolicy, calc_G
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant
 from impurityModel.test.support.gf_switches import set_gf_switches
@@ -137,7 +137,7 @@ def test_cap_above_reachable_space_is_identity(monkeypatch):
     """A cap the recurrence never reaches must not change the result at all -- bit for bit,
     which is a property of the one-shot matvec specifically (APPLY_ROW_CHUNKS=1): the
     uncapped run never redistributes at all in serial (no proxy, no caps_growth), while the
-    capped-but-never-binding run does one redistribute through _CappedBasisProxy, and
+    capped-but-never-binding run does one redistribute through SupportPolicy, and
     APPLY_ROW_CHUNKS's default since 2026-09-14 is 4 chunks, whose accumulate (`+=`)
     changes floating-point summation order relative to that single one-shot call (see
     test_gf_apply_row_chunking.py's test_chunked_matches_one_shot_above_the_reachable_space,
@@ -213,7 +213,7 @@ def test_admission_prefers_large_amplitude_rows():
             return list(blocks)
 
     seed_dets = [_det([0, 1, 2])]
-    proxy = _CappedBasisProxy(_FakeBasis(seed_dets), cap=3)
+    proxy = SupportPolicy(_FakeBasis(seed_dets), cap=3)
     incoming = ManyBodyState.from_states(
         [
             ManyBodyState(
@@ -261,7 +261,7 @@ def test_a_tied_slot_at_the_cap_goes_to_the_smaller_key(order):
     tied = [_det([0, 1, 3]), _det([0, 1, 4])]
     eps = np.finfo(float).eps
     amps = [0.5 * (1 + eps), 0.5 * (1 - eps)]
-    proxy = _CappedBasisProxy(_FakeBasis([seed]), cap=2)
+    proxy = SupportPolicy(_FakeBasis([seed]), cap=2)
     rows = {tied[i]: complex(amps[j]) for i, j in zip((0, 1), order)}
     rows[_det([0, 2, 3])] = 0.1 + 0j
     proxy.redistribute_block(ManyBodyState.from_states([ManyBodyState(rows)]))
@@ -302,7 +302,7 @@ def test_the_cap_crossing_step_is_decided_on_full_amplitudes_whatever_the_chunki
 
     names = {"A": _det([0, 1, 3]), "B": _det([0, 1, 4]), "C": _det([0, 1, 5])}
     seed = _det([0, 1, 2])
-    proxy = _CappedBasisProxy(_FakeBasis([seed]), cap=2)
+    proxy = SupportPolicy(_FakeBasis([seed]), cap=2)
     proxy.begin_step()
     wp = None
     for chunk in chunks:
@@ -382,7 +382,7 @@ def _kernel_on_proxy(cap, stop_on_freeze, comm=None, max_iter=50):
     seeds = _redistribute_as_width1(basis, seeds_full if comm is None or comm.rank == 0 else None, len(seeds_full))
     psi_local, _ = _distributed_seed_qr(basis, seeds, 0)
     psi = build_state(basis, psi_local.T, slaterWeightMin=0)
-    proxy = _CappedBasisProxy(basis, cap)
+    proxy = SupportPolicy(basis, cap)
     proxy.stop_on_freeze = stop_on_freeze
     alphas, betas, Q, widths, status = block_lanczos(
         psi,

@@ -1,11 +1,12 @@
 # Green's functions in impurityModel: theory and practical guide
 
-This document explains the physics and the algorithms behind every way this code can compute
-an interacting Green's function, written for computational physicists rather than specialists
+This document explains the physics and the algorithms behind the way this code computes an
+interacting Green's function, written for computational physicists rather than specialists
 in numerical linear algebra. It covers the objects (the impurity model, the finite-temperature
-Green's function, the variational many-body basis), the three resolvent engines
-(the block-Lanczos continued fraction, which is the only Green's-function engine now, and the retired per-frequency BiCGSTAB driver and spectrum slicing, kept here as a record), and the two
-production use cases — the self-energy for self-consistent DFT+DMFT and core-level
+Green's function, the variational many-body basis), the block-Lanczos continued fraction that
+gives every Green's function (section 3), the per-frequency solvers that resonant x-ray
+scattering needs besides (section 4), one idea that was tried and cannot work (section 5), and
+the two production use cases — the self-energy for self-consistent DFT+DMFT and core-level
 spectroscopy. Every performance or accuracy claim quoted here was *measured* on this code; the
 raw tables live in the engineering logs under `doc/plans/` and are cited where relevant.
 Numbered references `[N]` are collected in section 9.
@@ -90,10 +91,9 @@ Two caveats that follow from the ensemble:
   number, so grand-canonical identities (the KMS detailed-balance relation between addition
   and removal spectral weight) hold only approximately; a diagnostic based on them is
   deliberately deferred (`gf_diagnostics`, module docstring).
-* **Truncated ensemble.** Only `num_wanted` low-lying states are computed; if the highest
-  retained state still carries Boltzmann weight, the thermal average is biased. This is
-  detected (`check_thermal_weight_cutoff`) and drives an automatic retry with a doubled
-  `num_wanted` in `calc_selfenergy`.
+* **Truncated ensemble.** Only states whose Boltzmann factor relative to the lowest one exceeds
+  $10^{-4}$ enter the average. The ground-state stage certifies that it found all of them
+  (section 2.4).
 
 ### 1.3 Block structure and symmetries
 
@@ -150,22 +150,23 @@ sector, `hartree_fock.hartree_fock_seed_occupation`), the loop alternates:
                                   {\big|E - \langle \mu|H|\mu\rangle\big|} ,
    $$
 
-   and admit those with $\delta E^{(2)}_\mu \ge$ `de2_min` (`cipsi_solver._calc_de2`; the
-   denominator is used in magnitude — a signed near-zero denominator would otherwise promote
-   irrelevant determinants).
-3. Repeat until the energy is converged and no candidate passes the threshold.
+   (the denominator is used in magnitude — a signed near-zero denominator would otherwise
+   promote irrelevant determinants), and admit the most important ones until what is left out
+   sums to less than `e_pt2_tol`.
+3. Repeat until everything that is left out sums to less than `e_pt2_tol`.
+
+The states of a degenerate level are scored together, and determinants that a symmetry of $H$
+maps onto each other are admitted together, so the basis keeps the symmetries of $H$.
 
 Under a determinant budget (`truncation_threshold`), selection switches to a **fixed-budget
-refinement**: candidates are ranked by $\delta E^{(2)}$ and admitted through a collective
-amplitude bisection until the budget is filled, followed by top-$K$ amplitude truncation of
-the converged state. Measured on the test workloads, the ground-state energy remains exact to
-$\sim 10^{-14}$ even when the cap binds — the discarded determinants carry the amplitude tail,
-not the energy. The MPI layout is one hash-owner per determinant
-(`hash(determinant) % n_{\mathrm{ranks}}`), and *all* selection decisions derive from
+refinement**: the best candidates fill the budget, the converged state is cut back to its
+largest amplitudes, and the round is repeated. What the budget leaves out is reported as the
+residual second-order energy. The MPI layout is one hash-owner per determinant
+(`routing_hash() % n_ranks`), and *all* selection decisions derive from
 globally reduced quantities, so the basis trajectory is rank-count independent up to
 summation-order rounding at exact ties.
 
-### 2.2 Block-Lanczos eigensolvers: TRLM and IRLM
+### 2.2 The block-Lanczos eigensolver
 
 Within the selected basis (dimension up to $\sim 10^6$), the lowest eigenpairs are found by
 block-Krylov iteration. The Lanczos idea in one sentence: applying $H$ repeatedly to a block
@@ -188,78 +189,61 @@ $k$ [8,9]. Blocks ($p > 1$) resolve degenerate multiplets — essential here, wh
 and spin degeneracies are the norm.
 
 Unbounded $k$ is not affordable (each $Q_j$ is a distributed many-body state), so the
-iteration is **restarted**, keeping the best part of the space:
+iteration is **restarted**: after $k$ steps the best Ritz vectors are kept, moved to the front
+of the basis, and the recurrence continues behind them (thick-restart Lanczos [10], `trlm.py`).
 
-* **TRLM** (thick-restart Lanczos [10]): after $k$ steps, keep the $\ell$ best Ritz vectors,
-  compress them to the front of the basis, and continue the recurrence behind them. The
-  retained Ritz block must be numerically orthonormal for the shortcut to be valid — the code
-  gates this on an explicit tolerance and falls back to a Rayleigh–Ritz rebuild when it fails.
-* **IRLM** (implicitly-restarted block Lanczos with locking [11,12]): converged Ritz vectors
-  are *locked* (frozen and deflated out of the active recurrence), and the restart applies a
-  polynomial filter implicitly via the EA16 purge/restart of Baglama, Calvetti and Reichel
-  [12]. Locked directions must also be deflated from the *inner sweep*, or orthogonality to
-  them regrows and the "converged" energy can drop below the exact minimum — a measured
-  failure mode, fixed by construction in this code.
+What the ground-state stage needs is every state inside the thermal window (section 2.4), and
+that raises a question no residual answers: is a level complete? A block of $p$ start vectors
+can find at most $p$ copies of an exactly degenerate level, however well those copies are
+converged. The window solver therefore adds random columns to the start block and accepts a
+level only when fewer copies came out than the block could have held; otherwise it solves again
+with a wider block (`eigensolvers.solve_window`).
 
-Both restart flavors share one deflation routine (`_cholesky_or_deflate`) built on a principle
-that recurs throughout this document: **rank and breakdown are different questions at
+One principle recurs throughout this document: **rank and breakdown are different questions at
 different scales**. Whether a block's columns are linearly dependent (deflate the direction)
 is judged *relative* to the block's own largest singular value; whether the block is
 numerically zero (the Krylov space closed — an invariant subspace) is an *absolute* question
-that needs an external scale, here $\sim\|H\|$. Fusing the two (the historical
-`evals > \epsilon \cdot \max(\lambda_{\max}, 1)`) silently returned warm starts unrefined — the
-class of bug that motivated the separation.
+that needs an external scale, here $\sim\|H\|$ (`TSQR.tsqr`). What the kernels guarantee is
+collected in `doc/lanczos_invariants.md`.
 
 ### 2.3 Orthogonality loss and reorthogonalization
 
 In exact arithmetic the Lanczos vectors are orthonormal; in floating point they lose
 orthogonality *precisely when a Ritz pair converges* (Paige's theorem [13]): the rounding
 errors align with converged directions, which then re-enter the recurrence as duplicated
-"ghost" copies. The available cures, in decreasing cost (`Reort` modes, shared by the
-eigensolvers and the Green's-function recurrences):
+"ghost" copies. The code knows two settings:
 
-* **FULL** — orthogonalize every new block against every stored one, every step. Exact, and
+* **Full**: every new block is orthogonalized against every stored one, every step. Exact, and
   requires *retaining all Krylov vectors* — the memory term to remember for
-  section 3.
-* **PARTIAL** — track a running estimate $\omega_{jk}$ of the worst inner product between the
-  new and stored blocks via Simon's recurrence [14], and reorthogonalize only when it crosses
-  $\sqrt{\varepsilon}$. Near-FULL accuracy at a fraction of the projections. Two hard lessons
-  are baked into this implementation: the estimator's seed needs an $\|H\|$ proxy for warm
-  starts (or it never fires), and after a reorthogonalization the estimator must be reset to
-  the *measured* residual overlaps, not optimistically to $\varepsilon$ — an optimistic reset
-  blinded the estimator and diverged a production Green's function at iteration 833.
-* **SELECTIVE** — orthogonalize only against *converged* Ritz vectors (Parlett–Scott [15]),
-  gated on the Ritz pair's own convergence weight.
-* **PERIODIC** — reorthogonalize on a fixed cadence; simple, no estimator to mistrust.
-* **NONE** — let orthogonality go. For *eigenvalues* this is dangerous (ghosts); for
-  *broadened resolvents* it is remarkably safe, as quantified below -- for the *scalar*
-  recurrence, which keeps consecutive vectors orthogonal by itself (Paige).
-* **LOCAL** (2026-12; what "none" means now for every block recurrence) — project each new
-  block against the previous two. The *block* recurrence does not keep consecutive blocks
-  orthogonal: once global orthogonality is lost their overlap grows geometrically and the
-  continued fraction acquires a real-axis floor (~1e-6 of max|G| on LMO, flat over 12,000
-  blocks) that the pass removes at no memory cost (`doc/lanczos_invariants.md`).
+  section 3. The eigensolver always works this way, and so does a Green's-function unit whose final
+  support is small (`gf_convergence.GF_FULL_REORT_MAX`, 1000 determinants).
+* **Local**: every new block is orthogonalized against the previous two, and no store is kept. Global
+  orthogonality is lost; for *eigenvalues* this would be dangerous (ghosts), for *broadened
+  resolvents* it is remarkably safe, as quantified below. The pass itself is needed: a scalar
+  Lanczos recurrence keeps consecutive vectors orthogonal by itself [13], the *block* recurrence
+  does not. Once global orthogonality is lost, the overlap of its consecutive blocks grows
+  geometrically and the continued fraction acquires a real-axis floor (~1e-6 of max|G| on LMO, flat
+  over 12,000 blocks) that the pass removes at no memory cost.
 
-> Only FULL, LOCAL and NONE survive the 2026-10 core redesign; PARTIAL, SELECTIVE and PERIODIC
-> are kept above as the record of what was tried.
+Schemes in between (partial [14] and selective [15] reorthogonalization) and implicit restarts with
+locking [11,12] were implemented, measured and removed; the records are in `doc/plans/`.
 
 ### 2.4 The thermal ensemble
 
-The eigensolver returns the `num_wanted` lowest states; those within
-$\Delta E_{\mathrm{cut}} = -\tau \ln(10^{-4})$ of the ground state enter the Boltzmann
-ensemble. `gf_diagnostics.check_thermal_weight_cutoff` flags a truncated ensemble (highest
-retained state still carrying weight), which triggers the automatic `num_wanted` doubling in
-`calc_selfenergy`. Degeneracies are common (spin multiplets), so interpreting per-state
+Every state within $\Delta E_{\mathrm{cut}} = -\tau \ln(10^{-4})$ of the lowest enters the
+Boltzmann ensemble. The eigensolver is asked for that window, not for a number of states, and
+the run says so when it could not certify that the window is complete (section 2.2).
+Degeneracies are common (spin multiplets), so interpreting per-state
 observables requires the whole multiplet — one reason the observable reports aggregate
 Casimirs ($S^2, L^2, J^2$) over whole shells.
 
 ---
 
-## 3. Method I — the block-Lanczos continued fraction (the one Green's-function engine)
+## 3. The block-Lanczos continued fraction
 
 ### 3.1 The Haydock recursion
 
-The oldest and still default route to a resolvent matrix element [16,17,18]: run the Lanczos
+The oldest route to a resolvent matrix element, and the one taken here [16,17,18]: run the Lanczos
 recurrence of section 2.2 **seeded by the physical state itself**,
 $Q_1 = \mathrm{qr}(\,[c^\dagger_j|m\rangle]_j\,)$ (the thin-QR factor $r$ of the seed block is
 kept, `build_qr`). Because $T_k$ is the representation of $H$ in the Krylov space of the seed,
@@ -282,7 +266,7 @@ $$
 The essential property: $T_k$ is **frequency-independent**. One recurrence of $m$ blocks
 yields $G$ on *every* frequency of *both* axes — this is the shift invariance of Krylov
 spaces, $\mathcal{K}(z - H, v) = \mathcal{K}(H, v)$, and it is the deep reason the continued
-fraction is the default method (see also section 4.3). Physically, $k$ blocks resolve the
+fraction is the method used here (see also section 4.3). Physically, $k$ blocks resolve the
 spectral function through its first $2k$ moments; broadening $\delta$ smears what the
 truncated fraction has not resolved.
 
@@ -290,26 +274,25 @@ truncated fraction has not resolved.
 
 Ghost Ritz values *duplicate* spectral weight, they do not misplace it (Cullum–Willoughby
 [19]); under a Lorentzian broadening the duplication largely cancels in the continued
-fraction. This is why `reort="none"` — which retains **no Krylov store at all** — is the
-production self-energy default, and why it is measured to be not merely acceptable but
-excellent: on the NiO 1-bath real-axis workload, `none` agrees with `full` to
-$1.6\times10^{-10}$ while `partial` sits at $2.5\times10^{-8}$, at a quarter of the wall time
-(`doc/plans/bicgstab_per_frequency_gf.md`, Phase 3a-quinquies). The cost of the reorthogonalized
-modes is concrete: retaining $m$ blocks of width $p$ over $C$ determinants costs
-$16\,m\,p\,C$ bytes (complex128), which on production runs is the difference between the
-1.4 GiB (`none`) and 2.0 GiB (`partial`) peaks measured on FCC Ni.
+fraction. This is why the production recurrence retains **no Krylov store at all**, and why
+that is measured to be not merely acceptable but
+excellent: on the NiO 1-bath real-axis workload it agrees with full reorthogonalization to
+$1.6\times10^{-10}$, at a quarter of the wall time
+(`doc/plans/bicgstab_per_frequency_gf.md`, Phase 3a-quinquies). The cost of a store is
+concrete: retaining $m$ blocks of width $p$ over $C$ determinants costs
+$16\,m\,p\,C$ bytes (complex128).
 
-That cancellation needs the recurrence's *local* orthogonality, which the scalar recurrence keeps
-by itself and the block recurrence does not (§2.3, LOCAL). Since 2026-12 `none` therefore includes
-the local pass against the previous two blocks: still no Krylov store, about +15 % per block (LMO, measured), and it
-removes a real-axis floor (~1e-6 of max|G| on LMO) that no amount of extra blocks reached.
+That cancellation needs the recurrence's *local* orthogonality, which is what the local pass of
+section 2.3 keeps: about +15 % per block on LMO, and it removes a real-axis floor
+(~1e-6 of max|G|) that no amount of extra blocks reached.
 
 ### 3.3 Stopping: the mesh-aware convergence monitor
 
 The recurrence stops when $G$ — evaluated **on the frequencies the caller will actually use**
 — stops changing: the monitor (`_make_gf_convergence_monitor`, fed by `_gf_eval_meshes`)
-compares the resolvent after $k$ and $k-1$ blocks on a subsample of the caller's meshes, per
-axis, and requires the relative change to stay below $\max(\texttt{slaterWeightMin}^2, 10^{-9})$
+compares the resolvent of successive blocks on a subsample of the caller's meshes, per
+axis, and requires the relative change to stay below `gf_tol` (`gf_real_tol` on the real axis;
+the default of both is $\max(\texttt{slaterWeightMin}^2, 10^{-6})$)
 for two consecutive blocks. Converging "where you evaluate" matters enormously on the
 Matsubara axis, whose points $i\omega_n$ sit at least $\sqrt{E_k^2 + \omega_n^2}$ from every
 pole: a Matsubara-only self-energy needs $\sim$10x fewer blocks than the real-axis resolvent
@@ -320,21 +303,20 @@ $\sigma$ agreement $5\times10^{-13}$).
 
 The recurrence's matvec *discovers* new determinants every step (the live support), and on
 open systems that support grows without bound — the measured FCC Ni memory wall
-(11.7 GiB and climbing, uncapped). The cap (`truncation_threshold`, enforced by
-`_CappedBasisProxy`) freezes growth at $C$ determinants with amplitude-ranked admission at the
-overflow step. The theoretical statement that makes this safe: after the freeze the recurrence
+(11.7 GiB and climbing, uncapped). Two things keep it small. A growth rule estimates to second
+order what each discovered determinant would change in $G$ and keeps those that matter
+(`gf_pt2_tol`), and the cap (`truncation_threshold`) freezes growth at $C$ determinants
+(`gf_primitives.SupportPolicy`; the mechanism is described in `doc/gf_support_pipeline.md`).
+The theoretical statement that makes this safe: on the final set the recurrence
 is an **exact block Lanczos of the projected operator $PHP$** ($P$ = projector on the retained
-set). Sketch: every previously accepted Krylov block lies inside $P$, so
-$\langle Q_j | P w \rangle = \langle Q_j | w \rangle$ — the projector is invisible to all
-orthogonalizations, the recurrence coefficients are those of $PHP$, and the continued fraction
-is the causal, exact resolvent of a Hermitian (projected) operator. Moments up to the freeze
-step are exact with respect to the full $H$.
+set), so the continued fraction is the causal, exact resolvent of a Hermitian (projected)
+operator. The determinants that the seeds reach in one application of $H$ are kept whole by
+default, so the moments of $G$ through $H^2$ are those of the full $H$.
 
 The projection is *not* harmless for derived quantities: a causal $G_P$ does **not** make
 $\Sigma = G_0^{-1} - G_P^{-1}$ causal, because the missing spectral weight enters through the
-inverse. Measured on FCC Ni at $C = 4\times10^5$: every method's $\Sigma(i\omega_n)$ —
-including per-frequency solves converged to $10^{-8}$ — violates
-$\mathrm{Im}\,\Sigma_{ii} \le 0$. When the cap binds
+inverse. Measured on FCC Ni at $C = 4\times10^5$: $\Sigma(i\omega_n)$ violates
+$\mathrm{Im}\,\Sigma_{ii} \le 0$, even with solves converged to $10^{-8}$. When the cap binds
 this hard, the resolution is more retained weight (larger cap, more ranks), a better
 subspace, or another way to get $\Sigma$ from the same subspace (the improved estimator of
 section 6.1), not a different solver.
@@ -342,55 +324,37 @@ section 6.1), not a different solver.
 ### 3.5 Work distribution
 
 All Green's-function drivers share one distribution engine: the flat work units are
-(block $\times$ spectral side $\times$ eigenstate-chunk), load-balanced by a seed-mass cost
-model and executed after a **single** communicator split (`enumerate_gf_units`,
-`unit_cost_weights`, `run_units_distributed`). One granularity knob moves work between shared
-Krylov spaces and independent units:
+(block $\times$ spectral side $\times$ thermal state). The ranks are split **once** into groups,
+and each group takes the next unit, the most expensive ones first, from a shared counter
+(`enumerate_gf_units`, `run_units_distributed`, `work_queue`). How many groups there are
+is limited by memory: a smaller group has fewer ranks to spread a unit's determinants over.
 
-* **eigenstate grouping** (`gf_units._EIGENSTATE_GROUP`): stack $g$ eigenstates' seeds into one
-  width-$g p$ recurrence — the shared $T_k$ serves every stacked state (each keeps its own
-  columns of $r$ and its own $E_m$ shift), trading matvec sharing against wider-block
-  reorthogonalization.
-
-(An *operator split* into scalar recurrences recombined by the polarization identity,
-`GF_OPERATOR_SPLIT`, existed until 2026-09; it was retired because it multiplied the Krylov work
-and cannot serve estimators that need whole-block recurrences — `doc/reviews/gf_review.md`, S3.)
+A unit is always a whole block of operators. Splitting it into scalar recurrences and
+recombining them by the polarization identity multiplies the Krylov work and cannot serve
+estimators that need whole-block recurrences (`doc/reviews/gf_review.md`, S3).
 
 ---
 
-## 4. Method II — per-frequency Krylov solves (retired as a Green's-function driver; still the RIXS solver)
-
-> The Green's-function driver described in 4.1 (`gf_method="bicgstab"`, with `gf_admission` / `gf_admit_tol`)
-> was removed; every Green's function is now the block-Lanczos continued fraction of section 3. What remains of
-> this machinery is `block_bicgstab` / `block_gmres` through `solve_shifted_block`, used by the RIXS
-> intermediate-state solves, where the right-hand side depends on the frequency. Sections 4.1-4.4 stay as the
-> measured record and as the background for those solves.
+## 4. Per-frequency solves (the intermediate state of RIXS)
 
 ### 4.1 The resolvent as a linear system
 
 Instead of one recurrence for all frequencies, solve at each mesh point $z$
 
 $$
-\big(z + E_m - H\big)\, X_j \;=\; c^\dagger_j|m\rangle , \qquad
-G_{ij}(z) = \langle c^\dagger_i m \,|\, X_j \rangle ,
+\big(z + E_m - H\big)\, X_j \;=\; |v_j\rangle .
 $$
 
-(`block_Green_bicgstab`). The solver state is a fixed handful of block vectors, there is no
+The solver state is a fixed handful of block vectors, there is no
 Krylov store and *no orthogonality to lose* — accuracy is set by the residual tolerance alone.
-The driver additionally **rebuilds the many-body basis from the current seed + warm-start
-support at every point and discards it afterwards**, so its footprint is the largest
-single-point support, not the union over the mesh; a finite `truncation_threshold` caps even
-that per point (fresh `_CappedBasisProxy`; post-freeze the solve is exact on $PHP$, same
-contract and same oracle test as the capped recurrence).
+This is the way to go when the right-hand side changes with the frequency, or when the
+solution $X$ itself is needed and not only its overlap with the seeds. Both happen in the
+intermediate state of RIXS (section 7.2; `gf_solvers.solve_shifted_block`).
 
-The honest measured verdict (`doc/plans/bicgstab_per_frequency_gf.md`, Phases 3a–3b): this is
-**not a memory win on the workloads measured**. On FCC Ni the per-point support *equals* the
-union support — the capped ground state already saturates the budget, its seeds inherit that
-support, and a Matsubara point's solution mixes every pole. What the method delivers instead
-is *reliability on frozen subspaces* (every solve converged to $10^{-8}$ where the capped
-recurrence's monitor stalled at $10^{-4}$) and embarrassing frequency parallelism, at
-$\sim$5x end-to-end wall. On the Matsubara axis it reproduces $\Sigma$ to $2.4\times10^{-8}$
-relative with a bit-identical $\Sigma^{\mathrm{static}}$.
+A driver that computed ordinary Green's functions this way was built, measured and removed: on
+the workloads measured it needed no less memory, because one frequency point already reaches the
+same determinants as the whole mesh, and about five times the wall time
+(`doc/plans/bicgstab_per_frequency_gf.md`).
 
 ### 4.2 BiCGSTAB, warm starts, and near-pole stagnation
 
@@ -398,122 +362,70 @@ BiCGSTAB [20] is a transpose-free Krylov solver: two matvecs per iteration, no s
 Its convergence rests on maintaining bi-orthogonality against a fixed *shadow residual*
 $\tilde r_0$; when the true residual loses overlap with $\tilde r_0$ — which happens for
 nearly singular, indefinite systems, i.e. real-axis points within $\sim\delta$ of a pole —
-the iteration stagnates without failing. Three layers of the driver address this:
+the iteration stagnates without failing. What is done about it:
 
-* **Warm starts.** $G(z)$ is locally rational, so the solution at the next mesh point is
-  predicted by quadratic Lagrange extrapolation in $z$ through the last three solutions
-  (the measured optimum; cubic amplifies solver noise). Crucially, the tolerance contract
-  makes warm starts pay in *iterations*, not in silently tighter targets: `atol` is relative
-  to the right-hand side norm, enforced by deflating the *normalized* residual Gram and
-  rescaling (the entry logic of `block_bicgstab`). Warm-started Matsubara solves cost
-  $\sim$3 iterations against a cold start's $\sim$12.
+* **Warm starts.** The solution at the previous mesh point is the start of the next one. The
+  tolerance is relative to the norm of the right-hand side, not of the start residual, so a good
+  start saves *iterations* and does not silently tighten the target.
 * **Restarts.** An unconverged solve re-enters the solver with its current iterate: the
   residual block is re-deflated and a *fresh* shadow residual chosen — the standard cure,
-  progress-gated so a truly stuck point stops early. Measured on the SIAM-6 anchor:
-  near-pole error $6.6\times10^{-3} \to 3.9\times10^{-9}$ at unchanged cost.
+  progress-gated so a truly stuck point stops early.
 * **Rank-deficient seeds** (a filled orbital annihilated by $c^\dagger$, symmetry-degenerate
   columns) are handled by deflating the seed block to its independent directions and
   reconstructing dependent columns by linearity — never by solving a singular block system.
 
 ### 4.3 The GMRES fallback
 
-For the points that stagnate through all restarts (measured: 25 of 1440 real-axis solves on
-NiO at $\delta = 0.01$, residual $\sim 2\times10^{-2}$), the driver falls back to restarted
-block **GMRES** [21] (`gmres.block_gmres`, block Arnoldi): the residual is *minimized* over
+For the points that stagnate through all restarts the solver falls back to restarted
+block **GMRES** [21] (`GMRES.block_gmres`, block Arnoldi): the residual is *minimized* over
 the Krylov space at every step — monotone by construction, no shadow residual, no breakdown
 modes — at the price of storing one Krylov block per iteration (bounded by the restart length,
-`GF_GMRES_RESTART = 40`). The fallback is warm-started from BiCGSTAB's partial iterate and
-runs *before* the solution enters the warm-start history, so a rescued point also repairs the
-extrapolation chain its stagnated result would have poisoned. Measured: 13 of 16 flagged NiO
-points fully rescued (stragglers at $2.9\times10^{-8}$), $\sigma^{\mathrm{real}}$ error
-$2\times10^{-4} \to 5.4\times10^{-7}$ — *below* the Lanczos partial-vs-full spread — for
-$\sim$2% extra iterations.
+`GF_GMRES_RESTART`). It starts from BiCGSTAB's last iterate. Measured on NiO at
+$\delta = 0.01$: 25 of 1440 real-axis solves stagnated at a residual of about $2\times10^{-2}$;
+with the fallback the error of the real-axis self-energy fell from $2\times10^{-4}$ to
+$5.4\times10^{-7}$ for about 2% more iterations.
 
-A theoretical remark that explains the pecking order of this whole document: for the shifted
+A theoretical remark that explains why this is not the method for ordinary Green's functions: for the shifted
 **Hermitian** system $(z-H)X = v$, the optimal-residual method can be built on the Hermitian
 Lanczos three-term recurrence (shifted MINRES / shifted Krylov methods [22]), and if only the
 matrix elements $\langle v'|X\rangle$ are wanted — never $X$ itself — that construction *is*
 the continued fraction of section 3, evaluated at every shift simultaneously. Per-frequency
 solvers can therefore never beat the recurrence at its own game (all frequencies, one basis);
-their niche is everything the recurrence cannot do: per-point tolerance certificates, warm
-starts, capped-subspace reliability, and resolvents whose right-hand side *changes with
-frequency* — which is exactly the RIXS intermediate-state problem
-(section 7.2).
-
-### 4.4 When to use which (methods I and II)
-
-| situation | method | why |
-|---|---|---|
-| Matsubara-only self-energy, healthy basis | `lanczos`, `reort="none"` (local pass included) | one recurrence, no store, measured excellent |
-| real-axis spectra, healthy basis | `lanczos`, `reort="none"` (or `partial` for belt-and-braces) | same; ghosts smeared by $\delta$ |
-| frequency-dependent right-hand side (RIXS $R_1$) | `block_bicgstab` directly | no shared Krylov space exists to exploit |
+their niche is a right-hand side that *changes with
+frequency*, or a wanted $X$.
 
 ---
 
-## 5. Method III — spectrum slicing with Chebyshev filters (retired; formerly `gf_method="sliced"`)
+## 5. Spectrum slicing with Chebyshev filters: why it does not help
 
-*Status: **retired 2026-09** (GF review, `doc/reviews/gf_review.md`, row S1). Measured
-2026-07-13: correct, tested, and **it does not work** — it buys no memory and costs accuracy.
-Read §5.1 for why; the short version is that the premise is false. The driver, its knobs and
-its `bra_seeds` cross-element solve are gone; the Chebyshev filter itself
-(`impurityModel.ed.chebyshev_filter`) is sound and stays for reuse (e.g. KPM densities). This
-section is kept as the record of why. Full campaign: `doc/plans/spectrum_slicing.md`.*
-
-All methods above pay the full **live determinant support** of the seed's Krylov space — the
-term that actually exhausts memory (section 3.4). The one idea that attacks it directly is
-energy localization *by construction*. Choose a Chebyshev-polynomial partition of unity on
-the spectral interval of $H$: window functions $p_s(H)$, built as differences of smoothed step
-functions so that $\sum_s p_s \equiv 1$ identically (Jackson-damped kernel-polynomial
-construction [23]). Then, exactly,
+Section 3 pays the full **live determinant support** of the seed's Krylov space, the
+term that actually exhausts memory. An idea that seems to attack it directly is
+energy localization: choose a Chebyshev-polynomial partition of unity on
+the spectral interval of $H$, window functions with $\sum_s p_s \equiv 1$ (Jackson-damped
+kernel-polynomial construction [23]), and split the resolvent exactly into
 
 $$
-G_{ij}(z) \;=\; \sum_s \big\langle v_i \big| (z-H)^{-1} \underbrace{p_s(H)\, v_j}_{v_j^s} \big\rangle ,
+G_{ij}(z) \;=\; \sum_s \big\langle v_i \big| (z-H)^{-1} \, p_s(H)\, v_j \big\rangle ,
 $$
 
-where each filtered seed $v^s = p_s(H)v$ carries spectral weight only inside slice $s$ (plus
-controlled leakage). Each slice term is an independent work unit with its *own, discarded*
-basis, solved by the per-frequency driver of section 4 with an unfiltered bra (its natural
-cross-element form); the filter itself is a three-term Chebyshev recurrence
-($t_{n+1} = 2\tilde H t_n - t_{n-1}$, three live vectors, one pass serving all slices), with
-spectral bounds from a short Lanczos run — estimated *per unit*, since a Chebyshev polynomial
-evaluated outside its interval grows like $\cosh(n\,\mathrm{arccosh}|x|)$ and at degree $10^3$
-a 1% bounds violation overflows.
-
-### 5.1 Why it fails: energy locality is not determinant locality
-
-The identity above is exact and the implementation reproduces it (the partition telescopes, so
-$G$ is invariant under the number of slices — the code's correctness oracle). The *memory*
-premise is what breaks.
+where each filtered seed $p_s(H) v$ carries spectral weight only inside slice $s$ and each term
+is an independent unit with its own, discarded basis. This was built, tested and removed: it
+buys no memory and costs accuracy.
 
 Slicing localizes the seed in **energy**. The memory is the **live determinant support**, and
-the support of the basis a solve actually builds is the closure of $\mathrm{supp}(v^s)$ under
-repeated application of $H$ — the set of determinants reachable by the hopping and Coulomb
+the support a solve actually builds is the closure of the seed's determinants under
+repeated application of $H$ — the set reachable by the hopping and Coulomb
 terms. That closure does not care how the seed's amplitudes are weighted: $p_s(H)$ reweights
-$v$, it does not disconnect Fock space. Whatever the filter suppresses, $(z-H)^{-1}$ re-grows,
-because the Krylov space of the *filtered* seed spans the same connected sector as that of the
-unfiltered one. Measured on NiO: the per-point basis is **identical (718/734 determinants) at
-every slice tolerance** — 0, $10^{-6}$, $10^{-5}$ — and identical to the unfiltered
-per-frequency run. On FCC Ni the sliced driver peaked at **2.75 GiB against the Lanczos
-baseline's 1.4 GiB**, *before its first solve*: with the filtered support equal to the union
-support, the filter must hold three recurrence blocks **plus one accumulator per window** over
-that full support — six block-rows where the recurrence needs three.
+$v$, it does not disconnect Fock space, and whatever the filter suppresses, $(z-H)^{-1}$ grows
+back. On NiO the per-point basis was identical (718 of 734 determinants) at every slice
+tolerance. And each solve became harder, because the filtered seed concentrates its weight
+exactly in the window that contains $z$.
 
-Worse, slicing *loses* accuracy. It multiplies the number of linear solves by the number of
-windows and makes each one harder: the filtered ket $p_s(H)v$ concentrates its weight exactly
-in the window containing $z$, so the slice that carries the answer is by construction the
-near-singular one — precisely the regime where BiCGSTAB stagnates (§4.2). On NiO,
-$\sigma_{\mathrm{real}}$ lands at $1.5\times10^{-4}$ against Lanczos's $5.3\times10^{-6}$, with
-a handful of solves per block finishing above `atol` at residuals $\sim\!4\times10^{-6}$.
-
-**The lesson worth keeping.** For a *sparse-basis* many-body solver, spectral filtering is the
+**The lesson.** For a *sparse-basis* many-body solver, spectral filtering is the
 wrong tool for memory: it acts on the spectrum, while the cost is set by Fock-space
 connectivity. The levers that *do* reduce the live support act on the support directly — the
-occupation restrictions of §1.4 (which genuinely disconnect sectors) and the determinant cap
-of §3.4. This is why KPM and filtered eigensolvers pay off in a *fixed* basis (a lattice
-Hamiltonian, where the vector length is constant and filtering buys iterations) and not here,
-where the basis is the thing that grows. The machinery itself (`spectral_bounds`,
-`partition_of_unity`, `chebyshev_apply`) is sound and stays available for KPM densities of
-states and filtered eigensolvers, where the fixed-basis assumption holds.
+occupation restrictions of §1.4 (which genuinely disconnect sectors), the growth rule and the
+determinant cap of §3.4. The full record is `doc/plans/spectrum_slicing.md`.
 
 ---
 
@@ -521,7 +433,7 @@ states and filtered eigensolvers, where the fixed-basis assumption holds.
 
 ### 6.1 Dyson equation on the fitted model
 
-With the interacting $G$ from any method above, the impurity self-energy per Green's-function
+With the interacting $G$ of section 3, the impurity self-energy per Green's-function
 block is (`sigma.get_sigma`)
 
 $$
@@ -545,10 +457,7 @@ come from the same machinery, differing only in the mesh handed to the Green's-f
 driver. Three facts about the errors to keep in mind:
 
 * **The inversion amplifies where $|G|$ is small.** $\delta\Sigma \sim G^{-1}\,\delta G\,G^{-1}$,
-  so between spectral features (small $|G|$) a Green's-function error is magnified — the
-  measured reason the per-frequency driver's default residual tolerance ($10^{-8}$) had to be
-  tightened (and its stagnating points GMRES-rescued) before $\sigma^{\mathrm{real}}$ at
-  $\delta = 10^{-2}$ matched the recurrence.
+  so between spectral features (small $|G|$) a Green's-function error is magnified.
 * **A bath pole amplifies.** For a scalar block $\operatorname{Im}\Sigma = \delta - \operatorname{Im}\Delta(\omega + i\delta) + \operatorname{Im}G/|G|^2$. Near a bath level $\varepsilon_k$ the hybridization is $-\operatorname{Im}\Delta \approx |W_k|^2/\delta$ and $G \approx -1/\Delta$, so $\operatorname{Im}\Sigma$ is the difference of two numbers of order $|W_k|^2/\delta$, and $|G|^{-2} \approx |W_k|^4/\delta^2$ turns an absolute error of $10^{-5}$ in $G$ into $10^{-3}$ in $\Sigma$ when $|W_k|^2/\delta$ dominates $|\omega - \varepsilon_d - \operatorname{Re}\Delta - \operatorname{Re}\Sigma|$ (check it against the saved $G$, not the asymptotic form).
 * **Truncation is not causal in $\Sigma$** (section 3.4). The run looks at the eigenvalues of
   $(\Sigma - \Sigma^\dagger)/2i$ (`causality.find_violation`). A block with a positive one is
@@ -619,13 +528,14 @@ matrices underneath it.
 
 ### 6.2 Practical recipe
 
-Production defaults (what the RSPt interface records in the archives):
-`reort="none"`, `sparse_green=True`, `truncation_threshold=None` (auto-sized from per-rank
-RAM by the memory model below), `dN=None`. The diagnostics report printed at the end of every
-run is the honest summary — read it: `thermal_cut` (ensemble truncation → auto-retry),
-`basis_cap` (cap hit; result exact on the retained subspace), `lanczos` (solver
-convergence, GMRES rescues), `mesh_density` (quadrature quality at the given $\delta$),
-`causality` (of $G$, where a violation is a numerical failure and ends the run). The memory model
+The production defaults are `sparse_green=True`, `truncation_threshold=None` (sized from the
+memory that is free on each node) and `dN=None`. The diagnostics report printed at the end of every
+run is the honest summary — read it: `gs_memory` (the ground-state basis was cut by the cap or by
+memory), `basis_cap` (a Green's-function unit was; its result is exact on the determinants it
+kept), `lanczos` (the recurrence stopped before it converged), `lanczos_band` (weight outside the
+frequencies you asked for is not resolved; informational), `mesh_density` (the real mesh is too
+coarse for $\delta$), `sum_rule`, and `causality` (of $G$, where a violation is a numerical failure
+and ends the run). The memory model
 (`memory_estimate.estimate_gf_peak_bytes`) prices a run as
 
 $$
@@ -633,9 +543,9 @@ $$
 $$
 
 $C$ = determinant cap, $s_{\mathrm{live}} \approx 450\text{–}550$ B/determinant (basis
-bookkeeping + the recurrence's three live blocks), and the Krylov-store term only for
-`reort != "none"`; the per-frequency driver replaces $16\,m\,p$ by its $\sim$12 live blocks
-plus the GMRES fallback transient. `max_unit_dets_within_budget` inverts this against
+bookkeeping + the recurrence's three live blocks); the Krylov-store term $16\,m\,p$ only with
+full reorthogonalization, and on top the transient images of one application of $H$.
+`max_unit_dets_within_budget` inverts this against
 available RAM (cgroup-aware) to size an auto GF cap at GF entry (`gf_units`), and the unit split
 is cut to fewer, larger colours until every unit can afford at least the ground-state basis
 size. See `doc/basis_and_restrictions.md`, "How the determinant cap is decided".
@@ -692,9 +602,10 @@ $$
 with $R_{1,2} = (\omega + i\Gamma_{1,2} + E_g - H)^{-1}$; $\Gamma_1$ is the core-hole
 (intermediate) inverse lifetime, $\Gamma_2$ the final-state broadening. The structure dictates
 the solvers: $R_1$'s right-hand side is fixed but must be evaluated at **every incoming
-frequency** — a genuinely per-frequency problem, solved by warm-started `block_bicgstab`
-sweeping the $\omega_{\mathrm{in}}$ chunk on a per-point rebuilt basis (this driver is where
-the per-frequency machinery of section 4 was born); $R_2$ over the loss axis has a fixed seed
+frequency**. Three solvers are tried in turn (`rixs._R1SolverChain`): the full spectrum of the
+sector when it is small enough to diagonalize, one block-Lanczos recurrence shared by a chunk of
+incoming frequencies, and warm-started `block_bicgstab` point by point (section 4) when neither
+applies or suffices. $R_2$ over the loss axis has a fixed seed
 block and is one block-Lanczos continued fraction per $\omega_{\mathrm{in}}$. The intermediate
 space is confined by conserved-charge sector restrictions (the core hole shifts the sector,
 `transition_sector_restrictions`), and the full rank-4 polarization tensor comes from one
@@ -702,30 +613,30 @@ solve per $\omega_{\mathrm{in}}$ regardless of how many polarization pairs are r
 
 ## 8. Decision guide and knob reference
 
-**Method choice** — there is one: the block-Lanczos continued fraction (spectra drivers and the
-self-energy path both use it). `bicgstab` (as `--gf-method`), `sliced` and `cipsi` are retired: §4, §5,
-`doc/plans/gf_cipsi_frequency_truncation.md`.
+**Method.** There is one: the block-Lanczos continued fraction (section 3), for the self-energy and
+for the spectra. One recurrence serves the whole mesh and keeps no Krylov store. Methods that were
+measured against it and removed: per-frequency solves (§4.1), spectrum slicing (§5) and a
+perturbative selection per frequency (`doc/plans/gf_cipsi_frequency_truncation.md`).
 
-**Why one method.** One recurrence serves the whole mesh, it retains no Krylov store at `reort=none`, and on every workload measured on this branch it was simultaneously the fastest *and* the most memory-frugal method. The per-frequency driver cost ~5x wall end-to-end (~12x in the GF phase) and more memory than `reort=none`, and was removed.
-
-The memory hope that motivated the retired methods — that a per-point or per-slice basis
-is smaller than the mesh-union basis — is **false on both production workloads**, for the same
-underlying reason: the live basis is the H-connectivity closure of the seed support, and
+The hope behind them, that a per-point or per-slice basis
+is smaller than the mesh-union basis, is **false on both production workloads**, for the same
+reason: the live basis is the H-connectivity closure of the seed support, and
 neither restricting to one frequency nor filtering in energy shrinks that closure. What *does*
-shrink it: the occupation restrictions (§1.4) and the determinant cap (§3.4).
+shrink it: the occupation restrictions (§1.4), the growth rule and the determinant cap (§3.4).
 
 **The knobs that matter, and what they mean physically:**
 
 | knob | meaning | guidance |
 |---|---|---|
-| `reort` | ghost suppression vs Krylov store (§2.3, §3.2) | `none` (with the local pass, §2.3) for resolvents (default); `partial` when eigen-accuracy of the recurrence itself matters |
+| `gf_tol`, `gf_real_tol` | convergence of the recurrence (§3.3) | relative change of $G$ on the meshes you ask for |
+| `gf_pt2_tol` | which determinants a unit keeps (§3.4) | smaller = more determinants, a more accurate $G$ |
 | `truncation_threshold` | determinant cap = the memory budget (§3.4) | `None` → auto-size from RAM; watch the `basis_cap` diagnostic and the messages about causality |
 | `dN` (+ `imp/val/con_change`) | charge-fluctuation window of the excited sector (§1.4) | physical prior; measured **ineffective on metals** (FCC Ni: no reduction, 12% slower) |
-| `slaterWeightMin` | amplitude cutoff on states/seeds | sets the accuracy floor $\sim$`slaterWeightMin`$^2$ of the CF monitor |
-| `delta` | broadening: resolution on the real axis, core-hole lifetime in spectra | smaller δ = harder solves near poles (§4.2); mesh must resolve it (`check_mesh_density`) |
-| `GF_GMRES_RESTART` / `MAX_RESTARTS` | fallback Arnoldi depth (§4.3) | 40 default; bounds the fallback's memory transient |
-| `gf_units._EIGENSTATE_GROUP` | unit granularity (§3.5) | grouping shares matvecs |
-| `num_wanted`, `tau` | thermal ensemble (§2.4) | auto-retry doubles `num_wanted` on the truncation diagnostic |
+| `slater_weight_min` | amplitude cutoff on states/seeds | sets the accuracy floor $\sim$`slater_weight_min`$^2$ of the convergence test |
+| `delta` | broadening: resolution on the real axis, core-hole lifetime in spectra | smaller δ = more blocks (§3.3); the mesh must resolve it (`mesh_density`) |
+| `e_pt2_tol` | accuracy of the ground state (§2.1) | the energy the left-out determinants would contribute, in the units of $H$ |
+| `tau` | temperature, and with it the thermal window (§2.4) | |
+| `GF_GMRES_RESTART` | depth of the GMRES fallback in RIXS (§4.3) | bounds its memory |
 
 ## 9. References
 

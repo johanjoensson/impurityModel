@@ -76,10 +76,8 @@ def test_degeneracy_tol_was_ten_times_too_tight_on_the_loose_paths():
     """The bug this function fixes, stated as a test.
 
     ``_eigen_tol`` returns ``_EIGEN_TOL_MAX`` (1e-8) whenever ``slaterWeightMin`` is 0 or above
-    1e-8 -- ten times *looser* than the old fixed ``DEGENERACY_TOL`` -- and two
-    manifold-consuming paths run exactly there: ``dc_criteria``
-    defaults ``slater_weight_min=0``, and the occupation walk runs at
-    ``sqrt(slaterWeightMin)``, i.e. 1e-6 for the usual 1e-12.
+    1e-8 -- ten times *looser* than the old fixed ``DEGENERACY_TOL`` -- and the default
+    ``slater_weight_min`` is 1.5e-8.
     """
     e = np.array([-111.17, -111.17, -110.0])
     for cutoff in (0.0, 1e-6):
@@ -93,9 +91,9 @@ def test_degeneracy_tol_was_ten_times_too_tight_on_the_loose_paths():
     assert degenerate_groups(split, tol=_degeneracy_tol(split, 0.0)) == [[0, 1], [2]]
 
     # ...and the same for the cut, which must not hand back half a manifold.
-    idx, _ = _energy_cut_indices(split, max_energy=0.0, tol=DEGENERACY_TOL)
+    idx = _energy_cut_indices(split, max_energy=0.0, tol=DEGENERACY_TOL)
     assert idx == [0], "premise: the floor cuts the pair in half"
-    idx, _ = _energy_cut_indices(split, max_energy=0.0, tol=_degeneracy_tol(split, 0.0))
+    idx = _energy_cut_indices(split, max_energy=0.0, tol=_degeneracy_tol(split, 0.0))
     assert idx == [0, 1]
 
 
@@ -143,28 +141,15 @@ def test_energy_cut_never_bisects_a_degenerate_manifold():
     # The cut at 0.5 would keep only the first two of a degenerate triplet at ~1.0 ... except the
     # triplet starts below the cut, so all three must come along.
     e = [0.0, 0.4, 0.4 + d, 0.4 + 2 * d, 5.0]
-    idx, need_more = _energy_cut_indices(e, max_energy=0.5)
-    assert idx == [0, 1, 2, 3], "a degenerate manifold straddling the cut must be kept whole"
-    assert need_more is False  # e=5.0 lies outside: the boundary manifold is certified complete
-
-
-def test_energy_cut_requests_more_states_when_none_lie_outside():
-    """If every computed state is inside the cut, the boundary manifold is not certified."""
-    idx, need_more = _energy_cut_indices([0.0, 0.1, 0.2], max_energy=10.0)
-    assert idx == [0, 1, 2]
-    assert need_more is True
-
-    idx, need_more = _energy_cut_indices([0.0, 0.1, 20.0], max_energy=10.0)
-    assert idx == [0, 1]
-    assert need_more is False
+    assert _energy_cut_indices(e, max_energy=0.5) == [0, 1, 2, 3], "a manifold straddling the cut is kept whole"
 
 
 def test_energy_cut_handles_edges():
-    assert _energy_cut_indices([], max_energy=1.0) == ([], False)
-    assert _energy_cut_indices([3.0], max_energy=1.0) == ([0], True)  # always keep the lowest
+    assert _energy_cut_indices([], max_energy=1.0) == []
+    assert _energy_cut_indices([3.0], max_energy=1.0) == [0]  # always keep the lowest
+    assert _energy_cut_indices([0.0, 0.1, 0.2], max_energy=10.0) == [0, 1, 2]
     # unsorted input is handled
-    idx, _ = _energy_cut_indices([5.0, 0.0, 0.1], max_energy=1.0)
-    assert idx == [1, 2]
+    assert _energy_cut_indices([5.0, 0.0, 0.1], max_energy=1.0) == [1, 2]
 
 
 def _score(de2, e_ref):
@@ -175,7 +160,7 @@ def _score(de2, e_ref):
 
 def test_score_is_invariant_under_rotations_within_a_degenerate_manifold():
     """A restarted Lanczos returns an arbitrary basis of a degenerate eigenspace; the candidate
-    score must not move when that basis rotates. ``max_i`` does move -- that is the bug."""
+    score must not move when that basis rotates. A maximum over the single states does move."""
     rng = np.random.default_rng(0)
     n_cand = 40
     e_ref = np.array([-2.0, -1.0, -1.0])  # one singlet + one degenerate pair

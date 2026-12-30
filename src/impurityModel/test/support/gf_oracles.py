@@ -10,7 +10,7 @@ import numpy as np
 from mpi4py import MPI
 
 from impurityModel.ed.basis_transcription import build_dense_matrix
-from impurityModel.ed.greens_function import _CappedBasisProxy, get_Greens_function
+from impurityModel.ed.greens_function import SupportPolicy, get_Greens_function
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant, block_inner_cy
 
@@ -97,10 +97,10 @@ def _dense_G_on(dets, z_values, comm=None, seeds=None):
 
 def _capped_solve_with(solver, cap, z, comm=None):
     """The cap-oracle harness, parametrized over the linear solver (BiCGSTAB / GMRES):
-    solve ``(z - H) X = seeds`` through a fresh ``_CappedBasisProxy`` and return the
+    solve ``(z - H) X = seeds`` through a fresh ``SupportPolicy`` and return the
     seed-projected ``G`` plus the proxy (whose retained keys define ``P``)."""
     basis = _seed_basis(comm=comm)
-    proxy = _CappedBasisProxy(basis, cap)
+    proxy = SupportPolicy(basis, cap)
     # redistribute_psis SUMS per-rank contributions, so only rank 0 provides amplitudes.
     # Each seed goes through its own explicit width-1 block rather than a bare
     # ManyBodyState() placeholder on the non-owning ranks: once the flat and block

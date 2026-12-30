@@ -308,24 +308,15 @@ GF_RIXS_WIN_CHUNK = Knob(
 GS_MAX_BLOCK_WIDTH = Knob(
     name="GS_MAX_BLOCK_WIDTH",
     kind="int",
-    default=None,  # unset = uncapped (today's behaviour)
+    default=None,  # unset = uncapped
     minimum=1,
     group="groundstate",
-    doc="""Caps the ground-state array-kernel Lanczos block width (`cipsi_solver.CIPSISolver.
-    get_eigenvectors`'s warm-start block, `p = len(psi_refs) + 1`). Unset (the default) leaves
-    it uncapped, which is what grows unboundedly through `expand`'s own warm-start feedback loop
-    (`num_wanted = 2 * len(psi_refs)` feeding back into the next solve's block width) -- measured
-    on SrMnO3 reaching p=105 (sweep) / 315 (TRLM's retained block after a restart) at the
-    ~1M-determinant production cap, and this is what the memory model (`memory_estimate`,
-    `estimate_gs_peak_bytes`'s `krylov_bytes` term) has to size for once its remaining call
-    sites stop defaulting `block_width=4`. Only the warm block fed *into* the next Lanczos solve
-    is truncated (to the lowest `min(len(psi_refs), GS_MAX_BLOCK_WIDTH)` energies -- already
-    ordered ascending); the cold full-support vector is still appended (a correctness guard, not
-    an optimization: it keeps every charge sector reachable), and `num_wanted` -- how many states
-    the caller actually asked for -- is untouched, so `expand`'s manifold does not shrink, only
-    the block width the solver uses to find it. See `doc/plans/dc_smo_performance.md`'s Phase 4
-    discussion for the wall-clock/gap-centre-stability gate a chosen value should pass before it
-    becomes the default rather than an opt-in override.""",
+    doc="""How many states of the previous solve start the next ground-state window solve; random
+    columns come on top. Unset (the default), all of them do. A window that holds many states makes the
+    block wide, and with it the memory for the Krylov vectors: on SrMnO3 the block reached 105 columns at
+    about 1M determinants. With a cap the lowest states are kept. It changes how the window is found, not
+    which states are wanted: the solve still certifies the whole window. `doc/plans/dc_smo_performance.md`
+    (phase 4) has the measurements to repeat for a value.""",
 )
 
 GS_CERTIFY_MAX_SEED = Knob(
@@ -565,9 +556,9 @@ GS_NUM_WANTED = Knob(
     default=None,
     minimum=1,
     group="groundstate",
-    doc="""Eigenstates the ground-state CIPSI solve actually converges, used *only* to size memory
+    doc="""Eigenstates the ground-state solve is expected to keep, used *only* to size memory
     estimates (`memory_estimate.estimate_gs_peak_bytes`'s `num_wanted`). It does not change what the
-    solver computes -- `CIPSISolver.expand` derives that from the thermal manifold it measures.
+    solver computes: `CIPSISolver.expand` derives that from the thermal window.
 
     Unset, `estimate_gs_peak_bytes` assumes `2 * block_width` (~10 at the production
     `GS_MAX_BLOCK_WIDTH=5`), and `log_memory_budget` warns that it is guessing. That guess approved
@@ -615,7 +606,7 @@ DC_DIAGNOSTICS = Knob(
 )
 
 
-# --- Double counting: the determinant-cap ladder ----------------------------------------------
+# --- Double counting --------------------------------------------------------------------------
 
 
 DC_GAP_LEVER_MIN = Knob(
@@ -671,7 +662,7 @@ GROUP_TITLES = {
     "rixs-solvers": "RIXS shift-recycling solver tiers",
     "rixs-sampling": "RIXS incoming-energy sampling",
     "groundstate": "Ground-state block-Lanczos width, matvec exchange and CIPSI selection sizing",
-    "double-counting": "Double-counting search: the cap ladder and diagnostics",
+    "double-counting": "Double-counting search",
     "sigma": "Self-energy causality tolerance",
 }
 

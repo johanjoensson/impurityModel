@@ -1,7 +1,7 @@
 """A sector basis must hold exactly one total electron number.
 
 ``calc_energy(N0)`` is used to compare *charge sectors* -- by the ground-state occupation walk
-and, in ``dc_criteria``, to form ``E[N+1] - E[N]`` and ``E[N] - E[N-1]``. ``H`` conserves the
+and, in the double-counting criteria, to form ``E[N+1] - E[N]`` and ``E[N] - E[N-1]``. ``H`` conserves the
 total electron number, so if the generated basis spans several total-N sectors the returned
 "energy of sector N" is really the minimum over the whole window, and every trial in the window
 returns the same number: the sector comparison goes blind and the peak observable collapses to

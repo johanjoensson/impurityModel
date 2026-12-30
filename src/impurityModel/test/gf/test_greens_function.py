@@ -227,7 +227,7 @@ def test_get_Greens_function_matsubara_none():
 
 
 def test_get_Greens_function_eigenstate_grouping():
-    """The eigenstate-grouping knob (``GF_EIGENSTATE_GROUP``) is a mathematical
+    """Eigenstate grouping (``gf_units._EIGENSTATE_GROUP``) is a mathematical
     reorganization, not an approximation: stacking ``g`` thermal states into one wide
     block-Lanczos recurrence (width ``g * n_ops``) and reading each state's own ``n_ops``
     columns of the seed projection must reproduce the per-eigenstate (``g = 1``) Green's
@@ -575,7 +575,6 @@ def test_get_Greens_function_reports_solver_own_verdict(monkeypatch):
     assert lanczos.value == pytest.approx(0.0234)
     assert "17 block(s)" in lanczos.message
     assert "max_iter" not in lanczos.message and "max_iter" not in lanczos.suggestion
-    assert lanczos.needs_more_iterations
 
     band_names = [d.name for d in report.diagnostics]
     assert "lanczos_band" in band_names

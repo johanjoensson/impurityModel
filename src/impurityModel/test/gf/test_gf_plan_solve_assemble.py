@@ -47,7 +47,7 @@ def _solve(plan, basis, subset=None):
 
 
 def _assemble(plan, results):
-    return gfm._gf_assemble(plan, results, KW["blocks"], MATSUBARA, OMEGA, ES, 1.0, KW["delta"], None, None)
+    return gfm._gf_assemble(plan, results, KW["blocks"], MATSUBARA, OMEGA, ES, 1.0, KW["delta"])
 
 
 def _same_unit(a, b):

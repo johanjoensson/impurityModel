@@ -32,7 +32,7 @@ def extract_tensors(op, n_orb=None, two_body=True):
 
     The operator is assumed purely 0-, 1- and 2-body and number-conserving, with
     terms in normal order. With the codebase convention
-    (``symmetries.get_2_body_operator``) a stored term is
+    (:func:`~impurityModel.ed.atomic_physics.getUop_from_rspt_u4`) a stored term is
 
     - constant: ``()``  ->  ``const``
     - one-body: ``((i,'c'),(j,'a'))``  ->  :math:`h_{ij}` (coeff of
@@ -251,8 +251,7 @@ def is_abelian(generators, tol=1e-9):
 
     A non-abelian algebra (some ``[O_a, O_b] != 0``) is the signature of a non-abelian
     symmetry — e.g. SU(2) spin, whose three one-body generators ``S_x, S_y, S_z`` are all
-    in the commutant but do not mutually commute (companion plan
-    ``nonabelian_symmetry_casimir.md``, Phase A.1).
+    in the commutant but do not mutually commute.
     """
     gens = [np.asarray(g, dtype=complex) for g in generators]
     for a in range(len(gens)):

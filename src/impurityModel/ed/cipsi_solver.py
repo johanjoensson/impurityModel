@@ -157,12 +157,9 @@ def _degeneracy_tol(e_ref, slaterWeightMin):
     accuracy*, and an exactly degenerate manifold is split into singletons -- which is precisely
     the failure the manifold-summed CIPSI score and :func:`_energy_cut_indices` exist to prevent.
 
-    That was the case in production, not in principle: ``_eigen_tol`` returns ``_EIGEN_TOL_MAX``
-    (1e-8, ten times *looser* than ``DEGENERACY_TOL``) whenever ``slaterWeightMin`` is 0 or above
-    1e-8, and two manifold-consuming paths run exactly there -- ``dc_criteria``
-    defaults ``slater_weight_min=0``, and the occupation walk ran at
-    ``sqrt(slaterWeightMin)`` (1e-6 for the usual 1e-12). The production ground-state path
-    (``slaterWeightMin = 1e-12``) is unaffected: 10 * 1e-12 is far under the 1e-9 floor.
+    That is the production case: ``_eigen_tol`` returns ``_EIGEN_TOL_MAX`` (1e-8, ten times *looser*
+    than ``DEGENERACY_TOL``) whenever ``slaterWeightMin`` is 0 or above 1e-8, and the default
+    ``slater_weight_min`` is 1.5e-8. At a cutoff of 1e-12 the 1e-9 floor governs.
 
     The third term keeps the tolerance meaningful when the spectrum itself is large. Eigenvalues
     of magnitude ``E`` carry ``eps * E`` of rounding noise, so a fixed 1e-9 stops being "well
@@ -409,10 +406,8 @@ def _energy_cut_indices(e_ref, max_energy, tol=DEGENERACY_TOL):
     -- depend on which rotation the solver happened to land on, and hence on the MPI rank count.
     Whenever the cut would fall inside a manifold, extend it to include the whole manifold.
 
-    Returns ``(indices, need_more_states)``. ``need_more_states`` is True when *every* computed
-    eigenstate was kept: the solver never produced a state beyond the cut, so there is no evidence
-    that the boundary manifold is complete (or even that the cut was reached). Only a computed
-    state lying strictly outside -- and not chained to the last kept one by gaps within ``tol`` -- certifies that.
+    Whether the solver found the whole boundary manifold is not decided here: a window solve certifies that itself
+    (:func:`~impurityModel.ed.eigensolvers.solve_window`).
 
     ``tol`` defaults to the :data:`DEGENERACY_TOL` floor for
     testability and production callers must pass :func:`_degeneracy_tol`; grouping below the
@@ -420,14 +415,14 @@ def _energy_cut_indices(e_ref, max_energy, tol=DEGENERACY_TOL):
     """
     e = np.asarray(e_ref).real
     if len(e) == 0:
-        return [], False
+        return []
     order = np.argsort(e, kind="stable")
     e_sorted = e[order]
 
     n_keep = max(int(np.count_nonzero(e_sorted - e_sorted[0] <= max_energy)), 1)
     # Never split a manifold: absorb the run of states chained to the last kept one.
     n_keep = absorb_degenerate_tail(e_sorted, n_keep, tol)
-    return [int(i) for i in order[:n_keep]], n_keep == len(e_sorted)
+    return [int(i) for i in order[:n_keep]]
 
 
 def _covers(have, want):
@@ -616,11 +611,9 @@ class CIPSISolver:
         # answer. The list form was safe only because `from_states` always built a fresh block.
         blk = psis.copy() if isinstance(psis, ManyBodyState) else ManyBodyState.from_states(list(psis))
         if e_ref is not None and len(e_ref) == blk.width:
-            # e_ref is only replicated to roundoff (it comes from a Lanczos solve run
-            # independently on every rank); a splitting sitting near DEGENERACY_TOL could group
-            # differently per rank and desync which determinants survive. Broadcast rank 0's copy
-            # so every rank groups identically, matching the rule this file already applies to
-            # `restarted_lanczos`'s own near-cut decisions above.
+            # Broadcast rank 0's copy so every rank groups identically: on ranks whose arithmetic differs
+            # in the last bit (a build per node, see setup.py) a splitting near DEGENERACY_TOL could
+            # otherwise group differently and desync which determinants survive.
             if self.basis.is_distributed:
                 e_ref = self.basis.comm.bcast(e_ref, root=0)
             keys = list(blk.keys())
@@ -700,47 +693,18 @@ class CIPSISolver:
     def _apply_block_and_redistribute(self, H, psi_ref, cutoff):
         """Apply ``H`` to the reference states as one shared-support block, then redistribute.
 
-        Amortizes the term walk / sign / restriction-mask / hash work over
-        ``len(psi_ref)`` columns in a single :meth:`ManyBodyOperator.apply_block` call,
-        instead of ``len(psi_ref)`` separate per-state applies. ``apply_block`` keeps a
-        row if ANY column exceeds ``cutoff`` -- a safe superset per column, but not the
-        same as pruning each column to its own threshold. By default
-        nothing is cut before the cross-rank sum: every
-        partial is sent, and each column of the summed block is cut to ``cutoff``
+        One :meth:`ManyBodyOperator.apply_block` call serves all reference states, so the term walk, the
+        signs, the restriction masks and the hashes are computed once. Nothing is cut before the sum over
+        the ranks: every partial amplitude is sent, and each column of the summed block is cut to ``cutoff``
         (:meth:`_prune_summed`), so the candidate set is the same whatever the rank count and
-        ``APPLY_ROW_CHUNKS`` (CrI3 at a binding cap: a different basis at 1, 2 and 3 ranks
-        before, identical after). ``before_sum`` restores the old order -- every column of each
-        rank's partial pruned to ``cutoff`` before redistributing, bit-for-bit the old
-        per-state ``applyOp(H, psi_i, cutoff)`` -- which the paragraphs below describe.
-
-        The per-column prune runs as one vectorized pass over the block's own buffer-
-        protocol view (zero-copy, in place) rather than -- as it did before -- splitting
-        the block into ``p`` separate width-1 ``ManyBodyState`` objects
-        (:meth:`ManyBodyState.to_states`) and reassembling them
-        (:meth:`ManyBodyState.from_states`). That round trip copies the full determinant
-        key *for every (row, column) pair twice* (once out, once back in): measured at
-        ~104 B/pair, the dominant term in the CIPSI selection round's memory peak (see
-        ``doc/plans/dc_smo_memory.md`` -- it is what the crashed SrMnO3 DC search actually
-        ran out of memory in). Zeroing entries in place changes nothing ``to_states()``
-        would not also have produced: a dropped entry in a per-column state and an
-        explicit-zero entry in the shared block read identically to every downstream
-        consumer, and ``apply_block``'s own row-survival test already guarantees a row
-        that makes it this far has at least one column above ``cutoff`` -- so no row can
-        come out of this all-zero (the corner case where that guarantee is looser than it
-        looks costs nothing beyond an all-zero row briefly crossing the network, since
-        the identical ``prune_rows(0.0)`` after the redistribute below drops it either
-        way).
+        ``APPLY_ROW_CHUNKS``. (Cutting the partial amplitudes gave CrI3 at a binding cap a different basis
+        at 1, 2 and 3 ranks.)
 
         Returns the merged **block** (not a list): :meth:`_candidates_of`
-        reads it via the buffer protocol (``np.asarray``) instead of iterating
-        ``.items()``. ``prune_rows(0.0)`` after the redistribute is what turns an exact
-        cross-rank cancellation on every column of a row into that row's removal -- a
-        real selection-rule cancellation, not a truncation artifact.
+        reads it via the buffer protocol (``np.asarray``) instead of iterating ``.items()``.
         """
         block = psi_ref if isinstance(psi_ref, ManyBodyState) else ManyBodyState.from_states(psi_ref)
         n_chunks = max(config.APPLY_ROW_CHUNKS.get() or 1, 1)
-        # Send every partial and cut the summed amplitude, so the candidate set does not depend on how
-        # the reference rows are split over ranks and chunks.
         # Row-chunked: the round's peak is the raw apply output, its packed send buffer, the
         # receive buffer and the merged block all alive at once (~6x the owned block, measured;
         # see doc/plans/dc_smo_memory.md round 6). Applying one chunk of the reference rows at
@@ -1770,7 +1734,7 @@ class CIPSISolver:
                     valid_idx = [0]
                 elif reusable and eig.manifold != manifold:
                     # A reused wider result is cut to the narrower request ...
-                    valid_idx, _ = _energy_cut_indices(e_ref, max_energy, tol=_degeneracy_tol(e_ref, slaterWeightMin))
+                    valid_idx = _energy_cut_indices(e_ref, max_energy, tol=_degeneracy_tol(e_ref, slaterWeightMin))
                 else:
                     # ... a fresh window solve keeps its own in-window set (it absorbed a straddling group whole).
                     valid_idx = list(range(eig.n_in))
@@ -1815,7 +1779,7 @@ class CIPSISolver:
                 idx = [0]
                 psi_dense = self._generic_lowest_level_vector(e_all, psi_dense, slaterWeightMin)
             else:
-                idx, _ = _energy_cut_indices(e_all, max_energy, tol=_degeneracy_tol(e_all, slaterWeightMin))
+                idx = _energy_cut_indices(e_all, max_energy, tol=_degeneracy_tol(e_all, slaterWeightMin))
             e_ref = e_all[idx]
             psi_refs = build_state(self.basis, psi_dense[:, idx].T, slaterWeightMin=slaterWeightMin)
 

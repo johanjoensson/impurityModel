@@ -1,10 +1,8 @@
 """``CIPSISolver.expand``'s eigenstate request: ask for the manifold that is there, not twice it.
 
-``expand`` used to request ``2 * len(psi_refs)`` eigenstates per CIPSI cycle. The request -- not
-the kept count -- is what sizes the eigensolver: ``_size_subspace`` turns it into roughly
-``4 * num_wanted`` retained Krylov columns, and ``get_eigenvectors`` holds that many residuals to
-``tol``. The doubling existed to keep the ``need_more`` re-solve loop from firing, and it is a
-permanent cost paid against an occasional one.
+The request -- not the kept count -- is what sizes the eigensolver: it becomes roughly
+``4 * num_wanted`` retained Krylov columns. An early version asked for ``2 * len(psi_refs)``
+eigenstates in every CIPSI cycle, a permanent cost paid against an occasional one.
 
 On the SrMnO3 double-counting reproduction the doubling is worse than a flat 2x: cycle 0 runs the
 *dense* branch on the 120-determinant seed basis, where 86 of 120 states sit inside the 0.23 eV

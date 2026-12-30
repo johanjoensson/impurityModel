@@ -94,7 +94,7 @@ result.** A collapsed basis is silent otherwise.
 
 `truncation_threshold` caps the *global* determinant count. The ground-state truncation is
 fixed-budget (refine to a budget, then top-K amplitude truncate); the GF excited basis caps via
-`_CappedBasisProxy`, after which the recurrence is exact Lanczos of the projected `PHP`. See
+`gf_primitives.SupportPolicy`, after which the recurrence is exact Lanczos of the projected `PHP`. See
 `doc/plans/truncation_reliability.md`.
 
 ### How the determinant cap is decided

@@ -64,11 +64,10 @@ def test_block_lanczos_cy_mpi_orthogonality_full():
 
 
 @pytest.mark.mpi
-def test_block_lanczos_cy_mpi_choleskyqr2_near_degenerate():
-    """The CholeskyQR2 second pass (and its M2 Allreduce) keeps the recurrence orthonormal
-    and bounded under MPI even with reort=none and a near-degenerate spectrum — the regime
-    that previously diverged. The block-QR runs on the replicated p x p Gram, so the result
-    must match the serial numerics."""
+def test_block_lanczos_cy_mpi_stays_orthonormal_on_a_near_degenerate_spectrum():
+    """The block factorization (``TSQR.tsqr``) keeps the recurrence orthonormal
+    and bounded under MPI even without full reorthogonalization and with a near-degenerate
+    spectrum — the regime that previously diverged."""
     comm = MPI.COMM_WORLD
     h_op, basis, states, _ = create_diagonal_h_and_basis_mpi(6, comm)
     # Inject a near-degenerate pair into the (otherwise distinct) diagonal spectrum.
@@ -77,7 +76,7 @@ def test_block_lanczos_cy_mpi_choleskyqr2_near_degenerate():
 
     np.random.seed(7 + comm.Get_rank())
     psi0 = []
-    for _ in range(2):  # block size 2 -> exercises the block QR / CholeskyQR2 path
+    for _ in range(2):  # block size 2 -> exercises the block QR
         st = ManyBodyState()
         for j in range(6):
             st[basis.type.from_bytes(states[j])] = np.random.randn() + 1j * np.random.randn()
@@ -101,34 +100,3 @@ def test_block_lanczos_cy_mpi_choleskyqr2_near_degenerate():
     ov = inner_multi(Q_basis, Q_basis)
     comm.Allreduce(MPI.IN_PLACE, ov, op=MPI.SUM)
     assert np.linalg.norm(ov - np.eye(len(Q_basis))) < 1e-9
-
-
-def create_tight_binding_h_and_basis_mpi(comm):
-    import itertools
-
-    from impurityModel.ed.manybody_basis import Basis
-
-    n_sites = 8
-    n_particles = 4
-
-    indices = list(range(n_sites))
-    states = []
-    for c in itertools.combinations(indices, n_particles):
-        s = sum(1 << i for i in c)
-        states.append(s.to_bytes(8, "little"))
-
-    basis = Basis(
-        impurity_orbitals={0: [indices]},
-        bath_states=({0: [[]]}, {0: [[]]}),
-        initial_basis=states,
-        verbose=False,
-        comm=comm,
-    )
-
-    hop = {}
-    for i in range(n_sites - 1):
-        hop[((i, "c"), (i + 1, "a"))] = -1.0
-        hop[((i + 1, "c"), (i, "a"))] = -1.0
-    h_op = ManyBodyOperator(hop)
-
-    return h_op, basis

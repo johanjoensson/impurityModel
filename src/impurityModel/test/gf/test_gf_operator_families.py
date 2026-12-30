@@ -61,7 +61,6 @@ def run_gf(comm, families, *, sparse=True, model=1):
             occ_cutoff=1e-12,
             slaterWeightMin=0.0,
             sparse=sparse,
-            num_wanted=N_STATES,
             operator_families=families,
         )
     return oracle, idx, blocks, gs_iw, gs_w, report
@@ -197,7 +196,6 @@ def _run_improved(comm, u, iw, w=None, *, taken_out=1.0, sparse=True):
             occ_cutoff=1e-12,
             slaterWeightMin=0.0,
             sparse=sparse,
-            num_wanted=N_STATES,
             operator_families=lambda block: estimator.operator_families(block, solver_basis),
         )
     families = [estimator.operator_families(block, solver_basis)[1] for block in blocks]

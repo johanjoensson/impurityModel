@@ -111,49 +111,26 @@ def test_integrated_weight_removal_sign_robust():
 
 
 # --------------------------------------------------------------------------- #
-# thermal-ensemble truncation                                                  #
-# --------------------------------------------------------------------------- #
-
-
-def test_thermal_cutoff_truncated_vs_complete():
-    tau = 0.5
-    # Truncated: solver returned exactly as many as wanted, highest still weighty.
-    trunc = gd.check_thermal_weight_cutoff([0.0, 0.05, 0.1], 0.0, tau, n_returned=10, num_wanted=10)
-    assert trunc.severity == gd.Severity.WARN and trunc.needs_more_states
-
-    # Complete (energy cut bound): solver returned fewer than wanted.
-    complete = gd.check_thermal_weight_cutoff([0.0, 1.0, 5.0], 0.0, tau, n_returned=3, num_wanted=10)
-    assert complete.severity == gd.Severity.OK and not complete.needs_more_states
-
-
-def test_thermal_cutoff_unknown_num_wanted_is_safe():
-    # No num_wanted (e.g. a T=0 single ground state) must never be flagged as truncated.
-    d = gd.check_thermal_weight_cutoff([0.0], 0.0, 0.5, n_returned=1, num_wanted=None)
-    assert d.severity == gd.Severity.OK and not d.needs_more_states
-
-
-# --------------------------------------------------------------------------- #
 # lanczos convergence + causality                                              #
 # --------------------------------------------------------------------------- #
 
 
 def test_lanczos_convergence_flag():
     ok = gd.check_lanczos_convergence(True, 1e-9, 12, 1e-9)
-    assert ok.severity == gd.Severity.OK and not ok.needs_more_iterations
+    assert ok.severity == gd.Severity.OK
     assert "max_iter" not in ok.message and "max_iter" not in ok.suggestion
     bad = gd.check_lanczos_convergence(False, 4.8e-2, 50, 1e-9)
-    assert bad.severity == gd.Severity.WARN and bad.needs_more_iterations
+    assert bad.severity == gd.Severity.WARN
     assert "max_iter" not in bad.message and "max_iter" not in bad.suggestion
 
 
 def test_lanczos_band_resolution_flag():
     # Converged on the caller's own mesh (the "lanczos" check) does not imply the whole Ritz
-    # band is resolved -- this is the complementary, informational check, and never asks for
-    # more iterations even when it warns.
+    # band is resolved -- this is the complementary, informational check.
     ok = gd.check_lanczos_band_resolution(7.465e-10, 1e-9)
-    assert ok.severity == gd.Severity.OK and not ok.needs_more_iterations
+    assert ok.severity == gd.Severity.OK
     bad = gd.check_lanczos_band_resolution(6.081e-05, 1e-9)
-    assert bad.severity == gd.Severity.WARN and not bad.needs_more_iterations
+    assert bad.severity == gd.Severity.WARN
 
 
 def test_causality_sign_convention():
@@ -173,14 +150,11 @@ def test_report_aggregation_and_render():
     rep = gd.DiagnosticReport()
     sr = gd.check_spectral_sum_rule([np.eye(1, dtype=complex)], [np.zeros((1, 1), complex)], 1)
     rep.add("[0,1]", sr)
-    rep.add("[0,1]", gd.check_thermal_weight_cutoff([0.0, 0.05], 0.0, 0.5, n_returned=10, num_wanted=10))
     rep.add("[2]", gd.check_lanczos_convergence(False, 0.1, 50, 1e-9))
 
-    assert rep.needs_more_states is True
-    assert rep.needs_more_iterations is True
     assert rep.worst_severity == gd.Severity.WARN
     text = rep.render()
-    assert "diagnostics" in text and "thermal_cut" in text and "[2]" in text
+    assert "diagnostics" in text and "sum_rule" in text and "lanczos" in text and "[2]" in text
     # only_problems hides OK rows
     assert "sum_rule" not in rep.render(only_problems=True)
 
@@ -270,19 +244,16 @@ def test_the_kms_check_is_not_applicable_to_one_member_and_never_raises():
 
 
 def test_basis_truncation_check():
-    """Cap not reached -> OK; frozen -> WARN that must NOT trigger the thermal retry
-    (needs_more_states flags a truncated ensemble, which a re-run cannot widen the basis for)."""
+    """Cap not reached -> OK; frozen -> WARN that names the size and the option to raise."""
     ok = gd.check_basis_truncation(False, 1234, float("inf"))
     assert ok.severity == gd.Severity.OK
     warn = gd.check_basis_truncation(True, 5000, 5000)
     assert warn.severity == gd.Severity.WARN
-    assert not warn.needs_more_states and not warn.needs_more_iterations
     assert "5,000" in warn.message
     assert "truncation_threshold" in warn.suggestion
     report = gd.DiagnosticReport()
     report.add("block", warn)
     assert report.worst_severity == gd.Severity.WARN
-    assert not report.needs_more_states
 
 
 def test_basis_truncation_names_a_solve_frozen_at_its_seeds():
@@ -306,7 +277,6 @@ def test_ground_state_truncation_check():
     assert "350,000" in warn.message and "memory guard" in warn.message
     assert "at most ~6.00e-04" in warn.message, warn.message
     assert "<= 350,000" in warn.suggestion
-    assert not warn.needs_more_states
     # A cap hit is the same asymmetry (the GF units are sized separately), so it warns too.
     capped = {"memory_bound": False, "cap_hit": True, "retained": 2000, "threshold": 2000, "residual_pt2": 1e-5}
     cap_warn = gd.check_ground_state_truncation(capped, {"residual_pt2": 1e-5, "residual_is_current": True})

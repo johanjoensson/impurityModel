@@ -1,7 +1,7 @@
 r"""The static double-counting schemes: FLL, AMF and Held's :math:`\Sigma(\infty)`.
 
-Unlike the two searches in :mod:`dc_criteria`, these are closed-form one-body computations with
-no ED solve and no MPI collective -- deterministic NumPy, identical on every rank. Each evaluates
+Unlike the searches (:mod:`dc_peak`, :mod:`dc_gap`, :mod:`dc_occupation`), these are closed-form one-body
+computations with no ED solve and no MPI collective -- deterministic NumPy, identical on every rank. Each evaluates
 its formula at the DFT impurity occupation or density matrix from :mod:`dc_reference` (and so
 inherits its saturation check) unless the caller supplies the filling explicitly.
 

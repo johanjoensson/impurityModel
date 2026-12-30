@@ -465,7 +465,7 @@ def test_warm_started_eigensolver_delivers_more_than_its_start_block():
     """A warm start must not cap the number of eigenstates at its own block width.
 
     Before the deflation fix, `get_eigenvectors` warm-started from `psi_refs` produced a first
-    Lanczos block whose residual `beta_0` *is* the eigenpair residual; `_cholesky_or_deflate`'s
+    Lanczos block whose residual `beta_0` *is* the eigenpair residual; an
     absolute rank floor deflated it to rank 0, the sweep declared an invariant subspace, and TRLM
     returned exactly `len(psi_refs)` pairs whatever `num_wanted` asked for. Measured on the 50-bath
     workload: 4 states returned for `num_wanted` = 1 *and* 10, against 20 from a cold start.
@@ -505,13 +505,11 @@ def test_warm_started_eigensolver_delivers_more_than_its_start_block():
 @pytest.mark.mpi
 @pytest.mark.skipif(not _has_mpi, reason="mpi4py not available")
 def test_truncate_initial_basis_is_rank_independent():
-    """Direct, fast regression for the -n3 ARPACK deadlock in ``CIPSISolver.truncate_initial``.
+    """Direct, fast check of ``CIPSISolver.truncate_initial``.
 
-    Guards the deadlock directly instead of through the ~18s end-to-end workload the other tests
-    in this file use: builds a basis well above ``truncation_threshold`` so ``truncate_initial``
+    Builds a basis well above ``truncation_threshold`` so ``truncate_initial``
     actually truncates, with ``dense_cutoff`` low enough that it engages TRLM via
-    ``get_eigenvectors`` -- the path that replaced the multi-rank ARPACK call which used to hang
-    here (see the memory note n3-arpack-truncate-initial-deadlock). The surviving determinant set
+    ``get_eigenvectors``. The surviving determinant set
     must be bit-identical to the serial (``COMM_SELF``) reference.
     """
     world = MPI.COMM_WORLD

@@ -1,9 +1,8 @@
 """The occupation walk keeps floats, not bases.
 
-``find_ground_state_basis`` used to return the best trial's ``(basis, solver)`` and the production
-solve continued it. It now returns a ``SectorSearch`` (occupation, energy, truncation report, cap
+``find_ground_state_sector`` returns a ``SectorSearch`` (occupation, energy, truncation report, cap
 policy): no sector is solved twice by the walk, nothing it built outlives it, and the winning sector is
-solved afresh for the thermal manifold by ``solve_ground_state``.
+solved afresh for the thermal manifold by ``solve_member``.
 """
 
 import numpy as np

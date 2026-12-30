@@ -41,8 +41,7 @@ for any :math:`\kappa` up to :math:`\varepsilon^{-1}` — the first pass can nev
 triangular solve does inherit :math:`\lVert Q^\dagger Q - I\rVert = O(\kappa\varepsilon)`,
 so :func:`tsqr` repeats itself once (folding the correction into ``beta``) when
 :math:`\kappa` exceeds ``REFINE_TOL``; below that the first pass is already orthonormal to
-better than :math:`\varepsilon^{3/4}`, far under the ``sqrt(EPS)`` semi-orthogonality level
-the reorthogonalization machinery maintains.
+better than :math:`\varepsilon^{3/4}`.
 
 This module is a leaf: it imports nothing from the solver layer, and it owns the machine
 constants and deflation floors that ``BlockLanczosCore`` (and through it every other
@@ -80,9 +79,8 @@ EPS = EPS_VAL                              # ~2.22e-16
 # near-copies, leaving a partially-filled T and spurious Ritz values. Ten cells of that test
 # (five serial, five MPI) were marked xfail for it and now pass. The trade is downstream
 # conditioning: the retained block's kappa is now bounded by 1/DEFLATE_TOL ~ 2.7e10 instead
-# of 1.7e5, which propagates into ||beta^+|| in the W-estimator and into T.
+# of 1.7e5, which propagates into T.
 DEFLATE_TOL = EPS_VAL ** (2.0 / 3.0)       # ~3.67e-11
-DEFLATE_EVAL_TOL = DEFLATE_TOL * DEFLATE_TOL  # ~1.35e-21 : the same floor on a squared norm
 # Rank floor for blocks whose deficiency is *structural* rather than emergent, i.e. seed
 # blocks built by applying a set of transition operators (the Cartesian polarization
 # components of XAS/NIXS/RIXS) to an eigenstate. Symmetry makes some of those components
@@ -94,8 +92,7 @@ DEFLATE_EVAL_TOL = DEFLATE_TOL * DEFLATE_TOL  # ~1.35e-21 : the same floor on a 
 # seed, and that grows with the basis. Measured on the RIXS tensor benchmark the discarded
 # sigma/sigma_max reach 3.5e-11 -- already within 6% of the default DEFLATE_TOL, on a small
 # problem. Above the floor they would be *retained*, injecting a pure-noise direction with
-# sigma_min ~ 1e-11 into the block: ||beta^+|| ~ 1e11 in the estimator and a near-null
-# direction in the resolvent.
+# sigma_min ~ 1e-11 into the block: a near-null direction in the resolvent.
 #
 # So these callers ask a different question and get a different floor. There is no tension
 # with the default's job (resolving near-degeneracies down to ~1e-9): a genuinely distinct
@@ -115,8 +112,7 @@ def spectral_norm(a):
     Use this instead of ``np.linalg.norm(a, ord=2)`` anywhere in the Krylov machinery.
     numpy's ``ord=2`` computes the same SVD but calls LAPACK's ``gesdd`` directly, with no
     fallback -- and a core dump from CI run 33817368575 put the intermittent exit-139 inside
-    exactly such a call, in ``estimate_orthonormality``, on a block that had deflated to width
-    1. LAPACK is not instrumented by AddressSanitizer, which is why 68 instrumented runs
+    exactly such a call, on a block that had deflated to width 1. LAPACK is not instrumented by AddressSanitizer, which is why 68 instrumented runs
     crashed while reporting nothing.
 
     Returns ``0.0`` for an empty matrix, matching ``np.linalg.norm(..., ord=2)``; scipy's SVD

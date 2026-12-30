@@ -392,12 +392,10 @@ def test_run_units_distributed_does_not_mutate_the_callers_basis_cap_mpi(monkeyp
     every call.
 
     Worse, at a stable memory budget the tightening can only bind when the split collapsed to
-    one color: whenever ``max_colors_within_budget`` returned >= 2 it already checked that the
-    inherited cap fits at that color's rank count, and ``estimate_gf_peak_bytes`` is monotone
-    non-increasing in ``ranks``, so ``max_unit_dets_within_budget`` at the same (or larger)
-    rank count returns >= cap and the ``min`` is inert -- which is exactly what
-    ``test_max_colors_and_max_unit_dets_compose_without_double_counting`` asserts. The
-    remaining binding case is budget drift between the two ``available_bytes_per_rank``
+    one color: two or more colors are chosen only when the inherited cap fits at that color's rank
+    count, and ``estimate_gf_peak_bytes`` is monotone non-increasing in ``ranks``, so
+    ``max_unit_dets_within_budget`` at the same (or larger) rank count returns >= cap and the ``min``
+    is inert. The remaining binding case is budget drift between the two ``available_bytes_per_rank``
     probes, which lands on a genuine split basis but is driven by transient memory noise.
     """
     from impurityModel.ed import memory_estimate as me
@@ -1371,7 +1369,7 @@ def test_basis_hash_distribution_partitions_and_stays_sparse():
 def test_calc_spectra_split_threshold_invariant_mpi():
     """``calc_spectra`` returns the same spectra no matter how the (tOp x eigenstate) work
     units are distributed across ranks (``split_threshold``) or how many eigenstates share one
-    wide block-Lanczos recurrence (``GF_EIGENSTATE_GROUP``) -- the flat single-split scheme
+    wide block-Lanczos recurrence (``gf_units._EIGENSTATE_GROUP``) -- the flat single-split scheme
     shared with the self-energy path only changes the parallel layout, not the result."""
     from impurityModel.ed.spectra import calc_spectra
 

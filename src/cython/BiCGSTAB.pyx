@@ -12,9 +12,8 @@ Solves ``A X = Y`` for a block right-hand side, on the same two representations 
 block-Lanczos kernels support: dense ``numpy`` arrays and hash-distributed
 ``ManyBodyState`` blocks. It is the memory-flat alternative to block Lanczos for
 resolvent evaluation -- it carries a fixed handful of vectors instead of a retained
-Krylov basis, and has no orthogonality to lose -- which is what the per-frequency
-Green's-function driver is built on. Today its production caller is the RIXS
-intermediate-state resolvent (``spectra._rixs_driver``).
+Krylov basis, and has no orthogonality to lose. Its production caller is the RIXS
+intermediate-state resolvent (``rixs._R1SolverChain``, through ``gf_solvers.solve_shifted_block``).
 """
 
 import numpy as np
@@ -55,7 +54,7 @@ def _make_matmat(A, basis, double slaterWeightMin, bint is_arr, bint mpi):
     ``ManyBodyOperator.apply_block`` per call, routed through
     ``basis.redistribute_block`` when distributed **or** when the basis enforces a
     determinant cap (``caps_growth`` -- the per-frequency Green's function's
-    ``_CappedBasisProxy`` binds inside ``redistribute_block``, so it must see every
+    ``SupportPolicy`` binds inside ``redistribute_block``, so it must see every
     matvec output even in a serial run, where redistribution itself is a no-op).
 
     Every matvec also answers the GF unit queue (:func:`work_queue.queue_progress`): a
