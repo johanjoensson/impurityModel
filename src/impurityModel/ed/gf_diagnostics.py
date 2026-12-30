@@ -37,6 +37,7 @@ from typing import Optional
 
 import numpy as np
 
+from impurityModel.ed.causality import find_violation
 from impurityModel.ed.truncation_flags import is_cap_bound
 
 
@@ -668,34 +669,23 @@ def check_ground_state_truncation(truncation, convergence) -> Diagnostic:
 
 
 def check_causality(G, label: str = "G") -> Diagnostic:
-    r"""Causality: every diagonal spectral weight must be non-negative.
-
-    The retarded Green's function has :math:`\operatorname{Im}G_{ii}(\omega)\le 0` (the
-    advanced/Matsubara conventions flip the sign).  This mirrors the existing
-    ``selfenergy.check_greens_function`` but returns a :class:`Diagnostic` (``FAIL``) rather
-    than raising, so it composes with the rest of the report; the orchestrator still treats
-    a ``FAIL`` as fatal.
+    r"""Causality: the spectral weight of no combination of orbitals may be negative (:func:`causality.find_violation`).
 
     Args:
-        G: Green's function of shape ``(len(mesh), n, n)``.
+        G: Retarded (or Matsubara, at positive frequencies) function of shape ``(len(mesh), n, n)``.
         label: Name used in the message.
 
     Returns:
         Diagnostic: ``OK`` if causal, ``FAIL`` otherwise.
     """
-    G = np.asarray(G)
-    diag_imag = np.imag(np.diagonal(G, axis1=1, axis2=2))
-    # Retarded convention used throughout the pipeline: Im G_ii <= 0 (matches
-    # selfenergy.check_greens_function, which raises on any positive diagonal Im).
-    worst_pos = float(np.max(diag_imag)) if diag_imag.size else 0.0
-    tol = 1e-8 * max(np.max(np.abs(G)), 1.0)
-    causal = worst_pos <= tol
+    violation = find_violation(np.asarray(G))
+    causal = violation is None
     return Diagnostic(
         name="causality",
         severity=Severity.OK if causal else Severity.FAIL,
-        value=max(worst_pos, 0.0),
-        threshold=tol,
-        message=(f"{label} diagonal Im <= 0 (causal)" if causal else f"{label} has a positive Im on the diagonal"),
+        value=0.0 if causal else violation.ratio,
+        threshold=0.0,
+        message=f"{label} is causal" if causal else f"{label} has a positive imaginary part",
         suggestion="" if causal else "result is unphysical; check thermal ensemble / Lanczos convergence above",
     )
 

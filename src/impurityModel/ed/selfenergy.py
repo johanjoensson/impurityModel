@@ -5,6 +5,7 @@ import numpy as np
 
 from impurityModel.ed import config
 from impurityModel.ed.archive import selfenergy_filename, write_selfenergy_result
+from impurityModel.ed.causality import UnphysicalGreensFunctionError, find_violation, orbitals_text
 from impurityModel.ed.cipsi_solver import _degeneracy_tol
 
 # The double-counting criteria live in their own modules; re-export their public entry points so
@@ -22,7 +23,6 @@ from impurityModel.ed.dc_static import amf_dc, fll_dc, nominal_dc, sigma_inf_dc 
 from impurityModel.ed.degeneracy import degenerate_groups
 from impurityModel.ed.gf_diagnostics import check_ground_state_truncation
 from impurityModel.ed.gf_refinement import (
-    GROW_TOL,
     REFINE_SWAP,
     REFINE_TOL,
     RefineSpec,
@@ -37,22 +37,16 @@ from impurityModel.ed.greens_function import (
 )
 from impurityModel.ed.gs_problem import solve_valence_ground_state
 from impurityModel.ed.gs_stage import clear_masks
-from impurityModel.ed.memory_estimate import (
-    log_peak_vs_predicted,
-)
+from impurityModel.ed.memory_estimate import log_peak_vs_predicted
 from impurityModel.ed.mpi_root import on_every_rank
 from impurityModel.ed.sigma import (  # noqa: F401
-    UnphysicalGreensFunctionError,
-    _format_causality_report,
-    causality_report,
-    check_greens_function,
     get_hcorr_v_hbath,
     get_sigma,
     get_Sigma_moments,
     get_Sigma_static,
     hyb,
 )
-from impurityModel.ed.sigma_estimators import make_estimator
+from impurityModel.ed.sigma_estimators import AXES, axes, make_estimator, solve_blocks
 from impurityModel.ed.solver_basis import (  # noqa: F401
     _per_group_occupation,
     prepare_solver_basis,
@@ -64,31 +58,20 @@ from impurityModel.ed.utils import V_DETAIL, V_RESULT, V_SUMMARY, Reporter
 #: roundoff, below the lobe a real run hit at a sharp hybridization resonance (a genuine artifact stays an error).
 DEFAULT_CAUSALITY_TOL = 1e-3
 
-
-def _unphysical_green(gss, label):
-    """The message of the check on the impurity Green's function ``gss`` (one matrix per block), or ``None``.
-
-    Its diagonal may have no positive imaginary part anywhere. Rank-local: ``gss`` lives on rank 0, and the ``None``
-    of the other ranks passes, as does a mesh that was not asked for."""
-    try:
-        for g in gss or ():
-            if g is not None:
-                check_greens_function(g)
-    except UnphysicalGreensFunctionError as error:
-        return f"{label} interacting Greens function:\n{error}"
-    return None
+#: Where the result dict has the self-energy and the Green's function of each axis (:data:`sigma_estimators.AXES`).
+_SIGMA_KEYS = dict(zip(AXES, ("sigma", "sigma_real")))
+_GREEN_KEYS = dict(zip(AXES, ("gs_matsubara", "gs_realaxis")))
 
 
-def _save_and_raise(comm, failures, save):
+def _save_and_raise(comm, message, save):
     """Raise on every rank when a check failed, after rank 0 saved what was computed.
 
-    ``failures`` are the messages of the checks that failed (rank 0's count; the results live there) and
-    ``save(message)`` writes the results and returns the file's name. **Collective on** ``comm``: call it
-    unconditionally on every rank, so that all of them raise at the same point or none does.
+    ``message`` is rank 0's (the results live there): what is wrong with them, or ``None``. ``save(message)`` writes
+    the results and returns the file's name. **Collective on** ``comm``: call it unconditionally on every rank, so that
+    all of them raise at the same point or none does.
     """
-    message = saved_to = None
-    if failures:
-        message = "\n".join(failures)
+    saved_to = None
+    if message is not None:
         try:
             saved_to = save(message)
         except Exception as error:  # a full disk, say: the user must still learn what is wrong with the result
@@ -99,83 +82,6 @@ def _save_and_raise(comm, failures, save):
         message, saved_to = comm.bcast((message, saved_to), root=0)
     if message is not None:
         raise UnphysicalGreensFunctionError(message, saved_to)
-
-
-def _sigma_collect(mesh, gss, *, delta, estimator, solver_basis, cluster_label, blocks):
-    """The self-energy on one mesh with its per-block causality records, without judging it.
-
-    Rank 0 (where ``gss`` lives): ``(sigma, components, reports)`` with ``reports = {block_i: record}`` for every
-    block whose diagonal has a positive imaginary part somewhere (:func:`sigma.causality_report`). Elsewhere
-    ``(None, None, {})``. Rank-local: no collective."""
-    if gss is None:
-        return None, None, {}
-    sigma, components = estimator.sigma(
-        mesh,
-        gss,
-        delta=delta,
-        solver_basis=solver_basis,
-        blocks=blocks,
-        cluster_label=cluster_label,
-        return_components=True,
-    )
-    reports = {}
-    for block_i, (sig, (g0_inv, ginv)) in enumerate(zip(sigma, components)):
-        record = causality_report(sig, mesh, g0_inv, ginv)
-        if record is not None:
-            reports[block_i] = record
-    return sigma, components, reports
-
-
-def _judge_sigma(reports, *, label, tol):
-    """Rank 0: print the within-tolerance warnings, and return the failure message (or ``None``).
-
-    A violation within ``tol`` (``SolverOptions.sigma_causality_tol``; relative, per diagonal orbital) is printed
-    and tolerated; the message names the first block above it."""
-    failure = None
-    for block_i in sorted(reports):
-        record = reports[block_i]
-        text = _format_causality_report(record, f"{label} self-energy")
-        if record["worst_ratio"] <= tol:
-            print(
-                f"warning: {label} self-energy causality violated within tolerance (tol={tol:.1e}):\n{text}", flush=True
-            )
-        elif failure is None:
-            failure = f"{label} self-energy:\nDiagonal term has positive imaginary part.\n{text}"
-    return failure
-
-
-def _self_energy_on_mesh(mesh, gss, *, delta, estimator, solver_basis, cluster_label, blocks, label, tol):
-    """``(sigma, failure)`` on one frequency mesh: the self-energy per inequivalent block, and the message of its
-    causality check (``None`` when it passed).
-
-    ``gss`` are the Green's functions of ``estimator``'s operator families, and ``estimator`` reads the self-energy
-    off them. They live on rank 0; elsewhere, and for a mesh that was not asked for, both are ``None``. Rank-local.
-    """
-    sigma, _components, reports = _sigma_collect(
-        mesh,
-        gss,
-        delta=delta,
-        estimator=estimator,
-        solver_basis=solver_basis,
-        cluster_label=cluster_label,
-        blocks=blocks,
-    )
-    return sigma, _judge_sigma(reports, label=label, tol=tol)
-
-
-#: A violation within this many broadenings of a bath level coupled to the block is reported as sitting on that pole.
-_BATH_POLE_WIDTHS = 2.0
-#: A bath eigenmode counts as coupled to an impurity orbital when its weight there is above this fraction of the
-#: largest one.
-_BATH_WEIGHT_FLOOR = 1e-6
-
-
-def _bath_poles(sb):
-    """``(levels, modes, v_full)``: the eigenvalues and eigenvectors of the bath block and the impurity-bath hopping
-    (columns per impurity orbital), so a block's own pole weights are ``|U^dag V[:, orbital]|^2``. Rank-local."""
-    _hcorr, v_full, _vd, h_bath = get_hcorr_v_hbath(sb.h0_solve, sb.total_impurity_orbitals, sb.sum_bath_states)
-    levels, modes = np.linalg.eigh(h_bath)
-    return levels, modes, np.asarray(v_full)
 
 
 def _refine_tables(sb, blocks, w, iw, delta, comm):
@@ -204,204 +110,6 @@ def _refine_tables(sb, blocks, w, iw, delta, comm):
     if comm is not None and comm.size > 1:
         tables = comm.bcast(tables, root=0)
     return tables
-
-
-def _pole_note(omega, record, orbital, poles, delta):
-    """One line: the nearest bath level that couples to ``orbital``, how far the worst point is from it, and whether
-    that pole dominates ``G0^-1`` there (its own term ``|W|^2 delta / ((w-eps)^2 + delta^2)`` above ``|Re G^-1|``).
-    Information only (``|G|^-2`` amplifies a truncation error most there)."""
-    levels, modes, v_full = poles
-    if v_full.size == 0 or len(levels) == 0:
-        return None  # no bath
-    weights = np.abs(modes.conj().T @ v_full[:, orbital]) ** 2
-    coupled = np.flatnonzero(weights > _BATH_WEIGHT_FLOOR * max(float(weights.max()), np.finfo(float).tiny))
-    if not len(coupled):
-        return None
-    k = coupled[int(np.argmin(np.abs(levels[coupled] - omega)))]
-    widths = abs(omega - levels[k]) / delta
-    own = weights[k] * delta / ((omega - levels[k]) ** 2 + delta**2)
-    gi = record.get("ginv_at_worst")
-    dominated = gi is not None and own > abs(gi.real)
-    text = f"  nearest coupled bath level {levels[k]:.4g} (|W|^2 = {weights[k]:.1e}), {widths:.1f} broadenings away"
-    if widths <= _BATH_POLE_WIDTHS and dominated:
-        text += (
-            "; G0^-1 is dominated by that pole: this can be the bath-discretisation "
-            "artefact of doc/known_issues.md (raise delta or the number of bath states, or accept it with "
-            "sigma_causality_tol)"
-        )
-    return text
-
-
-def _attribute_block(block_i, block, failures, units, poles, delta, tol):
-    """The lines for one failing block: what the violation looks like and what bounds the accuracy of its
-    units. ``failures`` are the block's ``(mesh label, mesh, record)`` above tolerance. Rank 0 only; the lines
-    are what a user reads when the run stops."""
-    lines = []
-    pole_named = False
-    for label, mesh, record in failures:
-        omega = complex(mesh[record["worst_freq_index"]])
-        where = f"{omega.real:.4g}" if omega.imag == 0 else f"i*{omega.imag:.4g}"
-        lines.append(
-            f"{label} self-energy, block {block}: worst Im Sigma = {record['worst_val']:+.3e} at w = {where} "
-            f"(orbital {record['worst_orbital']}), relative {record['worst_ratio']:.2e} > sigma_causality_tol {tol:.0e}"
-        )
-        g0i, gi = record.get("g0_inv_at_worst"), record.get("ginv_at_worst")
-        if g0i is not None:
-            lines.append(f"  there Im(G0^-1) = {g0i.imag:.3e}, Im(G^-1) = {gi.imag:.3e}")
-        if omega.imag == 0 and poles is not None and delta > 0:
-            note = _pole_note(omega.real, record, block[record["worst_orbital"]], poles, delta)
-            if note:
-                lines.append(note)
-                pole_named = True
-    mine = [u for u in units if u.block == block_i and u.retained is not None]
-    capped = [u for u in mine if u.cap_hit or u.memory_frozen]
-    if capped:
-        lines.append(
-            f"  Likely cause: {len(capped)} of {len(mine)} units of this block froze at the determinant cap or the "
-            "memory limit, so their Green's functions are truncated (slater_min is not what limits them). "
-            "What to change: raise the determinant cap (or give the run more memory), or raise gf_refine_rounds "
-            "(it swaps determinants for more important ones; default 3), or raise delta (doc/known_issues.md)."
-        )
-    else:
-        lines.append(
-            "  Likely cause: the determinant sets were cut too coarsely"
-            + (" near a weakly coupled bath level" if pole_named else "")
-            + ". What to change: lower gf_prune_tol (gf_pt2_tol, when the second-order rule is on) or slater_min "
-            "(it can widen the excitation bounds the excited bases inherit from the ground state), or raise delta "
-            "(doc/known_issues.md)."
-        )
-    return lines
-
-
-#: How much tighter the one-shot re-solve of a failing block makes the grow-mode budget, and its rounds' multiple.
-RESOLVE_GROW_TOL_FACTOR = 0.1
-RESOLVE_ROUNDS_FACTOR = 2
-
-
-def _resolve_failing_blocks(solve_gf, gf_refine, gf_prune_tol, solved, *, judge, comm, report):
-    """Solve the blocks whose self-energy is acausal once more with a tighter selection, and splice them in.
-
-    ``solved = (matsubara, realaxis, gf_report)`` is the member's first solve (families on rank 0, ``None`` elsewhere).
-    Rank 0 judges the self-energy block by block (:func:`_failing_blocks`) and keeps those with a unit that is neither
-    cap- nor memory-bound (:func:`_blocks_to_tighten`); the flags are broadcast so every rank makes the same collective
-    ``solve_gf(blocks, refine)`` call, once (never a loop). Only when the member can tighten at all: pruned growth on
-    (``gf_prune_tol`` not 0) and refinement rounds above 0. **Collective.** Returns the (possibly spliced) triple."""
-    matsubara, realaxis, gf_report = solved
-    if gf_refine is None or gf_refine.rounds <= 0 or not gf_prune_tol:
-        return solved  # replicated: nothing a tighter selection could change
-    blocks = judge["blocks"]
-    flags = np.zeros(len(blocks), dtype=np.int8)
-    if comm is None or comm.rank == 0:
-        try:
-            failing = _failing_blocks(family_matsubara=matsubara, family_realaxis=realaxis, **judge)
-            units = list(gf_report.units) if gf_report is not None else []
-            flags[_blocks_to_tighten(failing, units)] = 1
-        except Exception as err:
-            flags[:] = 0
-            report(f"The self-energy check could not be run before the re-solve ({err}); no block is re-solved.")
-    if comm is not None and comm.size > 1:
-        comm.Bcast(flags, root=0)
-    chosen = [int(i) for i in np.flatnonzero(flags)]
-    if not chosen:
-        return solved
-    tight = replace(
-        gf_refine,
-        grow_tol=(GROW_TOL if gf_refine.grow_tol is None else gf_refine.grow_tol) * RESOLVE_GROW_TOL_FACTOR,
-        rounds=gf_refine.rounds * RESOLVE_ROUNDS_FACTOR,
-    )
-    new_matsubara, new_realaxis, new_report = solve_gf([blocks[i] for i in chosen], tight)
-    if comm is None or comm.rank == 0:
-        for family, new in ((matsubara, new_matsubara), (realaxis, new_realaxis)):
-            if family is not None and new is not None:
-                for k, block_i in enumerate(chosen):
-                    family[block_i] = new[k]
-        if gf_report is not None and new_report is not None:
-            kept = [u for u in gf_report.units if u.block not in chosen]
-            offset = 1 + max((u.unit for u in kept), default=-1)  # unit numbers stay unique across the two solves
-            gf_report.units = kept + [replace(u, block=chosen[u.block], unit=offset + u.unit) for u in new_report.units]
-        n_units = 0 if new_report is None else sum(u.retained is not None for u in new_report.units)
-        report(
-            f"The self-energy of {len(chosen)} block(s) of orbitals {[list(blocks[i]) for i in chosen]} has negative "
-            f"spectral weight although not all of their determinant sets were limited by the determinant cap or the "
-            f"memory limit: re-solved {n_units} calculation(s) with a finer selection of determinants where the "
-            "solver could refine (others come out unchanged). The check is repeated below.",
-            level=V_RESULT,  # it changes the result, so it is never hidden
-            flush=True,
-        )
-    return matsubara, realaxis, gf_report
-
-
-def _failing_blocks(*, family_matsubara, family_realaxis, iw, w, delta, estimator, sb, blocks, cluster_label, tol):
-    """``{block_i: [(mesh label, mesh, record), ...]}`` for the blocks whose self-energy is acausal beyond ``tol`` on
-    a mesh. Rank 0 (where the Green's functions live); not collective."""
-    failing = {}
-    for label, mesh, fam, d in (("Real frequency", w, family_realaxis, delta), ("Matsubara", iw, family_matsubara, 0)):
-        _sigma, _comp, reports = _sigma_collect(
-            mesh, fam, delta=d, estimator=estimator, solver_basis=sb, cluster_label=cluster_label, blocks=blocks
-        )
-        for block_i, record in reports.items():
-            if record["worst_ratio"] > tol:
-                failing.setdefault(block_i, []).append((label, mesh, record))
-    return failing
-
-
-def _blocks_to_tighten(failing, units):
-    """The failing blocks a tighter selection can still help: those with a unit that neither froze at the
-    determinant cap nor at the memory limit (a capped unit's support is final, whatever the budget) nor is closed
-    under ``H`` (it already holds every determinant ``H`` reaches: there is nothing left to select)."""
-    return sorted(
-        block_i
-        for block_i in failing
-        if any(
-            u.block == block_i and u.retained is not None and not (u.cap_hit or u.memory_frozen or u.closed)
-            for u in units
-        )
-    )
-
-
-def _attribute_failures(
-    *,
-    gf_report,
-    family_matsubara,
-    family_realaxis,
-    iw,
-    w,
-    delta,
-    estimator,
-    sb,
-    blocks,
-    comm,
-    report,
-    cluster_label,
-    tol,
-):
-    """Attribute a self-energy causality failure: print, on rank 0, which blocks fail, where, and what bounds the
-    accuracy of their units. Returns the same text (rank 0; ``""`` when nothing fails) for the final failure message.
-    Nothing is raised or re-solved here: the caller's checks judge ``G`` as they always did. Not collective:
-    non-root ranks return ``""`` at once and nothing waits on the text."""
-    if comm is not None and comm.rank != 0:
-        return ""
-    failing = _failing_blocks(
-        family_matsubara=family_matsubara,
-        family_realaxis=family_realaxis,
-        iw=iw,
-        w=w,
-        delta=delta,
-        estimator=estimator,
-        sb=sb,
-        blocks=blocks,
-        cluster_label=cluster_label,
-        tol=tol,
-    )
-    if not failing:
-        return ""
-    poles = _bath_poles(sb) if w is not None else None
-    units = list(gf_report.units) if gf_report is not None else []
-    lines = []
-    for block_i in sorted(failing):
-        lines += _attribute_block(block_i, blocks[block_i], failing[block_i], units, poles, delta, tol)
-    report("\n".join(lines), level=V_RESULT, flush=True)
-    return "\n".join(lines)
 
 
 def _report_phase_time(report, phase, t_start):
@@ -630,16 +338,9 @@ def selfenergy_from_ground_state(gs, meshes, solver, *, verbosity=0, release=Fal
         "gf_caps": None,
     }  # the drop rule's normalisation across the charge-sector members so far
 
-    def _impurity_gf(families):
-        if families is None:
-            return None
-        return [estimator.impurity_gf(g, block) for g, block in zip(families, inequivalent_blocks)]
-
     # The solver basis is the caller's basis: results need no rotation, only reassembly from the blocks.
     def _reassemble(block_list):
         """Reassemble per-inequivalent-block matrices into the full impurity matrix."""
-        if block_list is None:
-            return None
         return build_full_greens_function(block_list, block_structure)
 
     def save_failed(result, message):
@@ -647,15 +348,29 @@ def selfenergy_from_ground_state(gs, meshes, solver, *, verbosity=0, release=Fal
         write_selfenergy_result(path, cluster_label, result, meshes, ground_state=gs.summary(), failed_check=message)
         return path
 
-    def check_green(families_matsubara, families_realaxis):
-        """Raise on every rank when the impurity Green's function is unphysical, after saving it (collective)."""
-        green = _impurity_gf(families_matsubara), _impurity_gf(families_realaxis)
-        failures = [_unphysical_green(g, label) for g, label in zip(green, ("Matsubara", "Real frequency"))]
-        _save_and_raise(
-            comm,
-            [failure for failure in failures if failure is not None],
-            lambda message: save_failed(dict(zip(("gs_matsubara", "gs_realaxis"), map(_reassemble, green))), message),
-        )
+    def check_green(families):
+        """Raise on every rank when the impurity Green's function is not causal, after saving it (collective).
+
+        The solver's continued fraction is causal by construction, whatever determinants were left out: a violation is
+        a numerical failure, which no setting makes acceptable.
+        """
+        texts, green = [], {}
+        if rank == 0:
+            by_axis = dict(zip(AXES, families))
+            for axis, (mesh, _delta) in axes(meshes).items():
+                green[axis] = [estimator.impurity_gf(g, block) for g, block in zip(by_axis[axis], inequivalent_blocks)]
+                for block, g in zip(inequivalent_blocks, green[axis]):
+                    violation = find_violation(g)
+                    if violation is not None:
+                        texts.append(
+                            f"The {axis} Green's function of {orbitals_text(block)} is not causal, which can only be a "
+                            f"numerical failure: {violation.describe(mesh, block)}"
+                        )
+
+        def save(message):
+            return save_failed({_GREEN_KEYS[axis]: _reassemble(g) for axis, g in green.items()}, message)
+
+        _save_and_raise(comm, "\n".join(texts) or None, save)
 
     def member_moments(psis, es, ground_state_basis):
         """The spectral moments M1..M3 of one set of thermal states (collective; replicated result).
@@ -677,8 +392,8 @@ def selfenergy_from_ground_state(gs, meshes, solver, *, verbosity=0, release=Fal
 
         Collective. Returns ``None`` when the drop rule removes every state of the member (a minority member
         whose whole manifold is below ``gf_min_weight``), else a dict of the member's own thermally averaged
-        families, spectral moments ``M`` and the settle-retry note. The averages are normalised over the member's
-        kept states, exactly as for a single sector; the caller weights the members.
+        families, spectral moments ``M`` and the records of its ``units``. The averages are normalised over the
+        member's kept states, exactly as for a single sector; the caller weights the members.
         """
         if running["e_ref"] is None:
             running["e_ref"] = float(np.min(np.real(np.asarray(es))))
@@ -743,100 +458,47 @@ def selfenergy_from_ground_state(gs, meshes, solver, *, verbosity=0, release=Fal
         report("Calculating interacting Green's function ...", flush=True)
         t_phase = time.perf_counter()
 
-        def solve_gf(solve_blocks, refine):
-            return get_Greens_function(
-                matsubara_mesh=iw,
-                omega_mesh=w,
-                psis=psis,
-                es=es,
-                tau=tau,
-                basis=ground_state_basis,
-                hOp=h,
-                delta=delta,
-                blocks=solve_blocks,
-                verbose=verbosity >= 1,
-                verbose_extra=verbosity >= 2,
-                reort=None,  # off, except on a small frozen support (gf_convergence.GF_FULL_REORT_MAX), solved exactly
-                dN=dN,
-                occ_cutoff=occ_cutoff,
-                slaterWeightMin=slaterWeightMin,
-                sparse=sparse_green,
-                gf_prune_tol=gf_prune_tol,
-                gf_first_shell_tol=gf_first_shell_tol,
-                gf_pt2_tol=gf_pt2_tol,
-                gf_refine=refine,
-                gf_tol=gf_tol,
-                gf_real_tol=gf_real_tol,
-                ensemble_es=ensemble_es,
-                operator_families=lambda block: estimator.operator_families(block, sb),
-                finished_units=finished,
-            )
-
-        gs_matsubara, gs_realaxis, gf_report = solve_gf(inequivalent_blocks, gf_refine)
-
+        # get_Greens_function resolves the estimator's operator families; the impurity Green's function is the leading
+        # block of each (the whole of it for the Dyson estimator).
+        *families, gf_report = get_Greens_function(
+            matsubara_mesh=iw,
+            omega_mesh=w,
+            psis=psis,
+            es=es,
+            tau=tau,
+            basis=ground_state_basis,
+            hOp=h,
+            delta=delta,
+            blocks=inequivalent_blocks,
+            verbose=verbosity >= 1,
+            verbose_extra=verbosity >= 2,
+            reort=None,  # off, except on a small frozen support (gf_convergence.GF_FULL_REORT_MAX), solved exactly
+            dN=dN,
+            occ_cutoff=occ_cutoff,
+            slaterWeightMin=slaterWeightMin,
+            sparse=sparse_green,
+            gf_prune_tol=gf_prune_tol,
+            gf_first_shell_tol=gf_first_shell_tol,
+            gf_pt2_tol=gf_pt2_tol,
+            gf_refine=gf_refine,
+            gf_tol=gf_tol,
+            gf_real_tol=gf_real_tol,
+            ensemble_es=ensemble_es,
+            operator_families=lambda block: estimator.operator_families(block, sb),
+            finished_units=finished,
+        )
         if running["gf_caps"] is None:
             running["gf_caps"] = gf_run_state(ground_state_basis).pins or None
         _report_phase_time(report, "Green's function", t_phase)
-        # get_Greens_function resolved the estimator's operator families; the impurity Green's
-        # function is the leading block of each (the whole of it for the Dyson estimator).
-        family_matsubara, family_realaxis = gs_matsubara, gs_realaxis
-
-        check_green(family_matsubara, family_realaxis)
-
-        # A block whose self-energy is acausal although none of its units hit the cap or the memory limit is solved
-        # once more with a tighter selection (replicated decision: rank 0 judges, the flags are broadcast, and every
-        # rank then makes the same collective call). The unit table below describes the result that is kept.
-        family_matsubara, family_realaxis, gf_report = _resolve_failing_blocks(
-            solve_gf,
-            gf_refine,
-            gf_prune_tol,  # 0 under gf_pt2_tol: the second-order rule has no finer setting to re-solve with
-            (family_matsubara, family_realaxis, gf_report),
-            judge=dict(
-                iw=iw,
-                w=w,
-                delta=delta,
-                estimator=estimator,
-                sb=sb,
-                blocks=inequivalent_blocks,
-                cluster_label=cluster_label,
-                tol=causality_tol,
-            ),
-            comm=comm,
-            report=report,
-        )
-        check_green(family_matsubara, family_realaxis)
+        check_green(families)
         if rank == 0 and gf_report is not None:
             gf_report.add("ground state", check_ground_state_truncation(truncation, convergence))
             # Always shown (this is the diagnostics report itself, not detail): only
             # problem rows at the terse default, the full table from -v.
             report(gf_report.render(only_problems=not report.enabled(V_SUMMARY)), level=V_RESULT)
-        # A self-energy that fails the causality check is attributed (which units bound its accuracy); the checks
-        # below judge G as they always did.
-        retry_note = _attribute_failures(
-            gf_report=gf_report,
-            family_matsubara=family_matsubara,
-            family_realaxis=family_realaxis,
-            iw=iw,
-            w=w,
-            delta=delta,
-            estimator=estimator,
-            sb=sb,
-            blocks=inequivalent_blocks,
-            comm=comm,
-            report=report,
-            cluster_label=cluster_label,
-            tol=causality_tol,
-        )
 
         M = member_moments(psis, es, ground_state_basis)
-        return {
-            "matsubara": family_matsubara,
-            "realaxis": family_realaxis,
-            "M": M,
-            "note": retry_note,
-            "es": es,
-            "kept_share": kept_share,
-        }
+        return {"families": families, "M": M, "kept_share": kept_share}
 
     # The interacting Green's function of every member, in the order the walk visited them: the first member sizes
     # the auto GF cap every later one inherits, and the drop rule normalises against the members so far. The
@@ -884,60 +546,31 @@ def selfenergy_from_ground_state(gs, meshes, solver, *, verbosity=0, release=Fal
         def _merge():
             coeff = _member_coefficients([wt for wt, _ in live], [r["kept_share"] for _, r in live])
 
-            def _combine(key):
-                parts = [r[key] for _, r in live]
-                if parts[0] is None:  # non-root ranks hold None
+            def _combine(parts):
+                if parts[0] is None:  # a mesh nobody asked for, and every rank but the root
                     return None
                 return [sum(c * part[i] for c, part in zip(coeff, parts)) for i in range(len(parts[0]))]
 
-            merged = {
-                "matsubara": _combine("matsubara"),
-                "realaxis": _combine("realaxis"),
+            return {
+                "families": [_combine(parts) for parts in zip(*(r["families"] for _, r in live))],
                 "M": sum(c * r["M"] for c, (_, r) in zip(coeff, live)),
-                "note": "\n".join(r["note"] for _, r in live if r["note"]),
-                "es": live[0][1]["es"],
             }
-            return merged
 
         # Rank 0 holds the families, the others None: a failure of the merge on one rank is raised on all.
         merged = on_every_rank(comm, _merge)
-    family_matsubara, family_realaxis = merged["matsubara"], merged["realaxis"]
-    retry_note, M = merged["note"], merged["M"]
-    gs_matsubara = _impurity_gf(family_matsubara)
-    gs_realaxis = _impurity_gf(family_realaxis)
+    families, M = merged["families"], merged["M"]
     if len(live) > 1:
         # The merged Green's function is judged as one; a failure is reported, not retried.
-        check_green(family_matsubara, family_realaxis)
+        check_green(families)
 
     report.banner("Self-energy")
     report("Calculating self-energy ...")
 
-    def _self_energies():
-        return [
-            _self_energy_on_mesh(
-                mesh,
-                families,
-                delta=broadening,
-                estimator=estimator,
-                solver_basis=sb,
-                cluster_label=cluster_label,
-                blocks=inequivalent_blocks,
-                label=label,
-                tol=causality_tol,
-            )
-            for label, mesh, families, broadening in (
-                ("Real frequency", w, family_realaxis, delta),
-                ("Matsubara", iw, family_matsubara, 0),
-            )
-        ]
+    def solve():
+        # Rank 0 holds the Green's functions, the others None: an error there is raised on every rank.
+        return solve_blocks(estimator, families, inequivalent_blocks, meshes, sb) if rank == 0 else []
 
-    # Rank 0 holds the Green's functions, the others None: an error there is raised on every rank.
-    (sigma_real, real_failure), (sigma, matsubara_failure) = on_every_rank(comm, _self_energies)
-
-    sigma_full = _reassemble(sigma)
-    sigma_real_full = _reassemble(sigma_real)
-    gs_matsubara_full = _reassemble(gs_matsubara)
-    gs_realaxis_full = _reassemble(gs_realaxis)
+    solved = on_every_rank(comm, solve)
 
     # High-frequency self-energy moments Sigma_1, Sigma_2 from the spectral moments M, replicated after the
     # reduction (so the conversion and block-symmetrisation below are identical on all ranks: pure numpy).
@@ -958,13 +591,11 @@ def selfenergy_from_ground_state(gs, meshes, solver, *, verbosity=0, release=Fal
     log_peak_vs_predicted(ctx.memory_budget, comm=comm, verbose=verbosity > 0, label=cluster_label)
 
     result = {
-        "sigma": sigma_full,
-        "sigma_real": sigma_real_full,
+        # On rank 0, for the axes asked for; None otherwise.
+        **dict.fromkeys([*_SIGMA_KEYS.values(), *_GREEN_KEYS.values()]),
         "sigma_static": sigma_static,
         "sigma_moment_1": sigma_moment_1,
         "sigma_moment_2": sigma_moment_2,
-        "gs_matsubara": gs_matsubara_full,
-        "gs_realaxis": gs_realaxis_full,
         "thermal_rho": thermal_rho,
         "rhos": gs_info["rhos"],
         # The energies `rhos` belongs to: the union of the members' thermal states, ascending, labelled by
@@ -981,13 +612,24 @@ def selfenergy_from_ground_state(gs, meshes, solver, *, verbosity=0, release=Fal
         # The charge-sector ensemble record: members, weights c_s, global e0 (one member when mixed_valence is off).
         "gs_ensemble": ensemble,
     }
-    failures = [failure for failure in (real_failure, matsubara_failure) if failure is not None]
-    if failures and retry_note:
-        failures.append(retry_note)
-    if failures and restart is not None and restart.writable:
-        failures.append(
-            f"To accept this self-energy, raise sigma_causality_tol and start the run again: the finished parts are in "
-            f"{restart.path}, so nothing is computed again."
-        )
-    _save_and_raise(comm, failures, lambda message: save_failed(result, message))
+    for axis in axes(meshes) if solved else ():
+        result[_SIGMA_KEYS[axis]] = _reassemble([block.sigma[axis] for block in solved])
+        result[_GREEN_KEYS[axis]] = _reassemble([block.green[axis] for block in solved])
+
+    texts = []
+    for block in solved:
+        failing = block.failing(causality_tol)
+        texts += block.describe(failing, meshes)
+        for text in block.describe({k: v for k, v in block.violations.items() if k not in failing}, meshes):
+            report(f"warning (within sigma_causality_tol = {causality_tol:g}): {text}", level=V_RESULT, flush=True)
+    message = None
+    if texts:
+        texts.insert(0, f"The self-energy is not causal, by more than sigma_causality_tol = {causality_tol:g} allows.")
+        if restart is not None and restart.writable:
+            texts.append(
+                "To accept this self-energy, raise sigma_causality_tol and start the run again: the finished parts are "
+                f"in {restart.path}, so nothing is computed again."
+            )
+        message = "\n".join(texts)
+    _save_and_raise(comm, message, lambda message: save_failed(result, message))
     return result

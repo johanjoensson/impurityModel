@@ -13,12 +13,12 @@ import pytest
 from mpi4py import MPI
 
 from impurityModel.ed import greens_function, gs_problem, restart, sigma_estimators
+from impurityModel.ed.causality import UnphysicalGreensFunctionError
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyState, SlaterDeterminant
 from impurityModel.ed.memory_estimate import CapPolicy, available_bytes_per_rank
 from impurityModel.ed.restart import FinishedUnits, RestartFolder
 from impurityModel.ed.selfenergy import selfenergy_from_ground_state
-from impurityModel.ed.sigma import UnphysicalGreensFunctionError
 from impurityModel.test.gf.test_selfenergy_end_to_end import _meshes, _siam_model
 from impurityModel.test.gf.test_selfenergy_stages import _ARRAYS, _options
 

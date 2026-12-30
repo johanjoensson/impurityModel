@@ -524,17 +524,8 @@ def _gf_lanczos_plan(
     )
 
 
-def _describe_units(plan, gf_refine):
-    """What tells each unit of ``plan`` from the others solved with the same options, for a restart to find it again.
-
-    The refinement settings are among it: a block that fails its check is solved a second time with finer ones. The
-    shifts it uses are left out: they follow from the Hamiltonian and the frequencies."""
-    refine = None
-    if gf_refine is not None:
-        refine = [
-            getattr(gf_refine, name)
-            for name in ("rounds", "tol", "swap", "stop_rtol", "weighted", "verify", "grow_tol")
-        ]
+def _describe_units(plan):
+    """What tells each unit of ``plan`` from the others solved with the same options, for a restart to find it again."""
     return [
         {
             "operators": plan.op_groups[unit.group_i][0],
@@ -542,7 +533,6 @@ def _describe_units(plan, gf_refine):
             "states": unit.chunk,
             "window": window,
             "weighted window": plan.excited_weighted_restrictions,
-            "refine": refine,
         }
         for unit, window in zip(plan.units, plan.unit_restrictions)
     ]
@@ -676,14 +666,11 @@ def _merge_unit_convergence(cstats, conv_stats):
     cstats["n_blocks"] = max(cstats["n_blocks"], conv_stats.get("n_blocks", 0))
 
 
-def _gf_assemble(
-    plan, results, blocks, matsubara_mesh, omega_mesh, es, tau, delta, ensemble_es, num_wanted, print_table=True
-):
+def _gf_assemble(plan, results, blocks, matsubara_mesh, omega_mesh, es, tau, delta, ensemble_es, num_wanted):
     """Reassemble the per-unit results into the thermally averaged ``G`` per block and its diagnostics report.
 
     ``results`` is the full gathered list in global unit order (``None`` off the root rank, where the three
-    return values are ``None``). Prints the maximum-excited-basis table unless ``print_table`` is off (a re-assembly
-    after a unit re-solve prints nothing; the caller reports what changed)."""
+    return values are ``None``). Prints the maximum-excited-basis table."""
     units, group_meta, widths, axis_tols, n_psis = plan.units, plan.group_meta, plan.widths, plan.axis_tols, plan.n_psis
 
     gs_matsubara = gs_realaxis = report = None
@@ -842,16 +829,13 @@ def _gf_assemble(
             report.extend(str(block), diags)
 
         report.units = records
-        if print_table:
-            # A unit that stopped on the memory limit says so in words: its size is what fitted, not what it wanted.
-            memory_notes = {
-                (rec.block, _UNIT_SIDE_NAMES.index(rec.side)): "stopped at the memory limit"
-                for rec in records
-                if rec.memory_frozen
-            }
-            _report_max_unit_basis(
-                "Maximum excited basis size per unit", _unit_basis_rows(blocks, max_basis, memory_notes)
-            )
+        # A unit that stopped on the memory limit says so in words: its size is what fitted, not what it wanted.
+        memory_notes = {
+            (rec.block, _UNIT_SIDE_NAMES.index(rec.side)): "stopped at the memory limit"
+            for rec in records
+            if rec.memory_frozen
+        }
+        _report_max_unit_basis("Maximum excited basis size per unit", _unit_basis_rows(blocks, max_basis, memory_notes))
 
     return (gs_matsubara, gs_realaxis, report)
 
@@ -894,7 +878,7 @@ def get_Greens_function(
 
     ``gf_tol`` / ``gf_real_tol`` are the block-Lanczos convergence tolerances (relative change of
     ``G``) on every axis / on the real axis only (``None``:
-    ``max(slaterWeightMin**2, 1e-9)`` on both axes; see :func:`gf_convergence._gf_axis_tols`).
+    ``max(slaterWeightMin**2, 1e-6)`` on both axes; see :func:`gf_convergence._gf_axis_tols`).
 
     ``gf_refine`` (a :class:`gf_refinement.RefineSpec`, ``None``: off) swap-refines the units the cap froze.
     ``gf_prune_tol`` / ``gf_first_shell_tol`` set the importance-pruned growth of the sparse units (``None``: the
@@ -959,7 +943,7 @@ def get_Greens_function(
             finished=finished,
         )
 
-    results = solve() if finished_units is None else finished_units.complete(_describe_units(plan, gf_refine), solve)
+    results = solve() if finished_units is None else finished_units.complete(_describe_units(plan), solve)
     return _gf_assemble(plan, results, blocks, matsubara_mesh, omega_mesh, es, tau, delta, ensemble_es, num_wanted)
 
 

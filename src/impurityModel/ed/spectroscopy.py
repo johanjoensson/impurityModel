@@ -19,6 +19,7 @@ import numpy as np
 
 from impurityModel.ed import config
 from impurityModel.ed.block_structure import BlockStructure
+from impurityModel.ed.causality import UnphysicalGreensFunctionError
 from impurityModel.ed.gf_units import gf_run_scope
 from impurityModel.ed.groundstate import GS_DE2_MIN, GS_E_PT2_TOL
 from impurityModel.ed.gs_connectivity import measure_gs_connectivity
@@ -40,7 +41,6 @@ from impurityModel.ed.mpi_root import raise_together
 from impurityModel.ed.observables import shell_column_slices, shell_index_of_orbitals
 from impurityModel.ed.options import SolverOptions
 from impurityModel.ed.sector_ensemble import resolve_mixed_valence
-from impurityModel.ed.sigma import UnphysicalGreensFunctionError
 from impurityModel.ed.solver_basis import _flatten_bath_split, assemble_interacting_operator
 from impurityModel.ed.spectra_techniques import (
     IndexedOperators,

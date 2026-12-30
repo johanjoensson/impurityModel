@@ -137,20 +137,6 @@ def test_a_closed_support_ends_on_every_rank(mode, monkeypatch):
     _assert_php_oracle(g, info, comm)
 
 
-def test_a_closed_unit_is_not_re_solved_with_a_tighter_selection():
-    """A closed unit holds every determinant ``H`` reaches: the acausal-block re-solve has nothing to select."""
-    from impurityModel.ed.gf_diagnostics import UnitRecord
-    from impurityModel.ed.selfenergy import _blocks_to_tighten
-
-    def unit(block, **flags):
-        flags = {"cap_hit": False, "memory_frozen": False, "closed": False} | flags
-        return UnitRecord(0, block, "addition", (0,), (0.0,), (1.0,), 1.0, 18, 10, **flags)
-
-    failing = {0: [], 1: [], 2: []}
-    units = [unit(0), unit(1, closed=True), unit(2, cap_hit=True)]
-    assert _blocks_to_tighten(failing, units) == [0]
-
-
 def _spy_recurrences(monkeypatch):
     """Every recurrence the unit runs: ``(scoring, score_only, status, blocks)``."""
     calls, real = [], gf_recurrence.block_lanczos_discovered

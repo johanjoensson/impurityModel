@@ -30,7 +30,7 @@ from impurityModel.ed import config
 from impurityModel.ed.gs_stage import GroundStateMember, GroundStateResult
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState
-from impurityModel.ed.mpi_root import on_every_rank
+from impurityModel.ed.mpi_root import from_root, on_every_rank
 from impurityModel.ed.truncation_flags import is_cap_bound
 
 #: A part that stopped at the memory limit is computed again when the free memory of the whole job is this many times
@@ -231,8 +231,8 @@ class RestartFolder:
 
     def _store_ground_state(self, gs, facts):
         """Every rank writes its determinants and amplitudes to a file of its own, then rank 0 the part itself."""
-        self.token = self._from_root(lambda: secrets.token_hex(8))
-        if not self.writable or not self._from_root(lambda: facts is not None):
+        self.token = from_root(self.comm, lambda: secrets.token_hex(8))
+        if not self.writable or not from_root(self.comm, lambda: facts is not None):
             return
 
         def write():
@@ -369,7 +369,7 @@ class RestartFolder:
                 facts = collect()
             except Exception as error:
                 failure = f"{type(error).__name__}: {error}"
-        failure = self._from_root(lambda: failure)
+        failure = from_root(self.comm, lambda: failure)
         if failure is not None:
             self._give_up(failure)
         return facts
@@ -395,11 +395,11 @@ class RestartFolder:
                 pass
             except Exception as error:
                 self._say(f"{what} in {self.path} cannot be read ({type(error).__name__}: {error}); not used.")
-        return self._from_root(lambda: found)
+        return from_root(self.comm, lambda: found)
 
     def _write(self, name, facts, head, payload):
         """Store the part ``name``: rank 0 writes it, and it appears under its name only when complete. Collective."""
-        if not self.writable or not self._from_root(lambda: facts is not None):
+        if not self.writable or not from_root(self.comm, lambda: facts is not None):
             return
         failure = None
         if self.rank == 0:
@@ -409,7 +409,7 @@ class RestartFolder:
                 replace_file(self.path / name, json.dumps(head).encode() + b"\n", payload)
             except Exception as error:
                 failure = f"{type(error).__name__}: {error}"
-        failure = self._from_root(lambda: failure)
+        failure = from_root(self.comm, lambda: failure)
         if failure is not None:
             self._give_up(failure)
         elif not self._announced:
@@ -424,11 +424,6 @@ class RestartFolder:
                     path.unlink(missing_ok=True)
 
     # --- small helpers --------------------------------------------------------------------------------------------
-
-    def _from_root(self, compute):
-        """``compute()`` of rank 0 on every rank. It must not fail."""
-        value = compute() if self.rank == 0 else None
-        return value if self.comm is None else self.comm.bcast(value, root=0)
 
     def _outgrown(self, cut_short, memory_then):
         """Whether a part that stopped at the memory limit should be computed again with the memory there is now."""
@@ -504,7 +499,7 @@ class FinishedUnits:
             if outgrown:
                 text += f" {outgrown} had stopped at the memory limit and are repeated: there is more memory now."
             folder._say(text)
-        missing = folder._from_root(lambda: [k for k in range(len(units)) if k not in found])
+        missing = from_root(folder.comm, lambda: [k for k in range(len(units)) if k not in found])
         if missing:
 
             def finished(position, result, cut_short):

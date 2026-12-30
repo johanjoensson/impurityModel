@@ -15,8 +15,8 @@ import json
 import os
 from pathlib import Path
 
+from impurityModel.ed.causality import UnphysicalGreensFunctionError
 from impurityModel.ed.restart import RestartFolder
-from impurityModel.ed.sigma import UnphysicalGreensFunctionError
 from impurityModel.ed.utils import V_DEBUG
 from impurityModel.inputformat import schema
 from impurityModel.inputformat.reader import apply_environment, load_input

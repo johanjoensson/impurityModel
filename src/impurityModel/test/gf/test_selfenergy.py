@@ -8,9 +8,9 @@ import pytest
 
 from impurityModel.ed import atomic_physics, selfenergy
 from impurityModel.ed import gf_diagnostics as gd
+from impurityModel.ed.causality import UnphysicalGreensFunctionError
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant, inner
 from impurityModel.ed.model import BasisOptions, ImpurityModel, Meshes, SolverOptions
-from impurityModel.ed.selfenergy import UnphysicalGreensFunctionError
 
 
 def _selfenergy_args(**overrides):
@@ -70,66 +70,6 @@ def _selfenergy_args(**overrides):
         verbosity=v["verbosity"],
         cluster_label=v["cluster_label"],
     )
-
-
-def test_check_greens_function_valid():
-    G = np.zeros((1, 2, 2), dtype=complex)
-    G[0] = np.array([[-1j, 0], [0, -1j]])
-    # Should not raise
-    selfenergy.check_greens_function(G)
-
-
-def test_check_greens_function_invalid():
-    G = np.zeros((1, 2, 2), dtype=complex)
-    G[0] = np.array([[1j, 0], [0, -1j]])
-    with pytest.raises(UnphysicalGreensFunctionError):
-        selfenergy.check_greens_function(G)
-
-
-def test_check_greens_function_below_tolerance_warns_and_continues(capsys):
-    # A single-orbital violation whose ratio (max Im / max |Im|) sits below tol must not raise.
-    G = np.zeros((2, 1, 1), dtype=complex)
-    G[0, 0, 0] = -1.0j  # causal
-    G[1, 0, 0] = 1e-4j  # violates, but ratio 1e-4/1.0 = 1e-4 < tol
-    selfenergy.check_greens_function(G, tol=1e-3)  # must not raise
-    out = capsys.readouterr().out
-    assert "warning" in out and "causality" in out
-
-
-def test_check_greens_function_above_tolerance_raises_with_report():
-    G = np.zeros((2, 1, 1), dtype=complex)
-    G[0, 0, 0] = -1.0j
-    G[1, 0, 0] = 0.5j  # ratio 0.5/1.0 = 0.5 > tol
-    with pytest.raises(UnphysicalGreensFunctionError, match="positive imaginary part") as exc_info:
-        selfenergy.check_greens_function(G, tol=1e-3, label="Sigma")
-    message = str(exc_info.value)
-    assert "violate causality" in message
-    assert "worst per-orbital ratio" in message
-
-
-def test_check_greens_function_normalizer_is_per_orbital_not_whole_block():
-    # A wide, high-weight orbital (0) must not mask a violation on a nearly-empty orbital (1):
-    # the whole-block max|Im| is dominated by orbital 0, but the correct normalizer compares
-    # each orbital only against its own scale.
-    G = np.zeros((2, 2, 2), dtype=complex)
-    G[0, 0, 0] = -1e6j
-    G[1, 0, 0] = -1e6j  # orbital 0: huge weight, always causal
-    G[0, 1, 1] = -2e-3j  # orbital 1: causal
-    G[1, 1, 1] = 2e-3j  # orbital 1: violates -- ratio 1.0 against its own scale
-    with pytest.raises(UnphysicalGreensFunctionError):
-        selfenergy.check_greens_function(G, tol=0.5)
-    # Below the per-orbital ratio (1.0), so this one must not raise.
-    selfenergy.check_greens_function(G, tol=1.5)
-
-
-def test_check_greens_function_reports_g0_inv_breakdown():
-    G = np.zeros((1, 1, 1), dtype=complex)
-    G[0, 0, 0] = 0.5j
-    g0_inv = np.array([[[1.0 + 0.2j]]])
-    ginv = np.array([[[0.5 - 0.3j]]])
-    with pytest.raises(UnphysicalGreensFunctionError) as exc_info:
-        selfenergy.check_greens_function(G, tol=0.0, g0_inv=g0_inv, ginv=ginv)
-    assert "Im(G0^-1)" in str(exc_info.value) and "Im(G^-1)" in str(exc_info.value)
 
 
 def test_get_hcorr_v_hbath():
@@ -492,7 +432,7 @@ def test_calc_selfenergy_no_matsubara(mock_get_gf, mock_calc_gs, mock_moments):
     )
     mock_get_gf.return_value = (None, [np.array([[[-1j]]])], None)  # gs_matsubara=None, gs_realaxis=one block
     mock_moments.return_value = _identity_moments()
-    res = selfenergy.calc_selfenergy(**_selfenergy_args(), comm=None)
+    res = selfenergy.calc_selfenergy(**_selfenergy_args(iw=None), comm=None)
     assert res["sigma"] is None
     assert res["sigma_real"] is not None
     assert res["sigma_moment_1"] is not None
@@ -513,12 +453,12 @@ def test_calc_selfenergy_exceptions(mock_get_gf, mock_calc_gs):
     mock_get_gf.return_value = ([np.array([[[1j]]])], None, None)  # Diagonal has positive imag part -> unphysical
 
     with pytest.raises(UnphysicalGreensFunctionError):
-        selfenergy.calc_selfenergy(**_selfenergy_args(), comm=None)
+        selfenergy.calc_selfenergy(**_selfenergy_args(w=None), comm=None)
 
     # Test Unphysical greens function in realaxis
     mock_get_gf.return_value = (None, [np.array([[[1j]]])], None)
     with pytest.raises(UnphysicalGreensFunctionError):
-        selfenergy.calc_selfenergy(**_selfenergy_args(), comm=None)
+        selfenergy.calc_selfenergy(**_selfenergy_args(iw=None), comm=None)
 
 
 @pytest.fixture
@@ -578,7 +518,8 @@ def test_an_acausal_self_energy_is_saved_before_it_raises(bad, one_orbital_selfe
 def test_both_meshes_are_named_when_both_are_acausal(one_orbital_selfenergy):
     with pytest.raises(UnphysicalGreensFunctionError) as raised:
         one_orbital_selfenergy(1j, 1j)
-    assert "Real frequency self-energy:" in str(raised.value) and "Matsubara self-energy:" in str(raised.value)
+    assert "The real-frequency self-energy of orbital 0: " in str(raised.value)
+    assert "The Matsubara self-energy of orbital 0: " in str(raised.value)
 
 
 def test_the_verdict_survives_a_disk_that_cannot_be_written(one_orbital_selfenergy, monkeypatch):
@@ -592,13 +533,16 @@ def test_the_verdict_survives_a_disk_that_cannot_be_written(one_orbital_selfener
 
 
 @pytest.mark.parametrize("tol, raises", [(0.5, True), (2.0, False)])
-def test_the_tolerance_decides_and_a_causal_result_leaves_no_file(tol, raises, one_orbital_selfenergy, tmp_path):
+def test_the_tolerance_decides_and_what_it_allows_is_a_warning(tol, raises, one_orbital_selfenergy, tmp_path, capsys):
     if raises:
         with pytest.raises(UnphysicalGreensFunctionError):
             one_orbital_selfenergy(1j, -1j, sigma_causality_tol=tol)
     else:
         assert one_orbital_selfenergy(1j, -1j, sigma_causality_tol=tol)["sigma_real"][0, 0, 0] == 1j
         assert not list(tmp_path.glob("*"))
+        said = capsys.readouterr().out
+        assert "warning (within sigma_causality_tol = 2): The real-frequency self-energy of orbital 0: " in said
+        assert "The Matsubara self-energy" not in said
 
 
 @pytest.mark.parametrize("only", ["w", "iw"])
@@ -609,7 +553,7 @@ def test_a_mesh_that_was_not_asked_for_is_not_judged(only, one_orbital_selfenerg
 
 def test_an_unphysical_green_function_is_saved_before_it_raises(one_orbital_selfenergy, tmp_path):
     """It has no self-energy worth computing, but it took the whole run to get and is what must be looked at."""
-    with pytest.raises(UnphysicalGreensFunctionError, match="Real frequency interacting Greens function") as raised:
+    with pytest.raises(UnphysicalGreensFunctionError, match="real-frequency Green's function of orbital 0") as raised:
         one_orbital_selfenergy(-1j, -1j, green_real=1j)
     with h5py.File(raised.value.saved_to) as f:
         saved = f["test"]
@@ -634,12 +578,12 @@ def test_a_failed_check_raises_on_every_rank_after_rank_0_saved(disk_is_full):
         return "x-acausal.h5"
 
     with pytest.raises(UnphysicalGreensFunctionError, match="acausal here") as raised:
-        selfenergy._save_and_raise(comm, ["acausal here"] if comm.rank == 0 else [], save)
+        selfenergy._save_and_raise(comm, "acausal here" if comm.rank == 0 else None, save)
     assert saved == (["acausal here"] if comm.rank == 0 else [])
     # saved_to names a file only when there is one: the command line adds its input to it
     assert raised.value.saved_to == (None if disk_is_full else "x-acausal.h5")
     assert ("No space left" in str(raised.value)) == disk_is_full
-    selfenergy._save_and_raise(comm, [], None)  # nothing wrong: nobody saves or raises
+    selfenergy._save_and_raise(comm, None, None)  # nothing wrong: nobody saves or raises
     assert comm.allreduce(1) == comm.size
 
 

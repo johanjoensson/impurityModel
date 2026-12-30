@@ -38,6 +38,12 @@ def on_root(comm, compute):
     return result
 
 
+def from_root(comm, compute):
+    """``compute()`` of rank 0 on every rank (collective), or its failure raised on all of them (:func:`on_root`)."""
+    result = on_root(comm, compute)
+    return result if comm is None else comm.bcast(result, root=0)
+
+
 def on_every_rank(comm, compute):
     """``compute()`` on every rank (collective): its result, or the same failure raised on all ranks.
 

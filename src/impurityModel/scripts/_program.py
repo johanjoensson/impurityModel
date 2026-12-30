@@ -8,10 +8,10 @@ time limit. :func:`run_program` ends the job instead and says what happened. The
 import sys
 import traceback
 
+from impurityModel.ed.causality import UnphysicalGreensFunctionError
 from impurityModel.ed.dc_search import DoubleCountingUnreachable
 from impurityModel.ed.h0_format import H0FormatError
 from impurityModel.ed.mpi_root import FailedElsewhere, everyone_is_here, ranks_text
-from impurityModel.ed.sigma import UnphysicalGreensFunctionError
 from impurityModel.inputformat.capabilities import InvalidShellCombination, UnsupportedCalculation
 from impurityModel.inputformat.reader import InputError
 

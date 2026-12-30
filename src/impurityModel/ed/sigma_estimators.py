@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from typing import ClassVar, Protocol
 
 from impurityModel.ed import config
+from impurityModel.ed.causality import find_violation, orbitals_text
 from impurityModel.ed.greens_function import impurity_operator_family
 from impurityModel.ed.sigma import get_sigma
 
@@ -43,8 +44,9 @@ class SelfEnergyEstimator(Protocol):
     def impurity_gf(self, g_family, block):
         """The ``len(block)``-wide impurity Green's function inside the family's G."""
 
-    def sigma(self, mesh, g_families, *, delta, solver_basis, blocks, cluster_label, return_components):
-        """Per-block self-energies on ``mesh`` (and, with ``return_components``, the Dyson terms)."""
+    def sigma(self, mesh, g_families, *, delta, solver_basis, blocks):
+        """``(sigmas, terms)``, one entry per block: the self-energy on ``mesh``, and the functions whose difference it
+        is, by name."""
 
 
 @dataclass(frozen=True)
@@ -59,8 +61,8 @@ class DysonEstimator:
     def impurity_gf(self, g_family, block):
         return g_family
 
-    def sigma(self, mesh, g_families, *, delta, solver_basis, blocks, cluster_label="", return_components=False):
-        return get_sigma(
+    def sigma(self, mesh, g_families, *, delta, solver_basis, blocks):
+        sigmas, terms = get_sigma(
             omega_mesh=mesh,
             impurity_orbitals=solver_basis.total_impurity_orbitals,
             nBaths=solver_basis.sum_bath_states,
@@ -68,13 +70,65 @@ class DysonEstimator:
             h0op=solver_basis.h0_solve,
             delta=delta,
             blocks=blocks,
-            clustername=cluster_label,
-            return_components=return_components,
+            return_components=True,
         )
+        return sigmas, [{"G0^-1": g0_inv, "G^-1": g_inv} for g0_inv, g_inv in terms]
 
+
+#: The frequency axes, in the order :func:`~impurityModel.ed.greens_function.get_Greens_function` returns them.
+AXES = ("Matsubara", "real-frequency")
 
 #: ``SolverOptions.sigma_method`` -> estimator class. Its keys are :data:`config.SIGMA_METHODS`.
 ESTIMATORS = {DysonEstimator.name: DysonEstimator}
+
+
+@dataclass(frozen=True)
+class SolvedBlock:
+    """One block of impurity orbitals: its Green's function and self-energy, and where the self-energy is not causal
+    (:class:`~impurityModel.ed.causality.Violation`). Each is a dict with the axes asked for (:func:`axes`)."""
+
+    orbitals: list
+    green: dict
+    sigma: dict
+    violations: dict
+
+    def failing(self, tol):
+        """The violations larger than ``tol``."""
+        return {axis: v for axis, v in self.violations.items() if v.ratio > tol}
+
+    def describe(self, violations, meshes):
+        """``violations`` in words, one text each."""
+        who = orbitals_text(self.orbitals)
+        mesh = {axis: points for axis, (points, _delta) in axes(meshes).items()}
+        return [
+            f"The {axis} self-energy of {who}: {violation.describe(mesh[axis], self.orbitals)}"
+            for axis, violation in violations.items()
+        ]
+
+
+def axes(meshes):
+    """The frequency axes asked for, as ``{name: (mesh, broadening)}``; the names are :data:`AXES`."""
+    both = zip(AXES, ((meshes.iw, 0.0), (meshes.w, meshes.delta)))
+    return {axis: (mesh, delta) for axis, (mesh, delta) in both if mesh is not None}
+
+
+def solve_blocks(estimator, families, blocks, meshes, solver_basis):
+    """One :class:`SolvedBlock` for each of ``blocks``, from the Green's functions of ``estimator``'s operators.
+
+    ``families`` is what :func:`~impurityModel.ed.greens_function.get_Greens_function` returns on the root rank: the
+    blocks' functions on the Matsubara and on the real axis.
+    """
+    solved = [SolvedBlock(block, {}, {}, {}) for block in blocks]
+    by_axis = dict(zip(AXES, families))
+    for axis, (mesh, delta) in axes(meshes).items():
+        sigmas, terms = estimator.sigma(mesh, by_axis[axis], delta=delta, solver_basis=solver_basis, blocks=blocks)
+        for block, g, sigma, parts in zip(solved, by_axis[axis], sigmas, terms):
+            block.green[axis] = estimator.impurity_gf(g, block.orbitals)
+            block.sigma[axis] = sigma
+            violation = find_violation(sigma, parts)
+            if violation is not None:
+                block.violations[axis] = violation
+    return solved
 
 
 def make_estimator(sigma_method: str) -> SelfEnergyEstimator:

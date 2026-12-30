@@ -4,12 +4,13 @@ The minimal three-member SIAM of ``test_selfenergy_ensemble`` (``tau = 0.2``: N 
 """
 
 import os
+from dataclasses import replace
 
 import numpy as np
 import pytest
 from mpi4py import MPI
 
-from impurityModel.ed import selfenergy
+from impurityModel.ed import atomic_physics, selfenergy
 from impurityModel.ed.gs_problem import solve_valence_ground_state
 from impurityModel.ed.gs_stage import ReleasedMemberError
 from impurityModel.ed.model import BasisOptions, SolverOptions
@@ -73,6 +74,15 @@ def test_a_held_ground_state_feeds_a_second_consumer_unchanged():
     assert all(m.released for m in gs.members)
     with pytest.raises(ReleasedMemberError, match="selfenergy_from_ground_state"):
         selfenergy.selfenergy_from_ground_state(gs, _meshes(), solver)
+
+
+def test_the_self_energy_of_non_interacting_electrons_is_accepted():
+    """It is zero, so what is left of ``G0^-1 - G^-1`` are rounding errors, of either sign."""
+    basis, solver = _options()
+    model = replace(_siam_model(), u4=atomic_physics.getUop_from_rspt_u4(np.zeros((2, 2, 2, 2))))
+    result = selfenergy.calc_selfenergy(model, _meshes(), basis, solver, comm=None, cluster_label="stages")
+    assert np.max(result["sigma_real"].imag) > 0, "the case this test is about"
+    np.testing.assert_allclose(result["sigma_real"], 0, atol=1e-12)
 
 
 @pytest.mark.mpi
