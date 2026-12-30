@@ -61,7 +61,7 @@ def _basis(comm, policy, split_threshold=None):
     return basis
 
 
-def _gf(comm, policy, split_threshold=None):
+def _gf(comm, policy, split_threshold=None, sparse=True):
     rank0 = comm is None or comm.rank == 0
     psi = ManyBodyState({SlaterDeterminant.from_bytes(GROUND): 1.0} if rank0 else {}, width=1)
     return get_Greens_function(
@@ -80,7 +80,7 @@ def _gf(comm, policy, split_threshold=None):
         dN=3,
         occ_cutoff=1e-9,
         slaterWeightMin=0.0,
-        sparse=True,
+        sparse=sparse,
     )
 
 
@@ -114,21 +114,24 @@ def test_a_basis_without_a_limit_is_not_checked():
     assert proxy.memory is None and not proxy.decisions.out_of_memory()
 
 
-def test_an_auto_gf_unit_freezes_when_its_memory_is_used_up(monkeypatch, capfd):
-    """The auto unit's support freezes at its seed, and the report attributes it to the memory, not to the cap."""
+@pytest.mark.parametrize("sparse", [True, False])
+@pytest.mark.parametrize("cap", [CAP, np.inf])
+def test_a_gf_unit_stops_growing_when_its_memory_is_used_up(cap, sparse, monkeypatch, capfd):
+    """The unit's support freezes at its seed, and the report attributes it to the memory, not to the cap."""
     _allow_one_byte(monkeypatch)
-    _, _, report = _gf(None, CapPolicy(gs=CAP, gf=CAP, from_memory=True))
+    _, _, report = _gf(None, CapPolicy(gs=cap, gf=cap), sparse=sparse)
     messages = _basis_cap_messages(report)
-    assert any("memory guard" in m for m in messages), messages
+    assert any("the memory was used up" in m for m in messages), messages
     out, _err = capfd.readouterr()
     assert "stopped at the memory limit" in out, out
 
 
-def test_a_user_gf_cap_is_not_frozen_by_memory_only_warned_about(monkeypatch, capfd):
+@pytest.mark.parametrize("sparse", [True, False])
+def test_a_user_gf_cap_is_not_frozen_by_memory_only_warned_about(sparse, monkeypatch, capfd):
     _allow_one_byte(monkeypatch)
-    _, _, report = _gf(None, CapPolicy(gs=CAP, gf=CAP, from_memory=False))
+    _, _, report = _gf(None, CapPolicy(gs=CAP, gf=CAP, from_memory=False), sparse=sparse)
     messages = _basis_cap_messages(report)
-    assert not any("memory guard" in m for m in messages), messages
+    assert not any("the memory was used up" in m for m in messages), messages
     _out, err = capfd.readouterr()
     assert err.count("WARNING") == err.count("determinants a Green's-function unit is growing to") == 1, err
 
@@ -154,7 +157,7 @@ def test_the_gf_guard_is_collective_safe_mpi(monkeypatch):
     # runs across ranks (and across an empty one at -n 3) instead of on one-rank colors.
     _, _, report = _gf(comm, CapPolicy(gs=CAP, gf=CAP, from_memory=True), split_threshold=0)
     if comm.rank == 0:
-        assert any("memory guard" in m for m in _basis_cap_messages(report))
+        assert any("the memory was used up" in m for m in _basis_cap_messages(report))
     _gf(comm, CapPolicy(gs=CAP, gf=CAP, from_memory=False), split_threshold=0)
     comm.Barrier()
 
@@ -177,34 +180,10 @@ def test_the_memory_limit_note_names_every_colours_units_on_rank_0(monkeypatch, 
         assert all("stopped at the memory limit" in line for line in rows), rows
 
 
-def test_an_unlimited_gf_unit_is_still_memory_guarded(monkeypatch):
-    """`unlimited` sets no cap but keeps the limit: the GF recurrence is proxied for its sake alone, and freezes when
-    the memory is used up."""
-    _allow_one_byte(monkeypatch)
-    _, _, report = _gf(None, CapPolicy(gs=float("inf"), gf=float("inf"), from_memory=True))
-    messages = _basis_cap_messages(report)
-    assert any("memory guard" in m for m in messages), messages
-
-
-def test_auto_gf_caps_are_pinned_per_kernel_and_clamped():
-    """One pinned number per kernel (reort on/off) for a calculation; a later, wider stage that cannot
-    afford it on all ranks is clamped instead of trusted to a guard it may not have."""
-    room = 2 * 2**20
-    basis = _basis(None, CapPolicy(gs=CAP, gf=None, from_memory=True))
-    narrow = gf_units._pinned_auto_gf_cap(basis, 1, 1, None, room)
-    assert gf_units._pinned_auto_gf_cap(basis, 1, 1, None, 10 * room) == narrow, "pinned"
-    assert gf_units._pinned_auto_gf_cap(basis, 1, 1, None, room / 2) < narrow, "less room than when it was pinned"
-    wide = gf_units._pinned_auto_gf_cap(basis, 1, 40, None, room)
-    assert wide < narrow, "a wider stage is clamped to what it can afford"
-    other = gf_units._pinned_auto_gf_cap(basis, 1, 1, True, room)
-    assert set(gf_units.gf_run_state(basis).pins) == {False, True}
-    assert other != narrow
-
-
 def test_clones_carry_the_cap_policy_and_the_limit():
     """Kernels build their solve bases by cloning; the limit must reach them whichever basis
     they were handed, not only the split basis `run_units_distributed` configured."""
-    policy, memory = CapPolicy(gs=CAP, gf=None, from_memory=True), MemoryLimit(123, enforced=False)
+    policy, memory = CapPolicy(gs=CAP), MemoryLimit(123, enforced=False)
     basis = _basis(None, policy)
     basis.memory_limit = memory
     for derived in (basis.clone(initial_basis=[]), basis.clone()):
@@ -233,7 +212,7 @@ def test_every_unit_has_the_limit_the_stage_started_with(scheduler, monkeypatch)
     monkeypatch.setattr(node_memory, "node_available_bytes", lambda: comm.size * 2**30)
     settled, real = [], gf_units.settle_memory_limit
     monkeypatch.setattr(gf_units, "settle_memory_limit", lambda *a, **k: settled.append(real(*a, **k)) or settled[-1])
-    basis = _basis(comm, CapPolicy(gs=CAP, gf=None, from_memory=True))
+    basis = _basis(comm, CapPolicy(gs=CAP))
     seen = []
 
     def kernel(split_basis, u, seeds):
@@ -245,9 +224,7 @@ def test_every_unit_has_the_limit_the_stage_started_with(scheduler, monkeypatch)
     # Six one-determinant units: more than groups, so that some are taken from the queue later.
     mine = {SlaterDeterminant.from_bytes(GROUND): 1.0} if comm.rank == 0 else {}
     unit_seeds = [[ManyBodyState(dict(mine), width=1)] for _ in range(6)]
-    got = gf_units.run_units_distributed(basis, unit_seeds, np.ones(6), kernel)
+    got = gf_units.run_units_distributed(basis, unit_seeds, np.ones(6), kernel, hOp=None)
     assert comm.rank > 0 or got == list(range(6))
-    assert len(settled) == 1 and all(memory is settled[0] for memory, _cap in seen)
-    caps = {cap for part in comm.allgather(seen) for _memory, cap in part}
-    assert len(caps) == 1 and 1 < caps.pop() < np.inf
+    assert len(settled) == 1 and all(memory is settled[0] and cap == np.inf for memory, cap in seen)
     assert basis.memory_limit is None and basis.truncation_threshold == CAP, "the caller's basis is as it was"

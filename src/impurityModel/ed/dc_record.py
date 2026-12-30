@@ -288,7 +288,7 @@ def _annotate(record, key, text):
             "memory_retreat": "NOT converged -- the ceiling could not be evaluated and the cap was halved; "
             "the dc is truncation-limited here",
         }.get(record.get("dc_cap_status"))
-        notes = [how, None if parity is None else f"the memory budget allowed {parity}"]
+        notes = [how, None if parity is None else f"the memory allowed {parity}"]
         note = "; ".join(n for n in notes if n is not None)
         return f"{text}   ({note})" if note else text
     if key == "dc_cap_drift":

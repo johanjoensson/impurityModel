@@ -339,12 +339,12 @@ def _manifold_degradation(check):
 def _raise_cap_advice(verdicts, *, widen):
     """What to do about a window the cap or the memory guard cut short.
 
-    A class stopped by the measured-memory guard (``memory_bound``) was held below its cap by the RAM the rank
-    actually had, so raising ``truncation_threshold`` cannot help: the advice then names the guard.
+    For a class that the memory limit stopped below its cap (``memory_bound``), raising ``truncation_threshold`` cannot
+    help: the advice then names the memory.
     """
     if any(v.memory_bound for v in verdicts):
         return (
-            "The measured-memory guard held a class below its determinant cap, so raising truncation_threshold "
+            "The memory limit held a class below its determinant cap, so raising truncation_threshold "
             f"will not help: give each rank more memory (fewer ranks per node, or more nodes), or {widen}."
         )
     return f"Raise the determinant cap (truncation_threshold), or {widen}."

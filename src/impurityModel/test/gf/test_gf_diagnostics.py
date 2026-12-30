@@ -274,7 +274,7 @@ def test_ground_state_truncation_check():
     held = {"memory_bound": True, "cap_hit": True, "retained": 350_000, "residual_pt2": -3e-4}
     warn = gd.check_ground_state_truncation(held, {"residual_pt2": -3e-4, "residual_is_current": True})
     assert warn.severity == gd.Severity.WARN
-    assert "350,000" in warn.message and "memory guard" in warn.message
+    assert "350,000" in warn.message and "memory limit" in warn.message
     assert "at most ~6.00e-04" in warn.message, warn.message
     assert "<= 350,000" in warn.suggestion
     # A cap hit is the same asymmetry (the GF units are sized separately), so it warns too.

@@ -102,19 +102,21 @@ fixed-budget (refine to a budget, then top-K amplitude truncate); the GF excited
 `truncation_threshold` takes the same three spellings on the command line, in the TOML input
 (`[many_body_basis]`) and on the RSPt solver line:
 
-| you write | what the ground state gets | what each Green's-function unit gets | memory guard |
+| you write | what the ground state gets | what each Green's-function unit gets | memory limit |
 |---|---|---|---|
 | a positive integer, e.g. `2000` or `2e6` | exactly that cap | exactly that cap | **warns only** -- your cap is never lowered |
-| `auto` (the default) | sized from available memory for the ground state alone | one cap per calculation and GF method, sized at the first GF stage for the Green's-function path (the largest unit basis the smallest color can afford) and reused by later stages; units are grouped onto fewer colors -- more of them run in series -- until every unit can afford at least the ground-state basis's size | may hold a ground-state expansion or a Green's-function unit lower |
+| `auto` (the default) | sized from available memory for the ground state alone | no cap: a unit grows until it has converged or the memory is used up | may hold a ground-state expansion or a Green's-function unit lower |
 | `unlimited` (or `inf`) | no cap | no cap | may hold a ground-state expansion or a Green's-function unit lower |
 
-The memory guard compares what the ranks hold with one limit (`node_memory.MemoryLimit`). It is settled when a stage
-starts, from what is free on each node at that moment: each rank may take the part `MEMORY_FRACTION` of its equal share
-(default 0.5; `0` switches the guard off). What the ranks of a node hold is measured, with shared memory counted once
-for the node, and judged by their mean. All units of a Green's-function stage keep to the limit it started with,
-whichever ranks run them and whenever. The guard runs in every sparse GF solver (Lanczos and the shift-recycled
-resolvent RIXS uses); only the dense-array `block_Green` (the `dense_green` option, and RIXS's out-transition solves) is
-sized but not guarded.
+The memory limit (`node_memory.MemoryLimit`) is settled when a stage starts, from what is free on each node at that
+moment: each rank may take the part `MEMORY_FRACTION` of its equal share (default 0.5; `0` switches the limit off).
+What the ranks of a node hold is measured, with shared memory counted once for the node, and judged by their mean. All
+units of a Green's-function stage keep to the limit it started with, whichever ranks run them and whenever.
+
+Units run side by side on groups of ranks, and the more groups there are, the less memory each has for its unit. There
+are as many as have room for a unit of the size to expect: your cap if you set one, else four times the largest set of
+seeds (`gf_recurrence.unit_need_bytes`). A unit that grows further than expected goes on until its group has used up
+the memory; the report then says so. More memory per rank, or more ranks, lets it grow further.
 
 A cap you set is **final**. If the ranks hold more than the limit you get one line,
 `WARNING determinant cap: ...`, on stdout *and* stderr at any verbosity, and the job carries on
@@ -124,19 +126,18 @@ An `auto` cap is sized the same way by every driver (`calc_selfenergy`, the
 double-counting search, spectra, susceptibility), from the ground-state path alone
 (`memory_estimate.suggest_gs_truncation_threshold`), so the double counting is found at the same
 determinant budget the self-energy then solves with. The Green's-function units never inherit a
-cap the ground-state guard lowered: they are sized from the resolved policy
-(`gf_units.gf_cap`). Likewise the ground-state refinement starts from the resolved cap, not from
-one the guard lowered during the occupation walk (which keeps several sectors alive at once).
+cap the ground-state guard lowered (`gf_units.gf_cap`). Likewise the ground-state refinement starts from the
+resolved cap, not from one the guard lowered during the occupation walk (which keeps several sectors alive at once).
 
-**One consequence of sizing the paths separately.** A gap- or peak-based double counting
+**One consequence of the two limits.** A gap- or peak-based double counting
 differences CIPSI sector energies, `E(N±1) - E(N)`, solved at the ground-state cap; the
-self-energy's spectral gap comes from Green's-function units sized for their own (typically larger)
-cap. When the `N±1` sector solves are truncation-limited, the double counting is placed against a
+self-energy's spectral gap comes from Green's-function units, which grow without one and are typically
+larger. When the `N±1` sector solves are truncation-limited, the double counting is placed against a
 gap measured at a coarser truncation than the one the self-energy then shows. The `gs_memory`
 diagnostic row and the DC record's truncation fields say when that is the case.
 
 The byte model behind `auto` is a starting point, not a guarantee -- it has under-predicted by
-~50x at 256 ranks. The measured-RSS guard is what actually stops an `auto` or `unlimited` run
+~50x at 256 ranks. The memory limit is what actually stops an `auto` or `unlimited` run
 before an OOM kill.
 
 ## Bath orbitals follow their chain

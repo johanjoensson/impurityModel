@@ -130,7 +130,7 @@ def convergence_summary(convergence):
 
 _LIMITED_BY_WORDS = {
     "cap": "the determinant cap (truncation_threshold)",
-    "memory": "the memory guard",
+    "memory": "the memory limit",
     "incomplete_manifold": "missing states of the lowest level",
     "multiplet_split": "a split multiplet",
     "uncertified": "an uncertified selection",

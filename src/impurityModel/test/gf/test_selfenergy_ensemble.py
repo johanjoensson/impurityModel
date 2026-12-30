@@ -171,15 +171,6 @@ def test_a_partly_dropped_member_ensemble_stays_close_to_the_exact_one_without_t
         assert np.abs(_g00(res) - exact).max() < 5e-4
 
 
-def test_a_later_member_inherits_the_pinned_gf_caps_except_those_below_its_own_support():
-    """One cap per calculation, but never a cap below a member's ground-state basis (units would freeze at seeds)."""
-    from impurityModel.ed.selfenergy import _inherit_gf_caps
-
-    shared = {False: 100, True: 10_000}  # by kernel: with full reorthogonalization or without
-    assert _inherit_gf_caps(500, shared) == {True: 10_000}
-    assert _inherit_gf_caps(500, None) == {}  # the first member sizes its own
-
-
 def test_a_later_member_that_realised_the_lowest_energy_keeps_its_ground_manifold():
     from impurityModel.ed.selfenergy import _holds_the_global_ground
 

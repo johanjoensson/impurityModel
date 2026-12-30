@@ -46,9 +46,9 @@ _LAYOUT_MARKERS = (
     "GF split",
     "determinant cap: GF",
     "memory cut this from",
-    "memory guard",
+    "memory limit",
     "refus",
-    "Ranks per color",
+    "Ranks per group",
     "mixed_valence",
 )
 

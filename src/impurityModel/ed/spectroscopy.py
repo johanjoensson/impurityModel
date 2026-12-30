@@ -19,7 +19,6 @@ import numpy as np
 
 from impurityModel.ed import config
 from impurityModel.ed.block_structure import BlockStructure
-from impurityModel.ed.gf_units import gf_run_scope
 from impurityModel.ed.groundstate import GS_DE2_MIN, GS_E_PT2_TOL
 from impurityModel.ed.gs_connectivity import measure_gs_connectivity
 from impurityModel.ed.gs_report import ReportFiles
@@ -646,10 +645,7 @@ def spectroscopy_from_ground_state(sgs, *, verbosity=V_RESULT, release=False):
             gf_pt2_tol=(SolverOptions() if solver is None else solver).resolved_gf_pt2_tol,
             layout=layout,
         )
-        # One GF scope over the member's PES/XAS/RIXS stages: they share its pinned caps, and the ground-state
-        # basis keeps none of them.
-        with gf_run_scope(member_basis):
-            return run_techniques(target, requests)
+        return run_techniques(target, requests)
 
     report.banner("Spectra", level=V_RESULT)
     report(f"Considering {len(es)} eigenstate(s) for the spectra.", level=V_RESULT)

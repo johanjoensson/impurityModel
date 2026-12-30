@@ -27,12 +27,9 @@ Two per-rank scaling regimes matter (see ``doc/architecture_overview.md``):
   back to a placeholder (see :func:`estimate_gs_peak_bytes`'s docstring) and, at production
   widths, the retained dense Krylov term dominates instead.
 
-Under ``run_units_distributed`` the communicator is split into colors and every unit
-basis inherits the same numeric ``truncation_threshold``, so each rank's share of a
-unit basis is ``threshold / (ranks / n_colors)`` — parallel units multiply per-rank
-memory accordingly. The split site enforces this: ``gf_units._colors_affording`` cuts the
-color count until every color's real rank count affords the unit cap
-(:func:`max_unit_dets`).
+Only the ground state is sized beforehand. A Green's-function unit grows until it has converged or the memory is
+used up (``gf_primitives.SupportDecisions``); a price is put on it only to choose how many units run side by side
+(``gf_recurrence.unit_need_bytes``).
 
 What memory there is, and what the ranks hold of it, is measured in :mod:`~impurityModel.ed.node_memory`; this module
 only predicts. What a prediction misses is caught by those measurements while a basis grows.
@@ -41,8 +38,7 @@ only predicts. What a prediction misses is caught by those measurements while a 
 import math
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from itertools import pairwise
-from math import ceil, exp, log, log2
+from math import ceil
 
 from mpi4py import MPI
 
@@ -58,10 +54,6 @@ from impurityModel.ed.node_memory import (
 # sizeof(pair<SlaterDeterminant, complex<double>>) in the flat_map entry array:
 # a std::vector<uint64_t> header (24 B) + complex<double> (16 B).
 _FLAT_MAP_ENTRY_BYTES = 40
-# sizeof(std::vector<uint64_t>): the in-line key header stored per ManyBodyState row.
-_SD_STRUCT_BYTES = 24
-# SparseKrylovDense support-map node overhead per registered row (ManyBodyUtils.pyx).
-_KRYLOV_NODE_BYTES = 72
 _COMPLEX_BYTES = 16
 
 #: Neighbours per rank the ``graph`` matvec exchange is sized for when the real coupling graph
@@ -89,62 +81,6 @@ _UNMEASURED_SELECTION_FANOUT = 40
 #: above SrMnO3's measured 6.4 (and raw connectivity 41). Replaced by
 #: :func:`impurityModel.ed.gs_connectivity.measure_gs_connectivity` wherever an operator exists.
 _UNMEASURED_NNZ_PER_STATE = 100
-# WHOLE-STEP dedup'd ROW fanout of one GF block-Lanczos matvec (`h_op.apply_block(q_curr, ...)`
-# inside `_lanczos_step.pxi`'s `lanczos_step`) before `redistribute_block` routes rows to
-# their owners and the truncation cap prunes. `ManyBodyOperator::apply` returns a fully
-# materialized `ManyBodyBlockState` BY VALUE, keyed one row per REACHED determinant -- a
-# different, SMALLER quantity than `_UNMEASURED_SELECTION_FANOUT` above, which counts
-# source-determinant/candidate PAIRS before CIPSI's own dedup. Multiple source rows in `q_curr`
-# reaching the same target determinant collapse into one row here; they do not in a pair count.
-#
-# "WHOLE-STEP" is load-bearing and is what the first shipped version of this constant got wrong.
-# Fanout is measured per determinant of the block it is applied to, and it FALLS as that block
-# grows, because a larger block's reachable set overlaps itself more. Measuring it on quarter-
-# blocks and then applying the result to a whole step over-counts by exactly that dedup. The
-# first version shipped 20 from a four-chunk probe; the whole-block value on the same basis is
-# 13.30. Measure the block you are modelling.
-#
-# Measured on the real SrMnO3 crash archive (NOT the WORKLOADS["smo"] key -- a different archive,
-# see arrhenius-smo-crash-archive-is-not-the-workloads-key) via `h_op.apply_block(q, 0)` on a
-# width-1 block spanning the whole of its own converged ground-state basis
-# (`doc/plans/dc_smo_memory.md`, round 8):
-#
-#     basis size      5,000    20,000   100,000
-#     whole fanout    13.30    10.68      8.06
-#
-# monotone decreasing, log-log slope -0.167. Production caps are >= 100x the largest basis
-# measured, so extrapolating would put this near 3.7 -- but this module does not extrapolate past
-# its measured range, and clamping
-# at the largest measured anchor OVER-predicts relative to the trend, which is the safe direction.
-# 8.1 is that anchor, rounded up.
-#
-# A block spanning the entire basis at unit amplitude is deliberate: it is the largest support the
-# recurrence can reach, and this is a PEAK model. Two residual assumptions, neither measured: the
-# production `q_curr` lives on the *excited* basis rather than the ground-state basis (same H and
-# restrictions, similar occupation character, but not identical), and it is a Krylov superposition
-# whose support early in a recurrence is smaller than the full basis (which makes this an upper
-# bound there, not a lower one).
-_GF_MATVEC_ROW_FANOUT_DEFAULT = 8.1
-
-#: Measured saving from the row-chunked apply (`config.APPLY_ROW_CHUNKS`), as
-#: ``whole_step_rows / max_over_chunks(chunk_rows)``. The chunked branch of
-#: `lanczos_step` applies H to one `row_slice` at a time and frees each raw result before
-#: the next (`del _raw`), so the PEAK unpartitioned transient over a step is the largest single
-#: chunk's, not the whole step's -- chunking genuinely bounds the term this module models.
-#:
-#: It does NOT bound it by the chunk count, because chunks reach overlapping sets: measured on the
-#: same archive and bases as the fanout above, at the 100,000-determinant basis (the largest, and
-#: the lowest divisors of the three), ``whole/max`` was 1.35 / 1.96 / 3.49 at 2 / 4 / 8 chunks
-#: against the ideal 2 / 4 / 8. Rounded down here, both because the divisors themselves decline
-#: mildly with basis size (2.41 -> 2.15 -> 1.96 at 4 chunks over 5k -> 20k -> 100k, i.e. production
-#: is likely lower still) and because under-crediting the saving over-predicts memory, which is the
-#: safe direction for this term.
-#:
-#: Two earlier positions on this were both wrong and both unmeasured: that chunking saves nothing
-#: here (it saves ~2x at the default), and that it saves the full chunk count (it does not, by
-#: roughly half). The knob is a supported escape hatch -- `APPLY_ROW_CHUNKS=1` recovers the
-#: one-shot path bit-for-bit -- so the model reads it rather than assuming the default.
-_GF_CHUNK_DIVISOR_ANCHORS = ((1, 1.0), (2, 1.3), (4, 1.9), (8, 3.4))
 # Per (determinant, reference-column) pair, the CIPSI selection round's own temporaries
 # (`CIPSISolver._apply_block_and_redistribute`, `_candidates_of`,
 # `_score_candidates`) hold at once, summed from the arrays that survive Phase 2's rewrite
@@ -213,18 +149,19 @@ class CapPolicy:
     Resolved once per driver (:func:`resolve_cap_policy`) and passed down unchanged, so every
     solve below knows not just *how large* its basis may grow but *who decided*: a cap the
     user set is final, while a cap derived from memory (``auto``) or no cap at all
-    (``unlimited``) may be held lower at run time by the measured-RSS guards.
+    (``unlimited``) may be held lower at run time by the memory limit.
 
     Attributes
     ----------
     gs : int, float or None
         Ground-state determinant cap. ``None`` means auto and not yet resolved; ``inf`` means
         uncapped.
-    gf : int, float or None
-        Cap on every Green's-function unit basis. ``None`` means auto and sized at GF entry.
+    gf : int or float
+        Cap on every Green's-function unit basis: ``inf``, unless the user has set one. Nothing is sized for it
+        beforehand: a unit grows until it has converged or the memory is used up.
     from_memory : bool
         ``False`` only for a finite cap the user set. Everything else -- auto, and
-        ``unlimited`` -- lets the memory guards hold a basis below its cap.
+        ``unlimited`` -- lets the memory limit hold a basis below its cap.
     memory : MemoryLimit or None
         The limit the cap was sized to (:func:`resolve_cap_policy`), which the solves under this policy check
         themselves against (:meth:`watch`), so that the cap and the checks go by one and the same memory. ``None``
@@ -232,7 +169,7 @@ class CapPolicy:
     """
 
     gs: object = None
-    gf: object = None
+    gf: float = float("inf")
     from_memory: bool = True
     memory: MemoryLimit | None = field(default=None, compare=False)
 
@@ -245,7 +182,7 @@ class CapPolicy:
         if isinstance(value, CapPolicy):
             return value
         if value is None:
-            return cls(gs=None, gf=None, from_memory=True)
+            return cls()
         if isinstance(value, bool) or (isinstance(value, float) and math.isnan(value)) or value < 1:
             raise ValueError(f"a determinant cap must be None, inf or a positive number, got {value!r}")
         if not value < float("inf"):
@@ -296,10 +233,9 @@ def parse_truncation_threshold(value):
 
     One vocabulary for every front-end (CLI, TOML input, RSPt solver line):
 
-    * ``auto`` (or ``None``) -- sized from available memory, separately per path;
-    * ``unlimited`` (aliases ``inf``, and ``none`` for older TOML inputs) -- no cap; the
-      measured-RSS guards (ground state and the sparse Green's-function solvers) still stop growth
-      before an OOM kill;
+    * ``auto`` (or ``None``) -- sized from available memory for the ground state, none for the Green's functions;
+    * ``unlimited`` (aliases ``inf``, and ``none`` for older TOML inputs) -- no cap; the memory limit still stops
+      growth before an OOM kill;
     * a positive integer, also written ``2e6`` or ``2_000_000`` -- the cap, final.
 
     Raises ``ValueError`` on anything else, including ``0``, negatives and non-integers.
@@ -333,22 +269,6 @@ def parse_truncation_threshold(value):
 def cap_value(value):
     """The ground-state cap a legacy ``truncation_threshold`` or a :class:`CapPolicy` stands for."""
     return value.gs if isinstance(value, CapPolicy) else value
-
-
-def _retains_krylov(reort):
-    """Whether a reort setting (``True``/``False``; ``None`` counts as ``False``) retains the Krylov store."""
-    return bool(reort)
-
-
-def _krylov_itemsize(krylov_dtype):
-    """Bytes per stored Krylov coefficient: ``complex64`` halves the store."""
-    if krylov_dtype is None:
-        return _COMPLEX_BYTES
-    import numpy as _np
-
-    if _np.dtype(krylov_dtype) != _np.dtype(_np.complex64):
-        return _COMPLEX_BYTES
-    return _COMPLEX_BYTES // 2
 
 
 def _key_heap_bytes(n_spin_orbitals):
@@ -390,136 +310,6 @@ def bytes_per_determinant(n_spin_orbitals):
         Bytes per stored determinant.
     """
     return _FLAT_MAP_ENTRY_BYTES + _key_heap_bytes(n_spin_orbitals)
-
-
-def _gf_chunk_divisor(n_chunks):
-    """Measured bound the row-chunked apply puts on the matvec fanout transient at
-    ``n_chunks`` chunks (:data:`_GF_CHUNK_DIVISOR_ANCHORS`).
-
-    These are measurements at each chunk count, not a fitted curve, so outside the measured ``[1, 8]``
-    the nearest one is taken rather than a guess. ``None`` or ``<= 1`` means the one-shot
-    path (``APPLY_ROW_CHUNKS=1``), which bounds nothing, so the divisor is exactly 1.
-    """
-    if n_chunks is None:
-        return 1.0
-    n_chunks = int(n_chunks)
-    if n_chunks <= 1:
-        return 1.0
-    hi_c, hi_d = _GF_CHUNK_DIVISOR_ANCHORS[-1]
-    if n_chunks >= hi_c:
-        return hi_d
-    for (c0, d0), (c1, d1) in pairwise(_GF_CHUNK_DIVISOR_ANCHORS):
-        if c0 <= n_chunks <= c1:
-            t = (log2(n_chunks) - log2(c0)) / (log2(c1) - log2(c0))
-            return exp(log(d0) + t * (log(d1) - log(d0)))
-    return hi_d  # unreachable given the clamps above
-
-
-def estimate_gf_peak_bytes(
-    n_dets,
-    n_spin_orbitals,
-    block_width,
-    reort=False,
-    ranks=1,
-    n_blocks=None,
-    krylov_dtype=None,
-    row_fanout=None,
-):
-    """Predicted per-rank peak bytes of the sparse (MBS-kernel) Green's-function path.
-
-    Peak ``~ C * (s_live + itemsize * p * n_blocks)`` per rank, where ``C`` is the local
-    determinant count. **Both** reort modes pay ``s_live`` — the excited ``Basis`` bookkeeping
-    (measured ~330 B/det VmHWM, see :data:`_PY_BASIS_OVERHEAD_BYTES`) plus the ~3 live
-    ``ManyBodyState`` blocks of the recurrence (``q_prev``, ``q_curr``, ``wp``, ~216 B/det
-    at block width 1). So ``s_live ~ 450-550 B/det`` and ``reort=False`` is not free, but it
-    is *bounded* — not the multi-kB/det figure an earlier miscalibration claimed. At
-    ``reort on`` the ``SparseKrylovDense`` store adds ``itemsize * p * n_blocks`` bytes
-    per retained determinant *on top* (rows bounded by the retained set, columns by the Lanczos
-    block count) — it cannot be compressed away, see ``doc/plans/blocklanczos_reort_memory.md``.
-
-    Which term leads depends on the run: the store scales with ``n_blocks`` (``m``), so at
-    width 1 it overtakes ``s_live`` once ``m`` passes ~30, but at ``reort=False`` (the
-    production self-energy path) ``s_live`` is the whole cost -- **plus** the recurrence's
-    transient matvec fanout (below), which at ``reort=False`` is comparable to it. Neither
-    ``s_live`` nor the store universally dominates the *other* -- the earlier "the store
-    dominates against ~450 for everything else" framing was only half right (the ~450 is real;
-    the store does not always win).
-
-    The fanout term (:data:`_GF_MATVEC_ROW_FANOUT_DEFAULT`, divided by
-    :data:`_GF_CHUNK_DIVISOR_ANCHORS`) closes a gap this docstring previously conceded: the
-    matvec's raw output is materialized whole, unpartitioned, before routing and pruning. It was
-    added in round 8 (``doc/plans/dc_smo_memory.md``) on the strength of being a real, code-
-    verified allocation -- **not**, as a retracted first draft of that round claimed, because it
-    was needed to explain an OOM. It was not: round 7's resident-adjusted budget already refuses
-    that crash's configuration without it. Sizing it wrongly has a real cost in the other
-    direction -- an over-priced version of this term cut the affordable color count 25 -> 5 on
-    the same geometry, i.e. most of the GF phase's concurrency -- so it is sized on measurement,
-    at the largest basis measured, with the chunking credit the chunked apply actually earns.
-
-    Since the reort projection now streams the store chunk by chunk, the old
-    ``(n_rows x n_cols)`` gather transient (which peaked at ~1.85x the store) is gone and
-    is no longer modelled.
-
-    Parameters
-    ----------
-    n_dets : int
-        Global determinant count (the ``truncation_threshold`` being considered).
-    n_spin_orbitals : int
-        Determinant bit width.
-    block_width : int
-        Block width ``p`` of the GF block Lanczos (number of seed vectors of the unit).
-    reort : bool
-        Whether the run fully reorthogonalizes; ``True`` retains the Krylov store.
-    ranks : int
-        MPI ranks sharing this basis (the unit's sub-communicator size under ``run_units_distributed``). The price
-        is a rank's mean share: what the ranks of a node hold is compared with their limit together
-        (:meth:`node_memory.MemoryLimit.room`), so an uneven spread over them does not count.
-    n_blocks : int, optional
-        Krylov blocks retained at ``reort on``. Defaults to the invariant-subspace
-        bound ``ceil(n_dets / block_width)`` (worst case).
-    krylov_dtype : optional
-        Storage dtype of the Krylov basis. ``complex64`` halves the store and is legal
-        only for ``FULL`` (see :func:`_krylov_itemsize`).
-    row_fanout : float, optional
-        The workload's whole-step de-duplicated row fan-out of one matvec, measured at GF entry
-        (``gf_units.measure_gf_row_fanout``, the same measurement that produced the default).
-        ``None`` uses :data:`_GF_MATVEC_ROW_FANOUT_DEFAULT`, measured on SrMnO3: on CrI3 (spin-orbit,
-        raw image 51-87 against SrMnO3's 19) that default under-predicted the sparse path ~2x.
-
-    Returns
-    -------
-    int
-        Predicted per-rank peak bytes.
-    """
-    local_rows = ceil(n_dets / max(1, ranks))
-    key_heap = _key_heap_bytes(n_spin_orbitals)
-    basis_bytes = local_rows * (bytes_per_determinant(n_spin_orbitals) + _PY_BASIS_OVERHEAD_BYTES)
-    row_bytes = _COMPLEX_BYTES * block_width + key_heap + _SD_STRUCT_BYTES
-    fanout = _GF_MATVEC_ROW_FANOUT_DEFAULT if row_fanout is None else float(row_fanout)
-    live_bytes = 3 * local_rows * row_bytes
-    # The recurrence's transient matvec fanout: `wp_raw = h_op.apply_block(q_curr, ...)` inside
-    # `lanczos_step` is NOT hash-partitioned -- it is everything this rank's rows reach
-    # under H, before `redistribute_block` routes rows to their eventual owners and the cap
-    # prunes admissions (see `_GF_MATVEC_ROW_FANOUT_DEFAULT`'s derivation). Priced at the same
-    # `row_bytes` per row as the other live blocks, and divided by the measured saving the
-    # row-chunked apply actually delivers at the configured chunk count
-    # (`_GF_CHUNK_DIVISOR_ANCHORS` -- ~1.9x at the default of 4, NOT the full chunk count, since
-    # chunks reach overlapping sets). Reading the knob matters: `APPLY_ROW_CHUNKS=1` is the
-    # supported escape hatch for a bit-identical run, and on that path the divisor is 1.
-    #
-    # Chunking always applies wherever this estimate is used: `_lanczos_step.pxi` chunks whenever
-    # the step has a redistribute to bound, which is true for any basis under a finite
-    # `truncation_threshold` (a `SupportPolicy` sets `caps_growth`, serial or not), and a
-    # finite cap is exactly the case this function is called to size.
-    #
-    fanout_bytes = ceil(local_rows * fanout / _gf_chunk_divisor(config.APPLY_ROW_CHUNKS.get())) * row_bytes
-    store_bytes = 0
-    if _retains_krylov(reort):
-        if n_blocks is None:
-            n_blocks = ceil(n_dets / max(1, block_width))
-        itemsize = _krylov_itemsize(krylov_dtype)
-        store_bytes = local_rows * (itemsize * block_width * n_blocks + 2 * key_heap + _KRYLOV_NODE_BYTES)
-    return basis_bytes + live_bytes + fanout_bytes + store_bytes
 
 
 #: The pre-Phase-4 coupled-regime assumption ``num_wanted ~= _GS_COUPLED_NUM_WANTED_RATIO *
@@ -751,19 +541,6 @@ def estimate_gs_peak_bytes(
     return max(class_phase, window_phase)
 
 
-def max_unit_dets(room, n_spin_orbitals, block_width, reort, ranks, krylov_dtype=None, row_fanout=None):
-    """The largest basis of a Green's-function unit on ``ranks`` ranks that is expected to need at most ``room`` bytes
-    on each of them: the inverse of :func:`estimate_gf_peak_bytes`, whose other arguments it takes. At least 1."""
-
-    def fits(n):
-        peak = estimate_gf_peak_bytes(
-            n, n_spin_orbitals, block_width, reort, ranks=ranks, krylov_dtype=krylov_dtype, row_fanout=row_fanout
-        )
-        return peak <= room
-
-    return _largest_fitting(fits)
-
-
 def _connectivity_or_unmeasured(connectivity):
     """``connectivity``, or the unmeasured SrMnO3 constants when the caller had no operator to measure."""
     if connectivity is not None:
@@ -801,9 +578,8 @@ def log_memory_budget(
        Call it unconditionally on every rank; only the printing is gated on
        ``verbose``/rank 0, so per-rank verbosity flags are safe.
 
-    Ground state only: the Green's-function units are sized separately, at GF entry, for their
-    own path (``gf_units``), so a GF figure here -- priced at the GS cap on the whole
-    communicator -- would describe a solve that never runs.
+    Ground state only: nothing is sized for the Green's-function units, which grow until they have converged or the
+    memory is used up.
 
     Parameters
     ----------
@@ -882,7 +658,7 @@ def log_memory_budget(
         print(
             f"{prefix}WARNING determinant cap: the ground-state cap {int(truncation_threshold):,} is predicted to "
             f"need {format_bytes(gs)}/rank against {format_bytes(available)} available; it is kept as set. "
-            "(The model can be far off at scale; the memory guard reports what is actually used.)",
+            "(This prediction can be far off at scale; a warning follows if too much is actually used.)",
             flush=True,
         )
     return {"available_per_rank": available, "gs_peak": gs, "fits": fits}
@@ -920,11 +696,8 @@ def suggest_gs_truncation_threshold(
     ``room`` is in bytes per rank and the same on all of them (:attr:`node_memory.MemoryLimit.growth`); ``None`` takes
     what is free now, which is **collective on** ``comm``.
 
-    Sized on the ground-state path alone. The Green's-function units are sized separately, at GF
-    entry, from the memory actually available then (``gf_units.run_units_distributed``), so their
-    block width must not shrink the ground state's cap -- charging the GF width to the GS terms
-    (the old ``max(gs, gf)`` sizing) cost the self-energy driver 1.5-2.9x of its cap against the
-    double-counting search, which never builds a GF, for the same model.
+    For the ground state alone, so that every driver gets the same cap for the same model: the Green's-function units
+    that may follow have a stage and a memory limit of their own.
 
     ``block_width`` and ``gs_num_wanted`` default to the configured
     :func:`resolve_gs_block_width` / :func:`resolve_gs_num_wanted`, exactly what every driver and
@@ -1046,8 +819,7 @@ def resolve_cap_policy(
        memory probe is collective. Call it unconditionally on every rank.
 
     An auto cap is sized on the ground-state path alone
-    (:func:`suggest_gs_truncation_threshold`), identically for every driver; the GF cap of an
-    auto policy is left unset for the GF stage to size (``gf_units``).
+    (:func:`suggest_gs_truncation_threshold`), identically for every driver; the Green's functions get none.
 
     Parameters
     ----------
@@ -1120,8 +892,6 @@ def resolve_cap_policy(
             connectivity=connectivity,
             memory=memory,
         )
-    # An auto policy leaves the GF cap unset: the Green's-function stage sizes it from its own
-    # path's memory at GF entry (gf_units), independently of the ground state's.
     resolved = CapPolicy(gs=gs, gf=policy.gf, from_memory=from_memory, memory=memory)
     if log != "never" and (comm is None or comm.rank == 0):
         # Whatever the verbosity: the one line that says which cap governs and who set it.
@@ -1157,7 +927,7 @@ def describe_gs_cap(policy, held_by_ceiling=None):
     if policy.source == "user":
         return f"GS {int(policy.gs):,} (set by you; final -- memory checks warn, never lower it){ranking}"
     if policy.source == "unlimited":
-        return "GS unlimited (the measured-memory guard may still hold a basis lower)"
+        return "GS unlimited (the memory limit may still hold a basis lower)"
     held = (
         ""
         if held_by_ceiling is None
@@ -1168,7 +938,7 @@ def describe_gs_cap(policy, held_by_ceiling=None):
     )
     return (
         f"GS {int(policy.gs):,} (auto, sized from available memory for the ground state alone{held}; "
-        f"the measured-memory guard may hold it lower){ranking}"
+        f"the memory limit may hold it lower){ranking}"
     )
 
 

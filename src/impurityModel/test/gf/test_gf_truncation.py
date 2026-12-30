@@ -18,6 +18,7 @@ from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant
 from impurityModel.ed.node_memory import MemoryLimit
 from impurityModel.test.support.gf_switches import set_gf_switches
+from impurityModel.test.support.memory import PretendProcess
 
 DELTA = 0.1
 OMEGA = np.linspace(-8.0, 8.0, 41)
@@ -371,6 +372,40 @@ def test_array_path_probe_respects_cap():
     assert basis.size <= len(one_fanout)  # ...but by at most one apply batch
     g = calc_G(alphas, betas, r, OMEGA, 0.0, DELTA)
     assert np.all(np.diagonal(g.imag, axis1=1, axis2=2) <= 1e-12)
+
+
+def test_array_path_stops_growing_where_the_memory_is_used_up(monkeypatch):
+    """It asks before the basis grows. Every solve takes 1000 bytes for each determinant here: none takes more than it
+    may, and the last one is on all the determinants there were bytes for."""
+    from impurityModel.ed import gf_solvers
+
+    process, solved = PretendProcess(monkeypatch), []
+    real = gf_solvers.block_green_impl
+
+    def solve(basis, *args):
+        solved.append(basis.size)
+        process.spike(1000 * basis.size)
+        return real(basis, *args)
+
+    monkeypatch.setattr(gf_solvers, "block_green_impl", solve)
+
+    def grow(may_take):
+        solved.clear()
+        basis = _excited_basis(np.inf)
+        basis.memory_limit = MemoryLimit(may_take)
+        info = {}
+        gf_solvers.block_Green(_siam_6(), _seeds(), basis, DELTA, False, verbose=False, info=info)
+        assert solved[-1] == basis.size
+        return basis.size, info["memory_frozen"]
+
+    everything, stopped = grow(1e12)
+    assert not stopped and grow(1000 * everything) == (everything, False)
+    reached = set()
+    for n in range(solved[0], everything):
+        size, stopped = grow(1000 * n + 999)
+        assert stopped and size <= n
+        reached.add(size)
+    assert len(reached) > 2, "premise: the memory ends the growth at several sizes"
 
 
 def _kernel_on_proxy(cap, stop_on_freeze, comm=None, max_iter=50):

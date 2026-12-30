@@ -634,7 +634,6 @@ def _gf_solve_units(
         unit_weights,
         solve_unit,
         verbose=verbose_extra,
-        reort=reort,
         unit_windows=unit_restrictions,
         hOp=hOp,
     )
@@ -1130,7 +1129,6 @@ def calc_Greens_function_with_offdiag(
         unit_weights,
         kernel,
         verbose=verbose,
-        reort=reort,
         unit_windows=unit_restrictions,
         hOp=hOp,
     )

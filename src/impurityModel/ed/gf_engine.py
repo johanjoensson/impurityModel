@@ -61,9 +61,8 @@ def _block_green_group(
     group. ``cap_stats`` is ``{"cap_hit", "retained_size", "cap"}`` describing whether this
     solve froze at ``truncation_threshold`` (feeds the basis_cap diagnostic).
 
-    ``retained_size`` is the global determinant count the recurrence ran on -- this unit's
-    maximum basis size -- or ``None`` on the sparse path with no finite cap, where nothing
-    tracks the support the matvec discovers (see the comment at the sparse branch).
+    ``retained_size`` is the global determinant count the recurrence ran on, which is this unit's
+    maximum basis size (``None`` if there was nothing to solve).
 
     ``eval_meshes`` (:func:`_gf_eval_meshes`) tells the convergence monitor which frequencies this
     unit's ``G`` will be evaluated on. Passing ``None`` -- the default, and what the spectra/RIXS
@@ -174,12 +173,14 @@ def _block_green_group(
             eval_meshes=eval_meshes,
             info=info,
         )
-        # The array path stops expanding when the basis crosses the cap (never removes).
+        # The array path stops expanding when the basis crosses the cap (never removes) or the memory is used up.
+        memory_frozen = bool(info["memory_frozen"])
         cap_stats = {
-            "cap_hit": bool(np.isfinite(cap) and excited_basis.size > cap),
+            "cap_hit": memory_frozen or bool(np.isfinite(cap) and excited_basis.size > cap),
             "retained_size": len(excited_basis),
             "cap": cap,
             "seed_size": seed_size,
+            "memory_frozen": memory_frozen,
         }
     comm = split_basis.comm
     peak = peak_rss_bytes(entered)
@@ -234,7 +235,7 @@ def _block_green_group(
             f"  {label}: excited basis {retained_display} determinants "
             f"(cap={cap:,.0f}, cap_hit={cap_stats['cap_hit']}{csr}) n_blocks={n_blocks} "
             f"{local_label}[min,max]=[{local_min:,},{local_max:,}] "
-            f"color MAX VmHWM={format_bytes(peak)} ({peak_kind}) wall={seconds:.1f} s",
+            f"largest VmHWM={format_bytes(peak)} ({peak_kind}) wall={seconds:.1f} s",
             flush=True,
         )
     return alphas, betas, r, cap_stats

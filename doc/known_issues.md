@@ -112,7 +112,7 @@ common cut. Limits:
   can still lose a member. d6 real-cubic: 15 of 15 down to cap 400, spread 4e-7 at caps 500/400 (1e-11 at 600+).
 - Which blocks form, and whether the cut triggers at all, can differ between rank counts at the threshold (the
   union size is exact, the cut tie-breaks are not rank-invariant at 1e-16).
-- Per-block caps are not yet reduced under a memory guard to keep symmetric blocks equal.
+- Per-block caps are not yet reduced under a memory limit to keep symmetric blocks equal.
 
 ## The ground state can take more memory than its guard allows
 
@@ -136,7 +136,7 @@ cap (`sector_solver.effective_ranking_cap`, `_cap_tail`, `_ranking_contenders`).
   bound). A class whose growth was still falling steeply at the ranking cap is a contender automatically.
 - The contender set is frozen on pass-1 energies and closed under ties within both error bars, so degenerate
   partners are always re-solved together (SYM). It is the same set at every rank count.
-- A class that the measured-memory guard stops before the ranking cap is ranked at the size it has, by the same rule,
+- A class that the memory limit stops before the ranking cap is ranked at the size it has, by the same rule,
   and carries `memory_bound`. Pass 2 improves it at that size. Rounds that memory cut short do not count towards
   "settled": their energy drops are small because their steps are.
 - `GS_RANKING_CAP=off` restores ranking at the full cap. Seed-spin-trap models (NiO d6) are covered by the tail.

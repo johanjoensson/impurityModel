@@ -148,7 +148,7 @@ def test_a_gf_cap_binds_the_units_and_leaves_the_ground_state_alone(tmp_path, ca
     gs = fr.run(str(toml), str(tmp_path / "gs"), verbosity=1, gs_cap=300)
     out = capfd.readouterr().out
     assert "GS basis stopped at 300 determinants" in out
-    assert "determinant cap: GF unlimited per unit" in out
+    assert "determinant cap: GF none" in out
     assert not np.allclose(gs["gs_energies"], full["gs_energies"], atol=1e-6)
 
 

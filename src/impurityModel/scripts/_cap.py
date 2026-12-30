@@ -9,10 +9,10 @@ from impurityModel.ed.memory_estimate import parse_truncation_threshold
 CAP_NOT_GIVEN = object()
 
 HELP = (
-    "Determinant cap per basis: auto (default; sized from available memory, separately for the ground state "
-    "and the Green's-function units, and may be held lower at run time if measured memory runs short), "
-    "unlimited (or inf), or a positive integer such as 2e6 (final: never lowered, you get a warning if memory "
-    "runs short). With --from-archive the archived value is used unless this flag is given."
+    "Determinant cap per basis: auto (default; the ground state gets one sized from the memory that is free, the "
+    "Green's functions grow until they have converged or the memory is used up), unlimited (or inf; only the memory "
+    "limits a basis), or a positive integer such as 2e6 (final: never lowered, you get a warning if memory runs "
+    "short). With --from-archive the archived value is used unless this flag is given."
 )
 
 

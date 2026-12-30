@@ -58,10 +58,8 @@ def _pack_units(
     split_threshold : float
         Scale factor on the participation-ratio cap of the number of colors.
     max_colors : int, optional
-        Hard cap on the color count (e.g. the memory budget cap from
-        ``gf_units._colors_affording`` — every
-        simultaneous color may fill the same ``truncation_threshold``, so memory can
-        bound the concurrency below what the participation ratio allows).
+        Hard cap on the color count: the fewer colors, the more memory each has for its
+        units (``gf_units._groups_with_room``).
     equal_widths : bool, optional
         Give every color ``comm_size // n_colors`` ranks (the first ``comm_size % n_colors``
         colors one more) instead of apportioning by bin mass. For a pull queue

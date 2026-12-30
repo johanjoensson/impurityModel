@@ -239,7 +239,7 @@ _DC_SEARCH_KEYS = (
         Kind.BOOL,
         False,
         "Accept a double counting found from charge-sector ground states that were stopped by the "
-        "memory guard rather than by convergence (printed as a warning). By default such a search is "
+        "memory limit rather than by convergence (printed as a warning). By default such a search is "
         "refused: its energies are those of whatever basis each expansion had reached.",
     ),
     Key("occ_tol", Kind.DIMENSIONLESS, 1e-2, "Occupation convergence tolerance.", minimum=0.0),
@@ -927,11 +927,11 @@ _TABLE_LIST += [
                 "truncation_threshold",
                 Kind.AUTO_COUNT,
                 "auto",
-                "Cap on determinants per basis. 'auto' sizes it from available memory, "
-                "separately for the ground state and the Green's-function units, and lets the "
-                "measured-memory guard hold a basis lower at run time. 'unlimited' (alias 'inf'; "
-                "'none' is accepted for older inputs) sets no cap; the memory guards stay active. A "
-                "positive integer (e.g. 2000 or 2e6) is final: never lowered, only warned about.",
+                "Cap on determinants per basis. 'auto' sizes one for the ground state from the memory "
+                "that is free, and sets none for the Green's functions: they grow until they have "
+                "converged or the memory is used up. 'unlimited' (alias 'inf'; 'none' is accepted for "
+                "older inputs) sets no cap at all; the memory limit stays active. A positive integer "
+                "(e.g. 2000 or 2e6) is final: never lowered, only warned about.",
                 choices=("auto", "unlimited", "inf", "none"),
                 minimum=1,
             ),

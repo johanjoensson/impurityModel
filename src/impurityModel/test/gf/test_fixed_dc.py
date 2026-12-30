@@ -591,7 +591,7 @@ def test_a_refused_ensemble_at_a_trial_shift_is_a_flagged_point_under_auto(monke
     def held(member, truncation, convergence, comm):
         # a memory-guard hold refuses every member of a multi-member plan
         if refuse["on"]:
-            return f"the N_imp = {member.total} member's thermal solve is held by the measured-memory guard"
+            return f"the N_imp = {member.total} member's thermal solve is held by the memory limit"
         return real(member, truncation, convergence, comm)
 
     monkeypatch.setattr(gs_ensemble, "member_refusal", held)
@@ -2850,7 +2850,7 @@ def test_a_dc_trial_does_not_print_the_neighbour_gap_note(monkeypatch, capsys):
     monkeypatch.setattr(
         gs_ensemble,
         "member_refusal",
-        lambda member, *_: f"the N_imp = {member.total} member's thermal solve is held by the measured-memory guard",
+        lambda member, *_: f"the N_imp = {member.total} member's thermal solve is held by the memory limit",
     )
     ctx = dc_occupation._prepare_occupation_context(kwargs["model"], basis, kwargs["solver"], comm=kwargs["comm"])
     capsys.readouterr()
@@ -2880,7 +2880,7 @@ def test_fixed_occupation_dc_under_auto_survives_a_refused_ensemble_and_records_
     monkeypatch.setattr(
         gs_ensemble,
         "member_refusal",
-        lambda member, *_: f"the N_imp = {member.total} member's thermal solve is held by the measured-memory guard",
+        lambda member, *_: f"the N_imp = {member.total} member's thermal solve is held by the memory limit",
     )
     record = {}
     # the occupation steps with the winning sector where the ensemble is refused, so 1.6 is unreachable -- but

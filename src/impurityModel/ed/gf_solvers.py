@@ -33,6 +33,7 @@ from impurityModel.ed.gf_convergence import (
 )
 from impurityModel.ed.gf_primitives import (
     FrozenColumnMatvec,
+    SupportDecisions,
     _distributed_seed_qr,
     _sanitize_continued_fraction,
     _trim_blocks,
@@ -61,18 +62,23 @@ def block_Green(
 ):
     """
     Calculate one block of the Greens function. This function builds the many body basis
-    iteratively, reducing memory requirements.
+    iteratively, reducing memory requirements. The basis grows until the function no longer changes, the determinant
+    cap is reached, or there is no memory for more.
 
     ``eval_meshes`` is the caller's evaluation mesh per axis (see :func:`_gf_eval_meshes`); ``None``
     leaves the convergence monitor on its spectral-edge fallback.
 
     ``info`` (optional dict) is filled with the last :func:`block_green_impl` call's
     ``{"converged", "d_g", "n_blocks"}`` (diagnostics; e.g. the RIXS R2 solve summary
-    aggregates it across every call). A caller-supplied dict is mutated in place so a
-    unit's cumulative counters keep accumulating across a whole run.
+    aggregates it across every call), and with ``memory_frozen``, whether the memory ended the growth. A
+    caller-supplied dict is mutated in place so a unit's cumulative counters keep accumulating across a whole run.
     """
 
     n = len(psi_arr)
+    cap = basis.truncation_threshold
+    support = SupportDecisions(
+        basis.comm if basis.is_distributed else None, min(cap, 2**62), basis.size, memory=basis.memory_limit
+    )
 
     # alphas/betas stay padded (k, P, P) here so the cross-expansion elementwise
     # diff below has matching shapes; they are trimmed to true block widths before
@@ -80,6 +86,7 @@ def block_Green(
     alphas, betas, r, last_q, widths = block_green_impl(
         basis, hOp, basis.redistribute_psis(*psi_arr), delta, reort, slaterWeightMin, eval_meshes, info
     )
+    support.note_memory()
     done = False
     while not done:
         old_size = basis.size
@@ -87,8 +94,8 @@ def block_Green(
         # determinants. The block shares its support, so the block matvec applies here too.
         # The truncation_threshold check sits INSIDE the probe loop so the basis can
         # overshoot the cap by at most one H-application batch (checking only after all
-        # five rounds used to blow past it by the full five-fold fanout). basis.size is
-        # replicated by add_states, so the break is collective-consistent.
+        # five rounds used to blow past it by the full five-fold fanout). basis.size and the
+        # number of new determinants are replicated, so the break is collective-consistent.
         # `last_q` is already the block `build_state` returned; `list()` on it would
         # iterate determinant keys, not columns.
         probe = last_q
@@ -96,10 +103,15 @@ def block_Green(
         for _i in range(5):
             # Cut on the summed rows, so the discovered set does not depend on the rank count.
             probe = apply_and_redistribute(hOp, probe, basis, slaterWeightMin, basis.is_distributed)
-            basis.add_states(
-                {state for state in probe.support_keys(0.0) if not basis.contains_local(state)},
-            )
-            if basis.size > basis.truncation_threshold:
+            new = {state for state in probe.support_keys(0.0) if not basis.contains_local(state)}
+            n_new = support.allreduce_sum(len(new))
+            since_solve = basis.size - support.global_count + n_new  # only a solve tells what a determinant takes
+            if support.memory_for(since_solve) < since_solve:
+                support.global_count = basis.size
+                support.freeze_on_memory(wanted=n_new)
+                break
+            basis.add_states(new)
+            if basis.size > cap:
                 capped = True
                 break
         if basis.size == old_size or capped:
@@ -112,6 +124,10 @@ def block_Green(
         alphas, betas, r, last_q, widths = block_green_impl(
             basis, hOp, basis.redistribute_psis(*psi_arr), delta, reort, slaterWeightMin, eval_meshes, info
         )
+        if support.memory_frozen:
+            break
+        support.global_count = basis.size
+        support.note_memory()
 
         if alphas.shape[1:] != alphas_prev.shape[1:]:
             # The expanded basis changed the block width (a rank-deficient seed block gained a direction, e.g. a
@@ -136,6 +152,8 @@ def block_Green(
         done = (
             np.all(np.diagonal(G.imag, axis1=1, axis2=2) * np.sign(delta) <= 0) and np.max(np.abs(G - G_prev)) < 1e-12
         )
+    if info is not None:
+        info["memory_frozen"] = support.memory_frozen
     return _trim_blocks(alphas, betas, widths) + (r,)
 
 

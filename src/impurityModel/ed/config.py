@@ -169,8 +169,7 @@ APPLY_ROW_CHUNKS = Knob(
     packed send buffer and receive buffer are alive at a time (measured on SrMnO3: the one-shot selection
     round holds 6x the owned candidate block, 243 MiB vs 673 at 4 chunks; `doc/plans/dc_smo_memory.md`,
     round 6). The result is exact up to floating-point summation order -- the same class of difference a
-    change of MPI rank count makes. The memory model prices the saving (`memory_estimate._gf_chunk_divisor`),
-    so changing this changes every cap derived from it. Ignored when the matvec has no redistribute to
+    change of MPI rank count makes. Ignored when the matvec has no redistribute to
     bound (serial). Costs `n` operator walks over the rows in total, not `n` times the work.""",
 )
 

@@ -63,12 +63,12 @@ def test_the_two_stages_are_calc_selfenergy_bit_for_bit():
 
 @pytest.mark.mpi
 def test_a_held_ground_state_feeds_a_second_consumer_unchanged():
-    """Nothing of the first consumer's Green's function (pinned caps, fan-out, masks on H) reaches the second."""
+    """Nothing of the first consumer's Green's function (cap, memory limit, masks on H) reaches the second."""
     comm = MPI.COMM_WORLD
     _basis, solver = _options()
     gs = _ground_state(comm)
     first = selfenergy.selfenergy_from_ground_state(gs, _meshes(), solver)
-    assert all("_gf_run_state" not in m.basis.__dict__ for m in gs.members)
+    assert all(m.basis.memory_limit is None for m in gs.members)
     second = selfenergy.selfenergy_from_ground_state(gs, _meshes(), solver, release=True)
     _same(first, second)
     assert all(m.released for m in gs.members)

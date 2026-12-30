@@ -535,20 +535,19 @@ memory), `basis_cap` (a Green's-function unit was; its result is exact on the de
 kept), `lanczos` (the recurrence stopped before it converged), `lanczos_band` (weight outside the
 frequencies you asked for is not resolved; informational), `mesh_density` (the real mesh is too
 coarse for $\delta$), `sum_rule`, and `causality` (of $G$, where a violation is a numerical failure
-and ends the run). The memory model
-(`memory_estimate.estimate_gf_peak_bytes`) prices a run as
+and ends the run).
 
-$$
-\mathrm{peak} \;\approx\; C\,\big( s_{\mathrm{live}} + 16\,m\,p \big) \quad\text{per rank},
-$$
+A unit has no determinant cap unless you set one. It asks for memory before every step of its growth, at the price per
+determinant that its earlier steps have measured, and stops where the memory its ranks may take
+(`node_memory.settle_memory_limit`) is used up. What a determinant takes on each rank is, for seeds $w$ wide,
 
-$C$ = determinant cap, $s_{\mathrm{live}} \approx 450\text{–}550$ B/determinant (basis
-bookkeeping + the recurrence's three live blocks); the Krylov-store term $16\,m\,p$ only with
-full reorthogonalization, and on top the transient images of one application of $H$.
-`max_unit_dets` inverts this against
-the memory each rank may take (`node_memory.settle_memory_limit`) to size an auto GF cap at GF entry
-(`gf_units`), and the unit split is cut to fewer, larger colours until every unit can afford at least
-the ground-state basis size. See `doc/basis_and_restrictions.md`, "How the determinant cap is decided".
+- the matrix: 24 B for each of its stored elements (10 to 80, the number of determinants $H$ reaches from one),
+- the determinants reached outside the basis (1.5 to 4 for each inside), and
+- the scores of the second-order growth rule: $16\,w$ B for each of these and each frequency of the scoring mesh (31, or
+  16 where the memory is short).
+
+With one seed column that is about 1 kB for NiO and 4 kB for SrMnO$_3$. `gf_recurrence.unit_need_bytes` puts a price on a unit beforehand only to choose how many units run
+side by side. See `doc/basis_and_restrictions.md`, "How the determinant cap is decided".
 
 ## 7. Use case B — core-level spectroscopy (`spectroscopy.py` / `spectra_techniques.py`)
 

@@ -130,10 +130,8 @@ def _distributed_seed_qr(basis, psi_arr, slaterWeightMin=0):
     :func:`~impurityModel.ed.basis_transcription.build_distributed_vector` (local-shaped,
     ``(n, len(local_basis))`` per rank) and :func:`_gather_qr_rows`, not
     ``build_vector(..., root=0)``: the latter allocates the full ``(n, basis.size)`` array
-    on every rank before its ``Reduce`` -- unbounded in the basis size and invisible to
-    :func:`~impurityModel.ed.memory_estimate.estimate_gf_peak_bytes` (see
-    ``doc/plans/dc_smo_memory.md``, "GF unit memory", item 5). Only rank 0 now holds a
-    global-shaped array, which is unavoidable since the QR itself runs there.
+    on every rank before its ``Reduce`` (``doc/plans/dc_smo_memory.md``, "GF unit memory", item 5).
+    Only rank 0 now holds a global-shaped array, which is unavoidable since the QR itself runs there.
 
     Returns
     -------
@@ -364,7 +362,7 @@ class SupportDecisions:
         """One-line description of the cap state (rank-0 logging)."""
         if self.memory_frozen:
             return (
-                f"GF basis held at {self.global_count:,} determinants by the measured-memory guard; the Green's "
+                f"GF basis held at {self.global_count:,} determinants by the memory limit; the Green's "
                 "function is exact on the retained subspace."
             )
         if self.closed and not self.cap_hit:
@@ -392,9 +390,8 @@ class SupportPolicy:
     freeze/admit decision below runs once, on the step's whole summed output: a chunk
     holds partial amplitudes, and deciding per chunk made the frozen set depend on the
     colour layout. The cap-crossing step therefore holds its whole unprojected output
-    (``retained`` plus that step's new rows) until :meth:`finish_step` trims it -- one
-    step per unit, not priced by ``memory_estimate.estimate_gf_peak_bytes``; the memory
-    guard still checks every chunk.
+    (``retained`` plus that step's new rows) until :meth:`finish_step` trims it; the memory
+    is looked at after every chunk.
 
     Policy (freeze-growth + importance-ranked boundary admission):
 

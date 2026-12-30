@@ -30,7 +30,6 @@ from impurityModel.ed.gf_refinement import (
     g0_check_shifts,
     g0_zero_shifts,
 )
-from impurityModel.ed.gf_units import GfRunState, gf_run_scope
 from impurityModel.ed.greens_function import (
     build_full_greens_function,
     get_Greens_function,
@@ -198,19 +197,6 @@ def _holds_the_global_ground(first, es, e_ref):
     lower energy than ``e_ref``.
     """
     return bool(first or float(np.min(np.real(np.asarray(es)))) < e_ref)
-
-
-def _inherit_gf_caps(basis_size, shared):
-    """The auto GF caps a member inherits from the first member's (``shared``), except those below its own support.
-
-    A calculation has one cap, so a later member normally runs at the pinned number. A pinned cap smaller than the
-    member's own ground-state basis (``basis_size`` determinants) would freeze its units at their seeds (the floor
-    in ``gf_units._colors_affording``), so such a pin is left out and that kernel is sized afresh for the member.
-    ``shared`` ``None`` (no member has pinned yet) inherits nothing.
-    """
-    if shared is None:
-        return {}
-    return {kernel: cap for kernel, cap in shared.items() if cap >= int(basis_size)}
 
 
 def calc_selfenergy(
@@ -511,15 +497,10 @@ class _Calculation:
             tables=tuple(self.refine.tables[k] for k in numbers),
             check_tables=tuple(self.refine.check_tables[k] for k in numbers),
         )
-        caps = None  # sized by the first member that needs one: a calculation has one cap, not one per member
         parts = []
         for m in self.members:
             clear_masks(self.problem.h)
-            # The Green's function's state lives in its own scope, so the ground-state basis keeps none of it.
-            pins = _inherit_gf_caps(m.member.basis.size, caps)
-            with gf_run_scope(m.member.basis, GfRunState(pins=pins)) as run_state:
-                parts.append(self._member_green(estimator, m, blocks, refine))
-            caps = caps or run_state.pins or None
+            parts.append(self._member_green(estimator, m, blocks, refine))
             self._check_green(estimator, parts[-1], numbers)
 
         # Rank 0 holds the functions, the others None: a failure there is raised on every rank.

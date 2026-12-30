@@ -5,8 +5,7 @@ three things that depend on the model and on nothing a user sets: the Hamiltonia
 determinant, and the rows a CIPSI selection round's ``H|psi_ref>`` block reaches per determinant. Both were
 constants measured once, on SrMnO3 (100 and 40), and applied to every model: 2.5-10x too high on NiO
 (raw connectivity 16.7, block fan-out 4.3) and, on a model with a denser interaction, just as likely too
-low. :func:`measure_gs_connectivity` measures them, once per calculation, the way the Green's-function cap
-measures its fan-out (:func:`impurityModel.ed.gf_units.measure_gf_row_fanout`).
+low. :func:`measure_gs_connectivity` measures them, once per calculation.
 
 The probe is the breadth-first closure of the nominal-occupation seed under ``H`` up to a few thousand
 determinants. It never looks at an energy, so it is invariant under the chemical-potential shift

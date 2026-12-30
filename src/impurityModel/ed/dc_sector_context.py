@@ -289,10 +289,10 @@ def _reject_if_memory_bound(ctx, dc_rec, *, rank, allow_memory_bound=False):
         return
     message = (
         "the double-counting search ran out of memory: at least one charge-sector ground state "
-        "was stopped by the memory guard rather than by convergence, so the energies the search "
+        "was stopped by the memory limit rather than by convergence, so the energies the search "
         "bisected on are those of whatever basis each expansion had reached, not of a basis "
         "anyone chose. Raise the per-rank memory (fewer ranks per node, e.g. a larger '-c'), "
-        "lower the determinant cap so the budget is spent deliberately, or set "
+        "set a determinant cap (truncation_threshold) that all of them reach, or set "
         "allow_memory_bound to accept the answer anyway. The per-sector 'GS basis cap hit' "
         "warnings above say how much PT2 importance each retained subspace left behind."
     )

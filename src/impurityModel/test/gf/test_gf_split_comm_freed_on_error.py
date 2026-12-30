@@ -52,5 +52,5 @@ def test_the_split_communicator_is_freed_when_a_kernel_raises(monkeypatch):
         raise _KernelFailure("unit failed on every rank")
 
     with pytest.raises(_KernelFailure):
-        run_units_distributed(basis, [[psi], [psi]], np.array([1.0, 1.0]), kernel)
+        run_units_distributed(basis, [[psi], [psi]], np.array([1.0, 1.0]), kernel, hOp=None)
     assert freed, "the split communicator was not freed on the error path"

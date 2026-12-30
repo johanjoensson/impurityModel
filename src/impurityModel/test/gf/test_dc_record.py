@@ -381,7 +381,7 @@ def test_the_record_distinguishes_an_unbound_cap_from_a_bound_one_and_a_retreat(
 
 def test_a_record_without_a_status_claims_nothing_about_the_cap():
     """Records written by hand, as these tests do: the line says what is known, not how the cap was chosen."""
-    assert _cap_line({"dc_cap": 8000, "dc_cap_parity": 10**6}).endswith("8000   (the memory budget allowed 1000000)")
+    assert _cap_line({"dc_cap": 8000, "dc_cap_parity": 10**6}).endswith("8000   (the memory allowed 1000000)")
     assert _cap_line({"dc_cap": 8000}).endswith("= 8000")
 
 

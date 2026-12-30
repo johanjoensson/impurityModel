@@ -46,8 +46,9 @@ def _same(a, b):
 
 @pytest.mark.mpi
 def test_the_two_stages_are_calc_spectroscopy_bit_for_bit_and_a_held_ground_state_feeds_two(k_edge, monkeypatch):
-    """Under the identity contract (a set cap, the static scheduler): with an automatic GF cap the colour layout
-    reads the resident set, which differs between a process's first and later calculations (roundoff in PES)."""
+    """Under the identity contract (a set cap, the static scheduler): without a cap the memory that is free decides how
+    many groups of ranks there are, and it differs between a process's first and later calculations (roundoff in PES).
+    """
     from impurityModel.ed import gf_units
 
     monkeypatch.setattr(gf_units, "_SCHEDULER", "static")
@@ -58,7 +59,7 @@ def test_the_two_stages_are_calc_spectroscopy_bit_for_bit_and_a_held_ground_stat
     sgs = spectroscopy.solve_spectroscopy_ground_state(model, _requests(), basis, **kwargs)
     first = spectroscopy.spectroscopy_from_ground_state(sgs, verbosity=0)
     _same(whole, first)
-    assert all("_gf_run_state" not in m.basis.__dict__ for m in sgs.gs.members)
+    assert all(m.basis.memory_limit is None for m in sgs.gs.members)
     second = spectroscopy.spectroscopy_from_ground_state(sgs, verbosity=0, release=True)
     _same(first, second)
     with pytest.raises(ReleasedMemberError, match="spectroscopy_from_ground_state"):

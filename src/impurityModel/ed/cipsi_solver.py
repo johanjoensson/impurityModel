@@ -1431,7 +1431,7 @@ class CIPSISolver:
         rep = self.truncation_report
         # discarded_de2_mass bounds the ground-state error, so this is said at any verbosity: once per
         # calculation (a double-counting search runs dozens of expansions), every time at -vv.
-        why = "the memory guard" if rep["memory_bound"] else f"the cap of {rep['threshold']:,}"
+        why = "the memory limit" if rep["memory_bound"] else f"the cap of {rep['threshold']:,}"
         if rep["cap_bound"]:
             emit_memory_warning(
                 f"WARNING determinant cap: GS basis stopped at {rep['retained']:,} determinants "
@@ -1485,7 +1485,7 @@ class CIPSISolver:
         rank = self.basis.comm.rank if self.basis.is_distributed else 0
         if converged is False and rank == 0 and not quiet and not memory_warnings_quiet():
             reason = {
-                "memory": "the memory guard held the basis",
+                "memory": "the memory limit held the basis",
                 "cap": "the truncation_threshold cap held the basis",
                 "de2_min": f"the de2_min={de2_min:.1e} floor refused the remaining candidates",
             }.get(limited_by, "the expansion stopped")

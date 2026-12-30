@@ -263,7 +263,7 @@ admitted, so at low `tau` even `on` gives a one-member ensemble (no warning). Ad
 sector whose thermal solve is cap-bound, uncertified or has a residual above `e_pt2_tol` is still a member. Its
 truncation widens the interval of `<N_imp>` instead (the energies are upper bounds, so the weight of the sector is
 only bounded below); the JSON carries `n_imp_interval` beside `error_bar`, and a warning is printed when the
-interval is wider than 0.05 e. Raise `truncation_threshold` to narrow it. Only the measured-memory guard refuses a
+interval is wider than 0.05 e. Raise `truncation_threshold` to narrow it. Only the memory limit refuses a
 member: the ensemble is then cut at it (the members solved before are kept, a near neighbour left out is named
 with the reason). A residual that is stale, or that does not cover the whole thermal manifold, only warns.
 Under a double-counting search the record carries `ensemble_weight_interval` and `ensemble_flagged_points`.

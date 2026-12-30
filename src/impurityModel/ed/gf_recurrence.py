@@ -150,7 +150,7 @@ K_OVER_P_ESTIMATE = 2.5
 #: How many times its starting basis a unit's ``P`` is priced at when the cap is larger. Measured |P| / seeds: SMO
 #: units 1 and 4 2.2 and 3.3 (cap 4e6, |P| 161k and 409k), SMO cubic heavy units 1.7 (|P| 3.6-4.4M of a 21M cap, which
 #: the factor 10 priced at the cap: every one ran matrix-free and refused the second-order rule); a unit that
-#: outgrows the price freezes on the memory guard, reported as such.
+#: outgrows the price stops at the memory limit, reported as such.
 GROWTH_PRICE_FACTOR = 4
 #: Bytes per stored element (a 16 B value and an 8 B packed row) and per K row (the determinant, its place in the
 #: index, the ``K -> P`` map and slack).
@@ -178,6 +178,17 @@ def matrix_need_bytes(n_p_local, n_k_local, fanout, n_global_k, n_ranks, width):
     # on every rank (int64 per K row of every rank).
     ptab = 8 * n_global_k if n_ranks > 1 else 0
     return matrix + working + ptab + min(_GROW_BATCH, elements) * 160
+
+
+def unit_need_bytes(n_dets, n_ranks, fanout, width):
+    """What a unit with seeds ``width`` wide is expected to take of each of its ``n_ranks`` ranks when it grows to
+    ``n_dets`` determinants by the second-order rule: the matrix and the recurrence on it (:func:`matrix_need_bytes`,
+    whose ``fanout`` it takes), and the scores on the thinned mesh."""
+    n_p = int(np.ceil(n_dets / n_ranks))
+    n_k = int(np.ceil(K_OVER_P_ESTIMATE * n_p))
+    mesh = (gf_growth_score.PT2_MESH_POINTS + 1) // 2
+    scores = n_k * mesh * 2 * width * np.dtype(gf_growth_score.PT2_ACC_DTYPE).itemsize
+    return matrix_need_bytes(n_p, n_k, fanout, n_k * n_ranks, n_ranks, width) + scores
 
 
 def choose_matrix_mode(basis, hop, cap, width, memory, report=None, want_discovered=True, refine_shifts=0, pt2=False):
@@ -1348,11 +1359,7 @@ def block_Green_discovered(
             f"matrix mode {matrix_mode} (the discovered matrix and the scoring accumulator did not fit, or the mode "
             "was forced)"
             if matrix_mode != "discovered"
-            else (
-                "the memory guard froze the unit below the cap"
-                if support.memory_frozen
-                else "the growth ended below the cap"
-            )
+            else ("the memory was used up" if support.memory_frozen else "the growth ended below the cap")
         )
         if cap_info is not None:
             cap_info["refine"] = {"declined": f"not attempted: {why}", "rounds": 0, "swapped": [], "gain": []}
@@ -1589,7 +1596,7 @@ def block_Green_discovered(
         n_rule = int(sc.admitted)
         n_first = max(int(support.retained_size) - n_seed - n_rule, 0)
         why_stop = (
-            ("the memory guard" if support.memory_frozen else "the cap")
+            ("the memory limit" if support.memory_frozen else "the cap")
             if support.cap_hit
             else (
                 ("twice its last admission" if sc.last_active is not None else "its quiet floor")

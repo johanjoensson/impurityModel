@@ -475,8 +475,7 @@ def check_basis_truncation(
             union over its block's operators (and stacked eigenstates), up to ``w * |supp psi|``.
             When that union reaches the cap the recurrence freezes at its first step and ``G`` is
             exact only on the span of the seeds -- the regime of the SrMnO3 acausal Sigma.
-        memory_frozen: Whether a solve was frozen by the measured memory guard (an auto cap)
-            before reaching its cap.
+        memory_frozen: Whether a solve stopped growing because the memory was used up.
 
     Returns:
         Diagnostic: ``OK`` if the cap never bound, else ``WARN``.
@@ -496,10 +495,7 @@ def check_basis_truncation(
             severity=Severity.WARN,
             value=float(retained) if retained is not None else float("nan"),
             threshold=cap_value,
-            message=(
-                f"GF basis held at {int(retained or 0):,} determinants by the memory guard, below its cap "
-                "(measured memory reached the budget)"
-            ),
+            message=f"GF basis stopped at {int(retained or 0):,} determinants, where the memory was used up",
             suggestion="more memory per rank (fewer ranks per node) or more nodes",
         )
     if seed_frozen:
@@ -514,8 +510,8 @@ def check_basis_truncation(
                 "weight are missing)"
             ),
             suggestion=(
-                "with a truncation_threshold you set, raise it well above the ground-state basis size; "
-                "with 'auto', give each rank more memory (fewer ranks per node) or add nodes"
+                "raise truncation_threshold well above the ground-state basis size, or use 'auto', which sets "
+                "no cap for the Green's functions"
             ),
         )
     return Diagnostic(
@@ -534,10 +530,10 @@ def check_basis_truncation(
 def check_ground_state_truncation(truncation, convergence) -> Diagnostic:
     r"""Surface a truncated ground state in the self-energy report.
 
-    A ground state held below convergence -- by its cap or by the memory guard -- is variationally
+    A ground state held below convergence -- by its cap or by the memory limit -- is variationally
     too high by roughly its residual PT2 energy :math:`\delta`, and is not an eigenstate of
-    :math:`H`. The Green's-function units are sized for their own path (and are typically larger),
-    so this truncation is no longer shared with them and does not cancel: addition poles move down
+    :math:`H`. The Green's-function units have a memory limit of their own (and are typically larger),
+    so this truncation is not shared with them and does not cancel: addition poles move down
     and removal poles up by about :math:`\delta`, and the gap shrinks by up to about
     :math:`2\delta`. ``residual_pt2`` is summed over a degenerate ground manifold, so ``2 *
     residual`` is an upper bound, not an estimate; and it is only a measurement of the kept basis
@@ -550,7 +546,7 @@ def check_ground_state_truncation(truncation, convergence) -> Diagnostic:
         convergence: Its ``convergence_report`` (``residual_pt2``, ``residual_is_current``).
 
     Returns:
-        Diagnostic: ``OK`` unless the cap or the memory guard bound the ground state.
+        Diagnostic: ``OK`` unless the cap or the memory limit bound the ground state.
     """
     memory_bound = bool(truncation and truncation.get("memory_bound"))
     cap_bound = is_cap_bound(truncation)
@@ -577,7 +573,7 @@ def check_ground_state_truncation(truncation, convergence) -> Diagnostic:
         else "residual PT2 not measured on the kept basis"
     )
     if memory_bound:
-        why = "by the memory guard"
+        why = "by the memory limit"
         suggestion = (
             "more memory per rank (fewer ranks per node) or more nodes. To make the truncation "
             f"deliberate instead, set truncation_threshold <= {retained:,}; a cap you set is never "

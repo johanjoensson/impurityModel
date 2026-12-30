@@ -53,7 +53,7 @@ def test_queued_results_come_back_in_global_unit_order(streaming):
 
     got = {}
     reduce_fn = got.__setitem__ if streaming else None
-    results = run_units_distributed(basis, [[psi]] * n_units, weights, kernel, reduce_fn=reduce_fn)
+    results = run_units_distributed(basis, [[psi]] * n_units, weights, kernel, reduce_fn=reduce_fn, hOp=None)
     assert not work_queue._hosted, "the queue was not freed"
     if MPI.COMM_WORLD.rank == 0:
         if streaming:
@@ -82,7 +82,7 @@ def test_a_long_unit_does_not_hold_back_the_short_ones():
             work_queue.queue_progress()
         return (u, MPI.COMM_WORLD.rank, split_basis.comm.rank)
 
-    results = run_units_distributed(basis, [[psi]] * len(walls), np.ones(len(walls)), kernel)
+    results = run_units_distributed(basis, [[psi]] * len(walls), np.ones(len(walls)), kernel, hOp=None)
     if comm.rank == 0:
         ran_by = {}
         for u, world_rank, sub_rank in results:
@@ -97,7 +97,7 @@ def test_an_unknown_scheduler_is_rejected_on_every_rank(monkeypatch):
     monkeypatch.setattr("impurityModel.ed.gf_units._SCHEDULER", "dynamic")
     basis, psi = _basis_and_seed()
     with pytest.raises(ValueError, match="_SCHEDULER"):
-        run_units_distributed(basis, [[psi]] * 2, np.ones(2), lambda b, u, s: u)
+        run_units_distributed(basis, [[psi]] * 2, np.ones(2), lambda b, u, s: u, hOp=None)
 
 
 def test_unit_sector_dimensions_reads_the_electron_count_from_any_rank():
@@ -120,41 +120,6 @@ def test_unit_sector_dimensions_reads_the_electron_count_from_any_rank():
     assert comm.allgather(dims.tolist()) == [dims.tolist()] * comm.size
 
 
-@pytest.mark.skipif(MPI.COMM_WORLD.size < 3, reason="needs two colors of different widths")
-@pytest.mark.parametrize("scheduler, same_cap", [("queue", True), ("static", False)])
-def test_queued_units_get_one_cap_whatever_color_ran_them(monkeypatch, scheduler, same_cap):
-    """Under the queue, colors differ in width by up to one rank and a unit lands on any of them; a
-    cap lowered per color width would truncate the same unit differently from run to run.
-    Two units at -n 3 give colors of 2 and 1 ranks. What a color affords is made to depend on
-    the width (500 determinants per rank); static keeps to that (the premise), the
-    queue sizes every color for the narrowest."""
-    from impurityModel.ed import gf_units
-
-    monkeypatch.setattr("impurityModel.ed.gf_units._SCHEDULER", scheduler)
-    # two equal units: the default margin keeps one colour
-    monkeypatch.setattr("impurityModel.ed.basis_split._QUEUE_COLOR_MARGIN", 1.0)
-
-    monkeypatch.setattr(gf_units, "_colors_affording", lambda *args, **kwargs: None)  # memory never cuts colors
-    monkeypatch.setattr(gf_units, "_affordable_dets", lambda basis, room, width, reort, ranks: 500 * int(ranks))
-    basis, psi = _basis_and_seed()
-    basis.truncation_threshold = 10**6
-
-    def kernel(split_basis, u, seeds):
-        return (split_basis.comm.size, float(split_basis.truncation_threshold))
-
-    results = run_units_distributed(basis, [[psi], [psi]], np.ones(2), kernel)
-    if MPI.COMM_WORLD.rank == 0:
-        if MPI.COMM_WORLD.size == 3:
-            assert sorted(size for size, _ in results) in ([1, 2], [1, 1], [2, 2]), results
-        caps = {cap for _, cap in results}
-        widths = {size for size, _ in results}
-        if same_cap:
-            # Every color is sized for the narrowest: two equal-width colors share the ranks.
-            assert caps == {500.0 * (MPI.COMM_WORLD.size // 2)}, results
-        elif len(widths) > 1:
-            assert len(caps) > 1, f"premise: static caps each color by its own width, got {results}"
-
-
 def test_a_host_color_that_runs_out_first_still_answers_the_other_colors():
     """Rank 0's color finishes its units at once while the others are still computing. Rank 0 must
     keep answering their fetches before it enters the collectives that follow the loop; otherwise
@@ -168,7 +133,7 @@ def test_a_host_color_that_runs_out_first_still_answers_the_other_colors():
         split_basis.comm.Barrier()  # the whole color waits for its root, as a real kernel does
         return u
 
-    results = run_units_distributed(basis, [[psi]] * n_units, np.ones(n_units), kernel)
+    results = run_units_distributed(basis, [[psi]] * n_units, np.ones(n_units), kernel, hOp=None)
     if MPI.COMM_WORLD.rank == 0:
         assert results == list(range(n_units))
 
@@ -183,7 +148,7 @@ def test_only_color_roots_are_counted_as_queue_clients():
     def kernel(split_basis, u, seeds):
         return (u, split_basis.comm.size)
 
-    results = run_units_distributed(basis, [[psi], [psi]], np.ones(2), kernel)
+    results = run_units_distributed(basis, [[psi], [psi]], np.ones(2), kernel, hOp=None)
     if MPI.COMM_WORLD.rank == 0:
         assert [u for u, _ in results] == [0, 1]
         assert max(size for _, size in results) > 1, f"premise: a color wider than one rank, got {results}"
@@ -209,7 +174,7 @@ def test_a_failing_color_stops_every_other_color(failing_root, capfd):
         return u
 
     with pytest.raises(ValueError if comm.rank == failing_root else (ValueError, FailedElsewhere)) as raised:
-        run_units_distributed(basis, [[psi]] * n_units, np.ones(n_units), kernel)
+        run_units_distributed(basis, [[psi]] * n_units, np.ones(n_units), kernel, hOp=None)
     assert "this color's unit failed" in str(raised.value), "every rank must learn what went wrong"
     assert len(started) <= 2, f"a color kept taking units after another one failed: {started}"
     assert len(failed) <= 1
@@ -242,7 +207,7 @@ def test_the_first_round_gives_color_c_the_cth_unit_of_the_order(monkeypatch):
             time.sleep(1.0)  # no poke: a fetched first unit elsewhere would wait for this
         return u
 
-    run_units_distributed(basis, [[psi]] * n_units, weights, kernel)
+    run_units_distributed(basis, [[psi]] * n_units, weights, kernel, hOp=None)
     first_units = dict(kv for got in comm.allgather(list(firsts.items())) for kv in got)
     roots = sorted(first_units)
     assert [first_units[r] for r in roots] == [n_units - 1 - c for c in range(len(roots))]

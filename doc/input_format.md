@@ -83,7 +83,7 @@ Centre dc in the charge gap (Karolak's insulator prescription): put the midpoint
 | `guess` | energy | `0.0` | Starting double counting for the search. |
 | `on_unreachable` | enum | `'abort'` | What to do when the target has no solution -- a plateau, or a target the observable steps across at a charge-sector boundary. This is the *expected* outcome of a fixed-occupation search on a charge-transfer insulator, so it is a modelling verdict, not necessarily a bug: 'keep_guess' proceeds loudly with the guess, 'abort' stops. Choices: `abort`, `keep_guess`. |
 | `damping` | dimensionless | `1.0` | Mixing against the previous answer, dc = dc_prev + damping * (dc_found - dc_prev). RSPt's 'alpha' on the double-counting line, where it defaults to 0.5 because an undamped Newton step on a target that moves each CSC iteration is a limit-cycle generator. 1.0 (no damping) here, since a standalone run has no outer loop. |
-| `allow_memory_bound` | bool | `False` | Accept a double counting found from charge-sector ground states that were stopped by the memory guard rather than by convergence (printed as a warning). By default such a search is refused: its energies are those of whatever basis each expansion had reached. |
+| `allow_memory_bound` | bool | `False` | Accept a double counting found from charge-sector ground states that were stopped by the memory limit rather than by convergence (printed as a warning). By default such a search is refused: its energies are those of whatever basis each expansion had reached. |
 | `occ_tol` | dimensionless | `0.01` | Occupation convergence tolerance. |
 | `initial_step` | energy | `0.25` | First trial step of the shift search. |
 | `max_shift` | energy | `20.0` | Largest |mu| the search will try before giving up. |
@@ -100,7 +100,7 @@ Choose dc so the interacting thermal impurity occupation hits a target. Karolak'
 | `guess` | energy | `0.0` | Starting double counting for the search. |
 | `on_unreachable` | enum | `'abort'` | What to do when the target has no solution -- a plateau, or a target the observable steps across at a charge-sector boundary. This is the *expected* outcome of a fixed-occupation search on a charge-transfer insulator, so it is a modelling verdict, not necessarily a bug: 'keep_guess' proceeds loudly with the guess, 'abort' stops. Choices: `abort`, `keep_guess`. |
 | `damping` | dimensionless | `1.0` | Mixing against the previous answer, dc = dc_prev + damping * (dc_found - dc_prev). RSPt's 'alpha' on the double-counting line, where it defaults to 0.5 because an undamped Newton step on a target that moves each CSC iteration is a limit-cycle generator. 1.0 (no damping) here, since a standalone run has no outer loop. |
-| `allow_memory_bound` | bool | `False` | Accept a double counting found from charge-sector ground states that were stopped by the memory guard rather than by convergence (printed as a warning). By default such a search is refused: its energies are those of whatever basis each expansion had reached. |
+| `allow_memory_bound` | bool | `False` | Accept a double counting found from charge-sector ground states that were stopped by the memory limit rather than by convergence (printed as a warning). By default such a search is refused: its energies are those of whatever basis each expansion had reached. |
 | `occ_tol` | dimensionless | `0.01` | Occupation convergence tolerance. |
 | `initial_step` | energy | `0.25` | First trial step of the shift search. |
 | `max_shift` | energy | `20.0` | Largest |mu| the search will try before giving up. |
@@ -115,7 +115,7 @@ Choose dc so a peak in the impurity spectral function lands at a given energy. P
 | `guess` | energy | `0.0` | Starting double counting for the search. |
 | `on_unreachable` | enum | `'abort'` | What to do when the target has no solution -- a plateau, or a target the observable steps across at a charge-sector boundary. This is the *expected* outcome of a fixed-occupation search on a charge-transfer insulator, so it is a modelling verdict, not necessarily a bug: 'keep_guess' proceeds loudly with the guess, 'abort' stops. Choices: `abort`, `keep_guess`. |
 | `damping` | dimensionless | `1.0` | Mixing against the previous answer, dc = dc_prev + damping * (dc_found - dc_prev). RSPt's 'alpha' on the double-counting line, where it defaults to 0.5 because an undamped Newton step on a target that moves each CSC iteration is a limit-cycle generator. 1.0 (no damping) here, since a standalone run has no outer loop. |
-| `allow_memory_bound` | bool | `False` | Accept a double counting found from charge-sector ground states that were stopped by the memory guard rather than by convergence (printed as a warning). By default such a search is refused: its energies are those of whatever basis each expansion had reached. |
+| `allow_memory_bound` | bool | `False` | Accept a double counting found from charge-sector ground states that were stopped by the memory limit rather than by convergence (printed as a warning). By default such a search is refused: its energies are those of whatever basis each expansion had reached. |
 | `occ_tol` | dimensionless | `0.01` | Occupation convergence tolerance. |
 | `initial_step` | energy | `0.25` | First trial step of the shift search. |
 | `max_shift` | energy | `20.0` | Largest |mu| the search will try before giving up. |
@@ -327,7 +327,7 @@ How the many-body determinant basis is built. Named for the determinant basis sp
 
 | Key | Kind | Default | Description |
 | --- | --- | --- | --- |
-| `truncation_threshold` | auto/count | `'auto'` | Cap on determinants per basis. 'auto' sizes it from available memory, separately for the ground state and the Green's-function units, and lets the measured-memory guard hold a basis lower at run time. 'unlimited' (alias 'inf'; 'none' is accepted for older inputs) sets no cap; the memory guards stay active. A positive integer (e.g. 2000 or 2e6) is final: never lowered, only warned about. Choices: `auto`, `unlimited`, `inf`, `none`. |
+| `truncation_threshold` | auto/count | `'auto'` | Cap on determinants per basis. 'auto' sizes one for the ground state from the memory that is free, and sets none for the Green's functions: they grow until they have converged or the memory is used up. 'unlimited' (alias 'inf'; 'none' is accepted for older inputs) sets no cap at all; the memory limit stays active. A positive integer (e.g. 2000 or 2e6) is final: never lowered, only warned about. Choices: `auto`, `unlimited`, `inf`, `none`. |
 | `cost_budget` | dimensionless | `None` | Hopping-cost budget alpha: bath excitations cost by the coupling distance of the orbital from the impurity (nearest site free), bounded by COST_KAPPA * alpha * -log(slater_weight_min) (COST_KAPPA = 8) and widened for the Green's-function bases to contain the ground-state basis. Absent disables it. Positive. |
 | `chain_restrict` | bool | `True` | Apply chain occupation restrictions. |
 | `occ_cutoff` | dimensionless | `None` | Occupation cutoff deciding filled/partial/empty bath classification, i.e. the variational space -- not cosmetic. Per-calculation default. |

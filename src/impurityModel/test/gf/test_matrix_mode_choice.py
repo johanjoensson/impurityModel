@@ -7,13 +7,21 @@ rank gives the same answer whatever its own share of the determinants is.
 """
 
 import types
+from itertools import pairwise
 
 import numpy as np
 import pytest
 from mpi4py import MPI
 
-from impurityModel.ed import gf_recurrence, gf_solvers, node_memory
-from impurityModel.ed.gf_recurrence import GROWTH_PRICE_FACTOR, K_OVER_P_ESTIMATE, choose_matrix_mode, matrix_need_bytes
+from impurityModel.ed import gf_growth_score, gf_recurrence, gf_solvers, node_memory
+from impurityModel.ed.gf_growth_score import GrowthScorer
+from impurityModel.ed.gf_recurrence import (
+    GROWTH_PRICE_FACTOR,
+    K_OVER_P_ESTIMATE,
+    choose_matrix_mode,
+    matrix_need_bytes,
+    unit_need_bytes,
+)
 from impurityModel.ed.node_memory import MemoryLimit, Room
 from impurityModel.test.basis.test_sparse_matrix_build import _all_dets, _basis, _operator
 from impurityModel.test.support.comms import COMMS
@@ -56,6 +64,19 @@ def test_the_mode_follows_the_memory_that_is_left(comm, empty_node):
     # slower frozen matvec for nothing.
     for memory in (None, MemoryLimit(2**60), MemoryLimit(1)):
         assert choose_matrix_mode(basis, op, 3000, WIDTH, memory, want_discovered=False) == "retained"
+
+
+def test_a_growing_unit_is_priced_with_its_scores():
+    """This is what decides how many units run side by side. The mesh is the smallest that the growth goes on with."""
+    n_dets, n_ranks, fanout, width = 1_000_000, 7, 20.0, 3
+    n_p = int(np.ceil(n_dets / n_ranks))
+    n_k = int(np.ceil(K_OVER_P_ESTIMATE * n_p))
+    scorer = GrowthScorer(np.linspace(-1, 1, gf_growth_score.PT2_MESH_POINTS) + 0.1j, 1e-3, None)
+    scorer.thin()
+    matrix = matrix_need_bytes(n_p, n_k, fanout, n_ranks * n_k, n_ranks, width)
+    assert unit_need_bytes(n_dets, n_ranks, fanout, width) == matrix + scorer.bytes_for(n_k, width)
+    needs = [unit_need_bytes(n_dets, ranks, fanout, width) for ranks in range(1, 9)]
+    assert all(more > less for more, less in pairwise(needs)), "the ranks of a group share it"
 
 
 @pytest.mark.parametrize("comm", COMMS)

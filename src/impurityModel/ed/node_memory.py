@@ -237,8 +237,9 @@ class PricePerDeterminant:
         self._seen = []
 
     def note(self, n_dets, taken):
-        """With ``n_dets`` determinants a rank has taken ``taken`` bytes."""
-        self._seen.append((n_dets, max(0.0, taken) / n_dets))
+        """With ``n_dets`` determinants a rank has taken ``taken`` bytes. An empty basis says nothing."""
+        if n_dets > 0:
+            self._seen.append((n_dets, max(0.0, taken) / n_dets))
 
     def at(self, n_dets):
         """Bytes per determinant, seen from a basis of ``n_dets``; ``None`` when nothing comparable was measured."""

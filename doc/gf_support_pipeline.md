@@ -122,7 +122,7 @@ seeds plus part of the first shell fill it), the cap's own top-K selection is al
 selects the same set. The synthetic metal of `doc/plans/gf_relevant_support.md` section 10 shows this at every cap
 where breadth-first fails there.
 
-**The growth pass.** The cap and the memory guard freeze the support. A pruned unit whose support grew past the
+**The growth pass.** The cap and the memory limit freeze the support. A pruned unit whose support grew past the
 seeds then leaves the growth at once with the status `frozen` (`stop_at_freeze`): the driver restarts from the seeds
 on the final support (the exact block Lanczos of `P H P`) anyway, so the frozen continuation would only be discarded
 (LMO unit 5: 2,066 such blocks after a freeze at block 3, repeated by a 2,080-block restart). Otherwise the growth runs
@@ -184,7 +184,7 @@ For a unit the cap froze, up to `gf_refine_rounds` rounds of scoring the retaine
 costs `G`) and the discovered ones (what admitting them gains, Epstein-Nesbet) on the matrix, swapping the least
 important retained for the most important discovered at the fixed cap, then one recurrence on the final support. A
 round stops when the estimated remaining gain falls below `gf_refine_tol` of `max|G|`. A unit the cap does not bind, a
-unit the memory guard froze, and a unit that is not in discovered mode are left alone (and the log says which). Cost:
+unit the memory limit froze, and a unit that is not in discovered mode are left alone (and the log says which). Cost:
 the scoring solves are the expense (about 2.7x the breadth-first Green's-function phase on the capped NiO units).
 `0` switches it off.
 
@@ -222,7 +222,7 @@ holds two clusters 120 Ry apart. If no other stop can be reached, the unit runs 
 | `quiet` | growth, PT2 rule | the rule admitted nothing for twice the block of its last admission (at least `PT2_QUIET_BLOCKS`) |
 | `closed` | growth, pruned, after growing | `H P` lies inside `P` (no row outside `P` on any rank): nothing can be admitted any more |
 | `stalled` | growth | nothing admitted for `EXHAUSTED_VECTORS_OVER_P * |P|` vectors (a deferred frontier that never crosses the cut) |
-| `frozen` | growth, pruned, after growing | the cap or the memory guard froze the support: leave for the restart, which replaces the frozen continuation |
+| `frozen` | growth, pruned, after growing | the cap or the memory limit froze the support: leave for the restart, which replaces the frozen continuation |
 | `frozen_small` | growth | the support froze at most `GF_FULL_REORT_MAX` determinants: leave for the exact restart |
 | `exhausted` | frozen, reort off, also a refinement's scoring run | `|P|` vectors without another verdict: past that only ghosts follow (a scoring run sets `ShiftedGalerkin.exhausted`; the refinement record lists it per pass) |
 | `diverged` | any | the divergence guard truncated a corrupted tail |

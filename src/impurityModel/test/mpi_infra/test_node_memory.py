@@ -341,6 +341,7 @@ def test_a_determinant_is_priced_at_the_dearest_measurement_on_a_basis_of_like_s
     price.note(40, 400)
     price.note(90, 1800)
     price.note(100, -5)
+    price.note(0, 7)
     assert price.at(30) == 500 and price.at(31) == 20, "a basis less than a third as large says nothing"
     assert price.at(270) == 20 and price.at(300) == 0 and price.at(301) is None
 

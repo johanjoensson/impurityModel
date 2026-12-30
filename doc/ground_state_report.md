@@ -192,13 +192,13 @@ threshold (`de2_min`, off by default) bounds each omitted determinant but not th
 cannot converge the energy: on a SIAM checked against exact diagonalization, `de2_min = 1e-8`
 alone stopped 4.3e-7 above the exact ground state. `gs_info["convergence"]` and the JSON
 record `{"residual_pt2", "residual_is_current", "e_pt2_tol", "converged", "limited_by"}`.
-When a cap, the memory guard or a `de2_min` floor stops the expansion first, a `WARNING` gives
+When a cap, the memory limit or a `de2_min` floor stops the expansion first, a `WARNING` gives
 the residual. The energies are still variational upper bounds, and the residual estimates how far
 above the converged ones they lie. After a binding cap the residual was measured before the last
 truncation (`residual_is_current` is false), so the kept basis may carry more than it shows. A truncation record is stored in `gs_info["truncation"]` and in the JSON (`null` when no cap cycle
-ran) whenever the cap was reached at any point or the memory guard limited the expansion. Its `cap_bound` key
+ran) whenever the cap was reached at any point or memory limited the expansion. Its `cap_bound` key
 (JSON schema version 3) is the final state: true when the returned basis was truncated with weight above
-tolerance, or still misses candidate PT2 mass, or was held by the memory guard. A cap that was reached and
+tolerance, or still misses candidate PT2 mass, or was held by the memory limit. A cap that was reached and
 whose truncation was re-admitted with nothing lost (a transient) has `cap_bound` false, and the
 report does not flag it `[cap-bound]`.
 

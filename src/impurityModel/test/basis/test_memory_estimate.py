@@ -1,7 +1,6 @@
 """Tests for the truncation_threshold memory sizing helpers."""
 
 import math
-from itertools import pairwise
 
 import numpy as np
 import pytest
@@ -33,54 +32,6 @@ def test_bytes_per_determinant_matches_cython(n_spin_orbitals):
     n_dets = min(8, n_spin_orbitals)
     ms = _make_state(n_spin_orbitals, n_dets)
     assert ms.memory_bytes() == n_dets * me.bytes_per_determinant(n_spin_orbitals)
-
-
-def test_estimates_scale_linearly_at_reort_none():
-    a = me.estimate_gf_peak_bytes(10_000, 100, block_width=10, reort=False)
-    b = me.estimate_gf_peak_bytes(20_000, 100, block_width=10, reort=False)
-    assert b == 2 * a
-
-
-def test_gf_reort_retention_costs_more():
-    none = me.estimate_gf_peak_bytes(10_000, 100, block_width=10, reort=False)
-    full = me.estimate_gf_peak_bytes(10_000, 100, block_width=10, reort=True)
-    assert full > none
-
-
-def test_gf_reort_none_per_det_matches_measured_slope(monkeypatch):
-    """reort=none per-det stays near the VmHWM-calibrated slope (width 1), once the
-    round-8 matvec-fanout term (:data:`me._GF_MATVEC_ROW_FANOUT_DEFAULT`, divided by the
-    chunking credit) is subtracted back out.
-
-    Guards the ``s_live`` constant against a wild miscalibration: a prior recalibration put it
-    at ~1.4 kB/det (3x the measured slope). See doc/plans/truncation_reliability.md. The fanout
-    term is a real, separately-derived addition (doc/plans/dc_smo_memory.md, round 8) and is
-    subtracted here rather than folded into a wider bound, so a future miscalibration of
-    *this* constant still trips this test.
-
-    **The anchor moved once, for a representation change, not a recalibration.** It was
-    ~550 B/det = basis ~330 + the recurrence's ~3 live blocks ~216 at width 1. The basis
-    determinant store then moved into a C++ key block, and its VmHWM slope was re-measured at
-    233 B/det (from 250.5 before; one cold process per point, marginal over N = 200k -> 400k,
-    see ``memory_estimate._PY_BASIS_OVERHEAD_BYTES``). So the expected value is now
-    233 + 216 = ~449 and the window is re-centred on that, keeping the same relative width it
-    had before -- this is not a bound widened to admit a failure: the model's own arithmetic
-    predicts the new centre to within a byte, and a 3x miscalibration of ``s_live`` still lands
-    far outside.
-    """
-    monkeypatch.setenv("APPLY_ROW_CHUNKS", "4")
-    row_bytes = 16 * 1 + me._key_heap_bytes(124) + me._SD_STRUCT_BYTES
-    fanout_per_det = me._GF_MATVEC_ROW_FANOUT_DEFAULT / me._gf_chunk_divisor(4) * row_bytes
-    total = me.estimate_gf_peak_bytes(100_000, 124, block_width=1, reort=False)
-    per_det = total / 100_000 - fanout_per_det
-    assert 370 <= per_det <= 570, per_det
-
-
-def test_gf_ranks_reduce_per_rank_cost():
-    one = me.estimate_gf_peak_bytes(10_000, 100, block_width=10, reort=False, ranks=1)
-    four = me.estimate_gf_peak_bytes(10_000, 100, block_width=10, reort=False, ranks=4)
-    assert four < one
-    assert four >= one // 4
 
 
 def test_gs_array_kernel_replication_shrinks_with_ranks(monkeypatch):
@@ -335,81 +286,6 @@ def test_log_memory_budget_mpi_verbose_rank_local():
     assert report["available_per_rank"] > 0
 
 
-def test_krylov_dtype_halves_the_store_term_and_raises_the_cap():
-    """complex64 storage must reach the sizing model, or the 2x never reaches the user.
-
-    The Krylov store is the term that forces ``truncation_threshold`` down when
-    reorthogonalization is on, so halving it must raise the suggested cap
-    (see ``doc/plans/blocklanczos_reort_memory.md``).
-    """
-    kw = dict(n_dets=100_000, n_spin_orbitals=106, block_width=2, reort=True, ranks=4, n_blocks=400)
-    wide = me.estimate_gf_peak_bytes(**kw)
-    narrow = me.estimate_gf_peak_bytes(**kw, krylov_dtype=np.complex64)
-    assert narrow < wide
-    # Everything but the store is dtype independent, so the saving is exactly half of it.
-    store_only = me.estimate_gf_peak_bytes(**{**kw, "reort": False})
-    assert wide - narrow == pytest.approx((wide - store_only) * 0.5, rel=0.02)
-
-    assert me.max_unit_dets(8 * 2**30, 106, 2, True, 4, krylov_dtype=np.complex64) > me.max_unit_dets(
-        8 * 2**30, 106, 2, True, 4
-    )
-
-
-def test_a_unit_is_priced_at_a_ranks_mean_share(monkeypatch):
-    """The exact byte formula, with the matvec-fanout term: removing that term, or changing its constant or its
-    chunking credit without updating this, fails here. The share is the mean over the ranks: what they hold is judged
-    together (``MemoryLimit.room``), so the uneven spread of the determinants does not enter."""
-    monkeypatch.setenv("APPLY_ROW_CHUNKS", "4")
-    n, nso, width = 100_000, 100, 4
-    row_bytes = 16 * width + me._key_heap_bytes(nso) + me._SD_STRUCT_BYTES
-    for ranks in (1, 2, 5, 16, 64):
-        rows = math.ceil(n / ranks)
-        expected = rows * (me.bytes_per_determinant(nso) + me._PY_BASIS_OVERHEAD_BYTES) + 3 * rows * row_bytes
-        expected += math.ceil(rows * me._GF_MATVEC_ROW_FANOUT_DEFAULT / me._gf_chunk_divisor(4)) * row_bytes
-        assert me.estimate_gf_peak_bytes(n, nso, width, False, ranks=ranks) == expected, ranks
-
-
-def test_gf_chunk_divisor_credits_chunking_but_never_the_full_chunk_count(monkeypatch):
-    """The chunked apply bounds the fanout transient, but by less than the chunk count.
-
-    Both of this round's earlier positions were wrong and unmeasured: that chunking saves
-    nothing here (shipped first), and that it saves the full chunk count. Measured on the real
-    SrMnO3 archive it is ~1.9x at the default of 4 chunks. Guards the direction and the bound.
-    """
-    assert me._gf_chunk_divisor(1) == 1.0
-    assert me._gf_chunk_divisor(None) == 1.0
-    for n_chunks in (2, 4, 8):
-        d = me._gf_chunk_divisor(n_chunks)
-        assert 1.0 < d < n_chunks, (n_chunks, d)
-    # Monotone in the chunk count, and clamped (not extrapolated) beyond the measured range.
-    ds = [me._gf_chunk_divisor(c) for c in (1, 2, 4, 8)]
-    assert all(a < b for a, b in pairwise(ds)), ds
-    assert me._gf_chunk_divisor(64) == me._gf_chunk_divisor(8)
-
-    # The knob is read, so the one-shot escape hatch is priced without the credit.
-    monkeypatch.setenv("APPLY_ROW_CHUNKS", "1")
-    one_shot = me.estimate_gf_peak_bytes(100_000, 58, 1, False, ranks=4)
-    monkeypatch.setenv("APPLY_ROW_CHUNKS", "4")
-    chunked = me.estimate_gf_peak_bytes(100_000, 58, 1, False, ranks=4)
-    assert one_shot > chunked, (one_shot, chunked)
-
-
-def test_a_units_cap_is_the_largest_basis_that_fits_in_the_room():
-    nso, width, ranks = 100, 4, 5
-    room = me.estimate_gf_peak_bytes(20_000, nso, width, False, ranks=ranks)
-    cap = me.max_unit_dets(room, nso, width, False, ranks)
-    assert cap == pytest.approx(20_000, rel=0.01)
-    assert me.estimate_gf_peak_bytes(cap, nso, width, False, ranks=ranks) <= room
-    assert me.estimate_gf_peak_bytes(cap + 1, nso, width, False, ranks=ranks) > room
-
-
-def test_a_units_cap_grows_with_the_room_and_the_ranks():
-    caps = [me.max_unit_dets(room, 100, 4, False, 2) for room in (2**28, 2**29, 2**30)]
-    assert caps == sorted(caps) and caps[0] < caps[-1]
-    assert me.max_unit_dets(2**30, 100, 4, False, 32) > 10 * caps[-1]
-    assert me.max_unit_dets(1, 100, 4, False, 4) == 1, "never less than one determinant"
-
-
 def test_every_driver_sizes_the_auto_cap_through_the_one_ground_state_function():
     """`GS_NUM_WANTED` (and the rest of the ground-state sizing) must reach every driver's auto
     cap, not just the double-counting search's.
@@ -458,24 +334,6 @@ def test_the_double_counting_search_resolves_its_cap_like_every_other_driver():
     src = "".join(Path(m.__file__).read_text() for m in (dc_sector_context, dc_peak, dc_gap, dc_occupation))
     assert src.count("resolve_cap_policy(") == 2
     assert "suggest_gs_truncation_threshold(" not in src and "suggest_truncation_threshold(" not in src
-
-
-def test_a_wide_gf_block_no_longer_shrinks_the_ground_state_cap(monkeypatch):
-    """The old self-energy sizing charged the GF block width to the GS terms (`max(gs, gf)` width):
-    at width 14 against a GS width of 5 that cost ~2x of the cap. The GS cap now ignores it."""
-    monkeypatch.setattr(me, "settle_memory_limit", lambda comm: MemoryLimit(1, free=5 * 2**30, growth=5 * 2**29))
-    monkeypatch.setenv("GS_MAX_BLOCK_WIDTH", "5")
-    monkeypatch.setenv("GS_NUM_WANTED", "105")
-    # What the removed coupled sizing returned: max(GS, GF) estimates at the GF width.
-    coupled = me._largest_fitting(
-        lambda n: max(
-            me.estimate_gs_peak_bytes(n, 58, 14, 1, 100, num_wanted=105),
-            me.estimate_gf_peak_bytes(n, 58, 14, False, 1),
-        )
-        <= 5 * 2**29
-    )
-    policy, _ = me.resolve_cap_policy(None, 58, comm=None, log="never")
-    assert policy.gs > 1.5 * coupled
 
 
 def test_the_window_phase_constants_mirror_the_solve_they_price():

@@ -50,7 +50,7 @@ def member_refusal(member, truncation, convergence, comm):
 
     Admission is by energy (review S4): a cap-bound basis or a residual above ``e_pt2_tol`` no longer refuses a
     member, it widens the weight interval (:func:`~impurityModel.ed.sector_ensemble.weight_interval`) and is
-    warned about. Only the measured-memory guard refuses: it held the basis below what any cap would, so the
+    warned about. Only the memory limit refuses: it held the basis below what any cap would, so the
     member's energy and weight are unreliable in a way the interval does not cover. ``truncation`` is the solver's
     raw ``truncation_report`` (``None`` when not capped), ``convergence`` its ``convergence_report``. The verdict
     is taken from rank 0's reports and broadcast; the broadcast is unconditional on every rank of ``comm``.
@@ -67,7 +67,7 @@ def member_refusal(member, truncation, convergence, comm):
         verdict = comm.bcast(verdict, root=0)
     memory_bound, unconverged, residual, limited_by = verdict
     if memory_bound:
-        return f"the N_imp = {member.total} member's thermal solve is held by the measured-memory guard"
+        return f"the N_imp = {member.total} member's thermal solve is held by the memory limit"
     if unconverged and (comm is None or comm.rank == 0):
         detail = f"residual PT2 {residual:.2e}" if residual is not None else "no residual"
         if limited_by:

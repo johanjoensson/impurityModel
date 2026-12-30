@@ -36,7 +36,7 @@ calc_thermally_averaged_G + ThermalEnsemble + combine_sides (G+ - G-^T)/Z
 ```
 
 The modules split the work cleanly. `gf_units` owns distribution: units, weights, the
-determinant caps and memory guard, and the split. `gf_engine` owns what a unit computes and
+determinant caps and memory limit, and the split. `gf_engine` owns what a unit computes and
 how results are put back together. `average.ThermalEnsemble` holds the Boltzmann weights and
 `Z`.
 
@@ -115,7 +115,7 @@ Orthogonal switches on the default Lanczos path:
 | word | mechanism | lossy? | where it shows |
 |---|---|---|---|
 | **frozen at the cap** | `truncation_threshold` reached | yes | `basis_cap` WARN, `-- frozen at the cap` |
-| **held by the memory guard** | the ranks hold as much as they may (`node_memory.MemoryLimit`) | yes | `GF basis held at N ... by the measured-memory guard` |
+| **held by the memory limit** | the ranks hold as much as they may (`node_memory.MemoryLimit`) | yes | `GF basis held at N ... by the memory limit` |
 | **deep zone** | chain-window site beyond `a < slater_min**0.5` capped at one excitation | restricts the basis a priori | `Chain windows:` line at `-v` |
 
 ## Convergence monitoring
@@ -186,11 +186,11 @@ builders); `rixs.py` owns the whole RIXS half.
 
 ## Unit-loop timing summary
 
-`run_units_distributed` records, for every unit, its colour and its start/end offsets from a common
+`run_units_distributed` records, for every unit, its group of ranks and its start/end offsets from a common
 `t0` (taken after a barrier right before the loop). The records are gathered on every rank and rank 0
-prints one tail summary: the measured makespan, the busy share of each colour, and the longest unit
+prints one tail summary: the measured makespan, the busy share of each group, and the longest unit
 with its share of the makespan. With `verbose` it adds one line per unit. Use it to tell a load-balance
-problem (one colour busy, the others idle, as in SMO3 at 1M) from a uniformly slow loop.
+problem (one group busy, the others idle, as in SMO3 at 1M) from a uniformly slow loop.
 
 ## Diagnostics
 
