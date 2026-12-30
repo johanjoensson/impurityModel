@@ -680,8 +680,11 @@ def certify_sector(
         job = plan.jobs[k]
         t_class = time.perf_counter()
         memory_cap = None
-        if not ranking and verdict_of[k].bound_source == "memory":
-            memory_cap = verdict_of[k].n_dets
+        if not ranking:
+            if verdict_of[k].bound_source == "memory":
+                memory_cap = verdict_of[k].n_dets
+            if best[1] == k:  # this solve replaces that one, whose states and basis only take room meanwhile
+                best = (best[0], k, None, None, None, None)
         verdict, es, psis, class_basis, solver = _expand_job(
             h_op, basis, plan, job, finished, expand_kwargs, dense_cutoff, slater_weight_min, comm,
             rank=ranking, keys=start, window=within, occupation_orbitals=occupation_orbitals,

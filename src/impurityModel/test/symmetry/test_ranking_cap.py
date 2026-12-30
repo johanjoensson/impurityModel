@@ -1,6 +1,7 @@
 """The ranking cap of a sector certification (``GS_RANKING_CAP``): pass 1 ranks every class under a small cap,
 pass 2 continues only the contenders under the full one."""
 
+import weakref
 from types import SimpleNamespace
 
 import numpy as np
@@ -280,14 +281,23 @@ def test_a_cubic_d6_level_keeps_all_fifteen_states_when_its_classes_are_ranked_u
 
 def test_a_pass_2_solve_replaces_the_pass_1_solve_of_the_same_class_even_when_it_is_not_lower(monkeypatch):
     """The ranking-cap basis is small; the continued one is the basis a caller grows from, so it is returned even if
-    its energy came out a hair above the capped one's (noise on a basis that cannot be worse variationally)."""
+    its energy came out a hair above the capped one's (noise on a basis that cannot be worse variationally). The one it
+    replaces is gone when it starts: both together would take memory for nothing."""
     jobs = [CertificationJob(None, (0,), None, 1)]
     plan = CertificationPlan(jobs, {}, [], False, {})
+    from_pass_1 = []
+
+    class Marker(SimpleNamespace):
+        pass  # unlike SimpleNamespace itself, it can be referred to weakly
 
     def fake_expand_job(h_op, basis, plan, job, finished, *args, rank=False, keys=None, window=None, **_):
         verdict = _capped(job, -1.0, 0.02) if rank else ClassVerdict(job, -1.0 + 1e-10, 200, 0.0, False, False)
-        marker = SimpleNamespace(_keys={}, weighted_restrictions=None, truncation_threshold=100 if rank else 1000)
+        marker = Marker(_keys={}, weighted_restrictions=None, truncation_threshold=100 if rank else 1000)
         marker.pass_2 = not rank
+        if rank:
+            from_pass_1.append(weakref.ref(marker))
+        else:
+            assert from_pass_1[0]() is None
         return verdict, np.array([verdict.energy]), None, marker, None
 
     monkeypatch.setattr(sector_certify, "_expand_job", fake_expand_job)
