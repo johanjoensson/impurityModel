@@ -23,7 +23,7 @@ stored, the entries of each column with a row in ``P`` are moved to its front on
 where each one reads, so that the product never walks over the others. The rows of ``K`` outside ``P`` have no column
 to read, so ``rows="all"`` never reads.
 
-**The operator instead of the columns** (``MATVEC_APPLY_PLAN``, off by default; ``rows="all"`` only). While the frontier
+**The operator instead of the columns** (``MATVEC_APPLY_PLAN``, on by default; ``rows="all"`` only). While the frontier
 is stored, a product over all of ``K`` is ``H x`` itself, so it can come from the operator: from a plan of what ``H``
 does to the determinants of ``P``, made once per epoch (:class:`~impurityModel.ed.split_product.SplitProduct`). Each
 rank sums what its determinants contribute to a row before it sends that row, and sends no others; the stored columns

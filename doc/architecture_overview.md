@@ -62,25 +62,25 @@ itself (`doc/lanczos_invariants.md`). The partial/selective/periodic modes, IRLM
 fallback and the Chebyshev filter were deleted; `doc/lanczos_invariants.md` keeps the
 invariants that survive and marks the historical sections.
 
-**`DistributedSparseMatrix`** (`ed/DistributedSparseMatrix.py`, scatter kernels in `SparseScatter.pyx`) is the
-one sparse-matrix type of the codebase: this rank's columns of an operator `H` over a hash-distributed
-determinant set. `K` is every determinant any admitted column's image has reached (hash-owned, append-only slots),
-`P ⊆ K` the admitted set whose columns are stored; rows are packed `owner << bits | slot`, so the row partition
-need not equal the column partition and nothing is renumbered when `K` grows. The Lanczos/eigensolver contract is
-`shape`, `nnz`, `apply`/`exchange_plan` (the `P` rows), `diagonal`, `to_scipy`, `toarray`,
-`from_scipy`/`from_dense`/`coerce` (keyless: `K = P`, rank-contiguous rows); `build_sparse_matrix(basis, op)` is the
-`keep_frontier=False` constructor (`P H P`, P slots in the basis's key order). CIPSI keeps one `keep_frontier`
-matrix per `(H, restrictions)` across its cycles and `set_p_keys` grows, truncates and renumbers it; the GF
-recurrence (`gf_recurrence.py`) grows it incrementally. The exchange is `mpi_comm.MatvecExchangePlan`
-(`Neighbor_alltoallv`); one rank takes a plan-less path through the same scatter kernel. With `MATVEC_DIRECT_READS`
-(on by default) the `P` rows are computed without sending partial sums: the stored `P H P` is Hermitian, so row `j` is
-read off the stored column `j` (`SparseGather.h`), from one copy per node of the input block
-(`node_shared.NodeSharedVector`). The `K` rows a growing basis needs have no column to read. They are scattered, or with
-`MATVEC_APPLY_PLAN` (off by default) computed from the operator: a `SplitPlan` of the admitted determinants, made once
-per epoch, and an exchange of finished rows (`split_product.SplitProduct`). A growing unit
-then stores no columns until its basis is final (`plan_width`). The same setting builds the stored columns
-from plans, a batch of determinants at a time, instead of applying the operator to one after the other, and has a CIPSI
-selection round find its candidates with one (`split_product.rows_reached`), without a matrix.
+**`DistributedSparseMatrix`** (`ed/DistributedSparseMatrix.py`, scatter kernels in `SparseScatter.pyx`) is the one
+sparse-matrix type of the codebase: this rank's columns of an operator `H` over a hash-distributed determinant set.
+`K` is every determinant any admitted column's image has reached (hash-owned, append-only slots), `P ⊆ K` the admitted
+set whose columns are stored; rows are packed `owner << bits | slot`, so the row partition need not equal the column
+partition and nothing is renumbered when `K` grows. The Lanczos/eigensolver contract is `shape`, `nnz`,
+`apply`/`exchange_plan` (the `P` rows), `diagonal`, `to_scipy`, `toarray`, `from_scipy`/`from_dense`/`coerce`
+(keyless: `K = P`, rank-contiguous rows); `build_sparse_matrix(basis, op)` is the `keep_frontier=False` constructor
+(`P H P`, P slots in the basis's key order). CIPSI keeps one `keep_frontier` matrix per `(H, restrictions)` across its
+cycles and `set_p_keys` grows, truncates and renumbers it; the GF recurrence (`gf_recurrence.py`) grows it
+incrementally. The exchange is `mpi_comm.MatvecExchangePlan` (`Neighbor_alltoallv`); one rank takes a plan-less path
+through the same scatter kernel. With `MATVEC_DIRECT_READS` (on by default) the `P` rows are computed without sending
+partial sums: the stored `P H P` is Hermitian, so row `j` is read off the stored column `j` (`SparseGather.h`), from
+one copy per node of the input block (`node_shared.NodeSharedVector`). The `K` rows a growing basis needs have no
+column to read. With `MATVEC_APPLY_PLAN` (on by default) they are computed from the operator, else scattered: a
+`SplitPlan` of the admitted determinants, made once per epoch, and an exchange of finished rows
+(`split_product.SplitProduct`). A growing unit then stores no columns until its basis is final (`plan_width`). The
+same setting builds the stored columns from plans, a batch of determinants at a time, instead of applying the operator
+to one after the other, and has a CIPSI selection round find its candidates with one (`split_product.rows_reached`),
+without a matrix.
 
 The restart logic (thick restart, locking, energy-window mode, result assembly) lives in `ed/trlm.py`
 (`trlm`), on distributed dense blocks only.

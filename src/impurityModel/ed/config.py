@@ -535,19 +535,21 @@ MATVEC_DIRECT_READS = Knob(
 MATVEC_APPLY_PLAN = Knob(
     name="MATVEC_APPLY_PLAN",
     kind="bool",
-    default=False,
+    default=True,
     group="groundstate",
     doc="""Work out what the operator does to many determinants at once: which rows it connects, with which sign and
-    coefficient, and which rank owns each. Three things then use such a plan. The columns of the stored matrix, of the
-    ground state and of the Green's functions, are built from one, where otherwise the operator is applied to one
-    determinant after the other. A round of the ground state's selection finds its candidates with one, in about half
-    the memory. And while the basis of a Green's function grows, `H x` is computed from the plan instead of from the
-    stored matrix: a product only adds up amplitudes, and sends each row of the result once, where the stored matrix
-    sends partial sums for every row of the whole space. The matrix is not stored at all until the basis is final: the
-    plan takes its place in memory. The operator's occupation restrictions hold as before. The results differ by
-    rounding (another order of summation). An operator this does not work for (an interaction beyond the first 64
-    orbitals, more than 256 orbitals in all) is applied as before. The buffers of a product are bounded by 8 MiB, or
-    `GS_MATVEC_EXCHANGE_BYTES` if that is less.""",
+    coefficient, and which rank owns each. Three things use such a plan. The columns of the stored matrix, of the ground
+    state and of the Green's functions, are built from one, where otherwise the operator is applied to one determinant
+    after the other. A round of the ground state's selection finds its candidates with one, in about half the memory.
+    And while the basis of a Green's function grows, `H x` is computed from the plan instead of from the stored matrix:
+    a product only adds up amplitudes, and sends each row of the result once, where the stored matrix sends partial sums
+    for every row of the whole space. The matrix is not stored at all until the basis is final: the plan takes its place
+    in memory. Measured on Dardel, groups of 64 ranks, four vectors: such a product 1450 to 243 ms for CrI3, 4145 to 218
+    ms for UO2, and 310 and 206 ms per growth step to make the plan. The operator's occupation restrictions hold. `0`
+    applies the operator to one determinant after the other and computes the products from the stored matrix; so does an
+    operator plans do not work for (an interaction beyond the first 64 orbitals, more than 256 orbitals in all). The
+    results of the two differ by rounding (another order of summation). The buffers of a product are bounded by 8 MiB,
+    or `GS_MATVEC_EXCHANGE_BYTES` if that is less.""",
 )
 
 
