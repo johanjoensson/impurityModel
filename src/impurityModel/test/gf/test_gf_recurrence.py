@@ -121,7 +121,9 @@ def test_growing_by_the_operator_gives_the_same_green_function(comm, kw, monkeyp
     stage_timer._STAGES.clear()
     got = run_chain(comm, kernel=block_Green_discovered, matrix_mode="discovered", **kw)
     stages = {name: calls for name, (_sec, calls, _rss) in stage_timer._STAGES.items()}
-    assert stages["split_sum"] >= stages["matvec_all"] >= stages["split_plan"] > 0 and "scatter_all" not in stages
+    assert stages["split_sum"] >= stages["matvec_all"] > 0 and "scatter_all" not in stages
+    # One plan for each basis; the last one is final once the cap has cut it, and may see no such product.
+    assert 0 < stages["split_plan"] <= stages["matvec_all"] + got[3]["cap_hit"]
     np.testing.assert_allclose(_g(got), _g(ref), atol=1e-9)
     assert got[3]["retained_size"] == ref[3]["retained_size"] and got[3]["cap_hit"] == ref[3]["cap_hit"]
 
