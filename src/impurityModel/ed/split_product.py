@@ -158,13 +158,20 @@ class SplitProduct:
 
 def split_product(op, keys, chunks_per_state, comm, width, place, buffers):
     """The :class:`SplitProduct` of ``op`` on this rank's determinants ``keys`` (packed ``uint64`` words), or ``None``
-    on every rank when the operator, or some rank's determinants, are not for :class:`SplitPlan`. **Collective**."""
+    on every rank when the operator, or some rank's determinants, are not for :class:`SplitPlan`. Every rank raises
+    when one has no memory left for its plan. **Collective**."""
+    plan, error = None, None
     try:
-        plan, refused = SplitPlan(op, keys, chunks_per_state, 1 if comm is None else comm.size), ""
-    except ValueError as error:
-        plan, refused = None, str(error)
-    if (plan is None) if comm is None else comm.allreduce(plan is None, op=MPI.LOR):
-        _trace_note("split_plan_refused", why=refused)
+        plan = SplitPlan(op, keys, chunks_per_state, 1 if comm is None else comm.size)
+    except (ValueError, MemoryError) as e:
+        error = e
+    worst = 0 if error is None else 2 if isinstance(error, MemoryError) else 1
+    if comm is not None:
+        worst = comm.allreduce(worst, op=MPI.MAX)
+    if worst == 2:
+        raise error if isinstance(error, MemoryError) else MemoryError("another rank has no memory left for its plan")
+    if worst == 1:
+        _trace_note("split_plan_refused", why=str(error or ""))
         return None
     return SplitProduct(plan, comm, width, place, buffers)
 

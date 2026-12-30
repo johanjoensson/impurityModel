@@ -230,6 +230,28 @@ def test_a_refusal_on_one_rank_sends_every_rank_to_the_stored_columns(comm, monk
     assert len(asked) == 1, "an operator that was refused is not tried again"
 
 
+@pytest.mark.mpi
+@needs_two_ranks
+def test_a_rank_without_memory_for_its_plan_is_an_error_on_all_of_them(monkeypatch):
+    """Left to itself it would leave the others waiting for it. The matrix is as good as before."""
+    comm, real = MPI.COMM_WORLD, split_product.SplitPlan
+    matrix = _matrix(comm)
+    monkeypatch.setenv("MATVEC_APPLY_PLAN", "1")
+
+    def failing(*args):
+        if comm.rank == comm.size - 1:
+            raise MemoryError("std::bad_alloc")
+        if comm.rank == 0:
+            raise ValueError("too many different impurity parts")  # which does not outvote the other
+        return real(*args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(split_product, "SplitPlan", failing)
+        with pytest.raises(MemoryError, match="bad_alloc" if comm.rank == comm.size - 1 else "another rank"):
+            matrix.matvec(_block(matrix, 2), rows="all")
+    _agree(_both(matrix, 2, monkeypatch))
+
+
 @pytest.mark.parametrize("comm", COMMS)
 def test_an_operator_that_no_longer_fits_the_columns_is_not_used(comm, monkeypatch):
     """The stored columns are what the operator did when they were made. If it now reaches a determinant they do not,
