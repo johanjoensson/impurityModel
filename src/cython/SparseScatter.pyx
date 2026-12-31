@@ -341,7 +341,7 @@ def gather_discovered(segments, const double complex[:] values, const double com
     row is in ``P`` with its slot as its number, else :func:`split_discovered`'s list, and only the entries it names are
     read. A dead column gives a zero row. Rank-local."""
     cdef long c, n
-    cdef long[:] rows_begin = np.zeros(1, dtype=np.int64)
+    cdef const long[:] begin, rows_begin = np.zeros(1, dtype=np.int64)
     cdef Py_ssize_t width = x.shape[1]
     if c0 < 0 or c0 + width > Y.shape[1]:
         raise ValueError(f"columns {c0}:{c0 + width} do not fit a block of {Y.shape[1]}")
