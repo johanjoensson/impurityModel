@@ -6,10 +6,7 @@ Memory sizing helpers for choosing ``truncation_threshold``.
 predicted per-rank peak memory (and back), so drivers can pick a threshold that fits
 in RAM instead of guessing.
 
-The byte formulas mirror the authoritative ``memory_bytes()`` estimators in
-``src/cython/ManyBodyUtils.pyx`` (``ManyBodyState``, ``ManyBodyState`` and
-``SparseKrylovDense``); the pure-Python overhead constants are rough and are
-calibrated against measured RSS in ``doc/plans/truncation_reliability.md``.
+The prices per determinant are calibrated against the resident memory of the stored workloads (NiO, SrMnO3).
 
 Layering: this module sits at the bottom of the stack (numpy/mpi4py/os only) so both
 the basis layer and the solver drivers may import it.
@@ -45,9 +42,6 @@ from impurityModel.ed.node_memory import (
     settle_memory_limit,
 )
 
-# sizeof(pair<SlaterDeterminant, complex<double>>) in the flat_map entry array:
-# a std::vector<uint64_t> header (24 B) + complex<double> (16 B).
-_FLAT_MAP_ENTRY_BYTES = 40
 _COMPLEX_BYTES = 16
 
 #: Neighbours per rank the ``graph`` matvec exchange is sized for when the real coupling graph
@@ -79,37 +73,9 @@ _UNMEASURED_NNZ_PER_STATE = 100
 #: (``cipsi_solver._STATES_AT_ONCE``, :data:`_SELECTION_STATES`): couplings, energies, the scores before and after.
 _SELECTION_BYTES_PER_PAIR = 50
 _SELECTION_STATES = 4
-# Per-local-determinant cost of a ``Basis`` over and above ``bytes_per_determinant``, so that
-# ``bytes_per_determinant(nso) + _PY_BASIS_OVERHEAD_BYTES`` is the whole basis term.
-#
-# Recalibrated (2026-09-18) after the determinant store moved into a C++ key block. The number
-# it replaced, 260, described a representation that no longer exists: a Python list of
-# ``SlaterDeterminant`` wrapper objects plus an ``_index_dict`` mapping each to an ``int``.
-#
-# Measured the same way the old constant was -- VmHWM, because that is what OOM-kills, not the
-# retained set -- on a synthetic ``Basis`` of N distinct determinants at nso=124, **one cold
-# process per point** (three points in one process is history-dependent: pymalloc returns an
-# arena only when it is wholly empty, so a later point measures a heap the earlier one warmed,
-# and the same sweep re-run drifts by 20% with physically impossible negative intercepts).
-# Marginal slope over N = 200k -> 400k:
-#
-#     before (list + _index_dict)   250.5 B/det peak    172.8 B/det retained
-#     after  (C++ key block)        233.1 B/det peak     52.3 B/det retained
-#
-# With bytes_per_determinant(124) = 72 that leaves 233.1 - 72 = 161.
-#
-# **The two columns differ by ~180 B/det and that gap is now the story.** Retained cost fell
-# 3.3x; peak barely moved, because the peak is set by the transients ``add_states`` builds while
-# constructing the block (the converted list, the ``set``, the sorted copy), not by what the
-# basis ends up holding. Anything that wants the peak down has to attack those, and the first
-# attempt at this store made the peak *worse* (284.4 B/det) by building the block through a
-# throwaway ``dict.fromkeys`` -- which is why ``ManyBodyState.from_keys`` exists.
-#
-# Direction of risk, stated because it is the unsafe direction: lowering this constant makes
-# ``suggest_gs_truncation_threshold`` return *larger* caps. The measurements taken while a basis
-# grows (``node_memory.MemoryLimit``) are what stands between a wrong value here and an OOM; this
-# constant is not a safety margin and should not be used as one.
-_PY_BASIS_OVERHEAD_BYTES = 161
+#: A CSR matrix is built from pieces, which are there beside it: so many times what it takes in the end. Measured on NiO
+#: and SrMnO3 from 4,000 to 200,000 determinants: 1.5 to 2.9.
+_MATRIX_BUILD_FACTOR = 2.5
 
 #: Certify every sector solve (:mod:`impurityModel.ed.sector_solver`): split the seed by the hard
 #: symmetry labels ``H`` conserves, expand every symmetry class inside the seed window, keep the lowest.
@@ -246,45 +212,49 @@ def cap_value(value):
     return value.gs if isinstance(value, CapPolicy) else value
 
 
-def _key_heap_bytes(n_spin_orbitals):
-    """Heap bytes of one determinant key allocation (16-byte glibc classes, min 32 B).
-
-    .. warning:: **Stale by design since the flat key store landed, and deliberately not
-       corrected here.** ``ManyBodyBlockState`` keeps its keys in one ``N x n_chunks``
-       buffer, so there is no per-key heap block any more: the true cost is ``8 * n_chunks``
-       (16 B at nso <= 128) against the 32 B this returns.
-
-       It is left alone because it feeds ``estimate_gf_peak_bytes`` and
-       ``bytes_per_determinant``, which derive RAM-fitted ``truncation_threshold`` defaults
-       -- so correcting it *raises* the caps, which changes **which determinants are
-       admitted** on a capped run, which changes energies. That is a tier-3 effect and wants
-       its own commit with before/after numbers through the Phase-3 error-budget harness,
-       exactly as the `Basis` store's recalibration did (`doc/plans/memory_footprint_audit.md`).
-
-       The direction is the safe one: over-stating the cost yields *smaller* caps.
-    """
-    n_chunks = max(1, ceil(n_spin_orbitals / 64))
-    key_heap = (8 * n_chunks + 8 + 15) & ~15
-    return max(key_heap, 32)
+def basis_bytes_per_determinant(n_spin_orbitals):
+    """Bytes a rank needs for each determinant it adds to a basis: three copies of its words while they are sorted in,
+    and an index. One copy stays (measured with 600,000 determinants of 44 and of 120 spin-orbitals: 40 and 65 B)."""
+    return 16 + 24 * ceil(n_spin_orbitals / 64)
 
 
-def bytes_per_determinant(n_spin_orbitals):
-    """Heap bytes per (determinant, coefficient) entry in a flat_map ``ManyBodyState``.
+#: ``|K_local|`` as a multiple of ``|P_local|`` before the unit has measured it (the NiO estimate: 2.3-2.5).
+K_OVER_P_ESTIMATE = 2.5
+#: Bytes per stored element (a 16 B value and an 8 B packed row) and per K row (the determinant, its place in the
+#: index, the ``K -> P`` map and slack).
+_ELEMENT_BYTES = 24
+_K_ROW_BYTES = 36
 
-    Mirrors ``ManyBodyState.memory_bytes``: the contiguous entry array element plus one
-    heap block per key vector. 72 B for up to 192 spin-orbitals.
 
-    Parameters
-    ----------
-    n_spin_orbitals : int
-        Total number of spin-orbitals (determinant bit width).
+def _most_neighbours(ranks):
+    """How many ranks one rank exchanges rows with in a product. The orbital hash reaches all (240 of 240 measured), the
+    nibble hash few of many."""
+    others = max(ranks - 1, 0)
+    return others if config.ROUTING_HASH.get() == "orbital" else min(others, _MATVEC_EXCHANGE_DEGREE_DEFAULT)
 
-    Returns
-    -------
-    int
-        Bytes per stored determinant.
-    """
-    return _FLAT_MAP_ENTRY_BYTES + _key_heap_bytes(n_spin_orbitals)
+
+def matrix_need_bytes(n_p_local, n_k_local, fanout, n_global_k, n_ranks, width):
+    """Upper bound on the bytes a rank needs for the discovered-key matrix and the recurrence on it: the
+    columns of ``P_local`` over the rows of ``K``, the ``K`` store, the dense blocks (``q``, ``q_prev``, the
+    next block over ``P`` and the product over ``K``), the exchange buffers, the replicated K -> P table (multi-rank)
+    and one ``grow`` batch."""
+    # Lazily: this module is below them.
+    from impurityModel.ed.DistributedSparseMatrix import _GROW_BATCH
+    from impurityModel.ed.mpi_comm import matvec_column_chunk_width
+
+    elements = n_p_local * fanout
+    matrix = elements * _ELEMENT_BYTES + n_k_local * _K_ROW_BYTES
+    working = (3 * n_p_local + n_k_local) * width * 16
+    if n_ranks > 1:
+        neighbours = _most_neighbours(n_ranks)
+        send_rows = min(max(n_global_k - n_k_local, 0), neighbours * ceil(n_global_k / n_ranks))
+        recv_rows = n_k_local * neighbours
+        w_c = matvec_column_chunk_width(max(send_rows, recv_rows), width, config.GS_MATVEC_EXCHANGE_BYTES.get())
+        working += 16 * w_c * (send_rows + recv_rows + n_k_local)
+    # The K -> P table of every ``rows="P"`` plan (the frozen phase, a refinement's scoring runs) is gathered whole
+    # on every rank (int64 per K row of every rank). There is none where K is P.
+    ptab = 8 * n_global_k if n_ranks > 1 and n_k_local > n_p_local else 0
+    return matrix + working + ptab + min(_GROW_BATCH, elements) * 160
 
 
 #: Krylov depth, in blocks of two vectors, of a solve for the lowest state alone (``eigensolvers.solve_lowest``).
@@ -379,10 +349,16 @@ def estimate_gs_peak_bytes(
 ):
     """Predicted peak bytes per rank of a ground state on ``n_dets`` determinants.
 
-    The basis and the stored Hamiltonian are spread over the ranks and there throughout. On top of them comes the
-    larger of two phases: a class expansion, whose solves look for one state, and the thermal window on the union of
-    the classes. Each holds the vectors of its solve, the buffers of the product with the matrix (which are chunked over
-    the columns, :class:`~impurityModel.ed.mpi_comm.MatvecExchangePlan`) and what its selection rounds need.
+    The basis is spread over the ranks and there throughout. On top of it comes the step that takes the most: building
+    the Hamiltonian matrix; the solve, which holds the matrix, its Krylov vectors (as many as the smallest depth it is
+    tried with needs) and the buffers of the product with the matrix (which are chunked over the columns,
+    :class:`~impurityModel.ed.mpi_comm.MatvecExchangePlan`); a selection round, which holds the states it starts from.
+    There are two phases: the class expansions, whose solves look for one state, and the thermal window on the union of
+    the classes. The dearer one counts.
+
+    This is where a calculation starts from: it sets the size up to which the symmetry classes are ranked, and all
+    sectors the same cap. What the steps really take is measured as the basis grows
+    (:class:`~impurityModel.ed.cipsi_budget.MemoryGuard`).
 
     Parameters
     ----------
@@ -408,17 +384,19 @@ def estimate_gs_peak_bytes(
         Predicted per-rank peak bytes.
     """
     local = ceil(n_dets / max(1, ranks))
-    basis = local * (bytes_per_determinant(n_spin_orbitals) + _PY_BASIS_OVERHEAD_BYTES)
+    basis = local * basis_bytes_per_determinant(n_spin_orbitals)
     matrix = local * nnz_per_state * _CSR_BYTES_PER_NNZ
-    # The orbital hash reaches every peer (240 of 240 measured); only the nibble hash's graph is sparse.
-    degree_cap = ranks - 1 if config.ROUTING_HASH.get() == "orbital" else _MATVEC_EXCHANGE_DEGREE_DEFAULT
-    degree = min(max(ranks - 1, 0), degree_cap)
+    degree = _most_neighbours(ranks)
 
     def phase(width, vectors, states):
         product = local * width * _COMPLEX_BYTES
         exchange = 2 * min(config.GS_MATVEC_EXCHANGE_BYTES.get(), degree * product)
         selection = local * selection_fanout * min(states, _SELECTION_STATES) * _SELECTION_BYTES_PER_PAIR
-        return basis + matrix + product + exchange + vectors + selection
+        return basis + max(
+            _MATRIX_BUILD_FACTOR * matrix,
+            matrix + product + exchange + vectors,
+            selection + local * states * _COMPLEX_BYTES,
+        )
 
     lowest_columns = _LOWEST_BLOCK * (LOWEST_KRYLOV_BLOCKS + 1)
     classes = phase(_LOWEST_BLOCK, krylov_bytes(local, lowest_columns, _LOWEST_BLOCK), 1)
@@ -426,7 +404,28 @@ def estimate_gs_peak_bytes(
     if states <= 0:
         return classes
     width = max(_WINDOW_RANDOM_COLUMNS, min(window_states, _WINDOW_COPIES) + 1)
-    return max(classes, phase(width, gs_krylov_bytes(n_dets, local, width, states + _WINDOW_EIGENSTATE_PAD), states))
+    vectors = gs_krylov_bytes(n_dets, local, width, states + _WINDOW_EIGENSTATE_PAD, fewest=True)
+    return max(classes, phase(width, vectors, states))
+
+
+def estimate_seeds_bytes(n_dets, n_spin_orbitals, ranks, connectivity):
+    """Predicted bytes per rank of the largest Green's-function unit before it grows, on all ranks together, after a
+    ground state on ``n_dets`` determinants; 0 when ``connectivity`` does not know the units.
+
+    A unit starts from the determinants that its operators reach from a state, and none of them can be left out. The
+    price is the matrix on them (:func:`matrix_need_bytes`) beside the ground state: the least that the ground state has
+    to leave room for. Growing, and the frontier it needs, is not priced. A unit gains from it only when the ground
+    state has converged, and then there is memory left; at a cap that binds, the self-energy is as wrong as the ground
+    state is, however far the units grow (measured on a cubic d shell, units of 1, 2 and 4 times their seeds).
+    """
+    if not connectivity.seed_fanout:
+        return 0
+    ranks = max(1, ranks)
+    held = ceil(n_dets / ranks) * (
+        basis_bytes_per_determinant(n_spin_orbitals) + connectivity.window_states * _COMPLEX_BYTES
+    )
+    n_p = ceil(connectivity.seed_fanout * n_dets / ranks)
+    return held + matrix_need_bytes(n_p, n_p, connectivity.nnz_per_state, n_p * ranks, ranks, connectivity.seed_width)
 
 
 def _connectivity_or_unmeasured(connectivity):
@@ -566,13 +565,14 @@ def suggest_gs_truncation_threshold(
     connectivity=None,
     room=None,
 ):
-    """Largest ground-state cap whose predicted peak (:func:`estimate_gs_peak_bytes`) is at most ``room``.
+    """Largest ground-state cap with which the ground state (:func:`estimate_gs_peak_bytes`) and the seeds of the
+    Green's functions after it (:func:`estimate_seeds_bytes`) are each expected to need at most ``room``.
 
     ``room`` is in bytes per rank and the same on all of them (:attr:`node_memory.MemoryLimit.growth`); ``None`` takes
     what is free now, which is **collective on** ``comm``.
 
-    For the ground state alone, so that every driver gets the same cap for the same model: the Green's-function units
-    that may follow have a stage and a memory limit of their own.
+    Every driver gets the same cap for the same model, whether Green's functions follow or not: a double-counting search
+    must find the ground state that the self-energy after it uses.
 
     ``gs_num_wanted`` defaults to :func:`resolve_gs_num_wanted`, which is what every driver and the double-counting
     search take, so all of them size the same ground state the same way.
@@ -582,9 +582,8 @@ def suggest_gs_truncation_threshold(
     """
     if gs_num_wanted is None:
         gs_num_wanted = resolve_gs_num_wanted()
-    nnz_per_state, selection_fanout, window_states = _connectivity_inputs(
-        _connectivity_or_unmeasured(connectivity), nnz_per_state
-    )
+    connectivity = _connectivity_or_unmeasured(connectivity)
+    nnz_per_state, selection_fanout, window_states = _connectivity_inputs(connectivity, nnz_per_state)
     if room is None:
         room = settle_memory_limit(comm).growth
     ranks = comm.size if comm is not None else 1
@@ -600,6 +599,7 @@ def suggest_gs_truncation_threshold(
                 window_states=window_states,
             )
             <= room
+            and estimate_seeds_bytes(n, n_spin_orbitals, ranks, connectivity) <= room
         )
     )
 
@@ -689,8 +689,8 @@ def resolve_cap_policy(
     .. warning:: **Collective on** ``comm``: the provenance is broadcast from rank 0 and the
        memory probe is collective. Call it unconditionally on every rank.
 
-    An auto cap is sized on the ground-state path alone
-    (:func:`suggest_gs_truncation_threshold`), identically for every driver; the Green's functions get none.
+    An auto cap is sized for the ground state (:func:`suggest_gs_truncation_threshold`), identically for every driver;
+    the Green's functions get none.
 
     Parameters
     ----------
@@ -789,8 +789,8 @@ def describe_gs_cap(policy):
     if policy.source == "unlimited":
         return "GS unlimited (the memory limit may still hold a basis lower)"
     return (
-        f"GS {int(policy.gs):,} (auto, sized from available memory for the ground state alone; "
-        f"the memory limit may hold it lower){ranking}"
+        f"GS {int(policy.gs):,} (auto, sized from the free memory for the ground state and the seeds of the "
+        f"Green's functions; the memory limit may hold it lower){ranking}"
     )
 
 
@@ -871,8 +871,7 @@ def log_peak_vs_predicted(memory_budget, comm=None, verbose=True, label=""):
 
     The measured figure includes the Python/import floor (~hundreds of MiB) that the
     byte model deliberately does not count; on production-size runs the determinant
-    terms dominate and the comparison calibrates ``_PY_BASIS_OVERHEAD_BYTES`` and
-    ``nnz_per_state`` (see ``doc/plans/truncation_reliability.md``).
+    terms dominate and the comparison says how good the model is.
 
     Parameters
     ----------

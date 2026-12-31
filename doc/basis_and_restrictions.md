@@ -105,7 +105,7 @@ fixed-budget (refine to a budget, then top-K amplitude truncate); the GF excited
 | you write | what the ground state gets | what each Green's-function unit gets | memory limit |
 |---|---|---|---|
 | a positive integer, e.g. `2000` or `2e6` | exactly that cap | exactly that cap | **warns only** -- your cap is never lowered |
-| `auto` (the default) | sized from available memory for the ground state alone | no cap: a unit grows until it has converged or the memory is used up | may hold a ground-state expansion or a Green's-function unit lower |
+| `auto` (the default) | sized from the free memory for the ground state and the seeds of the Green's functions | no cap: a unit grows until it has converged or the memory is used up | may hold a ground-state expansion or a Green's-function unit lower |
 | `unlimited` (or `inf`) | no cap | no cap | may hold a ground-state expansion or a Green's-function unit lower |
 
 The memory limit (`node_memory.MemoryLimit`) is settled when a stage starts, from what is free on each node at that
@@ -123,9 +123,11 @@ A cap you set is **final**. If the ranks hold more than the limit you get one li
 -- it may then be killed by the kernel. Lower the cap, use `auto`, or run fewer ranks per node.
 
 An `auto` cap is sized the same way by every driver (`calc_selfenergy`, the
-double-counting search, spectra, susceptibility), from the ground-state path alone
-(`memory_estimate.suggest_gs_truncation_threshold`), so the double counting is found at the same
-determinant budget the self-energy then solves with. The Green's-function units never inherit a
+double-counting search, spectra, susceptibility): the largest with which the ground state, and after it the seeds of
+the largest Green's-function unit on all ranks together, are expected to fit
+(`memory_estimate.suggest_gs_truncation_threshold`). So the double counting is found at the same determinant budget the
+self-energy then solves with. Nothing is held back for a unit to grow: at a cap that binds, the error of the
+self-energy is that of the ground state, however far the units grow. The Green's-function units never inherit a
 cap the ground-state guard lowered (`gf_units.gf_cap`). Likewise the ground-state refinement starts from the
 resolved cap, not from one the guard lowered during the occupation walk (which keeps several sectors alive at once).
 
@@ -136,9 +138,8 @@ larger. When the `N±1` sector solves are truncation-limited, the double countin
 gap measured at a coarser truncation than the one the self-energy then shows. The `gs_memory`
 diagnostic row and the DC record's truncation fields say when that is the case.
 
-The byte model behind `auto` is a starting point, not a guarantee -- it has under-predicted by
-~50x at 256 ranks. The memory limit is what actually stops an `auto` or `unlimited` run
-before an OOM kill.
+The model behind `auto` only gives the cap to start from. What a matrix, an eigensolve and a selection round take is
+measured as the basis grows (`cipsi_budget.MemoryGuard`), and the measurements decide how far it does.
 
 ## Bath orbitals follow their chain
 

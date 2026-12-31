@@ -563,6 +563,7 @@ def solve_spectroscopy_ground_state(
             basis.nominal_occ,
             comm,
             frozen_occupations=frozen_occupations,
+            blocks=block_structure.blocks,
         ),
     )
     # What decides which state is found, explicit. Spectra solves at a Slater weight of 0

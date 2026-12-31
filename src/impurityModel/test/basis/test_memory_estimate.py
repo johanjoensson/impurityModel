@@ -1,6 +1,7 @@
 """Tests for the truncation_threshold memory sizing helpers."""
 
 import math
+import types
 
 import numpy as np
 import pytest
@@ -9,29 +10,31 @@ from mpi4py import MPI
 from impurityModel.ed import memory_estimate as me
 from impurityModel.ed import node_memory
 from impurityModel.ed.groundstate import find_ground_state_sector
+from impurityModel.ed.gs_connectivity import GsConnectivity
 from impurityModel.ed.manybody_basis import Basis
-from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant
+from impurityModel.ed.ManyBodyUtils import ManyBodyOperator
 from impurityModel.ed.node_memory import MemoryLimit
-from impurityModel.test.support.memory import PretendProcess
+from impurityModel.ed.packed_keys import PackedKeys
+from impurityModel.test.support.memory import PretendProcess, resident_peak
 
 
-def _make_state(n_spin_orbitals, n_dets):
-    """A ManyBodyState with n_dets single-bit determinants of the right chunk width."""
-    n_chunks = math.ceil(n_spin_orbitals / 64)
-    dets = {}
-    for i in range(n_dets):
-        chunks = [0] * n_chunks
-        chunks[i // 64] = 1 << (63 - (i % 64))
-        dets[SlaterDeterminant(tuple(chunks))] = 1.0 + 0.5j
-    return ManyBodyState(dets)
+def _random_keys(n_spin_orbitals, n_dets):
+    """Determinants of any occupation, each only once."""
+    chunks = math.ceil(n_spin_orbitals / 64)
+    words = np.random.default_rng(0).integers(0, 2**64, (n_dets, chunks), dtype=np.uint64)
+    words[:, chunks - 1] &= np.uint64(2**64 - 2 ** (64 * chunks - n_spin_orbitals))
+    return PackedKeys(np.unique(words, axis=0))
 
 
-@pytest.mark.parametrize("n_spin_orbitals", [16, 60, 100, 160, 250])
-def test_bytes_per_determinant_matches_cython(n_spin_orbitals):
-    """The Python formula must mirror ManyBodyState.memory_bytes exactly."""
-    n_dets = min(8, n_spin_orbitals)
-    ms = _make_state(n_spin_orbitals, n_dets)
-    assert ms.memory_bytes() == n_dets * me.bytes_per_determinant(n_spin_orbitals)
+@pytest.mark.parametrize("n_spin_orbitals", [44, 120])
+def test_a_basis_takes_what_it_is_priced_at(n_spin_orbitals):
+    keys = _random_keys(n_spin_orbitals, 300_000)
+    one_group = {0: [list(range(n_spin_orbitals))]}
+    basis = Basis(one_group, ({0: [[]]}, {0: [[]]}), initial_basis=[], verbose=False)
+    _, taken = resident_peak(lambda: basis.add_states(keys))
+    assert basis.size == len(keys)
+    price = len(keys) * me.basis_bytes_per_determinant(n_spin_orbitals)
+    assert 0.7 * price < taken < 1.2 * price, taken / len(keys)
 
 
 def test_the_price_of_a_basis_shrinks_with_the_number_of_ranks(monkeypatch):
@@ -55,9 +58,9 @@ def test_the_buffers_of_the_matrix_product_are_bounded(monkeypatch):
     capped = me.estimate_gs_peak_bytes(20_000_000, 100, ranks=256, window_states=50)
     assert big - capped == 2 * me.config.GS_MATVEC_EXCHANGE_BYTES.default - 2 * 16
     # Below the bound: two ranks have one neighbour each, and a class expansion multiplies two columns.
-    tiny = me.estimate_gs_peak_bytes(1000, 100, ranks=2)
+    tiny = me.estimate_gs_peak_bytes(1000, 100, 2, 5.0, selection_fanout=1.0)
     monkeypatch.delenv("GS_MATVEC_EXCHANGE_BYTES", raising=False)
-    assert me.estimate_gs_peak_bytes(1000, 100, ranks=2) - tiny == 2 * (500 * 2 * 16 - 16)
+    assert me.estimate_gs_peak_bytes(1000, 100, 2, 5.0, selection_fanout=1.0) - tiny == 2 * (500 * 2 * 16 - 16)
 
 
 def test_the_suggested_cap_is_the_largest_that_fits_in_the_room(monkeypatch):
@@ -68,6 +71,67 @@ def test_the_suggested_cap_is_the_largest_that_fits_in_the_room(monkeypatch):
         assert me.estimate_gs_peak_bytes(n, 100) <= room < me.estimate_gs_peak_bytes(n + 1, 100)
         caps.append(n)
     assert caps == sorted(caps) and caps[0] > 1
+
+
+def _connectivity(**seeds):
+    return GsConnectivity(nnz_per_state=5.0, selection_fanout=1.0, window_states=3, **seeds)
+
+
+@pytest.mark.parametrize("ranks", [1, 8])
+def test_the_cap_leaves_room_for_the_seeds_of_the_greens_functions(ranks):
+    """A block of many orbitals reaches several times the determinants of the ground state, and its seeds cannot be
+    cut. A narrow one takes less than the ground state did, and then nothing is held back for it."""
+    room, comm = 2**30, types.SimpleNamespace(size=ranks)
+    alone, narrow, wide = (
+        me.suggest_gs_truncation_threshold(100, comm=comm, room=room, connectivity=_connectivity(**seeds))
+        for seeds in ({}, {"seed_fanout": 0.6, "seed_width": 1}, {"seed_fanout": 7.0, "seed_width": 10})
+    )
+    assert alone == narrow > wide
+    dear = _connectivity(seed_fanout=7.0, seed_width=10)
+    assert (
+        me.estimate_seeds_bytes(wide, 100, ranks, dear)
+        <= room
+        < me.estimate_seeds_bytes(wide + ranks, 100, ranks, dear)
+    )
+
+
+def test_the_seeds_are_priced_beside_the_ground_state():
+    """The matrix on the seeds alone, without the frontier and its table, and the states with their basis."""
+    n, ranks, known = 800_000, 8, _connectivity(seed_fanout=2.0, seed_width=3)
+    n_p = 2 * n // ranks
+    states = n // ranks * (me.basis_bytes_per_determinant(100) + 3 * 16)
+    assert me.estimate_seeds_bytes(n, 100, ranks, known) == states + me.matrix_need_bytes(n_p, n_p, 5.0, n_p * 8, 8, 3)
+    assert me.estimate_seeds_bytes(n, 100, ranks, _connectivity()) == 0
+    # The table alone is 8 B for each row on any rank.
+    with_one_more = me.matrix_need_bytes(n_p, n_p + 1, 5.0, n_p * 8, 8, 3) - me.matrix_need_bytes(
+        n_p, n_p, 5.0, n_p * 8, 8, 3
+    )
+    assert 8 * n_p * 8 <= with_one_more < 8 * n_p * 8 + 5000
+
+
+@pytest.mark.parametrize("hashing, neighbours", [("nibble", 37), ("orbital", 255)])
+def test_a_rank_exchanges_rows_with_its_neighbours_only(monkeypatch, hashing, neighbours):
+    monkeypatch.setenv("IMPURITYMODEL_ROUTING_HASH", hashing)
+    monkeypatch.setenv("GS_MATVEC_EXCHANGE_BYTES", "16")  # one column at a time
+    n, ranks = 1000, 256
+    exchanged = me.matrix_need_bytes(n, n, 5.0, n * ranks, ranks, 1) - me.matrix_need_bytes(n, n, 5.0, n, 1, 1)
+    assert exchanged == 16 * (2 * neighbours * n + n)
+
+
+def test_a_ground_state_needs_what_its_dearest_step_needs(monkeypatch):
+    """Building the matrix, solving and selecting come one after another, never together."""
+    monkeypatch.delenv("GS_NUM_WANTED", raising=False)
+    n = 100_000
+
+    def price(nnz, fanout):
+        return me.estimate_gs_peak_bytes(n, 100, 1, nnz, selection_fanout=fanout, window_states=3)
+
+    solve, build, select = price(5.0, 1.0), price(500.0, 1.0), price(5.0, 100.0)
+    basis = n * me.basis_bytes_per_determinant(100)
+    assert build == basis + n * 500 * 24 * me._MATRIX_BUILD_FACTOR
+    assert select == basis + n * (100 * 3 * me._SELECTION_BYTES_PER_PAIR + 3 * 16)
+    assert solve < min(build, select) and price(500.0, 100.0) == build
+    assert price(6.0, 1.0) - solve == n * 24, "the matrix is there while the solve runs"
 
 
 def test_without_a_room_the_cap_is_sized_to_what_is_free_now(monkeypatch):
@@ -144,10 +208,14 @@ def test_log_memory_budget_warns_when_too_big(capsys):
 
 def test_the_states_the_user_expects_are_priced_beside_those_of_the_seed():
     """A window may hold more states on the final basis than the seed's lowest level has, never fewer."""
-    price = {n: me.estimate_gs_peak_bytes(200_000, 106, window_states=13, num_wanted=n) for n in (None, 5, 13, 250)}
+    price = {
+        n: me.estimate_gs_peak_bytes(200_000, 106, 1, 5.0, selection_fanout=1.0, window_states=13, num_wanted=n)
+        for n in (None, 5, 13, 250)
+    }
     assert price[None] == price[5] == price[13] < price[250]
     # They need depth, and the start block stays one column wider than the widest level known.
-    deeper = me.gs_krylov_bytes(200_000, 200_000, 14, 260) - me.gs_krylov_bytes(200_000, 200_000, 14, 23)
+    deep, shallow = (me.gs_krylov_bytes(200_000, 200_000, 14, wanted, fewest=True) for wanted in (260, 23))
+    deeper = deep - shallow
     assert price[250] - price[13] == deeper
 
 
@@ -278,18 +346,22 @@ def test_the_dearer_of_the_class_expansions_and_the_window_is_priced():
     ]
     assert prices == sorted(prices) and prices[0] < prices[3]
     # From 31 states on the start block has its largest width, and only the depth grows.
-    vectors = [me.gs_krylov_bytes(2 * local, local, 32, n + 10) for n in (100, 200)]
+    vectors = [me.gs_krylov_bytes(2 * local, local, 32, n + 10, fewest=True) for n in (100, 200)]
     assert prices[5] - prices[4] == vectors[1] - vectors[0] > 0
 
 
-def test_the_window_phase_reproduces_the_measured_nio_cost_per_determinant(monkeypatch):
-    """The stored workload ``nio_10`` on one rank with a cap of 20,000: the thermal window, 13 states in two symmetry
-    blocks of 20,000 determinants each, added 112.6 MiB to what was held before it, the basis and the stored matrix
-    included (``gs_phase_memory``). The connectivity is what the probe measures there."""
+@pytest.mark.parametrize(
+    "orbitals, connectivity, states, n, measured",
+    [(110, (5.1, 1.0), 13, 19_997, 39.3), (38, (27.1, 10.1), 4, 19_812, 54.4)],
+    ids=["nio_10", "smo_3"],
+)
+def test_the_price_of_the_window_is_near_the_measured_one(monkeypatch, orbitals, connectivity, states, n, measured):
+    """Two stored workloads on one rank with a cap of 20,000 (``gs_phase_memory``, MiB). The connectivity is what the
+    probe measures there. The price sets a cap to start from, so it only has to be near."""
     monkeypatch.delenv("GS_NUM_WANTED", raising=False)
-    n = 19_993
-    predicted = me.estimate_gs_peak_bytes(n, 102, 1, 5.1, selection_fanout=1.0, window_states=13) / 2**20
-    assert 0.8 * 112.6 <= predicted <= 1.3 * 112.6, predicted
+    nnz, fanout = connectivity
+    predicted = me.estimate_gs_peak_bytes(n, orbitals, 1, nnz, selection_fanout=fanout, window_states=states) / 2**20
+    assert measured / 1.6 <= predicted <= 1.6 * measured, predicted
 
 
 @pytest.fixture

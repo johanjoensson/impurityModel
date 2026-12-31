@@ -18,7 +18,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from impurityModel.ed.ManyBodyUtils import ManyBodyState
+from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState
 from impurityModel.ed.mpi_root import from_root
 
 #: Determinants the breadth-first closure grows to. The fan-out of a block *falls* with its size
@@ -39,8 +39,9 @@ class GsConnectivity:
     ``selection_fanout`` is the de-duplicated rows of one block ``H|psi_ref>`` over the whole probe, per
     determinant: the quantity a selection round's candidate arrays scale with. ``window_states`` is the
     degeneracy of the lowest level of ``H`` on the seed: how many states the window solve holds at least
-    (0: not counted, which prices the window phase off). ``measured`` is False for
-    :meth:`unmeasured`, which carries the constants measured on SrMnO3.
+    (0: not counted, which prices the window phase off). ``seed_fanout`` is how many determinants the largest
+    Green's-function unit starts from, per determinant of the ground state, and ``seed_width`` the columns of the widest
+    one (0: not known). ``measured`` is False for :meth:`unmeasured`, which carries the constants measured on SrMnO3.
     """
 
     nnz_per_state: float
@@ -50,6 +51,8 @@ class GsConnectivity:
     seconds: float = 0.0
     measured: bool = True
     window_states: int = 0
+    seed_fanout: float = 0.0
+    seed_width: int = 0
 
     @classmethod
     def unmeasured(cls):
@@ -74,7 +77,15 @@ class GsConnectivity:
 
 
 def measure_gs_connectivity(
-    h_op, impurity_orbitals, bath_states, nominal_occ, comm=None, *, target=PROBE_DETERMINANTS, frozen_occupations=None
+    h_op,
+    impurity_orbitals,
+    bath_states,
+    nominal_occ,
+    comm=None,
+    *,
+    target=PROBE_DETERMINANTS,
+    frozen_occupations=None,
+    blocks=None,
 ):
     """Measure :class:`GsConnectivity` of ``h_op`` on the nominal-occupation sector. Collective on ``comm``.
 
@@ -83,13 +94,14 @@ def measure_gs_connectivity(
     not depend on dictionary order), and broadcasts the numbers. The seed's sector has a fixed impurity
     occupation, so its energy order is the same at every chemical-potential shift. ``frozen_occupations`` is the
     solve's own (a ``SeedWindow`` for a bath-less shell): the cap is priced on the seed the solve will use.
+    ``blocks``: the impurity orbitals of each Green's function that may follow, for the size of its seeds.
     """
     return from_root(
-        comm, lambda: _probe(h_op, impurity_orbitals, bath_states, nominal_occ, target, frozen_occupations)
+        comm, lambda: _probe(h_op, impurity_orbitals, bath_states, nominal_occ, target, frozen_occupations, blocks)
     )
 
 
-def _probe(h_op, impurity_orbitals, bath_states, nominal_occ, target, frozen_occupations=None):
+def _probe(h_op, impurity_orbitals, bath_states, nominal_occ, target, frozen_occupations=None, blocks=None):
     from impurityModel.ed.eigensolvers import Lowest
     from impurityModel.ed.groundstate import build_probe_seed
 
@@ -132,6 +144,13 @@ def _probe(h_op, impurity_orbitals, bath_states, nominal_occ, target, frozen_occ
         block = len(h_op.apply_block(ManyBodyState(dict.fromkeys(dets, 1.0)), 0.0)) / len(dets)
     finally:
         h_op.set_restrictions(None)
+    # Generic amplitudes: no determinant that two of a block's operators reach drops out.
+    states = ManyBodyState(dict(zip(dets, 1.0 + np.random.default_rng(1).random(len(dets)))))
+    seeds = [
+        len(ManyBodyOperator({((orb, kind),): 1.0 for orb in block}).apply_block(states, 0.0)) / len(dets)
+        for block in blocks or []
+        for kind in ("c", "a")
+    ]
     return GsConnectivity(
         nnz_per_state=float(raw.mean()),
         selection_fanout=float(block),
@@ -139,6 +158,8 @@ def _probe(h_op, impurity_orbitals, bath_states, nominal_occ, target, frozen_occ
         seed_dets=len(seed),
         seconds=time.perf_counter() - start,
         window_states=window,
+        seed_fanout=max(seeds, default=0.0),
+        seed_width=max(map(len, blocks or []), default=0),
     )
 
 
@@ -173,5 +194,11 @@ def solver_basis_connectivity(sb, comm=None):
     take their cap's inputs from.
     """
     return lambda: measure_gs_connectivity(
-        sb.h, sb.impurity_orbitals, sb.bath_states, sb.nominal_occ, comm, frozen_occupations=sb.seed_window
+        sb.h,
+        sb.impurity_orbitals,
+        sb.bath_states,
+        sb.nominal_occ,
+        comm,
+        frozen_occupations=sb.seed_window,
+        blocks=sb.block_structure.blocks,
     )

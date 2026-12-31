@@ -129,7 +129,7 @@ def solve_valence_ground_state(
     sb = solver_basis_for(model, basis, comm=comm, verbosity=verbosity)
     # Resolve the basis cap: None means "as many determinants as fit in RAM". Collective on comm
     # (provenance broadcast + memory probe), so unconditional on every rank; only the printing is
-    # verbosity-gated. An auto cap is sized on the ground-state path alone, exactly as the
+    # verbosity-gated. An auto cap is sized exactly as the
     # double-counting search sizes it, so the dc a search found and the ground state solved here
     # at that dc use the same determinant budget; the GF units size themselves at GF entry. The
     # policy, not a bare number, travels down so the solves know whether memory may hold the

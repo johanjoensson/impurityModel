@@ -47,7 +47,7 @@ from impurityModel.ed.gf_primitives import (
     calc_G,
 )
 from impurityModel.ed.ManyBodyUtils import ManyBodyState
-from impurityModel.ed.memory_estimate import format_bytes
+from impurityModel.ed.memory_estimate import K_OVER_P_ESTIMATE, format_bytes, matrix_need_bytes
 from impurityModel.ed.node_memory import release_freed_heap
 from impurityModel.ed.stage_timer import stage
 from impurityModel.ed.TSQR import DEFLATE_TOL_SEEDS, spectral_norm, tsqr
@@ -144,39 +144,11 @@ for _name, _attr in _FORWARDED.items():
 
 #: A pruned support that the memory holds back goes on growing while there is room for this part of its size.
 _WORTH_GROWING = 0.05
-#: ``|K_local|`` as a multiple of ``|P_local|`` before the unit has measured it (the NiO estimate: 2.3-2.5).
-K_OVER_P_ESTIMATE = 2.5
 #: How many times its starting basis a unit's ``P`` is priced at when the cap is larger. Measured |P| / seeds: SMO
 #: units 1 and 4 2.2 and 3.3 (cap 4e6, |P| 161k and 409k), SMO cubic heavy units 1.7 (|P| 3.6-4.4M of a 21M cap, which
 #: the factor 10 priced at the cap: every one ran matrix-free and refused the second-order rule); a unit that
 #: outgrows the price stops at the memory limit, reported as such.
 GROWTH_PRICE_FACTOR = 4
-#: Bytes per stored element (a 16 B value and an 8 B packed row) and per K row (the determinant, its place in the
-#: index, the ``K -> P`` map and slack).
-_ELEMENT_BYTES = 24
-_K_ROW_BYTES = 36
-
-
-def matrix_need_bytes(n_p_local, n_k_local, fanout, n_global_k, n_ranks, width):
-    """Upper bound on the bytes a rank needs for the discovered-key matrix and the recurrence on it: the
-    columns of ``P_local`` over the rows of ``K``, the ``K`` store, the dense blocks (``q``, ``q_prev``, the
-    next block over ``P`` and the product over ``K``), the exchange buffers, the replicated K -> P table (multi-rank)
-    and one ``grow`` batch."""
-    from impurityModel.ed.DistributedSparseMatrix import _GROW_BATCH
-    from impurityModel.ed.mpi_comm import matvec_column_chunk_width
-
-    elements = n_p_local * fanout
-    matrix = elements * _ELEMENT_BYTES + n_k_local * _K_ROW_BYTES
-    working = (3 * n_p_local + n_k_local) * width * 16
-    if n_ranks > 1:
-        send_rows = max(n_global_k - n_k_local, 0)
-        recv_rows = n_k_local * (n_ranks - 1)
-        w_c = matvec_column_chunk_width(max(send_rows, recv_rows), width, config.GS_MATVEC_EXCHANGE_BYTES.get())
-        working += 16 * w_c * (send_rows + recv_rows + n_k_local)
-    # The K -> P table of every ``rows="P"`` plan (the frozen phase, a refinement's scoring runs) is gathered whole
-    # on every rank (int64 per K row of every rank).
-    ptab = 8 * n_global_k if n_ranks > 1 else 0
-    return matrix + working + ptab + min(_GROW_BATCH, elements) * 160
 
 
 def unit_need_bytes(n_dets, n_ranks, fanout, width):
