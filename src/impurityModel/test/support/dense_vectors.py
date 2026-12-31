@@ -1,6 +1,5 @@
 """Whole wavefunctions as dense arrays, for tests that compare with dense linear algebra."""
 
-
 import numpy as np
 from mpi4py import MPI
 

@@ -15,8 +15,8 @@ from impurityModel.ed.ManyBodyUtils import (
     applyOp,
 )
 from impurityModel.ed.mpi_comm import (
+    ask_owners,
     forget_comm,
-    graph_alltoall,
     graph_alltoall_block,
     routed_index_lookup,
 )
@@ -403,7 +403,7 @@ class Basis:
         # Distributed determinant storage:
         # the rank-local sorted determinant list, its state -> global-index dict, and the
         # rank-partition bookkeeping. States are hash-distributed across ranks; lookups and
-        # retrievals use sparse point-to-point communication (graph_alltoall).
+        # retrievals use sparse point-to-point communication (ask_owners).
         self._keys = ManyBodyState(width=0)
         self.offset = 0
         self.size = 0
@@ -521,11 +521,6 @@ class Basis:
             forget_comm(self.comm)
             self.comm.Free()
             self.comm = None
-
-    @staticmethod
-    def _point2point(send_list, comm):
-        """Sparse point-to-point MPI exchange of per-rank data lists."""
-        return graph_alltoall(send_list, comm)
 
     @property
     def local_basis(self):
@@ -945,30 +940,18 @@ class Basis:
         if not self.is_distributed:
             return (self._keys.key_at(i) for i in l)
 
-        l = np.fromiter((i if i >= 0 else self.size + i for i in l), dtype=int)
+        wanted = np.fromiter((i if i >= 0 else self.size + i for i in l), dtype=np.int64)
+        # The end of each rank's share; an empty rank ends where the one before it does, so no index falls to it.
+        ends = np.maximum.accumulate([0 if end is None else end for end in self.index_bounds])
+        if len(wanted) and (wanted.min() < 0 or wanted.max() >= self.size):
+            raise IndexError(f"index out of range for a basis of {self.size} determinants")
 
-        send_list: list[list[int]] = [[] for _ in range(self.comm.size)]
-        send_to_ranks = np.empty((len(l)), dtype=int)
-        send_to_ranks[:] = self.size
-        for idx, i in enumerate(l):
-            for r in range(self.comm.size):
-                if self.index_bounds[r] is not None and i < self.index_bounds[r]:
-                    send_list[r].append(int(i))
-                    send_to_ranks[idx] = r
-                    break
-        send_order = np.argsort(send_to_ranks, kind="stable")
+        def answer(asked):
+            keys = PackedKeys.of([self._keys.key_at(i - self.offset) for i in asked.tolist()], self.chunks_per_state)
+            return keys.words
 
-        queries = Basis._point2point(send_list, self.comm)
-
-        results: list[list[SlaterDeterminant]] = [[] for _ in range(self.comm.size)]
-        for r in range(len(queries)):
-            for query in queries[r]:
-                if query >= self.offset and query < self.offset + len(self._keys):
-                    results[r].append(self._keys.key_at(query - self.offset))
-
-        result = [state for r_results in Basis._point2point(results, self.comm) for state in r_results]
-
-        return (result[i] for i in np.argsort(send_order))
+        words = ask_owners(self.comm, np.searchsorted(ends, wanted, side="right"), wanted, answer)
+        return iter(PackedKeys(words))
 
     def _local_index(self, state) -> int:
         """Global index of ``state`` if this rank owns it, else the miss sentinel ``self.size``.

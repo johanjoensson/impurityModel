@@ -3,7 +3,6 @@ This module contains help functions for MPI communication.
 """
 
 import hashlib
-import pickle
 from collections import OrderedDict
 
 import numpy as np
@@ -16,7 +15,6 @@ from impurityModel.ed.ManyBodyUtils import (
     packed_owners,
     unpack_block_fused_cy,
 )
-from impurityModel.ed.mpi_root import collective_finally
 
 # Cache of distributed-graph communicators for graph_alltoall_block. Building a dist_graph
 # is a collective with real setup cost, so we keep one per *topology* rather than one per
@@ -177,189 +175,28 @@ def forget_comm(comm):
         entry[1].node.Free()
 
 
-def is_empty(x):
+def ask_owners(comm, dest, questions, answer):
+    """The answer to every row of ``questions``, given by rank ``dest[i]`` for row ``i``, in the order of the questions.
+
+    ``answer`` is called once on every rank, with the questions it received (none, for some), and returns one row for
+    each. **Collective on** ``comm``, also for a rank that asks nothing.
     """
-    Check if a structure is empty.
-
-    A structure is considered empty if it is None, a zero-length list,
-    dict, or set, or a list containing only empty lists, dicts, or sets.
-
-    Parameters
-    ----------
-    x : Any
-        The object to check.
-
-    Returns
-    -------
-    bool
-        True if the object is empty, False otherwise.
-    """
-    if x is None:
-        return True
-    if isinstance(x, list):
-        if len(x) == 0:
-            return True
-        if all(isinstance(i, (dict, list, set)) for i in x):
-            return all(len(i) == 0 for i in x)
-        return False
-    if isinstance(x, (dict, set)):
-        return len(x) == 0
-    return False
-
-
-def empty_clone(x):
-    """
-    Create an empty clone of the given data structure.
-
-    Preserves the nested list/dict/set structure but strips the values.
-
-    Parameters
-    ----------
-    x : Any
-        The structure to clone.
-
-    Returns
-    -------
-    Any
-        An empty structure matching the container type of `x`.
-    """
-    if x is None:
-        return None
-    if isinstance(x, list):
-        if len(x) > 0 and all(isinstance(i, dict) for i in x):
-            return [{} for _ in x]
-        if len(x) > 0 and all(isinstance(i, list) for i in x):
-            return [[] for _ in x]
-        return []
-    if isinstance(x, dict):
-        return {}
-    if isinstance(x, set):
-        return set()
-    return None
-
-
-def graph_alltoall(send_list, comm):
-    """
-    Perform sparse all-to-all communication of Python objects.
-
-    Uses ``MPI_Dist_graph_create_adjacent`` (via
-    ``comm.Create_dist_graph_adjacent``) to build a neighbourhood
-    communicator that only connects ranks which actually exchange data.
-    The actual transfer is done with ``Neighbor_alltoallv`` over raw
-    bytes, so only participating pairs pay communication cost.
-
-    If the communicator has 0 or 1 ranks the list is returned unchanged.
-
-    Parameters
-    ----------
-    send_list : list[any]
-        List of length ``comm.size``.  Element ``r`` is the object to
-        send to rank ``r``.  Empty/None elements are skipped.
-    comm : MPI.Comm
-
-    Returns
-    -------
-    list[any]
-        List of length ``comm.size``.  Element ``r`` is the object
-        received from rank ``r``, or an empty clone of ``send_list[r]``
-        when nothing was received.
-    """
-    if comm is None or comm.size <= 1:
-        return send_list
-
-    size = comm.size
-
-    # ------------------------------------------------------------------
-    # Step 1 - serialise the non-empty payloads and record their sizes.
-    # ------------------------------------------------------------------
-    send_bytes = [None] * size
-    send_sizes = np.zeros(size, dtype=np.int64)
-    for r in range(size):
-        if not is_empty(send_list[r]):
-            send_bytes[r] = pickle.dumps(send_list[r])
-            send_sizes[r] = len(send_bytes[r])
-
-    # ------------------------------------------------------------------
-    # Step 2 - exchange sizes with a lean Alltoall so every rank learns
-    #           how many bytes it will receive from every other rank.
-    # ------------------------------------------------------------------
-    recv_sizes = np.empty(size, dtype=np.int64)
-    comm.Alltoall(send_sizes, recv_sizes)
-
-    # ------------------------------------------------------------------
-    # Step 3 - identify the sparse send/receive neighbourhood.
-    # ------------------------------------------------------------------
-    destinations = [r for r in range(size) if send_sizes[r] > 0]
-    sources = [r for r in range(size) if recv_sizes[r] > 0]
-
-    # ------------------------------------------------------------------
-    # Step 4 - build a distributed-graph communicator so that only the
-    #           actual (source, destination) pairs are represented.
-    #           MPI_Dist_graph_create_adjacent lets MPI optimise the
-    #           collective over this sparse neighbourhood.
-    # ------------------------------------------------------------------
-    graph_comm = comm.Create_dist_graph_adjacent(
-        sources,  # in-edges  (ranks that will send to me)
-        destinations,  # out-edges (ranks I will send to)
-        reorder=False,
-    )
-
-    # ------------------------------------------------------------------
-    # Step 5 - pack send buffer (bytes for each destination in order).
-    # ------------------------------------------------------------------
-    send_buf = bytearray().join(send_bytes[r] for r in destinations if send_bytes[r] is not None)
-    s_counts = np.array([int(send_sizes[r]) for r in destinations], dtype=np.int64)
-    s_displs = np.concatenate(([0], np.cumsum(s_counts[:-1]))) if len(s_counts) > 0 else np.array([], dtype=np.int64)
-
-    # ------------------------------------------------------------------
-    # Step 6 - allocate receive buffer.
-    # ------------------------------------------------------------------
-    r_counts = np.array([int(recv_sizes[r]) for r in sources], dtype=np.int64)
-    r_displs = np.concatenate(([0], np.cumsum(r_counts[:-1]))) if len(r_counts) > 0 else np.array([], dtype=np.int64)
-    recv_buf = bytearray(int(np.sum(r_counts)))
-
-    # ------------------------------------------------------------------
-    # Step 7 - neighbourhood all-to-all-v over the sparse graph.
-    # ------------------------------------------------------------------
-    graph_comm.Neighbor_alltoallv(
-        [send_buf, s_counts, s_displs, MPI.BYTE],
-        [recv_buf, r_counts, r_displs, MPI.BYTE],
-    )
-
-    # ------------------------------------------------------------------
-    # Step 8 - free the neighbourhood communicator.
-    # ------------------------------------------------------------------
-    graph_comm.Free()
-
-    # ------------------------------------------------------------------
-    # Step 9 - deserialise and build result list.
-    # ------------------------------------------------------------------
-    result = [None] * size
-    offset = 0
-    for r, cnt in zip(sources, r_counts):
-        result[r] = pickle.loads(recv_buf[offset : offset + cnt])
-        offset += cnt
-
-    for r in range(size):
-        if result[r] is None:
-            result[r] = empty_clone(send_list[r])
-
-    return result
+    # Stable, so that the questions keep their order on the way. (16-bit keys: numpy's stable sort is then linear.)
+    order = np.argsort(dest.astype(np.int16) if comm.size < 2**15 else dest, kind="stable")
+    send_counts = np.bincount(dest, minlength=comm.size).astype(np.int64)
+    recv_counts = _received_counts(comm, send_counts)
+    received = _send_rows(comm, questions[order], send_counts, recv_counts)
+    answers = np.asarray(answer(received))
+    if len(answers) != len(received):
+        raise ValueError(f"{len(answers)} answers to {len(received)} questions")
+    back = _send_rows(comm, answers, recv_counts, send_counts)
+    out = np.empty_like(back)
+    out[order] = back
+    return out
 
 
 def routed_index_lookup(keys, chunks_per_state, resolve, comm):
-    """Resolve every determinant in ``keys`` on its owning rank, over raw buffers.
-
-    The buffer-based counterpart of routing the same queries through
-    :func:`graph_alltoall`. That path ``pickle.dumps`` its payload, so a lookup pickles
-    ``SlaterDeterminant`` objects outbound, reconstructs them on the receiving rank, and
-    pickles a list of boxed Python ints back -- two object round trips per lookup. Measured on
-    a 484k-determinant basis at two ranks, that accounted for 596 MiB of
-    ``build_sparse_matrix``'s ~783 MiB peak.
-
-    Here the queries travel as packed ``uint64`` chunks, are looked up without ever becoming
-    Python objects on the far side (``ManyBodyState.find_rows_packed``), and the answers come
-    back as ``int64``.
+    """Resolve every determinant in ``keys`` on the rank that owns it, over raw buffers.
 
     Parameters
     ----------
@@ -380,65 +217,38 @@ def routed_index_lookup(keys, chunks_per_state, resolve, comm):
 
     Notes
     -----
-    Collective, and unconditionally so: every rank runs the same sequence of calls
-    (``Alltoall``, ``Create_dist_graph_adjacent``, two ``Neighbor_alltoallv``, ``Free``)
-    whatever its own query count, including none at all.
+    **Collective on** ``comm``, also for a rank without queries.
     """
-    size = comm.size
     if chunks_per_state < 1:
         raise ValueError(f"chunks_per_state must be >= 1, got {chunks_per_state}")
-
-    # Packed BEFORE the first collective, deliberately. `pack_determinants_ordered_cy`
-    # validates every determinant's width and raises on a mismatch; raising after a collective
-    # has run leaves the other ranks waiting in an exchange this one has already left, which
-    # turns a loud local error into a hang. Everything that can fail locally fails here.
+    # Everything that can fail on one rank alone (a key of the wrong width) fails before the first collective.
     if not isinstance(keys, np.ndarray):
         keys = pack_determinants_ordered_cy(list(keys), np.arange(len(keys), dtype=np.int64), chunks_per_state)
     elif keys.dtype != np.uint64 or keys.ndim != 1 or len(keys) % chunks_per_state:
         raise ValueError(f"packed keys must be flat uint64 words, {chunks_per_state} per determinant")
-    dest = packed_owners(keys, chunks_per_state, size)
-    n = len(dest)
-    # Stable, so queries keep their relative order inside each destination bucket and the
-    # packed layout matches the per-destination counts below. (16-bit keys: numpy's stable sort is then linear.)
-    order = np.argsort(dest.astype(np.int16) if size < 2**15 else dest, kind="stable")
-    send_counts = np.bincount(dest, minlength=size).astype(np.int64) if n else np.zeros(size, dtype=np.int64)
-    send_buf = keys.reshape(-1, chunks_per_state)[order].ravel()
+    owners = packed_owners(keys, chunks_per_state, comm.size)
+    return ask_owners(
+        comm,
+        owners,
+        keys.reshape(len(owners), chunks_per_state),
+        lambda asked: np.asarray(resolve(asked.reshape(-1)), dtype=np.int64),
+    )
 
-    recv_counts = np.empty(size, dtype=np.int64)
+
+def _received_counts(comm, send_counts):
+    recv_counts = np.empty(comm.size, dtype=np.int64)
     comm.Alltoall(send_counts, recv_counts)
+    return recv_counts
 
-    # One symmetric neighbourhood serves both legs: whoever I query answers me, so the
-    # forward graph's destinations are the return leg's sources and vice versa. Ranks that
-    # appear in only one direction contribute a zero count in the other.
-    neighbors = [r for r in range(size) if send_counts[r] > 0 or recv_counts[r] > 0]
-    s_cnt = np.array([send_counts[r] for r in neighbors], dtype=np.int64)
-    r_cnt = np.array([recv_counts[r] for r in neighbors], dtype=np.int64)
-    s_dsp = np.concatenate(([0], np.cumsum(s_cnt[:-1]))) if s_cnt.size else np.zeros(0, dtype=np.int64)
-    r_dsp = np.concatenate(([0], np.cumsum(r_cnt[:-1]))) if r_cnt.size else np.zeros(0, dtype=np.int64)
 
-    recv_buf = np.empty(int(r_cnt.sum()) * chunks_per_state, dtype=np.uint64)
-
-    graph_comm = comm.Create_dist_graph_adjacent(neighbors, neighbors, reorder=False)
-    with collective_finally(comm, graph_comm.Free):  # never from the garbage collector
-        w = chunks_per_state * 8
-        graph_comm.Neighbor_alltoallv(
-            [send_buf, s_cnt * w, s_dsp * w, MPI.BYTE],
-            [recv_buf, r_cnt * w, r_dsp * w, MPI.BYTE],
-        )
-        answers = np.ascontiguousarray(resolve(recv_buf), dtype=np.int64)
-        if answers.shape[0] != int(r_cnt.sum()):
-            raise ValueError(
-                f"resolve returned {answers.shape[0]} answers for {int(r_cnt.sum())} received determinants"
-            )
-        back = np.empty(n, dtype=np.int64)
-        graph_comm.Neighbor_alltoallv(
-            [answers, r_cnt * 8, r_dsp * 8, MPI.BYTE],
-            [back, s_cnt * 8, s_dsp * 8, MPI.BYTE],
-        )
-
-    result = np.empty(n, dtype=np.int64)
-    result[order] = back
-    return result
+def _send_rows(comm, array, send_counts, recv_counts):
+    """The rows this rank receives of ``array``, whose rows are ordered by destination. **Collective.**"""
+    array = np.ascontiguousarray(array)
+    out = np.empty((int(recv_counts.sum()), *array.shape[1:]), dtype=array.dtype)
+    row = MPI.BYTE.Create_contiguous(int(array.dtype.itemsize * np.prod(array.shape[1:], dtype=np.int64))).Commit()
+    comm.Alltoallv([array, send_counts, row], [out, recv_counts, row])
+    row.Free()
+    return out
 
 
 def exchange_rows(comm, send_counts, *arrays):
@@ -449,16 +259,8 @@ def exchange_rows(comm, send_counts, *arrays):
     data that goes from every rank to about every other, as what is spread by a hash does. **Collective on** ``comm``.
     """
     send_counts = np.asarray(send_counts, dtype=np.int64)
-    recv_counts = np.empty(comm.size, dtype=np.int64)
-    comm.Alltoall(send_counts, recv_counts)
-    received = []
-    for array in map(np.ascontiguousarray, arrays):
-        out = np.empty((int(recv_counts.sum()), *array.shape[1:]), dtype=array.dtype)
-        row = MPI.BYTE.Create_contiguous(int(array.dtype.itemsize * np.prod(array.shape[1:], dtype=np.int64))).Commit()
-        comm.Alltoallv([array, send_counts, row], [out, recv_counts, row])
-        row.Free()
-        received.append(out)
-    return received
+    recv_counts = _received_counts(comm, send_counts)
+    return [_send_rows(comm, array, send_counts, recv_counts) for array in arrays]
 
 
 def graph_alltoall_block(
