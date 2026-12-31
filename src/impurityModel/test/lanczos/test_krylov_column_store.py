@@ -3,9 +3,10 @@
 Appending a block must not copy the whole basis (``doc/plans/trlm_krylov_store_quadratic_copies.md``), and a restarted
 solve must hold the basis once. These tests pin the contract: the stored columns are exactly the appended ones, in
 order; the basis is a view (no per-block copy), and products against it are bit-identical to products against a
-contiguous copy; the buffer grows correctly past its capacity; ``rotate`` puts combinations of the columns in their
-place without a second array; ``project`` is one Gram-Schmidt pass that also yields the pre-projection overlaps; and a
-restarted solve stays in the buffer its first sweep has filled.
+contiguous copy; the buffer changes its size, and ``rotate`` puts combinations of the columns in their place, without
+holding the columns twice; ``project`` is one Gram-Schmidt pass that also yields the pre-projection overlaps; and a
+restarted solve stays in the buffer its first sweep has filled, takes the memory it is priced at when its window turns
+out wider, and gives the buffer to its result.
 """
 
 import tracemalloc
@@ -16,7 +17,10 @@ import scipy.sparse as sps
 
 from impurityModel.ed import trlm as trlm_module
 from impurityModel.ed.BlockLanczosCore import DenseKrylovStore, block_lanczos
-from impurityModel.ed.trlm import trlm
+from impurityModel.ed.DistributedSparseMatrix import DistributedSparseMatrix
+from impurityModel.ed.memory_estimate import gs_krylov_blocks, krylov_bytes
+from impurityModel.ed.trlm import Window, trlm
+from impurityModel.test.support.memory import resident_peak
 
 
 def _blocks(rng, n, widths):
@@ -98,25 +102,66 @@ def test_rotating_refuses_what_the_stored_columns_cannot_give(shape):
         store.rotate(np.ones(shape, dtype=complex))
 
 
-def test_reserving_room_keeps_the_columns_and_lets_the_old_buffer_go_first():
+def test_a_rotation_shows_every_part_to_its_check():
     rng = np.random.default_rng(3)
-    rows = 20_000
-    (q,) = _blocks(rng, rows, [2])
-    store = DenseKrylovStore(rows, capacity=10)
+    (q,) = _blocks(rng, 2500, [5])
+    s = rng.standard_normal((5, 2)) + 0j
+    store = DenseKrylovStore(2500, capacity=8)
+    store.append_block(q)
+    seen = []
+
+    def check(rows, combination, product):
+        np.testing.assert_allclose(product, rows @ combination, atol=1e-14)
+        seen.append(rows.copy())
+        return f"part {len(seen)}" if len(seen) > 1 else None
+
+    assert store.rotate(s, check) == "part 2", "the first complaint"
+    np.testing.assert_array_equal(np.concatenate(seen[:2]), q[: sum(map(len, seen[:2]))])
+    np.testing.assert_allclose(store.columns, q @ s, atol=1e-14)
+    assert store.rotate(np.eye(2)) is None
+
+
+@pytest.mark.parametrize("rows", [0, 1, 1023, 1025, 5000])
+@pytest.mark.parametrize("capacity", [3, 7, 40])
+def test_the_columns_survive_a_larger_buffer_and_a_smaller_one(rows, capacity):
+    rng = np.random.default_rng(4)
+    q, more = _blocks(rng, rows, [3, 2])
+    store = DenseKrylovStore(rows, capacity=5)
     store.append_block(q)
     buf = store.columns.base
-    store.reserve(10)
-    assert store.columns.base is buf, "there was room"
-    del buf
-    tracemalloc.start()  # does not see the old buffer, only what comes on top of it
-    try:
-        store.reserve(16)
-        peak = tracemalloc.get_traced_memory()[1]
-    finally:
-        tracemalloc.stop()
-    assert store.columns.base.shape == (rows, 16)
+    store.reserve(capacity)
+    assert (store.columns.base is buf) == (capacity <= 5), "there was room"
+    assert store.columns.base.shape == (rows, max(capacity, 5))
     np.testing.assert_array_equal(store.columns, q)
-    assert peak < 1.01 * (2 + 16) * rows * 16
+    del buf
+    store.append_block(more)
+    out = store.array()
+    np.testing.assert_array_equal(out, np.hstack([q, more]))
+    assert out.flags.c_contiguous and out.base is None and len(store) == 0
+
+
+def test_a_view_of_the_columns_outlives_the_buffer_they_were_in():
+    """The store takes no memory away that somebody else still refers to."""
+    (q,) = _blocks(np.random.default_rng(5), 3000, [4])
+    store = DenseKrylovStore(3000, capacity=6)
+    store.append_block(q)
+    before = store.columns
+    store.reserve(9)
+    between = store.columns
+    out = store.array()
+    for view in (before, between, out):
+        np.testing.assert_array_equal(view, q)
+
+
+def test_a_change_of_size_never_holds_the_columns_twice():
+    rows, k = 100_000, 20
+    column = 16 * rows
+    store = DenseKrylovStore(rows, capacity=k)
+    store.append_block(np.ones((rows, k), dtype=complex))
+    _, more = resident_peak(lambda: store.reserve(k + 10))
+    assert more < 1.3 * 10 * column
+    out, more = resident_peak(store.array)
+    assert more < 0.1 * k * column and out.shape == (rows, k)
 
 
 def test_appending_does_not_alias_the_caller_block():
@@ -180,6 +225,9 @@ def test_a_restarted_solve_allocates_its_krylov_space_once(monkeypatch):
     class Counting:
         """The compiled store, with a record of the buffers it had."""
 
+        def __len__(self):
+            return len(self._store)
+
         def __init__(self, *args, **kwargs):
             self._store = DenseKrylovStore(*args, **kwargs)
             made.append(self._store.columns.base)
@@ -216,4 +264,26 @@ def test_a_restarted_solve_allocates_its_krylov_space_once(monkeypatch):
     assert result.status in ("converged", "continuation_converged")
     assert restarts.count("trlm_restart") >= 2, "the restarts are what would need a second buffer"
     assert len(made) == 1 and seen == made
+    assert result.columns == (m + 1) * p
     np.testing.assert_allclose(result.eigvals, np.linalg.eigvalsh(h.toarray())[:p], atol=1e-8)
+
+
+def test_a_window_wider_than_expected_takes_the_memory_it_is_priced_at():
+    """30 states where one was expected: the solve retains more at every restart, and two blocks of depth come with
+    every block retained. It ends with one Krylov space of the size it reports, and the blocks it works with."""
+    n, p, inside = 60_000, 4, 30  # so that a store is above the 32 MiB from which freed memory goes back at once
+    levels = np.concatenate([np.linspace(0, 0.9, inside), np.linspace(2, 30, n - inside)])
+    rng = np.random.default_rng(8)
+    psi0 = rng.standard_normal((n, p)) + 1j * rng.standard_normal((n, p))
+    h = DistributedSparseMatrix.coerce(sps.diags(levels).tocsr().astype(complex))
+    trlm(psi0[:, :1], h, None, num_wanted=1, max_subspace_blocks=3, tol=1.0)  # the first use sets things up
+    first = gs_krylov_blocks(n, p, 1)
+    window = Window(max_energy=1.0, deg_tol=1e-8)
+    result, taken = resident_peak(
+        lambda: trlm(psi0, h, None, num_wanted=1, max_subspace_blocks=first, tol=1e-9, window=window)
+    )
+    assert result.status in trlm_module.STATUS_CONVERGED and result.n_in == inside
+    np.testing.assert_allclose(result.eigvals[:inside], levels[:inside], atol=1e-9)
+    retained = int(np.ceil((inside + 1 + p) / p))
+    assert result.columns == (2 * retained + first - 2) * p > (first + 1) * p
+    assert 0.85 < taken / krylov_bytes(n, result.columns, p) < 1.15

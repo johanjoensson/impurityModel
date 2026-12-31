@@ -77,8 +77,8 @@ survived the whole test suite because every tolerance above the solver was deriv
 
 For a block Krylov space `K` started from `V`, `dim(K ∩ E_λ) <= rank(P_λ V) <= p`: every power of `H` maps the start
 block into `range(P_λ V)`. Depth and restarts do not change it, only width does. `eigensolvers.solve_window` turns this
-into its completeness certificate: a level of which it found fewer copies than the start block could hold is complete;
-one that saturates the block is searched again in the complement.
+into its completeness certificate: it starts from generic vectors, and a level of which it found fewer copies than there
+are of those is complete; one that saturates the block is searched again in the complement.
 
 In floating point a narrow block often finds the missing copies anyway, through rounding: on a cubic d shell a start
 block of one column and one of seven returned the same three-fold ground level. That is luck, not a guarantee.
@@ -99,7 +99,9 @@ block of one column and one of seven returned the same three-fold ground level. 
 ## Krylov store
 
 `SparseKrylovDense` (for `ManyBodyState` blocks, `_krylov_store.pxi`) and `DenseKrylovStore` (for arrays) hold the basis
-as dense columns over the determinants met so far. New columns go into new chunks, so growth never copies the basis.
+as dense columns over the determinants met so far. New columns go into new chunks of the first and into the one buffer
+of the second, which changes its size without ever holding the basis twice. A restarted solve keeps using its buffer, and
+its result takes it over.
 `reort()` is **collective**: one `Allreduce` of the `(columns, p)` overlaps per pass, on every rank, also on one without
 rows (`test_krylov_store.py::test_store_reort_mpi_matches_serial_and_handles_empty_rank`).
 

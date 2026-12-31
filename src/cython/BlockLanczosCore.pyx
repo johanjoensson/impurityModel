@@ -17,6 +17,7 @@ directly (no per-call imports on the hot path).
 import time as _time
 import numpy as np
 cimport numpy as np
+from cpython.ref cimport Py_REFCNT
 from scipy.linalg.cython_blas cimport zgemm
 import scipy.linalg as la
 import scipy.sparse as sps

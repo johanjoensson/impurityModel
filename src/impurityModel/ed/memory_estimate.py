@@ -18,14 +18,8 @@ Two per-rank scaling regimes matter (see ``doc/architecture_overview.md``):
 
 * the sparse (hash-distributed) kernels hold ``~n_dets / ranks`` determinants per
   rank, so per-rank memory shrinks with the communicator size;
-* the array block-Lanczos kernel's matvec (``BlockLanczosCore.pyx`` / ``_block_ops.pxi``'s
-  ``block_apply``) used to replicate the full ``(global_N, block_width)`` product on every
-  rank; since the row-chunked reduce-scatter fix (``doc/plans/dc_smo_performance.md``) it
-  is bounded by ``max(counts, over ranks) * block_width`` instead, so this term now shrinks
-  with rank count like the others. ``block_width`` itself is bounded at every call site via
-  :func:`resolve_gs_block_width` when ``GS_MAX_BLOCK_WIDTH`` (Phase 4) is set; unset, it falls
-  back to a placeholder (see :func:`estimate_gs_peak_bytes`'s docstring) and, at production
-  widths, the retained dense Krylov term dominates instead.
+* the projected matrix of an eigensolve is whole on every rank, and so are the buffers of a product
+  with the stored matrix up to a bound (``GS_MATVEC_EXCHANGE_BYTES``).
 
 Only the ground state is sized beforehand. A Green's-function unit grows until it has converged or the memory is
 used up (``gf_primitives.SupportDecisions``); a price is put on it only to choose how many units run side by side
@@ -81,25 +75,10 @@ _UNMEASURED_SELECTION_FANOUT = 40
 #: above SrMnO3's measured 6.4 (and raw connectivity 41). Replaced by
 #: :func:`impurityModel.ed.gs_connectivity.measure_gs_connectivity` wherever an operator exists.
 _UNMEASURED_NNZ_PER_STATE = 100
-# Per (determinant, reference-column) pair, the CIPSI selection round's own temporaries
-# (`CIPSISolver._apply_block_and_redistribute`, `_candidates_of`,
-# `_score_candidates`) hold at once, summed from the arrays that survive Phase 2's rewrite
-# (`doc/plans/dc_smo_memory.md`): the redistributed H|psi_ref> block and the derived coupling
-# matrix `overlaps` (complex128, 16 B each -- roughly equal-sized and briefly coexistent, so
-# counted as 2x16), the Epstein-Nesbet denominator `de` (float64, 8 B) and numerator `de2`
-# (float64, 8 B -- was complex128 before the dtype fix Phase 2 also made) and the `>1e-12` mask
-# (bool, 1 B). A round now holds these for a few states at a time (`cipsi_solver._STATES_AT_ONCE`),
-# which this constant does not know -- see `estimate_gs_peak_bytes`'s `selection_bytes` term.
-#
-# 50 is derived from these array sizes, not fitted to a VmHWM measurement: the pre-Phase-2
-# round trip this replaced measured 80-170 B/pair end to end (see the growth-cycle fit in
-# `doc/plans/dc_smo_memory.md`), and summing what Phase 2 actually removed --
-# `ManyBodyState.to_states`/`from_states`'s ~72 B/pair key-copy round trip, `de2_abs`'s 8 B/pair,
-# the group-stack's up to 8 B/pair, and the 8 B/pair the complex-to-float `de2` fix recovers --
-# against that range lands close to 50, not further out at the sweep's own uncertainty. A clean
-# controlled sweep (isolating this term the way `doc/plans/truncation_reliability.md`'s VmHWM
-# sweep isolated `_PY_BASIS_OVERHEAD_BYTES`) should replace this once cluster time allows it.
+#: What a CIPSI selection round holds for every determinant it reaches and every reference state it scores at once
+#: (``cipsi_solver._STATES_AT_ONCE``, :data:`_SELECTION_STATES`): couplings, energies, the scores before and after.
 _SELECTION_BYTES_PER_PAIR = 50
+_SELECTION_STATES = 4
 # Per-local-determinant cost of a ``Basis`` over and above ``bytes_per_determinant``, so that
 # ``bytes_per_determinant(nso) + _PY_BASIS_OVERHEAD_BYTES`` is the whole basis term.
 #
@@ -308,95 +287,57 @@ def bytes_per_determinant(n_spin_orbitals):
     return _FLAT_MAP_ENTRY_BYTES + _key_heap_bytes(n_spin_orbitals)
 
 
-#: The pre-Phase-4 coupled-regime assumption ``num_wanted ~= _GS_COUPLED_NUM_WANTED_RATIO *
-#: block_width`` (``cipsi_solver.expand``'s ``num_wanted = 2 * len(psi_refs)`` against
-#: ``block_width = len(psi_refs) + 1``, true only while ``GS_MAX_BLOCK_WIDTH`` is unset). A
-#: single source of truth for both :func:`gs_krylov_bytes`'s default and
-#: :func:`log_memory_budget`'s warning message, so the two cannot silently drift apart.
-_GS_COUPLED_NUM_WANTED_RATIO = 2
-
-
+#: Krylov depth, in blocks of two vectors, of a solve for the lowest state alone (``eigensolvers.solve_lowest``).
+LOWEST_KRYLOV_BLOCKS = 24
+_LOWEST_BLOCK = 2
 #: The thermal window solve's shape, which the ground state's second phase is priced with. Each mirrors
 #: a constant of the solve itself and a test pins the pair: ``cipsi_solver._EIGENSTATE_PAD`` (retention
-#: requested beyond the states found) and ``_MIN_RANDOM_COLUMNS`` (generic columns in the start block).
+#: requested beyond the states found), ``_MIN_RANDOM_COLUMNS`` (the fewest columns of a start block) and
+#: ``sector_solver._MOST_COPIES`` (the most copies of a level the first start block is made for).
 _WINDOW_EIGENSTATE_PAD = 10
 _WINDOW_RANDOM_COLUMNS = 4
-#: Blocks a window solve holds besides the Krylov space itself (:func:`gs_krylov_bytes`): the residual, the last two
-#: blocks, the product and the factorization's copies. Measured from the resident set of solves with blocks of 4 to 17,
-#: in the first sweep as after a restart: 5 to 7.
-_KRYLOV_WORK_BLOCKS = 7
+_WINDOW_COPIES = 31
+#: Blocks a solve holds besides its Krylov space (:func:`krylov_bytes`): the last two blocks, the product and the
+#: factorization's copies. Measured from the resident set of solves with blocks of 4 to 17, in the first sweep as after
+#: a restart: 5 to 7 with the residual, which has its place in the Krylov space.
+_KRYLOV_WORK_BLOCKS = 6
 
 
 def gs_krylov_blocks(n_dets, block_width, num_wanted):
     """Krylov depth, in blocks, of a ground-state window solve that starts by retaining ``num_wanted`` vectors.
 
-    The single definition: :func:`impurityModel.ed.eigensolvers.solve_window` sizes its subspace with it
-    and :func:`gs_krylov_bytes` prices the retained store with it, so the estimate cannot drift from
-    the solve. ``k = ceil(num_wanted / p)`` blocks are retained across a restart and ``3k + 20`` more are
-    built after them, bounded by what the basis can hold (``n_dets // p - 1`` blocks, since the sweep
-    needs room for a trailing residual). A window wider than ``num_wanted`` grows the retained set at a
-    restart head; that growth is not priced here.
+    ``k = ceil(num_wanted / p)`` blocks are kept over a restart, and as many again and eight more are built after them,
+    bounded by what the basis can hold (``n_dets // p - 1`` blocks, since the sweep needs room for a trailing residual).
+    A solve that finds more states in its window keeps this proportion (:func:`~impurityModel.ed.trlm.trlm`).
+
+    Measured on a ground-state matrix of NiO (20,000 determinants, blocks of 4) with 22 and 122 states in the window:
+    ``4 k + 20`` blocks, twice the memory, take a tenth fewer products with the matrix and more time; with ``k + 8`` the
+    solve for 122 states does not converge.
     """
     p = max(1, block_width)
     k = ceil(max(1, num_wanted) / p)
-    return max(k + 1, min(4 * k + 20, max(2, n_dets // p - 1)))
+    return max(k + 1, min(2 * k + 8, max(2, n_dets // p - 1)))
 
 
-def gs_krylov_bytes(n_dets, n_local, block_width, num_wanted=None):
-    """Bytes a rank with ``n_local`` of ``n_dets`` determinants needs for the vectors of a ground-state solve.
+def krylov_bytes(n_local, columns, block_width):
+    """Bytes a rank with ``n_local`` determinants needs for a solve that has room for ``columns`` Krylov vectors.
 
-    The Krylov space of :func:`gs_krylov_blocks` blocks, which is held once, the blocks the solve works with
-    (:data:`_KRYLOV_WORK_BLOCKS`), and the projected matrix with its eigenvectors, which every rank has whole.
-    ``num_wanted`` is the initial retention the solve is asked for; ``None`` assumes ``2 * block_width``, the
-    relationship that holds while it tracks the block width 1:1 (``GS_MAX_BLOCK_WIDTH`` unset).
-    """
-    p = max(1, block_width)
-    nw = _GS_COUPLED_NUM_WANTED_RATIO * p if num_wanted is None else num_wanted
-    blocks = gs_krylov_blocks(n_dets, p, nw)
-    vectors = n_local * p * (blocks + _KRYLOV_WORK_BLOCKS)
-    return _COMPLEX_BYTES * (vectors + 2 * (p * blocks) ** 2)
+    Those, the blocks the solve works with (:data:`_KRYLOV_WORK_BLOCKS`), and the projected matrix with its
+    eigenvectors, which every rank has whole."""
+    return _COMPLEX_BYTES * (n_local * (columns + _KRYLOV_WORK_BLOCKS * block_width) + 2 * columns**2)
 
 
-def resolve_gs_block_width(default=4):
-    """The ground-state Lanczos block width to size a memory estimate with.
-
-    Returns the configured :data:`config.GS_MAX_BLOCK_WIDTH` cap when set (Phase 4,
-    ``doc/plans/dc_smo_performance.md``); otherwise ``default``, a placeholder -- the real,
-    uncapped width grows with the warm-start manifold (``cipsi_solver.get_eigenvectors``) and
-    has no static bound this function can report honestly. :func:`log_memory_budget` prints a
-    warning on that unset path rather than letting the fallback look like a measured number.
-
-    Parameters
-    ----------
-    default : int
-        Value to return when the knob is unset (the historical ``block_width=4``).
-
-    Returns
-    -------
-    int
-        Block width to feed :func:`estimate_gs_peak_bytes` / :func:`suggest_gs_truncation_threshold`.
-    """
-    configured = config.GS_MAX_BLOCK_WIDTH.get()
-    return default if configured is None else configured
+def gs_krylov_bytes(n_dets, n_local, block_width, num_wanted):
+    """:func:`krylov_bytes` of a window solve on ``n_dets`` determinants that is asked for ``num_wanted`` states."""
+    columns = (gs_krylov_blocks(n_dets, block_width, num_wanted) + 1) * block_width
+    return krylov_bytes(n_local, columns, block_width)
 
 
 def resolve_gs_num_wanted():
-    """Eigenstate count to size a ground-state memory estimate with, or ``None`` when unset.
+    """The number of eigenstates the user expects of the ground state (:data:`config.GS_NUM_WANTED`), or ``None``.
 
-    The twin of :func:`resolve_gs_block_width`, and deliberately shaped the same way: it reports
-    the configured :data:`config.GS_NUM_WANTED` and otherwise ``None``, letting
-    :func:`estimate_gs_peak_bytes` fall back to its ``2 * block_width`` assumption and
-    :func:`log_memory_budget` warn that the number is a guess.
-
-    No default is invented here. The kept manifold grows with basis size and saturates at a
-    workload-specific value (measured 44 / 87 / ~105 at 20,000 / 100,000 / 949,834 determinants on
-    SrMnO3), so any constant would silently mis-size every cap it touched; an honest warning beats
-    a confident wrong number. See ``doc/plans/dc_smo_memory.md``.
-
-    Returns
-    -------
-    int or None
-        ``num_wanted`` for :func:`estimate_gs_peak_bytes` / :func:`suggest_gs_truncation_threshold`.
+    There is no default: how many states a window holds grows with the basis (44, 87 and about 105 on SrMnO3 at 20,000,
+    100,000 and 950,000 determinants), and then the number found on the seed is the only one at hand.
     """
     return config.GS_NUM_WANTED.get()
 
@@ -404,32 +345,18 @@ def resolve_gs_num_wanted():
 def estimate_gs_peak_bytes(
     n_dets,
     n_spin_orbitals,
-    block_width=4,
     ranks=1,
     nnz_per_state=_UNMEASURED_NNZ_PER_STATE,
     num_wanted=None,
     selection_fanout=_UNMEASURED_SELECTION_FANOUT,
     window_states=0,
 ):
-    """Predicted per-rank peak bytes of the ground-state (CIPSI + array-kernel) path.
+    """Predicted peak bytes per rank of a ground state on ``n_dets`` determinants.
 
-    Counts the ``Basis`` bookkeeping and the CSR Hamiltonian snapshot (both hash
-    distributed, ~1/ranks per rank), the array kernel's chunked reduce-scatter matvec
-    transient (``_block_ops.pxi``'s ``block_apply``, post row-chunking: bounded by
-    ``max(counts)`` -- the largest single rank's local row/column count under the hash
-    partition, approximated here by the mean ``local``), the
-    retained dense Krylov blocks at the ground-state default ``reort=True``, and the
-    CIPSI selection round's own transient (``selection_bytes`` below).
-
-    The selection term is what this function was missing until
-    ``doc/plans/dc_smo_memory.md``: a production SrMnO3 double-counting search was
-    OOM-killed at a basis this function (pre-fix) predicted needed 2.5 GiB/rank, of a
-    5 GiB/rank budget -- 15-23x too optimistic across every plausible choice of its other
-    inputs, because nothing here charged for ``CIPSISolver.determine_new_Dj``'s own
-    per-cycle arrays (``_apply_block_and_redistribute``'s redistributed ``H|psi_ref>``
-    block, ``_candidates_of``'s coupling matrix, ``_score_candidates``'s
-    Epstein-Nesbet temporaries), which scale with the *raw* candidate connectivity, not
-    with the basis or the stored Hamiltonian this function already counted.
+    The basis and the stored Hamiltonian are spread over the ranks and there throughout. On top of them comes the
+    larger of two phases: a class expansion, whose solves look for one state, and the thermal window on the union of
+    the classes. Each holds the vectors of its solve, the buffers of the product with the matrix (which are chunked over
+    the columns, :class:`~impurityModel.ed.mpi_comm.MatvecExchangePlan`) and what its selection rounds need.
 
     Parameters
     ----------
@@ -437,51 +364,16 @@ def estimate_gs_peak_bytes(
         Global determinant count (the ``truncation_threshold`` being considered).
     n_spin_orbitals : int
         Determinant bit width.
-    block_width : int
-        Lanczos block width (number of sought eigenvectors). Every production call site now
-        resolves this via :func:`resolve_gs_block_width`, which reads the configured
-        ``GS_MAX_BLOCK_WIDTH`` cap (Phase 4) when set. The default ``4`` here is only reached
-        when that knob is unset, in which case it is a placeholder, not a measurement: Phase 0
-        found the real width growing with the determinant cap itself (2-16 at cap 2000,
-        105-315 at the ~1M production cap that crashed), so it has no honest static bound until
-        the knob is set. :func:`log_memory_budget` warns on that path. Also the width
-        ``selection_bytes`` sizes: the selection round's own block width is
-        ``len(psi_ref)``, which tracks this same quantity (see
-        ``cipsi_solver.CIPSISolver.expand``'s warm-start feedback loop).
     ranks : int
         MPI ranks sharing the basis.
-    nnz_per_state : int
-        Stored Hamiltonian elements per basis state (measure on a small run; grows with
-        the number of one-/two-body terms). Not the same quantity as ``selection_fanout``
-        below -- this is the *pruned, stored* matrix; measured 6.4 on SrMnO3 against a raw
-        connectivity of ~41 (``doc/plans/dc_smo_memory.md``), so conflating the two would
-        undercount the selection term by an order of magnitude.
+    nnz_per_state, selection_fanout : float
+        Stored elements per determinant, and the determinants a selection round reaches per determinant of the basis,
+        before anything is discarded (:class:`~impurityModel.ed.gs_connectivity.GsConnectivity` measures both).
     num_wanted : int, optional
-        Forwarded to :func:`gs_krylov_bytes`; ``None`` assumes ``2 * block_width`` (the
-        pre-Phase-4 coupled regime -- still the best available default even when
-        ``GS_MAX_BLOCK_WIDTH`` caps ``block_width``, since ``num_wanted`` is *not* capped by that
-        knob and has no static bound tighter than ``n_dets`` itself; substituting ``n_dets`` here
-        turns this term quadratic in ``n_dets`` and makes the estimate useless rather than safe
-        (found by review -- do not reintroduce it). The honest fix is a measured value from the
-        same width sweep that sets ``GS_MAX_BLOCK_WIDTH`` (Phase 0 recorded the real ratio
-        growing to ~30x this default at production scale); pass it here once measured, the same
-        way ``nnz_per_state`` is a measured, not derived, input.
-    selection_fanout : int
-        Candidate determinants a CIPSI selection round connects to, per basis determinant,
-        *before* pruning (see :data:`_UNMEASURED_SELECTION_FANOUT`). Deliberately not threaded
-        through :func:`suggest_gs_truncation_threshold`/:func:`log_memory_budget` yet -- unlike
-        ``nnz_per_state`` and ``num_wanted``, no measured value from a real width sweep exists
-        for it (that sweep needs the multi-rank run ``doc/plans/dc_smo_memory.md`` Phase 1
-        describes); every production call site therefore gets this conservative default,
-        which is deliberately biased toward *over*-predicting the peak -- the failure mode
-        this term exists to close was the model being too optimistic, not too pessimistic.
-
+        States the window is expected to hold, if the user has said so.
     window_states : int
-        States the thermal window solve is expected to hold (``GsConnectivity.window_states``). When
-        positive the estimate is the larger of two phases -- the class expansions (everything above) and
-        the window solve, whose start block is those states plus :data:`_WINDOW_RANDOM_COLUMNS` generic
-        columns (the warm block capped at ``GS_MAX_BLOCK_WIDTH`` when set), retaining
-        ``GS_NUM_WANTED`` or the states plus :data:`_WINDOW_EIGENSTATE_PAD`. ``0`` prices the class expansions
+        States of the seed's lowest level (:class:`~impurityModel.ed.gs_connectivity.GsConnectivity`): the window holds
+        them all, and its start block has one column more. ``0`` and no ``num_wanted`` prices the class expansions
         alone.
 
     Returns
@@ -490,49 +382,25 @@ def estimate_gs_peak_bytes(
         Predicted per-rank peak bytes.
     """
     local = ceil(n_dets / max(1, ranks))
-    basis_bytes = local * (bytes_per_determinant(n_spin_orbitals) + _PY_BASIS_OVERHEAD_BYTES)
-    csr_bytes = local * nnz_per_state * _CSR_BYTES_PER_NNZ
-    # The matvec's reduce-scatter transient, plus the (local, w) result. The send and receive
-    # buffers each hold one row block per neighbour -- degree x local x w complex, both alive at
-    # once -- chunked over columns so neither exceeds GS_MATVEC_EXCHANGE_BYTES
-    # (mpi_comm.MatvecExchangePlan).
+    basis = local * (bytes_per_determinant(n_spin_orbitals) + _PY_BASIS_OVERHEAD_BYTES)
+    matrix = local * nnz_per_state * _CSR_BYTES_PER_NNZ
     # The orbital hash reaches every peer (240 of 240 measured); only the nibble hash's graph is sparse.
     degree_cap = ranks - 1 if config.ROUTING_HASH.get() == "orbital" else _MATVEC_EXCHANGE_DEGREE_DEFAULT
     degree = min(max(ranks - 1, 0), degree_cap)
-    per_buffer = min(config.GS_MATVEC_EXCHANGE_BYTES.get(), degree * local * block_width * _COMPLEX_BYTES)
-    exchange_bytes = 2 * per_buffer
-    replicated_bytes = local * block_width * _COMPLEX_BYTES + exchange_bytes
-    krylov_bytes = gs_krylov_bytes(n_dets, local, block_width, num_wanted)
-    # CIPSI selection round transient (doc/plans/dc_smo_memory.md): `local * selection_fanout`
-    # approximates this rank's local candidate-row count the same way `local * nnz_per_state`
-    # approximates the stored CSR nnz above -- a different, larger quantity (raw connectivity
-    # before pruning), times `block_width` reference columns, times the per-pair cost that
-    # survives Phase 2's rewrite of `_apply_block_and_redistribute` /
-    # `_candidates_of` / `_score_candidates`.
-    # Calibrated against the one-shot apply; the row-chunked default (APPLY_ROW_CHUNKS=4)
-    # holds ~1/2.8 of that on the step that set the constant, so this is now an upper bound
-    # (deliberately: the model's failure mode was optimism).
-    selection_bytes = local * selection_fanout * block_width * _SELECTION_BYTES_PER_PAIR
-    class_phase = basis_bytes + csr_bytes + replicated_bytes + krylov_bytes + selection_bytes
-    if window_states <= 0:
-        return class_phase
-    # The thermal window solve: the same basis and operator, a start block of the window's states plus
-    # generic columns, and the Krylov basis it builds around them.
-    warm = window_states
-    width_cap = config.GS_MAX_BLOCK_WIDTH.get()
-    if width_cap is not None:
-        warm = min(warm, width_cap)
-    p_win = warm + _WINDOW_RANDOM_COLUMNS
-    wanted = num_wanted if num_wanted is not None else window_states + _WINDOW_EIGENSTATE_PAD
-    per_buffer = min(config.GS_MATVEC_EXCHANGE_BYTES.get(), degree * local * p_win * _COMPLEX_BYTES)
-    window_replicated = local * p_win * _COMPLEX_BYTES + 2 * per_buffer
-    window_krylov = gs_krylov_bytes(n_dets, local, p_win, wanted)
-    # The selection round's reference block is the kept manifold, not the Lanczos block: as wide as the
-    # states the caller says it converges (`GS_NUM_WANTED`) or, failing that, the states found on the seed.
-    selection_width = max(window_states, num_wanted or 0)
-    window_selection = local * selection_fanout * selection_width * _SELECTION_BYTES_PER_PAIR
-    window_phase = basis_bytes + csr_bytes + window_replicated + window_krylov + window_selection
-    return max(class_phase, window_phase)
+
+    def phase(width, vectors, states):
+        product = local * width * _COMPLEX_BYTES
+        exchange = 2 * min(config.GS_MATVEC_EXCHANGE_BYTES.get(), degree * product)
+        selection = local * selection_fanout * min(states, _SELECTION_STATES) * _SELECTION_BYTES_PER_PAIR
+        return basis + matrix + product + exchange + vectors + selection
+
+    lowest_columns = _LOWEST_BLOCK * (LOWEST_KRYLOV_BLOCKS + 1)
+    classes = phase(_LOWEST_BLOCK, krylov_bytes(local, lowest_columns, _LOWEST_BLOCK), 1)
+    states = max(num_wanted or 0, window_states)
+    if states <= 0:
+        return classes
+    width = max(_WINDOW_RANDOM_COLUMNS, min(window_states, _WINDOW_COPIES) + 1)
+    return max(classes, phase(width, gs_krylov_bytes(n_dets, local, width, states + _WINDOW_EIGENSTATE_PAD), states))
 
 
 def _connectivity_or_unmeasured(connectivity):
@@ -557,7 +425,6 @@ def log_memory_budget(
     truncation_threshold,
     n_spin_orbitals,
     comm=None,
-    block_width=None,
     nnz_per_state=None,
     verbose=True,
     label="",
@@ -582,9 +449,8 @@ def log_memory_budget(
     n_spin_orbitals : int
         Determinant bit width.
     comm : MPI communicator, optional
-    block_width, gs_num_wanted : int, optional
-        GS sizing inputs; ``None`` reads :func:`resolve_gs_block_width` /
-        :func:`resolve_gs_num_wanted`, as the sizing itself does.
+    gs_num_wanted : int, optional
+        States the window is expected to hold; ``None`` reads :func:`resolve_gs_num_wanted`, as the sizing itself does.
     nnz_per_state : float, optional
         Stored Hamiltonian elements per basis state; ``None`` takes ``connectivity``'s.
     connectivity : GsConnectivity, optional
@@ -605,8 +471,6 @@ def log_memory_budget(
     dict
         ``{"available_per_rank", "gs_peak", "fits"}`` (``gs_peak`` is ``None`` when uncapped).
     """
-    if block_width is None:
-        block_width = resolve_gs_block_width()
     if gs_num_wanted is None:
         gs_num_wanted = resolve_gs_num_wanted()
     connectivity = _connectivity_or_unmeasured(connectivity)
@@ -621,7 +485,6 @@ def log_memory_budget(
         gs = estimate_gs_peak_bytes(
             int(truncation_threshold),
             n_spin_orbitals,
-            block_width,
             ranks,
             nnz_per_state,
             num_wanted=gs_num_wanted,
@@ -641,13 +504,6 @@ def log_memory_budget(
             )
         if not uncapped:
             print(f"{prefix}{connectivity.describe()}.", flush=True)
-        if config.GS_MAX_BLOCK_WIDTH.get() is not None and gs_num_wanted is None and not uncapped:
-            print(
-                f"{prefix}GS_MAX_BLOCK_WIDTH is set but gs_num_wanted was not supplied (GS_NUM_WANTED): the "
-                f"ground-state Krylov term assumes {_GS_COUPLED_NUM_WANTED_RATIO}*block_width eigenstates, which "
-                "under-counts the manifold at production scale.",
-                flush=True,
-            )
     if warn_if_over and not uncapped and not fits and rank == 0:
         print(
             f"{prefix}WARNING determinant cap: the ground-state cap {int(truncation_threshold):,} is predicted to "
@@ -679,7 +535,6 @@ def suggest_gs_truncation_threshold(
     n_spin_orbitals,
     comm=None,
     *,
-    block_width=None,
     gs_num_wanted=None,
     nnz_per_state=None,
     connectivity=None,
@@ -693,15 +548,12 @@ def suggest_gs_truncation_threshold(
     For the ground state alone, so that every driver gets the same cap for the same model: the Green's-function units
     that may follow have a stage and a memory limit of their own.
 
-    ``block_width`` and ``gs_num_wanted`` default to the configured
-    :func:`resolve_gs_block_width` / :func:`resolve_gs_num_wanted`, exactly what every driver and
-    the double-counting search pass, so all of them size the same ground state the same way.
+    ``gs_num_wanted`` defaults to :func:`resolve_gs_num_wanted`, which is what every driver and the double-counting
+    search take, so all of them size the same ground state the same way.
     ``connectivity`` (:class:`~impurityModel.ed.gs_connectivity.GsConnectivity`) carries the two inputs
     that belong to the model: stored elements per determinant and the selection fan-out. ``None`` is
     the SrMnO3 constants, for callers with no operator.
     """
-    if block_width is None:
-        block_width = resolve_gs_block_width()
     if gs_num_wanted is None:
         gs_num_wanted = resolve_gs_num_wanted()
     nnz_per_state, selection_fanout, window_states = _connectivity_inputs(
@@ -715,7 +567,6 @@ def suggest_gs_truncation_threshold(
             estimate_gs_peak_bytes(
                 n,
                 n_spin_orbitals,
-                block_width,
                 ranks,
                 nnz_per_state,
                 num_wanted=gs_num_wanted,

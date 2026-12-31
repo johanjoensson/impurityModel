@@ -34,6 +34,7 @@ from impurityModel.ed.memory_estimate import (
     emit_memory_warning,
     format_bytes,
     gs_krylov_bytes,
+    krylov_bytes,
     memory_warnings_quiet,
 )
 from impurityModel.ed.node_memory import (
@@ -282,7 +283,7 @@ def _manifold_request(n_kept, prev_kept):
     """How many eigenstates one CIPSI cycle should ask the eigensolver to retain initially.
 
     The *request*, not the kept count, sizes the eigensolver (:func:`~impurityModel.ed.memory_estimate.gs_krylov_blocks`
-    turns it into roughly ``4 * num_wanted`` Krylov columns), so it is what the last cycle kept plus room to
+    turns it into about twice as many Krylov vectors), so it is what the last cycle kept plus room to
     grow at twice the rate it last grew at, floored at :data:`_EIGENSTATE_PAD`. An undershoot costs nothing
     but a restart: the window solve grows its retention on demand.
 
@@ -459,14 +460,15 @@ class CIPSISolver:
     def __init__(self, basis: Basis):
         self.basis = basis
         self.psi_refs = None
-        #: Latest :class:`~impurityModel.ed.eigensolvers.EigenResult`, and the random-column width the next solve uses
-        #: (adapted to the largest multiplicity seen).
+        #: Latest :class:`~impurityModel.ed.eigensolvers.EigenResult`, and how many columns the next window solve starts
+        #: from: one more than the copies of the widest level seen (:meth:`expect_window` before there was a solve).
         self.eig: EigenResult | None = None
         self.n_random = _MIN_RANDOM_COLUMNS
-        #: The width of the manifold the previous window solve was warm-started from (``None``: no history),
-        #: for the growth margin of the next request (:func:`_manifold_request`). ``expand`` resets it.
+        self._expected_states = 0
+        #: How many states the window solve before the last has kept (``None``: no history), for the growth margin of
+        #: the next request (:func:`_manifold_request`). ``expand`` resets it.
         self._prev_kept: int | None = None
-        #: Bytes per rank of the last window solve's Krylov store (:meth:`_krylov_bytes`); 0 after any other solve.
+        #: Bytes per rank that the last window solve took for its vectors; 0 after any other solve.
         self._krylov_held = 0
         # Diagnostics of the latest candidate selection / basis truncation (see
         # determine_new_Dj / truncate); None until the corresponding event happens.
@@ -1170,7 +1172,8 @@ class CIPSISolver:
             if measuring:
                 p_now = _psi_ref_width(psi_refs)
                 p_next = 1 if lowest else _manifold_request(p_now, self._prev_kept)
-                krylov_per_det = 0 if lowest else self._krylov_bytes(p_now, p_next) / old_size
+                krylov = 0 if lowest else gs_krylov_bytes(old_size, self._n_local_mean, self.n_random, p_next)
+                krylov_per_det = krylov / old_size
                 largest_solve = solves.largest_basis(old_size, krylov_per_det)
                 if guard.threshold <= max(largest_solve, old_size):
                     largest_solve = np.inf  # the cap keeps the basis small enough; at the cap it does not grow
@@ -1542,32 +1545,24 @@ class CIPSISolver:
         _trace_note("h_matrix_nnz", nnz=int(H_mat.nnz), n=int(H_mat.shape[0]))
         return H_mat
 
-    def _warm_columns(self, psi_refs, width=None):
-        """The lowest ``GS_MAX_BLOCK_WIDTH`` (or ``width``) columns of ``psi_refs``, distributed ``(n_local, w)``.
-
-        ``psi_refs`` is energy-ordered ascending, so the lowest states are kept: the ones a restart is
-        most likely to need again. Empty (zero columns) when there is no warm block.
-        """
-        if psi_refs is None:
+    def _start_vector(self, psi_refs):
+        """The lowest of ``psi_refs``, distributed ``(n_local, 1)``; ``(n_local, 0)`` when there is none."""
+        if psi_refs is None or not _psi_ref_width(psi_refs):
             return np.zeros((len(self.basis.local_basis), 0), dtype=complex)
-        cap = config.GS_MAX_BLOCK_WIDTH.get() if width is None else width
-        if isinstance(psi_refs, ManyBodyState):
-            block = psi_refs if cap is None or psi_refs.width <= cap else psi_refs.select(list(range(cap)))
-            states = block.to_states()
-        else:
-            states = list(psi_refs)[:cap] if cap is not None else list(psi_refs)
-        if not states:
-            return np.zeros((len(self.basis.local_basis), 0), dtype=complex)
-        return np.ascontiguousarray(build_distributed_vector(self.basis, states).T)
+        lowest = psi_refs.select([0]).to_states() if isinstance(psi_refs, ManyBodyState) else list(psi_refs)[:1]
+        return np.ascontiguousarray(build_distributed_vector(self.basis, lowest).T)
 
-    def _krylov_bytes(self, n_warm, num_wanted):
-        """Bytes per rank that a window solve on the current basis takes for its Krylov vectors and the blocks it works
-        with, warm-started from ``n_warm`` states and asked for ``num_wanted``."""
-        cap = config.GS_MAX_BLOCK_WIDTH.get()
-        width = self.n_random + (n_warm if cap is None else min(n_warm, cap))
-        n_dets = len(self.basis)
-        n_ranks = self.basis.comm.size if self.basis.is_distributed else 1
-        return gs_krylov_bytes(n_dets, n_dets // n_ranks, width, num_wanted)
+    @property
+    def _n_local_mean(self):
+        """Determinants of this basis per rank."""
+        return len(self.basis) // (self.basis.comm.size if self.basis.is_distributed else 1)
+
+    def expect_window(self, states, copies):
+        """Prepare the first window solve for ``states`` states, of which ``copies`` share a level.
+
+        Later solves go by what the one before has found."""
+        self._expected_states = int(states)
+        self.n_random = max(_MIN_RANDOM_COLUMNS, int(copies) + 1)
 
     def _eig_scale(self):
         """Energies whose magnitude sets the degeneracy tolerance's roundoff term (the last result's)."""
@@ -1594,14 +1589,13 @@ class CIPSISolver:
         (:func:`~impurityModel.ed.eigensolvers.solve_lowest`), one window solve for ``Within``
         (:func:`~impurityModel.ed.eigensolvers.solve_window`). Below it a dense diagonalization.
         Both branches cut with :func:`_energy_cut_indices`, which never bisects a degenerate
-        manifold, so a group straddling the window edge is kept whole whichever branch ran. The
-        window solve's initial retention is derived from the warm block and the
-        previous call's (see :func:`_manifold_request`); it grows as the window demands.
+        manifold, so a group straddling the window edge is kept whole whichever branch ran.
 
-        ``psi_refs``, if given, warm-starts the solve (its lowest ``GS_MAX_BLOCK_WIDTH`` columns for
-        ``Within``, its lowest column for ``Lowest``); generic hash-seeded columns are always added,
-        so every charge sector stays reachable from the start block. This method never reads or
-        writes ``self.psi_refs``.
+        ``psi_refs``, if given, are the states of an earlier solve. ``Lowest`` starts from the first of them and a
+        generic vector, so every charge sector stays reachable. For ``Within`` only their number counts: the solve
+        first retains as many states and some more (:func:`_manifold_request`), and further ones as the window
+        demands; it always starts from generic vectors (:func:`~impurityModel.ed.eigensolvers.solve_window`). This
+        method never reads or writes ``self.psi_refs``.
 
         ``reuse_last=True`` returns the states of the previous solve instead of solving again when
         that solve was certified, ran on the current determinant set (``Basis.generation``) and
@@ -1633,7 +1627,7 @@ class CIPSISolver:
         if lowest:
             num_wanted = 1
         elif psi_refs is None:
-            num_wanted = 10
+            num_wanted = self._expected_states + _EIGENSTATE_PAD
             self._prev_kept = None
         else:
             # `.width`, not `len()`: len() on a block is its rank-local ROW count, which would make
@@ -1663,7 +1657,7 @@ class CIPSISolver:
             elif lowest:
                 eig = self._solve_lowest(H, h_matrix, slaterWeightMin, psi_refs, serial=self.basis.size < dense_cutoff)
             else:
-                eig = self._solve_window(H, h_matrix, manifold, num_wanted, slaterWeightMin, psi_refs)
+                eig = self._solve_window(H, h_matrix, manifold, num_wanted, slaterWeightMin)
             assert eig is not None
             e_ref, psi_refs_arr = eig.e, eig.vecs
             valid_idx = None
@@ -1767,7 +1761,7 @@ class CIPSISolver:
         # Collective, and first so that `or` never skips it: every rank reaches this solve.
         serial = self._allreduce_sum(int(getattr(H_mat, "p_nnz", lambda: H_mat.nnz)())) <= LOWEST_SERIAL_NNZ or serial
         hashes = self.basis.packed_keys().hashes()
-        warm = self._warm_columns(psi_refs, width=1)
+        warm = self._start_vector(psi_refs)
         _trace_note("eigensolve_block_width", p=int(warm.shape[1] + 1), num_wanted=1)
         with _trace_timed("eigensolve", n=len(self.basis), window=0.0):
             eig = solve_lowest(
@@ -1787,25 +1781,22 @@ class CIPSISolver:
         self.eig = eig
         return eig
 
-    def _solve_window(self, H, h_matrix, manifold, num_wanted, slaterWeightMin, psi_refs) -> EigenResult:
+    def _solve_window(self, H, h_matrix, manifold, num_wanted, slaterWeightMin) -> EigenResult:
         """One certified window solve on the current basis; records it as ``self.eig``."""
         max_energy = float(manifold.max_energy)
         H_mat = h_matrix if h_matrix is not None else self._build_h_matrix(H)
         hashes = self.basis.packed_keys().hashes()
-        warm = self._warm_columns(psi_refs)
         tol = _eigen_tol(slaterWeightMin)
         # The degeneracy tolerance is a function of the eigenvalues, which the solve is about to find:
         # use the previous result's scale when there is one, else the floor, and re-derive from the
         # converged energies below.
         deg_tol = _degeneracy_tol(self._eig_scale(), slaterWeightMin)
-        _trace_note("eigensolve_block_width", p=int(warm.shape[1] + self.n_random), num_wanted=int(num_wanted))
-        self._krylov_held = self._krylov_bytes(warm.shape[1], num_wanted)
+        _trace_note("eigensolve_block_width", p=int(self.n_random), num_wanted=int(num_wanted))
         with _trace_timed("eigensolve", n=len(self.basis), window=float(max_energy)):
             eig = solve_window(
                 H_mat,
                 self.basis.comm if self.basis.is_distributed else None,
                 hashes,
-                warm=warm,
                 max_energy=max_energy,
                 deg_tol=deg_tol,
                 tol=tol,
@@ -1818,5 +1809,6 @@ class CIPSISolver:
         eig.generation = self.basis.generation
         eig.manifold = Within(max_energy)
         self.eig = eig
+        self._krylov_held = krylov_bytes(self._n_local_mean, eig.krylov_columns, self.n_random)
         self.n_random = max(_MIN_RANDOM_COLUMNS, eig.max_multiplicity + 1)
         return eig

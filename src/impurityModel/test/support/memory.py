@@ -3,6 +3,7 @@
 import io
 
 import numpy as np
+import pytest
 
 from impurityModel.ed import gf_units, node_memory
 from impurityModel.ed.node_memory import MemoryLimit
@@ -38,6 +39,18 @@ class PretendProcess:
             return open(path, *args)
         self.high = self._held
         return io.StringIO()
+
+
+def resident_peak(run):
+    """``(result, bytes)`` of ``run()``: how much more memory this process has in use at its peak than before.
+
+    Memory that is allocated and never touched does not count, as it does not for the kernel."""
+    node_memory.release_freed_heap()  # else what was freed earlier is used again, and nothing grows
+    held = node_memory.current_rss_bytes()
+    if node_memory.reset_peak_rss() is None:
+        pytest.skip("the peak of the resident memory cannot be reset here")
+    result = run()
+    return result, node_memory.peak_rss_bytes() - held
 
 
 def stage_may_take(monkeypatch, growth, module=gf_units):

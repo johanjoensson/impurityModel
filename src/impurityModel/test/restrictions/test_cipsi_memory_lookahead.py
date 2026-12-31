@@ -23,11 +23,12 @@ from mpi4py import MPI
 
 from impurityModel.ed import cipsi_solver, mpi_comm
 from impurityModel.ed.cipsi_budget import MemoryGuard, SolveMemory
-from impurityModel.ed.cipsi_solver import CIPSISolver, _memory_growth_bound
+from impurityModel.ed.cipsi_solver import CIPSISolver, _manifold_request, _memory_growth_bound
 from impurityModel.ed.eigensolvers import Within
 from impurityModel.ed.groundstate import GS_DE2_MIN
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, SlaterDeterminant
+from impurityModel.ed.memory_estimate import gs_krylov_bytes
 from impurityModel.ed.node_memory import MemoryLimit
 from impurityModel.test.support.comms import COMMS
 from impurityModel.test.support.cubic_d_shell import cubic_d_shell
@@ -177,27 +178,29 @@ def test_the_krylov_store_of_the_next_solve_is_priced_on_its_own():
 
 
 def test_a_window_solve_takes_the_krylov_bytes_it_is_priced_at(monkeypatch):
-    """One copy of its Krylov space and the blocks it works with, for a solve that starts from the states of the last
-    cycle and has to restart."""
+    """What a solve has held is known from the columns it reports. The next one, with as many states, takes as much."""
     _h, h_op, impurity, baths = cubic_d_shell(n_bath_sets=1)
     basis = Basis(impurity, baths, nominal_impurity_occ={0: 7}, comm=None, verbose=False)
     basis.add_states([_det(set(range(20)) - set(empty)) for empty in itertools.combinations(range(20), 3)])
-    solver, real, taken = CIPSISolver(basis), cipsi_solver.solve_window, []
+    solver, real, peaks = CIPSISolver(basis), cipsi_solver.solve_window, []
 
     def measured(*args, **kwargs):
         tracemalloc.start()
         try:
             result = real(*args, **kwargs)
-            taken.append(tracemalloc.get_traced_memory()[1] / solver._krylov_held)
+            peaks.append(tracemalloc.get_traced_memory()[1])
         finally:
             tracemalloc.stop()
         return result
 
     monkeypatch.setattr(cipsi_solver, "solve_window", measured)
-    states = None
+    states, held = None, []
     for _ in range(2):
         _es, states = solver.get_eigenvectors(h_op, Within(0.02), dense_cutoff=1, psi_refs=states)
-    assert 0.6 < taken[1] < 1.1
+        held.append(solver._krylov_held)
+    wanted = _manifold_request(states.width, states.width)
+    assert held[1] == gs_krylov_bytes(len(basis), len(basis), solver.n_random, wanted)
+    assert 0.8 < peaks[1] / held[1] < 1.25  # with so few determinants the pieces a rotation works on count
 
 
 def test_only_a_measured_round_makes_its_bound_the_cap():

@@ -195,9 +195,9 @@ of the basis, and the recurrence continues behind them (thick-restart Lanczos [1
 What the ground-state stage needs is every state inside the thermal window (section 2.4), and
 that raises a question no residual answers: is a level complete? A block of $p$ start vectors
 can find at most $p$ copies of an exactly degenerate level, however well those copies are
-converged. The window solver therefore adds random columns to the start block and accepts a
-level only when fewer copies came out than the block could have held; otherwise it solves again
-with a wider block (`eigensolvers.solve_window`).
+converged. The window solver therefore starts from generic vectors, one more than the copies it
+expects, and accepts a level only when fewer copies came out than the block could have held;
+otherwise it goes on searching outside the states it has found (`eigensolvers.solve_window`).
 
 One principle recurs throughout this document: **rank and breakdown are different questions at
 different scales**. Whether a block's columns are linearly dependent (deflate the direction)

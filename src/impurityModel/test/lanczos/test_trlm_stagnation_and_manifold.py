@@ -120,10 +120,10 @@ def test_stagnation_does_not_fire_on_a_solve_that_converges(monkeypatch):
     monkeypatch.setattr(trlm_mod, "STAGNATION_FACTOR", 10.0)
 
     h, exact = _split_spectrum()
-    eigvals, _, status, _ = _run(h, num_wanted=3, tol=1e-10, num_converge=3, max_restarts=100)
+    result = _run(h, num_wanted=3, tol=1e-10, num_converge=3, max_restarts=100)
 
-    assert status == "converged"
-    assert np.allclose(np.sort(eigvals.real)[:3], exact[:3], atol=1e-8)
+    assert result.status == "converged"
+    assert np.allclose(np.sort(result.eigvals.real)[:3], exact[:3], atol=1e-8)
 
 
 def test_monitor_stops_on_a_plateau():

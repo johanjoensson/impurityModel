@@ -51,7 +51,6 @@ def test_every_rank_gets_the_same_numbers():
 
 def test_the_measured_connectivity_sizes_the_cap_and_the_log_says_so(monkeypatch, capsys):
     monkeypatch.setattr(me, "settle_memory_limit", lambda comm: MemoryLimit(1, free=5 * 2**30, growth=5 * 2**29))
-    monkeypatch.delenv("GS_MAX_BLOCK_WIDTH", raising=False)
     measured = GsConnectivity(nnz_per_state=12.0, selection_fanout=4.0, probe_dets=15_000, seed_dets=100, seconds=0.5)
     called = []
 

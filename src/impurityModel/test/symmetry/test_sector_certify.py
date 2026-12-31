@@ -1048,6 +1048,53 @@ def test_a_class_that_holds_two_window_states_makes_the_window_expect_both():
     assert window_deficit([*v, twin], np.array([-1.0, -0.99, -0.98, -0.97]), 0.05, 1) == (4, 4)
 
 
+def test_the_first_window_solve_is_prepared_for_what_the_classes_have_found():
+    """Each class inside the window counts with its levels there and stands for whole multiplets. Classes within their
+    error bars of each other may share a level, whose copies the start block has to exceed."""
+    from dataclasses import replace
+
+    from impurityModel.ed.sector_solver import _MOST_COPIES, expected_window
+
+    v = [_verdict(k, e, 8.0)[1] for k, e in enumerate((-1.0, -1.0 + 5e-6, -0.98, -0.5))]
+    v[0] = replace(v[0], levels=(-1.0, -0.97))
+    _job, leaked = _verdict(4, -0.99, 8.0, stopped=True)
+    v.append(leaked)
+    assert expected_window(v, 0.05, 1) == (4, 2)
+    assert expected_window(v, 0.05, 5) == (20, 10)
+    assert expected_window(v, 0.05, 5, labels={(2, ())}) == (5, 5)
+    assert expected_window(v, 0.05, 40) == (160, _MOST_COPIES)
+    assert expected_window(v, 0.6, 1) == (5, 2)
+
+
+@pytest.mark.mpi
+@pytest.mark.parametrize("cap, widths", [(np.inf, [16]), (700, [11, 6])])
+def test_a_window_of_certified_classes_is_solved_once(monkeypatch, cap, widths):
+    """The 15-fold level of a cubic d6 shell, in one basis or in blocks of 10 and 5 states: the classes tell how many
+    copies there are, so the start block has one column more and no fallback looks for others."""
+    from impurityModel.ed import eigensolvers
+    from impurityModel.ed.eigensolvers import Within
+    from impurityModel.ed.groundstate import solve_sector
+    from impurityModel.test.support.cubic_d_shell import cubic_d_shell
+
+    solves, real = [], eigensolvers.trlm
+
+    def spy(psi0, *args, **kwargs):
+        if kwargs.get("window") is not None:
+            solves.append((psi0.shape[1], kwargs["num_wanted"], kwargs.get("locked") is not None))
+        return real(psi0, *args, **kwargs)
+
+    monkeypatch.setattr(eigensolvers, "trlm", spy)
+    _h, h_op, imp, baths = cubic_d_shell(n_bath_sets=1, real_cubic=True)
+    result = solve_sector(
+        h_op, imp, baths, {0: 6}, tau=0, chain_restrict=False, dense_cutoff=100, manifold=Within(1e-6),
+        comm=MPI.COMM_WORLD if MPI.COMM_WORLD.size > 1 else None, verbose=False, slaterWeightMin=0, de2_min=0,
+        e_pt2_tol=1e-8, truncation_threshold=cap,
+    )  # fmt: skip
+    check = result.solver.manifold_check
+    assert check["certified"] and check["found"] == check["expected"] == 15
+    assert solves == [(width, width - 1 + 10, False) for width in widths]
+
+
 def test_a_class_is_in_the_window_by_its_own_error_bar_not_the_largest_residual_of_another(monkeypatch):
     """Review B2: the window's membership is ``E - E_min <= within + own error``; a loose class elsewhere used to
     widen the margin of every class (``within + max residual``) and admit a class the window does not contain."""

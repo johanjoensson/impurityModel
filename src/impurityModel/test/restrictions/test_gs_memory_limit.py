@@ -51,9 +51,9 @@ def test_a_basis_at_the_cap_is_expected_to_stay_inside_the_limit(monkeypatch, fr
     monkeypatch.setenv("MEMORY_FRACTION", fraction)
     _pretend_node(monkeypatch, 1.3 * GIB, held_gib * GIB)
     policy, _ = me.resolve_cap_policy(None, N_SPIN_ORBITALS, log="never")
-    memory, width = policy.watch(None), me.resolve_gs_block_width()
-    assert memory.held() + me.estimate_gs_peak_bytes(policy.gs, N_SPIN_ORBITALS, width) <= memory.limit
-    assert memory.held() + me.estimate_gs_peak_bytes(policy.gs + 1, N_SPIN_ORBITALS, width) > memory.limit
+    memory = policy.watch(None)
+    assert memory.held() + me.estimate_gs_peak_bytes(policy.gs, N_SPIN_ORBITALS) <= memory.limit
+    assert memory.held() + me.estimate_gs_peak_bytes(policy.gs + 1, N_SPIN_ORBITALS) > memory.limit
     assert memory.limit < (held_gib + 1.3) * GIB, "the kernel's limit"
 
 

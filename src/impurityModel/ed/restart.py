@@ -40,7 +40,6 @@ MORE_MEMORY = 1.25
 #: The environment settings that can change which ground state or double counting is found. The others only change
 #: speed and memory use.
 _KNOBS = (
-    config.GS_MAX_BLOCK_WIDTH,
     config.GS_CERTIFY_MAX_SEED,
     config.GS_RANKING_CAP,
     config.GS_SECTOR_PRUNE,

@@ -271,21 +271,7 @@ GF_RIXS_WIN_CHUNK = Knob(
     serial run gets one unit per eigenstate (maximal locality).""",
 )
 
-# --- Ground state: block-Lanczos width -------------------------------------------------------
-
-GS_MAX_BLOCK_WIDTH = Knob(
-    name="GS_MAX_BLOCK_WIDTH",
-    kind="int",
-    default=None,  # unset = uncapped
-    minimum=1,
-    group="groundstate",
-    doc="""How many states of the previous solve start the next ground-state window solve; random
-    columns come on top. Unset (the default), all of them do. A window that holds many states makes the
-    block wide, and with it the memory for the Krylov vectors: on SrMnO3 the block reached 105 columns at
-    about 1M determinants. With a cap the lowest states are kept. It changes how the window is found, not
-    which states are wanted: the solve still certifies the whole window. `doc/plans/dc_smo_performance.md`
-    (phase 4) has the measurements to repeat for a value.""",
-)
+# --- Ground state ----------------------------------------------------------------------------
 
 GS_CERTIFY_MAX_SEED = Knob(
     name="GS_CERTIFY_MAX_SEED",
@@ -365,7 +351,7 @@ GS_MATVEC_EXCHANGE_BYTES = Knob(
     whole `(global rows - local rows) x width` product -- the several-GiB-per-rank buffer the
     row-chunked reduce-scatter was introduced to remove (`doc/plans/dc_smo_performance.md`). 64 MiB
     is at most +128 MiB per rank, 2.5% of the 5.2 GiB/rank the SrMnO3 double-counting job runs at;
-    the production exchange (`GS_MAX_BLOCK_WIDTH=5`, 28 neighbours) is ~3 MiB and runs in one round,
+    the production exchange (5 columns, 28 neighbours) is ~3 MiB and runs in one round,
     and the exchange is bandwidth-bound so extra rounds cost little down to a few MiB. Clamped at
     1 GiB at the call site so `Neighbor_alltoallv`'s C-int element counts cannot overflow.""",
 )
@@ -476,7 +462,6 @@ KNOBS: dict[str, Knob] = _register(
     IMPMOD_MATVEC_PROF,
     GF_KRYLOV_RECYCLE_MAX_BYTES,
     GF_RIXS_WIN_CHUNK,
-    GS_MAX_BLOCK_WIDTH,
     GS_CERTIFY_MAX_SEED,
     GS_RANKING_CAP,
     GS_SECTOR_PRUNE,
@@ -497,7 +482,7 @@ GROUP_TITLES = {
     "units": "Green's-function work-unit decomposition",
     "rixs-solvers": "RIXS shift-recycling solver tiers",
     "rixs-sampling": "RIXS incoming-energy sampling",
-    "groundstate": "Ground-state block-Lanczos width, matvec exchange and CIPSI selection sizing",
+    "groundstate": "Ground state",
     "double-counting": "Double-counting search",
 }
 

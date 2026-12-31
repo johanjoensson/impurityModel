@@ -4,8 +4,8 @@ import numpy as np
 import pytest
 from mpi4py import MPI
 
-from impurityModel.ed import trlm
-from impurityModel.ed.trlm import CorruptRitzVectors, _ritz_vectors
+from impurityModel.ed.BlockLanczosCore import DenseKrylovStore
+from impurityModel.ed.trlm import CorruptRitzVectors, _damage, _ritz_vectors
 
 
 def _inputs(n=12, d=6, k=3, seed=0):
@@ -15,52 +15,56 @@ def _inputs(n=12, d=6, k=3, seed=0):
     return np.ascontiguousarray(q), np.ascontiguousarray(y[:, :k])
 
 
-def test_sound_vectors_pass_through_unchanged():
-    q, y = _inputs()
-    assert np.array_equal(_ritz_vectors(q, y, "extract", None), q @ y)
+def _store(q):
+    store = DenseKrylovStore(q.shape[0], capacity=q.shape[1] + 2)
+    store.append_block(q)
+    return store
+
+
+@pytest.mark.parametrize("n", [12, 3000])
+def test_sound_vectors_are_the_combined_basis(n):
+    q, y = _inputs(n)
+    store = _store(q)
+    np.testing.assert_allclose(_ritz_vectors(store, y, None), q @ y, atol=1e-14)
+    assert len(store) == 0, "the basis is still held beside the vectors"
 
 
 def test_an_empty_rank_is_sound():
     q, y = _inputs()
-    assert _ritz_vectors(q[:0], y, "extract", None).shape == (0, 3)
+    assert _ritz_vectors(_store(q[:0]), y, None).shape == (0, 3)
 
 
 @pytest.mark.parametrize("value", [np.nan, np.inf, 1e200, 3.0])
-def test_a_wrong_product_from_sound_inputs_blames_the_product(monkeypatch, value):
+def test_a_wrong_product_from_sound_inputs_blames_the_product(value):
     q, y = _inputs()
-
-    def damaged(Q, Y, cutoff):
-        out = Q @ Y
-        out[1, 2] = value
-        return out
-
-    monkeypatch.setattr(trlm, "block_combine", damaged)
-    with pytest.raises(CorruptRitzVectors, match="the matrix product returned wrong values"):
-        _ritz_vectors(q, y, "extract", None)
+    out = q @ y
+    assert _damage(q, y, out) is None
+    out[1, 2] = value
+    assert "the matrix product returned wrong values" in _damage(q, y, out)
 
 
-def test_a_damaged_basis_is_named():
-    q, y = _inputs()
-    q[4, 1] = 1e180
+@pytest.mark.parametrize("row", [4, 2999])
+def test_a_damaged_basis_is_named(row):
+    q, y = _inputs(3000)
+    q[row, 1] = 1e180
     with pytest.raises(CorruptRitzVectors, match="rows of the Lanczos basis were already damaged"):
-        _ritz_vectors(q, y, "extract", None)
+        _ritz_vectors(_store(q), y, None)
 
 
 def test_a_damaged_rotation_is_named():
     q, y = _inputs()
     y[2, 0] = np.nan
     with pytest.raises(CorruptRitzVectors, match="copy of the rotation was already damaged"):
-        _ritz_vectors(q, y, "extract", None)
+        _ritz_vectors(_store(q), y, None)
 
 
 @pytest.mark.mpi
-def test_damage_on_one_rank_raises_on_every_rank(monkeypatch):
+def test_damage_on_one_rank_raises_on_every_rank():
     comm = MPI.COMM_WORLD
     q, y = _inputs(seed=comm.rank)
-    if comm.rank == comm.size - 1:
-        monkeypatch.setattr(trlm, "block_combine", lambda Q, Y, cutoff: np.full((Q.shape[0], Y.shape[1]), np.inf + 0j))
-    expected = (
-        "damaged Ritz vectors on rank" if comm.rank == comm.size - 1 else "another rank holds damaged Ritz vectors"
-    )
+    last = comm.rank == comm.size - 1
+    if last:
+        q[0, 0] = np.inf
+    expected = "damaged Ritz vectors on rank" if last else "another rank holds damaged Ritz vectors"
     with pytest.raises(CorruptRitzVectors, match=expected):
-        _ritz_vectors(q, y, "extract", comm)
+        _ritz_vectors(_store(q), y, comm)

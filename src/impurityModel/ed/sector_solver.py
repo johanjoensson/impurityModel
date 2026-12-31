@@ -350,44 +350,74 @@ def _raise_cap_advice(verdicts, *, widen):
     return f"Raise the determinant cap (truncation_threshold), or {widen}."
 
 
+def _label(verdict):
+    return verdict.job.two_sz, verdict.job.parity
+
+
+def _same_level(below, above):
+    """Whether two classes, the second not lower than the first, are within each other's error bars."""
+    return above.energy - below.energy <= _energy_error(above) + _energy_error(below)
+
+
+def _classes_inside(verdicts, within):
+    """The lowest class, and those in the window by their own error bars, by energy: ``(class, levels it has there)``.
+
+    Classes that leaked into another class's state are left out: their energy is that class's."""
+    finished = [v for v in verdicts if not v.stopped_early] or list(verdicts)
+    lowest = min(finished, key=lambda v: v.energy)
+    inside = []
+    for v in sorted(finished, key=lambda v: v.energy):
+        reach = within + _energy_error(v)
+        if v.energy - lowest.energy <= reach:
+            inside.append((v, max(1, sum(1 for e in v.levels if e - lowest.energy <= reach))))
+    return lowest, inside
+
+
 def window_deficit(verdicts, es, within, lowest_expected):
     """``(found, expected)`` for the whole thermal window, not only its lowest level (review C7).
 
     ``expected`` is a lower bound: the lowest level's bound ``lowest_expected`` plus one state per hard label
-    in every further cluster of distinct class energies inside the window. Classes that leaked into another
-    class's state are left out (their energy is that class's), and a class is in the window by its *own*
-    error bar. Labels are exact, so the states of different labels at one energy are different states; a
+    in every further cluster of distinct class energies inside the window (:func:`_classes_inside`).
+    Labels are exact, so the states of different labels at one energy are different states; a
     class's multiplicity above the lowest level is not read (it is one at least). ``found`` counts the
     eigenvalues within the window. Pure and replicated: no collective.
     """
-    finished = [v for v in verdicts if not v.stopped_early] or list(verdicts)
-    lowest = min(finished, key=lambda v: v.energy)
-    inside = sorted(
-        (v for v in finished if v.energy - lowest.energy <= within + _energy_error(v)), key=lambda v: v.energy
-    )
-    clusters = []  # [last energy, last error, {labels}]
-    for v in inside:
-        label = (v.job.two_sz, v.job.parity)
-        if clusters and v.energy - clusters[-1][0] <= _energy_error(v) + clusters[-1][1]:
-            clusters[-1][2].add(label)
-            clusters[-1][0], clusters[-1][1] = v.energy, _energy_error(v)
+    lowest, inside = _classes_inside(verdicts, within)
+    clusters = []  # the labels of each level
+    for i, (v, _n) in enumerate(inside):
+        if i and _same_level(inside[i - 1][0], v):
+            clusters[-1].add(_label(v))
         else:
-            clusters.append([v.energy, _energy_error(v), {label}])
-    expected = int(lowest_expected) + sum(len(c[2]) for c in clusters[1:])
+            clusters.append({_label(v)})
+    expected = int(lowest_expected) + sum(len(c) for c in clusters[1:])
     # A class that converged its window holds every state of its label there: labels are exact, so the sum over
     # labels of the most any one class of the label found is a bound of its own (the classes of a label may
     # share states, hence the max and not the sum).
     per_label = {}
-    for v in inside:
-        n = max(1, sum(1 for e in v.levels if e - lowest.energy <= within + _energy_error(v)))
-        label = (v.job.two_sz, v.job.parity)
-        per_label[label] = max(per_label.get(label, 0), n)
+    for v, n in inside:
+        per_label[_label(v)] = max(per_label.get(_label(v), 0), n)
     expected = max(expected, sum(per_label.values()))
     es = np.sort(np.real(np.asarray(es, dtype=complex)))
-    top = lowest.energy + within + max((_energy_error(v) for v in inside), default=0.0)
+    top = lowest.energy + within + max((_energy_error(v) for v, _n in inside), default=0.0)
     # The same absolute edge `expected` counts to: `es[0]` can sit below `lowest.energy` once the union is solved.
     found = int(np.count_nonzero(es <= top)) if len(es) else 0
     return found, expected
+
+
+def expected_window(verdicts, within, multiplicity, labels=None):
+    """``(states, copies)``: about how many states the classes put into the window, and how many share a level.
+
+    What the first window solve is prepared for (:meth:`~impurityModel.ed.cipsi_solver.CIPSISolver.expect_window`), and
+    no bound: every class inside counts with each of its levels there, ``multiplicity`` times (the most members a spin
+    multiplet can have, of which a class holds one), and classes within each other's error bars count as one level.
+    With ``labels`` only classes of those hard labels do. Pure and replicated."""
+    _lowest, inside = _classes_inside(verdicts, within)
+    inside = [(v, n) for v, n in inside if labels is None or _label(v) in labels]
+    widest = run = 0
+    for i, (v, _n) in enumerate(inside):
+        run = run + 1 if i and _same_level(inside[i - 1][0], v) else 1
+        widest = max(widest, run)
+    return multiplicity * sum(n for _v, n in inside), min(multiplicity * widest, _MOST_COPIES)
 
 
 def _thermal_union(merged, plan, kept, importance, orbits, cap, max_two_sz, n_orb, verbose):
@@ -477,6 +507,10 @@ def _thermal_union(merged, plan, kept, importance, orbits, cap, max_two_sz, n_or
     return merged, union_cut, cut
 
 
+#: The most copies of a level that a first window solve is prepared for: its start block is one wider.
+_MOST_COPIES = 31
+
+
 def _label_blocks(plan, kept, basis, orbits, parities, n_orb):
     """``(node_of, blocks)``: the blocks the per-label window solve runs in. Collective.
 
@@ -555,6 +589,7 @@ def _solve_window_per_label(
     max_two_sz,
     n_orb,
     verbose,
+    expect,
     group_tol=None,
 ):
     """The thermal window solved one hard label at a time: ``(merged, solver, es, psis, info)``. Collective.
@@ -567,7 +602,7 @@ def _solve_window_per_label(
     One label's solver and basis are alive at a time. ``merged`` holds the window's states only (it is the union of
     the label bases' keys, enough to hold and measure them, not to expand); it may exceed ``cap``. The states are
     those within ``manifold.max_energy`` of the lowest over all labels. ``info`` carries ``labels``,
-    ``certified`` and the per-label ``sizes``.
+    ``certified`` and the per-label ``sizes``. ``expect(labels)`` is :func:`expected_window` of some labels.
     """
     import copy
 
@@ -616,6 +651,7 @@ def _solve_window_per_label(
         solver_l = CIPSISolver(union_l)
         solver_l.orbits = orbits_l
         solver_l.group_tol = group_tol
+        solver_l.expect_window(*expect({kept.labels[i] for i in idx}))
         solver_l.expand(h_op, manifold, **expand_kwargs)
         es_l, psis_l = solver_l.get_eigenvectors(
             h_op,
@@ -792,6 +828,11 @@ def solve_certified(
         )
         per_label = None
         blocks = None
+        multiplicity = max_two_sz + 1 if plan.su2 else 1
+
+        def expect(labels=None):
+            return expected_window(verdicts, float(manifold.max_energy), multiplicity, labels)
+
         if cut and len({lab for lab, w in zip(kept.labels, kept.in_window) if w}) > 1:
             blocks = _label_blocks(plan, kept, basis, orbits, conserved_parities(h_op), n_orb)
             if len(set(blocks[1].values())) < 2:
@@ -817,6 +858,7 @@ def solve_certified(
                 max_two_sz=max_two_sz,
                 n_orb=n_orb,
                 verbose=verbose,
+                expect=expect,
                 group_tol=group_tol,
             )
             union_cut = dict(union_cut, per_label=per_label["labels"])
@@ -840,6 +882,7 @@ def solve_certified(
             solver = CIPSISolver(merged)
             solver.orbits = orbits
             solver.group_tol = group_tol
+            solver.expect_window(*expect())
             solver.expand(h_op, manifold, **expand_kwargs)
             es, psis = solver.get_eigenvectors(
                 h_op,

@@ -1,10 +1,8 @@
-"""A degenerate level wider than the Krylov block must still come back whole.
+"""A degenerate level with more copies than the start block has columns must still come back whole.
 
-Block Lanczos started from ``p`` vectors can reach at most ``p`` copies of an exactly degenerate
-eigenvalue: the Krylov space ``span{Q0, H Q0, H^2 Q0, ...}`` meets the eigenspace in at most
-``rank(P Q0)`` dimensions, where ``P`` projects onto it. CIPSI warm-starts every solve from the
-previous cycle's converged eigenvectors (capped at ``GS_MAX_BLOCK_WIDTH``) plus one cold vector, so
-the block's reach into an excited degenerate level is typically *one* direction. Found on the
+Block Lanczos started from ``p`` generic vectors reaches at most ``p`` copies of an exactly degenerate
+eigenvalue: the Krylov space ``span{Q0, H Q0, H^2 Q0, ...}`` meets the eigenspace in
+``rank(P Q0)`` dimensions, where ``P`` projects onto it. Found on the
 SrMnO3 gap double-counting search (cap 8000, tau = 0.0025, thermal window 23 meV): a 10-fold level
 17.6 meV above an exactly 5-fold ground level came back with 4 to 9 of its 10 copies, every one
 converged to 1e-13. ``_energy_cut_indices`` certifies a manifold only by finding a state beyond the
@@ -12,8 +10,7 @@ cut, which it did, so nothing downstream saw the hole -- and a thermal manifold 
 gives wrong Boltzmann weights, a wrong CIPSI selection and wrong Green's-function seeds.
 
 The Hamiltonian here is that spectrum with no physics attached: ``U diag(lambda) U^H`` over a
-one-particle determinant space, handed to ``get_eigenvectors`` as ``h_matrix``. The warm start is
-the exact ground manifold, as a converged CIPSI cycle would hand over.
+one-particle determinant space, handed to ``get_eigenvectors`` as ``h_matrix``.
 """
 
 import numpy as np
@@ -62,14 +59,16 @@ def system():
     return basis, sps.csr_matrix(h), U, evals
 
 
-def _solve(basis, h, U, manifold, warm=True, dense_cutoff=10):
-    """``get_eigenvectors`` on ``h``, warm-started from the exact ground manifold (as a converged CIPSI
-    cycle hands over) or, with ``warm=False``, cold: the width-1 hash vector, as the cold-start solves."""
+def _solve(basis, h, manifold, *, start=None, expected=None, dense_cutoff=10):
+    """``get_eigenvectors`` on ``h``, from the columns ``start`` of an earlier solve if there was one. ``expected``: the
+    states, and the copies of a level, that the solver is told to prepare its first window solve for."""
     psi_refs = None
-    if warm:
+    if start is not None:
         local = np.asarray(list(basis.local_indices), dtype=int)
-        psi_refs = build_state(basis, U[local, :GROUND].T)
+        psi_refs = build_state(basis, start[local].T)
     solver = CIPSISolver(basis)
+    if expected is not None:
+        solver.expect_window(*expected)
     dummy = ManyBodyOperator({((0, "c"), (0, "a")): 0.0})
     h = DistributedSparseMatrix.from_scipy(
         sps.csc_array(h)[:, list(basis.local_indices)], basis.comm if basis.is_distributed else None, basis.offset
@@ -77,6 +76,20 @@ def _solve(basis, h, U, manifold, warm=True, dense_cutoff=10):
     return solver.get_eigenvectors(
         dummy, manifold, psi_refs=psi_refs, h_matrix=h, dense_cutoff=dense_cutoff, slaterWeightMin=1e-12
     )
+
+
+def _spy_trlm(monkeypatch):
+    """Whether each Krylov solve from here on is a fallback round, one that has converged states locked."""
+    from impurityModel.ed import eigensolvers
+
+    rounds, real = [], eigensolvers.trlm
+
+    def spy(*args, **kwargs):
+        rounds.append(kwargs.get("locked") is not None)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(eigensolvers, "trlm", spy)
+    return rounds
 
 
 def _assert_orthonormal_and_ascending(basis, e_ref, psis):
@@ -88,11 +101,11 @@ def _assert_orthonormal_and_ascending(basis, e_ref, psis):
 
 
 @pytest.mark.mpi
-@pytest.mark.parametrize("warm", [True, False], ids=["warm", "cold"])
-def test_a_degenerate_level_wider_than_the_block_comes_back_whole(system, warm):
-    """Cold is the width-1 start of every cold-start solve: the probe must not inherit that width."""
+@pytest.mark.parametrize("known", [False, True])
+def test_a_degenerate_level_wider_than_the_block_comes_back_whole(system, known):
+    """Whether or not the states of the ground level are known from the last cycle."""
     basis, h, U, evals = system
-    e_ref, psis = _solve(basis, h, U, Within(CUT), warm=warm)
+    e_ref, psis = _solve(basis, h, Within(CUT), start=U[:, :GROUND] if known else None)
     e = np.real(e_ref)
     assert len(e) == N_WINDOW, (
         f"the thermal window holds {N_WINDOW} states ({GROUND} ground + {EXCITED} at {E_EXCITED}); "
@@ -110,7 +123,7 @@ def test_a_lowest_request_on_a_degenerate_level_returns_exactly_one_state(system
     9 ground states for a 5-fold level, Gram error 0.76. A ``Lowest`` request claims nothing about
     the level's multiplicity and returns one state."""
     basis, h, U, _evals = system
-    e_ref, psis = _solve(basis, h, U, Lowest())
+    e_ref, psis = _solve(basis, h, Lowest(), start=U[:, :GROUND])
     assert len(e_ref) == psis.width == 1
     np.testing.assert_allclose(np.real(e_ref), [0.0], atol=1e-9)
     _assert_orthonormal_and_ascending(basis, e_ref, psis)
@@ -137,46 +150,34 @@ def test_a_level_just_above_the_cut_is_not_returned_twice():
     U = np.linalg.qr(rng.standard_normal((n, n)) + 1j * rng.standard_normal((n, n)))[0]
     h = (U * evals) @ U.conj().T
     h = sps.csr_matrix(0.5 * (h + h.conj().T))
-    e_ref, psis = _solve(basis, h, U, Within(CUT))
+    e_ref, psis = _solve(basis, h, Within(CUT))
     _assert_orthonormal_and_ascending(basis, e_ref, psis)
     assert np.sum(np.abs(np.real(e_ref) - edge) < 1e-6) <= 3
 
 
 @pytest.mark.mpi
-def test_a_complete_window_is_certified_without_a_fallback_solve(system, monkeypatch):
-    """The common case -- nothing missing -- costs the one window solve and no fallback.
+@pytest.mark.parametrize("expected, rounds", [((GROUND, GROUND), 0), (None, 1)])
+def test_a_solve_prepared_for_the_widest_level_needs_no_fallback(system, monkeypatch, expected, rounds):
+    """Five copies are certified by six generic columns, in the one window solve. Four cannot tell whether there is a
+    fifth, and a second solve looks for it."""
+    basis, h, _U, evals = system
+    solves = _spy_trlm(monkeypatch)
+    e_ref, _psis = _solve(basis, h, Within(E_EXCITED / 2), expected=expected)
+    np.testing.assert_allclose(np.real(e_ref), evals[:GROUND], atol=1e-9)
+    assert solves == [False] + [True] * rounds
 
-    Warm columns span the ground level, so ``k = 5 < rank(F^H W) + R`` and the certificate holds
-    from the first solve."""
+
+def _window_solve(system, *, n_random, max_energy=CUT):
     from impurityModel.ed import eigensolvers
 
-    basis, h, U, evals = system
-    calls = []
-    real = eigensolvers.trlm
-
-    def counting(*args, **kwargs):
-        calls.append(kwargs.get("locked") is not None)
-        return real(*args, **kwargs)
-
-    monkeypatch.setattr(eigensolvers, "trlm", counting)
-    solver_eig = _solve(basis, h, U, Within(E_EXCITED / 2))
-    np.testing.assert_allclose(np.real(solver_eig[0]), evals[:GROUND], atol=1e-9)
-    assert calls == [False]
-
-
-def _window_solve(system, *, n_random, warm, max_energy=CUT):
-    from impurityModel.ed import eigensolvers
-
-    basis, h, U, _evals = system
+    basis, h, _U, _evals = system
     comm = basis.comm if basis.is_distributed else None
     h_dist = DistributedSparseMatrix.from_scipy(sps.csc_array(h)[:, list(basis.local_indices)], comm, basis.offset)
     hashes = np.fromiter((state.get_hash() for state in basis.local_basis), dtype=np.uint64)
-    local = np.asarray(list(basis.local_indices), dtype=int)
     return eigensolvers.solve_window(
         h_dist,
         comm,
         hashes,
-        warm=np.ascontiguousarray(U[local, :GROUND]) if warm else None,
         max_energy=max_energy,
         deg_tol=1e-8,
         tol=1e-11,
@@ -187,49 +188,49 @@ def _window_solve(system, *, n_random, warm, max_energy=CUT):
 
 
 @pytest.mark.mpi
-@pytest.mark.parametrize("warm", [True, False], ids=["warm", "cold"])
-def test_a_level_wider_than_the_random_block_is_completed_by_the_fallback(system, warm):
-    """10 copies against ``R = 2`` generic columns: the first solve saturates, the fallback finishes."""
-    eig = _window_solve(system, n_random=2, warm=warm)
+@pytest.mark.parametrize("n_random", [1, 2, 9])
+def test_a_level_wider_than_the_start_block_is_completed_by_the_fallback(system, monkeypatch, n_random):
+    """10 copies against 2 generic columns, or 9: the first solve finds as many as it has columns, the fallback the
+    rest. The states found before stay in memory beside the fallback's Krylov space."""
+    from impurityModel.ed import eigensolvers
+
+    held, real = [], eigensolvers.trlm
+
+    def spy(*args, locked, **kwargs):
+        out = real(*args, locked=locked, **kwargs)
+        held.append((0 if locked is None else locked.shape[1]) + out.columns)
+        return out
+
+    monkeypatch.setattr(eigensolvers, "trlm", spy)
+    eig = _window_solve(system, n_random=n_random)
     evals = system[3]
     assert eig.certified
+    assert len(held) > 1 and eig.krylov_columns == max(held)
     assert eig.n_in == N_WINDOW
     np.testing.assert_allclose(eig.e[:N_WINDOW], evals[:N_WINDOW], atol=1e-9)
     assert eig.max_multiplicity == EXCITED
 
 
 @pytest.mark.mpi
-def test_without_the_certificate_the_wide_level_loses_copies(system, monkeypatch):
-    """Injected bug: a certificate that always passes must lose copies here, or the test above proves nothing."""
+@pytest.mark.parametrize("n_random", [2, EXCITED])
+def test_a_level_with_as_many_copies_as_columns_is_not_certified_by_itself(system, monkeypatch, n_random):
+    """Without its fallback the solve misses copies, or cannot know that it has them all, and says so."""
     from impurityModel.ed import eigensolvers
 
-    monkeypatch.setattr(
-        eigensolvers, "_level_overlap_ranks", lambda F, groups, W, mpi, comm, floor: [10**6] * len(groups)
-    )
-    eig = _window_solve(system, n_random=2, warm=False)
-    assert eig.n_in < N_WINDOW
+    monkeypatch.setattr(eigensolvers, "_MAX_FALLBACK_ROUNDS", 0)
+    eig = _window_solve(system, n_random=n_random)
+    assert not eig.certified
+    assert (eig.n_in == N_WINDOW) == (n_random == EXCITED)
 
 
 @pytest.mark.mpi
-def test_the_multiplicity_found_sizes_the_next_solves_random_block(system):
+def test_the_multiplicity_found_sizes_the_next_solves_random_block(system, monkeypatch):
     """A second solve with ``R = max_multiplicity + 1`` certifies without any fallback."""
-    from impurityModel.ed import eigensolvers
-
-    first = _window_solve(system, n_random=2, warm=False)
-    real = eigensolvers.trlm
-    locked_calls = []
-
-    def counting(*args, **kwargs):
-        locked_calls.append(kwargs.get("locked") is not None)
-        return real(*args, **kwargs)
-
-    eigensolvers.trlm = counting
-    try:
-        second = _window_solve(system, n_random=first.max_multiplicity + 1, warm=False)
-    finally:
-        eigensolvers.trlm = real
+    first = _window_solve(system, n_random=2)
+    solves = _spy_trlm(monkeypatch)
+    second = _window_solve(system, n_random=first.max_multiplicity + 1)
     assert second.certified and second.n_in == N_WINDOW
-    assert locked_calls == [False]
+    assert solves == [False]
 
 
 def _small_system(n_orb, copies):
@@ -265,7 +266,7 @@ def test_a_fallback_wider_than_the_complement_still_finds_every_copy(n_orb, copi
     copies came back certified (review C2'). Complete, or not certified -- never both wrong and certified.
     """
     system = _small_system(n_orb, copies)
-    eig = _window_solve(system, n_random=2, warm=False, max_energy=0.1)
+    eig = _window_solve(system, n_random=2, max_energy=0.1)
     assert eig.n_in == copies or not eig.certified, (eig.n_in, eig.certified)
     assert eig.certified and eig.n_in == copies
 
@@ -292,7 +293,7 @@ def test_trlm_with_a_locked_set_solves_in_its_complement():
     locked = U[:, :n_locked]
     psi0 = rng.standard_normal((n, 7)) + 1j * rng.standard_normal((n, 7))
 
-    vals, vecs, status, _ = trlm(
+    vals, vecs, status, _n_in, _columns = trlm(
         psi0, h, None, num_wanted=9, max_subspace_blocks=4, tol=1e-10, max_restarts=200, locked=locked
     )
 
@@ -416,11 +417,11 @@ def test_within_thermal_is_the_energy_cut():
 def test_the_dense_branch_keeps_a_degenerate_group_straddling_the_window_edge_whole(system):
     """The dense branch cuts with the same rule as the Krylov branch: a window edge inside the 10-fold
     excited level absorbs the whole level instead of bisecting it (``eigensystem``'s own cut did)."""
-    basis, h, U, evals = system
-    ground = _solve(basis, h, U, Within(E_EXCITED / 2), dense_cutoff=10**6)[0]
+    basis, h, _U, evals = system
+    ground = _solve(basis, h, Within(E_EXCITED / 2), dense_cutoff=10**6)[0]
     assert len(ground) == GROUND
     # The edge sits exactly on the excited level, where roundoff scatters its copies to either side of it.
-    inside = _solve(basis, h, U, Within(E_EXCITED), dense_cutoff=10**6)[0]
+    inside = _solve(basis, h, Within(E_EXCITED), dense_cutoff=10**6)[0]
     assert len(inside) == N_WINDOW
     np.testing.assert_allclose(np.real(inside), evals[:N_WINDOW], atol=1e-9)
 

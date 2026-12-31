@@ -204,7 +204,7 @@ def lanczos_step(
     return q_next, alpha_i, beta_i, beta_norm, active_k, False
 
 
-#: Rows that :meth:`DenseKrylovStore.rotate` works on at a time: enough for BLAS to run at full speed, few enough for the
+#: Rows that :class:`DenseKrylovStore` moves or rotates at a time: enough for BLAS to run at full speed, few enough for the
 #: cache.
 _ROTATED_AT_ONCE = 1024
 
@@ -212,14 +212,16 @@ _ROTATED_AT_ONCE = 1024
 cdef class DenseKrylovStore:
     """The Krylov basis of an array (``ndarray``-block) run: ``(rows, columns)`` complex numbers in one C-ordered buffer.
 
-    The buffer is allocated with ``capacity`` columns. A block that does not fit doubles it, and the two buffers exist
-    side by side while the columns are copied, so whoever knows how many columns will come says so. The filled part is
-    handed out as a view (:attr:`columns`): BLAS takes its row stride as the leading dimension, so a product with it
-    has the same bits as one with a copy, and no copy is made.
+    The buffer is allocated with ``capacity`` columns, and a block that does not fit doubles it, so whoever knows how
+    many columns will come says so. The filled part is handed out as a view (:attr:`columns`): BLAS takes its row stride
+    as the leading dimension, so a product with it has the same bits as one with a copy, and no copy is made.
+
+    The memory in use never holds the columns twice, as long as nobody has a view of them when the buffer changes its
+    size.
 
     ``append_block`` / ``reort`` / ``__len__`` are what :class:`SparseKrylovDense` has too, so one driver loop serves
     both. A restarted solve (:func:`impurityModel.ed.trlm.trlm`) goes on in the same store: it replaces the columns by
-    the combinations it keeps (:meth:`rotate`) and appends to them.
+    the combinations it keeps (:meth:`rotate`) and appends to them, and its result takes over the buffer (:meth:`array`).
     """
     cdef np.ndarray _buf
     cdef Py_ssize_t _cols
@@ -237,11 +239,12 @@ cdef class DenseKrylovStore:
         """A store of the columns of ``Q``, which is never written to: the first append copies them."""
         return DenseKrylovStore(Q.shape[0], Q)
 
-    def rotate(self, S):
+    def rotate(self, S, check=None):
         """Replace the first ``len(S)`` columns ``Q`` by ``Q S``, in place; the columns after them are dropped.
 
         Some rows at a time (:data:`_ROTATED_AT_ONCE`), so no second array of the size of the result is needed. ``S``
-        has no more columns than rows. A view taken earlier (:attr:`columns`) is overwritten."""
+        has no more columns than rows. A view taken earlier (:attr:`columns`) is overwritten. ``check(Q, S, Q S)``, if
+        given, sees these rows before they are replaced; its first answer that is not ``None`` is returned."""
         cdef Py_ssize_t k = S.shape[0]
         cdef Py_ssize_t n_new = S.shape[1]
         cdef Py_ssize_t rows = self._buf.shape[0]
@@ -249,24 +252,52 @@ cdef class DenseKrylovStore:
         if not n_new <= k <= self._cols:
             raise ValueError(f"{self._cols} columns cannot be replaced by combinations {S.shape}")
         S = np.ascontiguousarray(S, dtype=complex)
+        answer = None
         part = np.empty((min(rows, _ROTATED_AT_ONCE), n_new), dtype=complex)
         for lo in range(0, rows, _ROTATED_AT_ONCE):
             hi = min(rows, lo + _ROTATED_AT_ONCE)
             np.matmul(self._buf[lo:hi, :k], S, out=part[:hi - lo])
+            if check is not None and answer is None:
+                answer = check(self._buf[lo:hi, :k], S, part[:hi - lo])
             self._buf[lo:hi, :n_new] = part[:hi - lo]
         self._cols = n_new
+        return answer
+
+    cdef _restride(self, Py_ssize_t capacity):
+        """Give every row room for ``capacity`` columns, not fewer than are stored.
+
+        A smaller buffer is made in place. A larger one is a new array, whose pages are taken as the rows come in, last
+        rows first, while the old one gives back those it has lost. If somebody else refers to the old buffer, it stays
+        as it is."""
+        cdef object buf = self._buf
+        cdef Py_ssize_t rows = buf.shape[0]
+        cdef Py_ssize_t old = buf.shape[1]
+        cdef Py_ssize_t k = self._cols
+        cdef Py_ssize_t step = max(_ROTATED_AT_ONCE, rows // 64)
+        cdef Py_ssize_t lo, hi
+        self._buf = None
+        alone = buf.base is None and Py_REFCNT(buf) == 1
+        if capacity < old and alone:
+            flat = buf.reshape(-1)
+            for lo in range(0, rows, step):
+                hi = min(rows, lo + step)
+                flat[lo * capacity : hi * capacity].reshape(hi - lo, capacity)[:, :k] = buf[lo:hi, :k].copy()
+            flat = None
+            buf.resize((rows, capacity), refcheck=False)
+            self._buf = buf
+            return
+        grown = np.empty((rows, capacity), dtype=complex, order='C')
+        for lo in reversed(range(0, rows, step)):
+            hi = min(rows, lo + step)
+            grown[lo:hi, :k] = buf[lo:hi, :k]
+            if alone:
+                buf.resize((lo, old), refcheck=False)
+        self._buf = grown
 
     def reserve(self, Py_ssize_t capacity):
-        """See to it that ``capacity`` columns fit, the stored ones included. The buffer is kept when it is large
-        enough. Otherwise it is freed before the new one is allocated, with only the stored columns kept aside, which
-        works if the caller has let go of the views it has taken."""
-        if self._buf.shape[1] >= capacity:
-            return
-        rows = self._buf.shape[0]
-        kept = self._buf[:, : self._cols].copy()
-        self._buf = None
-        self._buf = np.empty((rows, capacity), dtype=complex, order='C')
-        self._buf[:, : self._cols] = kept
+        """See to it that ``capacity`` columns fit, the stored ones included."""
+        if self._buf.shape[1] < capacity:
+            self._restride(capacity)
 
     def __len__(self):
         return self._cols
@@ -276,9 +307,7 @@ cdef class DenseKrylovStore:
         cdef Py_ssize_t n_new = block.shape[1]
         cdef Py_ssize_t cap = self._buf.shape[1]
         if self._cols + n_new > cap:
-            grown = np.empty((self._buf.shape[0], max(2 * cap, self._cols + n_new)), dtype=complex, order='C')
-            grown[:, : self._cols] = self._buf[:, : self._cols]
-            self._buf = grown
+            self._restride(max(2 * cap, self._cols + n_new))
         self._buf[:, self._cols : self._cols + n_new] = block
         self._cols += n_new
 
@@ -305,11 +334,13 @@ cdef class DenseKrylovStore:
         return wp, overlap
 
     def array(self):
-        """The basis as an ``(rows, columns)`` C-contiguous array. A trimmed copy when the buffer has
-        spare capacity: a view would pin it for as long as the caller holds it."""
-        if self._buf.shape[1] == self._cols:
-            return self._buf
-        return np.ascontiguousarray(self.columns)
+        """The stored columns as a C-contiguous array, which the store gives away: it is empty afterwards."""
+        if self._buf.shape[1] != self._cols:
+            self._restride(self._cols)
+        out = self._buf
+        self._buf = np.empty((out.shape[0], 0), dtype=complex)
+        self._cols = 0
+        return out
 
 
 def _block_lanczos_array(

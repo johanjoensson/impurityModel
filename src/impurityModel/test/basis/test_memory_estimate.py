@@ -34,51 +34,38 @@ def test_bytes_per_determinant_matches_cython(n_spin_orbitals):
     assert ms.memory_bytes() == n_dets * me.bytes_per_determinant(n_spin_orbitals)
 
 
-def test_gs_array_kernel_replication_shrinks_with_ranks(monkeypatch):
-    """Post-Phase-1 (row-chunked reduce-scatter, doc/plans/dc_smo_performance.md), the array
-    kernel's matvec transient is bounded by ``max(counts) ~ local``, not ``global_N`` -- the
-    inverse of this test's pre-fix name and assertion, which locked in the very replication bug
-    the fix removes. A few ranks should already beat the un-chunked whole-basis bound; many
-    ranks should shrink further still, not merely fail to grow.
-
-    Pinned to the nibble hash: its graph degree saturates at 37, which is what lets the exchange term shrink.
-    The orbital hash reaches every peer (degree ranks - 1), so there the exchange buffers are the whole
-    basis x block width up to ``GS_MATVEC_EXCHANGE_BYTES`` and the estimate is rightly not below that bound.
-    """
+def test_the_price_of_a_basis_shrinks_with_the_number_of_ranks(monkeypatch):
+    """Everything that grows with the basis is spread over the ranks. The buffers of the matrix product are too with the
+    nibble hash, where a rank has at most 37 neighbours; with the orbital hash it exchanges with all."""
     monkeypatch.delenv("IMPURITYMODEL_ROUTING_HASH", raising=False)
-    few_ranks = me.estimate_gs_peak_bytes(100_000, 100, block_width=4, ranks=4)
-    more_ranks = me.estimate_gs_peak_bytes(100_000, 100, block_width=4, ranks=64)
-    many_ranks = me.estimate_gs_peak_bytes(100_000, 100, block_width=4, ranks=1024)
-    assert many_ranks < more_ranks < few_ranks
-    # At 1024 ranks (local ~ 98 determinants) the whole estimate -- not just the replicated
-    # term -- should be far below the pre-Phase-1 un-chunked bound on the replicated term alone.
-    assert many_ranks < 100_000 * 4 * 16
+    few, more, many = (
+        me.estimate_gs_peak_bytes(100_000, 100, ranks=ranks, window_states=10) for ranks in (4, 64, 1024)
+    )
+    assert many < more < few
+    # At 1024 ranks (98 determinants each) all of it together is far below one block of the whole basis.
+    assert many < 100_000 * 4 * 16
 
 
-def test_gs_graph_exchange_term_is_bounded_by_the_byte_budget(monkeypatch):
-    """The exchange buffers are sized by the neighbour count and capped by ``GS_MATVEC_EXCHANGE_BYTES``
-    (both alive at once, so 2x)."""
+def test_the_buffers_of_the_matrix_product_are_bounded(monkeypatch):
+    """One to send and one to receive, both alive at once, each with a block per neighbour up to the bound."""
     monkeypatch.delenv("GS_MATVEC_EXCHANGE_BYTES", raising=False)
-    big = me.estimate_gs_peak_bytes(1_000_000, 100, block_width=110, ranks=256)
+    # 37 neighbours x 78,125 determinants x 4 columns x 16 B = 176 MiB per buffer, above the default of 64 MiB.
+    big = me.estimate_gs_peak_bytes(20_000_000, 100, ranks=256, window_states=50)
     monkeypatch.setenv("GS_MATVEC_EXCHANGE_BYTES", "16")
-    # 37 neighbours x local x 110 x 16 B ~ 254 MiB per buffer, well over the 64 MiB default cap: a
-    # tiny budget removes the whole exchange term but the 16-byte floor.
-    capped = me.estimate_gs_peak_bytes(1_000_000, 100, block_width=110, ranks=256)
+    capped = me.estimate_gs_peak_bytes(20_000_000, 100, ranks=256, window_states=50)
     assert big - capped == 2 * me.config.GS_MATVEC_EXCHANGE_BYTES.default - 2 * 16
-    # Below the cap the term is degree-proportional: two ranks have one neighbour each.
+    # Below the bound: two ranks have one neighbour each, and a class expansion multiplies two columns.
+    tiny = me.estimate_gs_peak_bytes(1000, 100, ranks=2)
     monkeypatch.delenv("GS_MATVEC_EXCHANGE_BYTES", raising=False)
-    monkeypatch.setenv("GS_MATVEC_EXCHANGE_BYTES", "16")
-    tiny = me.estimate_gs_peak_bytes(1000, 100, block_width=4, ranks=2)
-    monkeypatch.delenv("GS_MATVEC_EXCHANGE_BYTES", raising=False)
-    assert me.estimate_gs_peak_bytes(1000, 100, block_width=4, ranks=2) - tiny == 2 * (500 * 4 * 16 - 16)
+    assert me.estimate_gs_peak_bytes(1000, 100, ranks=2) - tiny == 2 * (500 * 2 * 16 - 16)
 
 
 def test_the_suggested_cap_is_the_largest_that_fits_in_the_room(monkeypatch):
     monkeypatch.delenv("GS_NUM_WANTED", raising=False)
     caps = []
     for room in (2**29, 2**30, 2**31):
-        n = me.suggest_gs_truncation_threshold(100, block_width=4, room=room)
-        assert me.estimate_gs_peak_bytes(n, 100, 4, 1) <= room < me.estimate_gs_peak_bytes(n + 1, 100, 4, 1)
+        n = me.suggest_gs_truncation_threshold(100, room=room)
+        assert me.estimate_gs_peak_bytes(n, 100) <= room < me.estimate_gs_peak_bytes(n + 1, 100)
         caps.append(n)
     assert caps == sorted(caps) and caps[0] > 1
 
@@ -89,7 +76,7 @@ def test_without_a_room_the_cap_is_sized_to_what_is_free_now(monkeypatch):
 
 
 def test_log_memory_budget_serial(capsys):
-    report = me.log_memory_budget(100_000, 100, comm=None, block_width=4, verbose=True, label="test")
+    report = me.log_memory_budget(100_000, 100, comm=None, verbose=True, label="test")
     out = capsys.readouterr().out
     assert "ground-state cap 100,000" in out
     assert report["available_per_rank"] > 0
@@ -150,86 +137,24 @@ def test_log_peak_vs_predicted_mpi_rank_local_verbose():
 
 
 def test_log_memory_budget_warns_when_too_big(capsys):
-    report = me.log_memory_budget(10**12, 60, comm=None, block_width=4, verbose=True)
+    report = me.log_memory_budget(10**12, 60, comm=None, verbose=True)
     assert not report["fits"]
     assert "WARNING" in capsys.readouterr().out
 
 
-def test_resolve_gs_block_width_uses_default_when_the_knob_is_unset(monkeypatch):
-    monkeypatch.delenv("GS_MAX_BLOCK_WIDTH", raising=False)
-    assert me.resolve_gs_block_width() == 4
-    assert me.resolve_gs_block_width(default=7) == 7
+def test_the_states_the_user_expects_are_priced_beside_those_of_the_seed():
+    """A window may hold more states on the final basis than the seed's lowest level has, never fewer."""
+    price = {n: me.estimate_gs_peak_bytes(200_000, 106, window_states=13, num_wanted=n) for n in (None, 5, 13, 250)}
+    assert price[None] == price[5] == price[13] < price[250]
+    # They need depth, and the start block stays one column wider than the widest level known.
+    deeper = me.gs_krylov_bytes(200_000, 200_000, 14, 260) - me.gs_krylov_bytes(200_000, 200_000, 14, 23)
+    assert price[250] - price[13] == deeper
 
 
-def test_resolve_gs_block_width_uses_the_configured_cap_when_set(monkeypatch):
-    monkeypatch.setenv("GS_MAX_BLOCK_WIDTH", "12")
-    assert me.resolve_gs_block_width() == 12
-    assert me.resolve_gs_block_width(default=7) == 12
-
-
-def test_log_memory_budget_does_not_nag_when_gs_max_block_width_is_unset(capsys, monkeypatch):
-    """J8: the unset default is the normal case; advertising an internal knob on every run was noise."""
-    monkeypatch.delenv("GS_MAX_BLOCK_WIDTH", raising=False)
-    me.log_memory_budget(100_000, 100, comm=None, block_width=4, verbose=True, label="test")
-    out = capsys.readouterr().out
-    assert "GS_MAX_BLOCK_WIDTH" not in out and "ground-state cap 100,000" in out
-
-
-def test_log_memory_budget_warns_when_gs_num_wanted_not_supplied(capsys, monkeypatch):
-    """Knob set but no measured num_wanted is the dangerous configuration: the Krylov term
-    silently keeps the pre-Phase-4 num_wanted~=2*block_width assumption."""
-    monkeypatch.setenv("GS_MAX_BLOCK_WIDTH", "8")
-    me.log_memory_budget(100_000, 100, comm=None, block_width=4, verbose=True, label="test")
-    out = capsys.readouterr().out
-    assert "gs_num_wanted was not supplied" in out
-    assert "GS_MAX_BLOCK_WIDTH is unset" not in out
-
-
-def test_log_memory_budget_is_quiet_when_gs_num_wanted_is_supplied(capsys, monkeypatch):
-    monkeypatch.setenv("GS_MAX_BLOCK_WIDTH", "8")
-    me.log_memory_budget(100_000, 100, comm=None, block_width=4, verbose=True, label="test", gs_num_wanted=20)
-    out = capsys.readouterr().out
-    assert "GS_MAX_BLOCK_WIDTH is unset" not in out
-    assert "gs_num_wanted was not supplied" not in out
-
-
-def test_log_memory_budget_does_not_warn_when_uncapped(capsys, monkeypatch):
-    """No estimate_gs_peak_bytes call happens on the uncapped path, so there is no "block_width
-    used above" to warn about -- neither warning must fire there (review finding)."""
-    monkeypatch.delenv("GS_MAX_BLOCK_WIDTH", raising=False)
-    me.log_memory_budget(None, 100, comm=None, block_width=4, verbose=True, label="test")
-    out = capsys.readouterr().out
-    assert "GS_MAX_BLOCK_WIDTH is unset" not in out
-    assert "gs_num_wanted" not in out
-
-
-def test_gs_num_wanted_none_keeps_the_pre_phase4_coupled_default():
-    """gs_num_wanted=None (the default, whether or not GS_MAX_BLOCK_WIDTH is set) must be a
-    total no-op: byte-identical to bceaef5's pre-this-fix behaviour. A review round found that
-    substituting n_dets as a "worst case" for an unmeasured num_wanted makes the Krylov term
-    scale like n_dets^2 (gs_krylov_blocks's min(...,n_dets) clamp binds and blocks~n_dets/p),
-    inverting the whole point of GS_MAX_BLOCK_WIDTH -- reverted; see
-    doc/plans/dc_smo_performance.md. The honest fix is a measured value, like nnz_per_state."""
-    n, nso, p = 200_000, 106, 4
-    baseline = me.estimate_gs_peak_bytes(n, nso, block_width=p)
-    assert me.estimate_gs_peak_bytes(n, nso, block_width=p, num_wanted=None) == baseline
-
-
-def test_gs_num_wanted_when_supplied_changes_the_krylov_term():
-    n, nso, p = 200_000, 106, 4
-    coupled = me.estimate_gs_peak_bytes(n, nso, block_width=p)
-    measured = me.estimate_gs_peak_bytes(n, nso, block_width=p, num_wanted=250)
-    assert measured != coupled
-
-
-def test_suggest_gs_truncation_threshold_gs_num_wanted_reaches_estimate_gs_peak_bytes(monkeypatch):
-    """gs_num_wanted must actually thread through to estimate_gs_peak_bytes, not just sit unused
-    on the outer signature."""
+def test_the_expected_states_reach_the_suggested_cap(monkeypatch):
     monkeypatch.delenv("GS_NUM_WANTED", raising=False)
-    nso, p, room = 106, 4, 5 * 2**29
-    with_default = me.suggest_gs_truncation_threshold(nso, block_width=p, gs_num_wanted=None, room=room)
-    with_measured = me.suggest_gs_truncation_threshold(nso, block_width=p, gs_num_wanted=400, room=room)
-    assert with_measured != with_default
+    caps = [me.suggest_gs_truncation_threshold(106, gs_num_wanted=n, room=5 * 2**29) for n in (None, 50, 400)]
+    assert caps == sorted(caps, reverse=True) and len(set(caps)) == 3
 
 
 def _siam_6_pieces():
@@ -312,11 +237,9 @@ def test_every_driver_sizes_the_auto_cap_through_the_one_ground_state_function()
     for module in (selfenergy, susceptibility, groundstate, gs_problem):
         src = Path(module.__file__).read_text()
         assert "suggest_truncation_threshold(" not in src, f"{module.__name__} sizes a cap on its own"
-        assert "resolve_sizing_block_width" not in src, f"{module.__name__} charges the GF width to the GS cap"
 
 
 def test_the_ground_state_sizing_reads_gs_num_wanted(monkeypatch):
-    monkeypatch.setenv("GS_MAX_BLOCK_WIDTH", "5")
     monkeypatch.delenv("GS_NUM_WANTED", raising=False)
     unset = me.suggest_gs_truncation_threshold(58, room=5 * 2**29)
     monkeypatch.setenv("GS_NUM_WANTED", "105")
@@ -336,45 +259,37 @@ def test_the_double_counting_search_resolves_its_cap_like_every_other_driver():
     assert "suggest_gs_truncation_threshold(" not in src and "suggest_truncation_threshold(" not in src
 
 
-def test_the_window_phase_constants_mirror_the_solve_they_price():
-    from impurityModel.ed import cipsi_solver
+def test_the_constants_of_the_price_mirror_the_solve():
+    from impurityModel.ed import cipsi_solver, sector_solver
 
     assert me._WINDOW_EIGENSTATE_PAD == cipsi_solver._EIGENSTATE_PAD
     assert me._WINDOW_RANDOM_COLUMNS == cipsi_solver._MIN_RANDOM_COLUMNS
+    assert me._WINDOW_COPIES == sector_solver._MOST_COPIES
+    assert me._SELECTION_STATES == cipsi_solver._STATES_AT_ONCE
 
 
-def test_without_window_states_only_the_class_expansions_are_priced(monkeypatch):
-    monkeypatch.delenv("GS_MAX_BLOCK_WIDTH", raising=False)
-    alone = me.estimate_gs_peak_bytes(50_000, 102, 4, 2, 16.7, selection_fanout=4.3)
-    assert me.estimate_gs_peak_bytes(50_000, 102, 4, 2, 16.7, selection_fanout=4.3, window_states=0) == alone
-
-
-def test_the_window_phase_is_priced_by_its_states_and_never_below_the_class_phase(monkeypatch):
-    monkeypatch.delenv("GS_MAX_BLOCK_WIDTH", raising=False)
-    monkeypatch.delenv("GS_NUM_WANTED", raising=False)
-    cls = me.estimate_gs_peak_bytes(50_000, 102, 4, 2, 16.7, selection_fanout=4.3)
-    sizes = [
-        me.estimate_gs_peak_bytes(50_000, 102, 4, 2, 16.7, selection_fanout=4.3, window_states=w) for w in (1, 3, 30)
+def test_the_dearer_of_the_class_expansions_and_the_window_is_priced():
+    """The more states the window holds, the more copies a level may have, and the wider and deeper is its Krylov space.
+    Four states at once is what a selection round scores, however many there are."""
+    local, nnz, fanout = 25_000, 16.7, 4.3
+    prices = [
+        me.estimate_gs_peak_bytes(2 * local, 102, 2, nnz, selection_fanout=fanout, window_states=n)
+        for n in (0, 1, 3, 30, 100, 200)
     ]
-    assert all(size >= cls for size in sizes)
-    assert sizes == sorted(sizes) and sizes[-1] > sizes[0]
-    # A configured block-width cap bounds the warm block the window solve starts from.
-    monkeypatch.setenv("GS_MAX_BLOCK_WIDTH", "5")
-    capped = me.estimate_gs_peak_bytes(50_000, 102, 4, 2, 16.7, selection_fanout=4.3, window_states=300, num_wanted=20)
-    monkeypatch.delenv("GS_MAX_BLOCK_WIDTH")
-    wide = me.estimate_gs_peak_bytes(50_000, 102, 4, 2, 16.7, selection_fanout=4.3, window_states=300, num_wanted=20)
-    assert capped < wide
+    assert prices == sorted(prices) and prices[0] < prices[3]
+    # From 31 states on the start block has its largest width, and only the depth grows.
+    vectors = [me.gs_krylov_bytes(2 * local, local, 32, n + 10) for n in (100, 200)]
+    assert prices[5] - prices[4] == vectors[1] - vectors[0] > 0
 
 
 def test_the_window_phase_reproduces_the_measured_nio_cost_per_determinant(monkeypatch):
-    """The stored workload ``nio_10`` on one rank with a cap of 20,000: the thermal window solve, 13 states on the
-    40,045 determinants of the two symmetry classes together, added 12.4 kB per determinant (``gs_phase_memory``).
-    The connectivity is what the probe measures there."""
-    monkeypatch.delenv("GS_MAX_BLOCK_WIDTH", raising=False)
+    """The stored workload ``nio_10`` on one rank with a cap of 20,000: the thermal window, 13 states in two symmetry
+    blocks of 20,000 determinants each, added 112.6 MiB to what was held before it, the basis and the stored matrix
+    included (``gs_phase_memory``). The connectivity is what the probe measures there."""
     monkeypatch.delenv("GS_NUM_WANTED", raising=False)
-    n = 40_045
-    predicted = me.estimate_gs_peak_bytes(n, 102, 4, 1, 5.1, selection_fanout=1.0, window_states=13) / n / 1024
-    assert 0.8 * 12.4 <= predicted <= 1.3 * 12.4, predicted
+    n = 19_993
+    predicted = me.estimate_gs_peak_bytes(n, 102, 1, 5.1, selection_fanout=1.0, window_states=13) / 2**20
+    assert 0.8 * 112.6 <= predicted <= 1.3 * 112.6, predicted
 
 
 @pytest.fixture
