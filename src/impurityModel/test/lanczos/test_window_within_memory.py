@@ -29,6 +29,7 @@ from impurityModel.ed.memory_estimate import (
     krylov_columns_within,
 )
 from impurityModel.ed.node_memory import MemoryLimit, Room
+from impurityModel.ed.utils import Reporter
 from impurityModel.test.restrictions.test_cipsi_memory_lookahead import _FakeMemory
 from impurityModel.test.support.comms import COMMS
 from impurityModel.test.support.cubic_d_shell import cubic_d_shell
@@ -131,7 +132,9 @@ def _guard(monkeypatch, n, room, solve_price=0, held=0, comm=None):
     monkeypatch.setattr(MemoryLimit, "held", lambda memory: now[0])
     monkeypatch.setattr(MemoryLimit, "peak", lambda memory, since=None: now[0])
     monkeypatch.setattr(MemoryLimit, "room", lambda memory, comm=None, to_come=0: Room(room, 0))
-    basis = SimpleNamespace(size=n, comm=comm, is_distributed=comm is not None, truncation_threshold=np.inf, verbose=0)
+    basis = SimpleNamespace(
+        size=n, comm=comm, is_distributed=comm is not None, truncation_threshold=np.inf, say=Reporter(0)
+    )
     guard = MemoryGuard(basis, MemoryLimit(room), prices=prices, dense_cutoff=1000)
     guard.start_cycle()
     now[0] = held

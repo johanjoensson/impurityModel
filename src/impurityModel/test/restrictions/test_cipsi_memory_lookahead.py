@@ -27,6 +27,7 @@ from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, SlaterDeterminant
 from impurityModel.ed.memory_estimate import LOWEST_KRYLOV_BLOCKS, gs_krylov_bytes, krylov_bytes
 from impurityModel.ed.node_memory import MemoryLimit, Room, current_rss_bytes, release_freed_heap
+from impurityModel.ed.utils import Reporter
 from impurityModel.test.support.comms import COMMS
 from impurityModel.test.support.cubic_d_shell import cubic_d_shell
 from impurityModel.test.support.memory import resident_peak
@@ -129,7 +130,7 @@ class _Cycle:
 
     def __init__(self, monkeypatch, n, room, cap=np.inf, **kwargs):
         self.now = 0
-        self.basis = SimpleNamespace(size=n, comm=None, is_distributed=False, truncation_threshold=cap, verbose=False)
+        self.basis = SimpleNamespace(size=n, comm=None, is_distributed=False, truncation_threshold=cap, say=Reporter(0))
         monkeypatch.setattr(cipsi_budget, "reset_peak_rss", lambda: 1)
         monkeypatch.setattr(cipsi_budget, "release_freed_heap", lambda: True)
         memory = SimpleNamespace(

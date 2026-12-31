@@ -441,9 +441,7 @@ def solve_charge_sector_ensemble(
                 needs=(),
             )
         if plan.refused_reason is not None and announce_refusal:
-            say.warn(
-                f"mixed_valence: keeps the single N_imp = {plan.members[0].total} sector: {plan.refused_reason}."
-            )
+            say.warn(f"mixed_valence: keeps the single N_imp = {plan.members[0].total} sector: {plan.refused_reason}.")
     else:
         plan = winner_plan(search.solved, winner_total, tau)
     records = {r.total: r for r in search.solved}

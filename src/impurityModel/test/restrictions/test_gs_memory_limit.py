@@ -20,6 +20,7 @@ from impurityModel.ed.cipsi_budget import MemoryGuard, StepPrices
 from impurityModel.ed.cipsi_solver import CIPSISolver
 from impurityModel.ed.eigensolvers import Within
 from impurityModel.ed.node_memory import MemoryLimit, settle_memory_limit
+from impurityModel.ed.utils import Reporter
 from impurityModel.test.support import sectors
 from impurityModel.test.support.comms import COMMS
 from impurityModel.test.support.cubic_d_shell import cubic_d_shell
@@ -94,7 +95,9 @@ def test_a_double_counting_search_hands_its_limit_to_every_sector_solve():
 
 def _admitted(memory, monkeypatch):
     """What a round of 8 KiB may admit to a basis of 120 determinants."""
-    basis = SimpleNamespace(size=120, comm=None, is_distributed=False, truncation_threshold=float("inf"), verbose=False)
+    basis = SimpleNamespace(
+        size=120, comm=None, is_distributed=False, truncation_threshold=float("inf"), say=Reporter(0)
+    )
     held = memory.held()
     monkeypatch.setattr(MemoryLimit, "peak", lambda self, since=None: held + 8 * 1024)
     guard = MemoryGuard(basis, memory)

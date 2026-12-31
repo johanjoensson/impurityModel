@@ -10,6 +10,7 @@ import pytest
 
 from impurityModel.ed import sector_solver, solver_trace
 from impurityModel.ed.sector_solver import GsHandoff, WindowCertificate
+from impurityModel.ed.utils import Reporter
 from impurityModel.test.support import sectors
 from impurityModel.test.support.comms import COMMS
 from impurityModel.test.support.ground_state import solve_ground_state
@@ -96,6 +97,7 @@ def test_the_window_solve_skips_the_class_expansions_with_a_certificate(monkeypa
     monkeypatch.setattr(sector_solver, "add_classes", stop_here)
 
     class _Basis:
+        say = Reporter(0)
         comm = None
         truncation_threshold = np.inf
         num_spin_orbitals = 6
