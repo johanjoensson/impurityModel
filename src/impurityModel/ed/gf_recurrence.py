@@ -72,25 +72,21 @@ class DiscoveredSupport:
     tracks_support = True
     apply_filter = None
 
-    def __init__(self, matrix, decisions, eta=None, first_shell_tol=0.0, pt2=False):
+    def __init__(self, matrix, decisions, prunes=False):
         self.matrix = matrix
         self.decisions = decisions
         self.comm = matrix.comm
-        #: The second-order growth rule (``gf_pt2_tol``) decides what is admitted after the first shell: it prunes, and
-        #: it replaces the amplitude cut ``eta``. Its :class:`~impurityModel.ed.gf_growth_score.GrowthScorer` lives
-        #: here for the growth pass only (``None`` before it and after it).
-        self.pt2 = bool(pt2)
+        #: Whether the second-order growth rule (``gf_pt2_tol``) decides what is admitted after the first shell;
+        #: without it everything that the recurrence reaches is.
+        self.prunes = bool(prunes)
+        #: Its :class:`~impurityModel.ed.gf_growth_score.GrowthScorer`, for the growth pass only (``None`` before it and
+        #: after it).
         self.scorer = None
-        self.prunes = eta is not None or self.pt2
-        self._eta = 0.0 if eta is None else float(eta)
-        self._eta2 = self._eta**2
-        self._shell_tol = float(first_shell_tol)
-        self._shell_tol2 = self._shell_tol**2
         self._shell_admitted = False
         self._shell_pending = False
         #: Determinants admitted per step (replicated), the first being the seeds' first H-shell.
         self.step_counts = []
-        #: Key-only block of this rank's first-shell rows the cut kept (``None`` before the first shell).
+        #: This rank's rows of the first shell, which is kept whole (``None`` before it).
         self.shell_keys = None
 
     def depth_histogram(self):
@@ -100,7 +96,7 @@ class DiscoveredSupport:
 
     @property
     def shell_mask(self):
-        """Width-0 key-only block of this rank's first-shell rows that the cut kept (the guarded shell)."""
+        """Width-0 key-only block of this rank's rows of the first shell."""
         return ManyBodyState.from_keys(self.shell_keys or [])
 
     @property
@@ -149,7 +145,7 @@ GROWTH_PRICE_FACTOR = 4
 def unit_need_bytes(n_dets, n_ranks, fanout, width):
     """What a unit with seeds ``width`` wide is expected to take of each of its ``n_ranks`` ranks when it grows to
     ``n_dets`` determinants by the second-order rule: the matrix and the recurrence on it (:func:`matrix_need_bytes`,
-    whose ``fanout`` it takes), and the scores on the thinned mesh."""
+    whose ``fanout`` it takes), and the scores on a mesh thinned once."""
     n_p = int(np.ceil(n_dets / n_ranks))
     n_k = int(np.ceil(K_OVER_P_ESTIMATE * n_p))
     mesh = (gf_growth_score.PT2_MESH_POINTS + 1) // 2
@@ -301,21 +297,18 @@ class _Admission:
         ``wf`` their amplitudes ``(n_f, p)`` and ``keys_of(ids)`` the determinants of some ids. Applies the rule by
         which the support grows, then lets in what there is room for (:meth:`_admit`). Returns the ids admitted.
 
-        The second-order rule weighs a row by all blocks so far, the others by this one, cut at ``slaterWeightMin``."""
+        The second-order rule weighs a row by all blocks so far. The first shell, and everything without the rule, goes
+        by its amplitude in this block, cut at ``slaterWeightMin``."""
         sup = self.support
         width = wf.shape[1]
         f_slots = np.asarray(f_ids, dtype=np.int64)
-        if sup.pt2 and sup._shell_admitted:
+        if sup.prunes and sup._shell_admitted:
             return self._second_order(keys_of, f_slots, width)
         amp2 = (np.abs(wf) ** 2).max(axis=1) if width else np.zeros(len(f_slots))
         keep = amp2 > self.swm**2
         slots, norms2 = f_slots[keep], amp2[keep]
         if sup.prunes:
-            first_shell = not sup._shell_admitted and int(self.d.allreduce_sum(len(slots))) > 0
-            sup._shell_admitted = sup._shell_admitted or first_shell
-            sup._shell_pending = first_shell
-            sel = norms2 > (sup._shell_tol2 if first_shell else sup._eta2)
-            slots, norms2 = slots[sel], norms2[sel]
+            sup._shell_admitted = sup._shell_pending = int(self.d.allreduce_sum(len(slots))) > 0
         return self._admit(keys_of, slots, norms2, width)
 
     def _second_order(self, keys_of, slots, width):
@@ -361,9 +354,8 @@ class _Admission:
         return admitted
 
     def _memory_for(self, wanted, width):
-        """How many of ``wanted`` more determinants there is memory for. Where that would end the growth, the
-        second-order rule gives way first: every other point of its mesh goes, and if the scores do not fit even so when
-        they are about to be made for the first time, the amplitude rule takes over."""
+        """How many of ``wanted`` more determinants there is memory for. Where that would end the growth, the mesh that
+        they are scored on gives way first (:meth:`~impurityModel.ed.gf_growth_score.GrowthScorer.thin`)."""
         d, sup = self.d, self.support
         scores_to_come = sup.scorer is not None and sup.scorer.acc is None
         if not d.watches or not (wanted or scores_to_come):
@@ -371,11 +363,7 @@ class _Admission:
         enough = min(wanted, _WORTH_GROWING * d.global_count)
         d.note_memory(0 if sup.scorer is None else sup.scorer.held_bytes)
         fits = d.memory_for(wanted, *self._scores_and_columns(width))
-        if fits < enough and sup.scorer is not None and not sup.scorer.thinned:
-            sup.scorer.thin()
-            fits = d.memory_for(wanted, *self._scores_and_columns(width))
-        if fits < enough and scores_to_come:
-            self._drop_second_order()
+        while fits < enough and sup.scorer is not None and sup.scorer.thin():
             fits = d.memory_for(wanted, *self._scores_and_columns(width))
         return fits
 
@@ -386,20 +374,6 @@ class _Admission:
         if scorer is None:
             return 0, matrix.pending_bytes
         return scorer.bytes_for(matrix.n_k_local, width), matrix.pending_bytes - scorer.held_bytes
-
-    def _drop_second_order(self):
-        """The second-order rule does not fit: drop its scorer and carry on in the same matrix mode by the amplitude
-        rule at its default (what a unit without the rule runs). The reason stays on the dropped scorer for the unit's
-        report. Replicated."""
-        from impurityModel.ed.options import DEFAULT_GF_PRUNE_TOL
-
-        sup = self.support
-        sup.scorer.declined = "there is no memory for its scores, not even at every other frequency"
-        sup.scorer.release()
-        sup.scorer = None
-        sup.pt2 = False
-        sup._eta = float(DEFAULT_GF_PRUNE_TOL)
-        sup._eta2 = sup._eta**2
 
     def _most_important(self, keys_of, slots, weights, n_free):
         """Mask of the ``n_free`` rows of most weight (whole near-tie groups, the boundary group in determinant-key
@@ -725,10 +699,8 @@ def start_discovered(
     psi_dense_local,
     cap,
     *,
-    eta=None,
-    first_shell_tol=0.0,
     grows=True,
-    pt2=False,
+    prunes=False,
 ):
     """The matrix, the support and the seed block on ``P0 = basis``.
 
@@ -744,7 +716,7 @@ def start_discovered(
     # counts them (``_Admission._scores_and_columns``).
     matrix = DistributedSparseMatrix(hop, cps, comm, keep_frontier=grows, plan_width=psi_dense_local.shape[1])
     decisions = SupportDecisions(comm, cap, int(basis.size), memory=basis.memory_limit)
-    support = DiscoveredSupport(matrix, decisions, eta=eta, first_shell_tol=first_shell_tol, pt2=pt2)
+    support = DiscoveredSupport(matrix, decisions, prunes)
     seeds = basis.packed_keys()
     if grows:
         matrix.grow(seeds)
@@ -851,8 +823,6 @@ def block_Green_discovered(
     cap_info=None,
     eval_meshes=None,
     info=None,
-    prune_tol=None,
-    first_shell_tol=None,
     pt2_tol=None,
     refine=None,
 ):
@@ -860,19 +830,15 @@ def block_Green_discovered(
 
     The counterpart of ``gf_solvers.block_Green_sparse`` with the same arguments and return value
     ``(alphas, betas, r)``; ``cap_info`` additionally gets ``matrix``, the :class:`DistributedSparseMatrix` it ended on
-    (never put it in ``cap_stats``). ``prune_tol`` / ``first_shell_tol`` (``None``: off / whole) are the pruned growth's
-    cut and its first-shell cut. ``refine`` (a :class:`~impurityModel.ed.gf_refinement.RefineSpec` with ``rounds > 0``)
+    (never put it in ``cap_stats``). ``pt2_tol`` is the second-order growth rule
+    (:mod:`~impurityModel.ed.gf_growth_score`, ``doc/plans/pt2_growth_rule.md``); with ``None`` or 0 everything that
+    the recurrence reaches is admitted.
+    ``refine`` (a :class:`~impurityModel.ed.gf_refinement.RefineSpec` with ``rounds > 0``)
     swaps the least important retained determinants of a unit the cap froze for the most important discovered ones
-    (the record lands in ``cap_info["refine"]``). The determinant cap is
-    ``basis.truncation_threshold`` and the memory the unit keeps to is ``basis.memory_limit``; ``prune_tol > 0`` turns
-    on importance pruning; ``pt2_tol`` (``None``: off) is the
-    second-order rule that replaces it (``doc/plans/pt2_growth_rule.md``). A frontier row is admitted when one block's
-    amplitude squared clears ``eta^2``.
+    (the record lands in ``cap_info["refine"]``). The determinant cap is ``basis.truncation_threshold`` and the memory
+    the unit keeps to is ``basis.memory_limit``.
     """
     pt2_tol = 0.0 if pt2_tol is None else float(pt2_tol)
-    # Arguments only: replicated, and refused before any collective.
-    if pt2_tol > 0.0 and prune_tol is not None and float(prune_tol) > 0.0:
-        raise ValueError(f"pt2_tol replaces the amplitude rule prune_tol; got both ({pt2_tol!r}, {prune_tol!r})")
     comm = basis.comm
     rank = comm.rank if comm is not None else 0
     n = len(psi_arr)
@@ -903,43 +869,19 @@ def block_Green_discovered(
     ]  # the evaluation monitor whose verdict is reported (a restart/rerun replaces it)
     cap = getattr(basis, "truncation_threshold", np.inf)
     cap = cap if np.isfinite(cap) else 2**62
-    # Unspecified (``None``) is no pruning and a whole first shell.
-    prune_tol = 0.0 if prune_tol is None else float(prune_tol)
-    if first_shell_tol is None:
-        first_shell_tol = 0.0
     resolved_reort = False if reort is None else bool(reort)
-    # The second-order rule needs a real-frequency window to score over. A unit without one grows by the amplitude rule
-    # at its default, said in one line. Every input is replicated, so every rank takes the same branch.
-    pt2_asked = pt2_tol > 0.0
-    pt2_zs, pt2_why = (None, None)
-    if pt2_asked:
-        pt2_zs, pt2_why = pt2_mesh(eval_meshes)
-        if pt2_zs is None:
-            from impurityModel.ed.options import DEFAULT_GF_PRUNE_TOL
-
-            prune_tol = DEFAULT_GF_PRUNE_TOL
     grows = room_to_grow(basis, hOp, n)
-    if pt2_asked and pt2_zs is None and cap_info is not None:
-        cap_info["pt2"] = {"declined": pt2_why}
-    if pt2_asked and pt2_zs is None and verbose and rank == 0:
-        print(
-            f"GF second-order growth rule unavailable ({pt2_why}): this unit grows by the amplitude rule "
-            f"gf_prune_tol = {prune_tol:g}",
-            flush=True,
-        )
     matrix, support, q0 = start_discovered(
         hOp,
         basis,
         psi_dense_local,
         cap,
-        eta=prune_tol if prune_tol > 0.0 else None,
-        first_shell_tol=first_shell_tol if prune_tol > 0.0 else 0.0,
         grows=grows,
-        pt2=pt2_zs is not None,
+        prunes=pt2_tol > 0.0,
     )
     pt2_scorer = None
-    if pt2_zs is not None:
-        pt2_scorer = support.scorer = GrowthScorer(pt2_zs, pt2_tol, comm)
+    if support.prunes:
+        pt2_scorer = support.scorer = GrowthScorer(pt2_mesh(eval_meshes, delta), pt2_tol, comm)
         pt2_scorer.n_start = support.retained_size
     t0 = time.perf_counter()
     n_seed = support.retained_size
@@ -998,52 +940,6 @@ def block_Green_discovered(
             cap_info["refine"] = {"declined": f"not attempted: {why}", "rounds": 0, "swapped": [], "gain": []}
         if verbose and rank == 0:
             print(f"GF refinement not attempted: {why}", flush=True)
-    # A pruned unit the cap did not freeze has room: its refinement only admits (grow mode); a capped one swaps.
-    grow_room = None
-    grow_ratio = K_OVER_P_ESTIMATE  # |K|/|P| at the entry to grow mode: global, so the same on every rank
-    if refining and support.prunes and not support.pt2 and not support.cap_hit:
-        # Discovered rows outside P exist only when |K| > |P|; both sizes are global (one Allreduce, every rank).
-        sizes = np.array([matrix.n_k_local, matrix.n_alive_local], dtype=np.int64)
-        if comm is not None and comm.size > 1:
-            comm.Allreduce(MPI.IN_PLACE, sizes, op=MPI.SUM)
-        room = max(cap - int(support.retained_size), 0) if cap < 2**62 else 2**62
-        grow_room = int(room) if sizes[0] > sizes[1] and room > 0 else None
-        grow_ratio = float(sizes[0]) / max(float(sizes[1]), 1.0)
-
-    if refining and support.pt2 and not support.cap_hit:
-        why = "second-order growth rule: refinement acts on cap-frozen units only"
-        if cap_info is not None:
-            cap_info["refine"] = {"declined": why, "rounds": 0, "swapped": [], "gain": []}
-        if verbose and rank == 0:
-            print(f"GF refinement declined: {why}", flush=True)
-
-    def _grow_fits(n_add):
-        """Whether there is room for the matrix and the scoring accumulator of ``n_add`` more determinants (global).
-        Replicated; **collective** when there is a limit."""
-        from impurityModel.ed.gf_solvers import mean_fanout
-
-        memory = support.decisions.memory
-        if memory is None:
-            return True
-        n_p, n_k = matrix.n_alive_local, matrix.n_k_local
-        n_ranks = comm.size if comm is not None else 1
-        add = int(np.ceil(n_add / n_ranks))
-        # The K rows an admitted determinant brings: the larger of the estimate and this unit's own measured ratio
-        # (SMO units 4/5/7: 4.0-4.4 against the 2.5 estimate), measured at the entry to grow mode.
-        ratio = max(K_OVER_P_ESTIMATE, grow_ratio)
-        fan = mean_fanout(basis, hOp)
-        before = matrix_need_bytes(n_p, n_k, fan, n_k * n_ranks, n_ranks, len(psi_arr))
-        after = matrix_need_bytes(
-            n_p + add,
-            n_k + int(ratio * add),
-            fan,
-            (n_k + int(ratio * add)) * n_ranks,
-            n_ranks,
-            len(psi_arr),
-        )
-        n_shifts = 2 * len(refine.shifts)  # grow mode runs without the check shifts
-        # Only the accumulator's growth: what there is of it is held already (it is freed after the admission).
-        return memory.fits(comm, after - before + n_shifts * add * len(psi_arr) * 16)
 
     def _scores_fit(n_shifts):
         """Whether there is room for the two blocks that a refinement keeps for each of its shifts. Replicated;
@@ -1051,9 +947,9 @@ def block_Green_discovered(
         memory = support.decisions.memory
         return memory is None or memory.fits(comm, 2 * n_shifts * matrix.n_p_local * q0.shape[1] * 16)
 
-    if refining and (support.cap_hit or grow_room is not None) and not support.memory_frozen:
+    if refining and support.cap_hit and not support.memory_frozen:
         matrix.store_columns()  # the refinement reads them, on some paths before any product
-        from impurityModel.ed.gf_refinement import STOPPED_AT_THE_CAP, STOPPED_BY_MEMORY, scoring_plan
+        from impurityModel.ed.gf_refinement import scoring_plan
         from impurityModel.ed.gf_shift_recycling import ShiftedGalerkin
 
         plan, why = scoring_plan(
@@ -1061,14 +957,13 @@ def block_Green_discovered(
             _seed_block_on_final_slots(matrix, *seeds_initial),
             matrix,
             operator_real,
-            verify=grow_room is None,
         )
         if plan is None:
             if cap_info is not None:
                 cap_info["refine"] = {"declined": why, "rounds": 0, "swapped": [], "gain": []}
             if verbose and rank == 0:
                 print(f"GF refinement declined: {why}", flush=True)
-        elif grow_room is None and not _swappable_gate():
+        elif not _swappable_gate():
             plan = None
             _decline_nothing_swappable()
         elif not _scores_fit(len(plan.accumulator_shifts)):
@@ -1140,13 +1035,7 @@ def block_Green_discovered(
             support.decisions.frozen = True
             conv, converged_flag, delta_min, last_dg = _make_gf_convergence_monitor(delta, slaterWeightMin, eval_meshes)
             plateau_cell[0] = getattr(conv, "plateau_hit", [False])
-            # A small support is reorthogonalized here too: see ``exact``. Its size is the live count (a grow round
-            # admits rows before ``global_count`` is updated, after the refinement); collective, every rank reruns.
-            n_live = np.array([matrix.n_alive_local], dtype=np.int64)
-            if comm is not None and comm.size > 1:
-                comm.Allreduce(MPI.IN_PLACE, n_live, op=MPI.SUM)
-            # The run's |P| (its exhausted stop counts against it) is the support it runs on, not the pre-round count.
-            support.decisions.global_count = int(n_live[0])
+            # A small support is reorthogonalized here too: see ``exact``. A swap keeps its size.
             return block_lanczos_discovered(
                 matrix,
                 support,
@@ -1154,7 +1043,7 @@ def block_Green_discovered(
                 conv,
                 slater_weight_min=slaterWeightMin,
                 deflate_tol=DEFLATE_TOL_SEEDS,
-                reort=resolved_reort or full_reort_fits(int(n_live[0])),
+                reort=resolved_reort or full_reort_fits(support.retained_size),
                 frontier_wanted=True,
                 shifted=shifted,
                 shifted_rtol=shifted_rtol,
@@ -1190,23 +1079,9 @@ def block_Green_discovered(
             g_cf,
             eval_meshes,
             _seed_block_on_final_slots,
-            room=grow_room,
-            fits=_grow_fits,
         )
         if cap_info is not None:
             cap_info["refine"] = outcome.record
-        if grow_room is not None:
-            # The admitted rows count: the size the unit reports (and a cap it now fills) is the final P's.
-            n_final = np.array([matrix.n_alive_local], dtype=np.int64)
-            if comm is not None and comm.size > 1:
-                comm.Allreduce(MPI.IN_PLACE, n_final, op=MPI.SUM)
-            support.decisions.global_count = int(n_final[0])
-            # Grow mode that ran out of room or memory is cap- or memory-bound exactly like a growth that froze there
-            # (replicated: the record's reason and the count are). The report and the advice read these.
-            if outcome.record.get("stopped") == STOPPED_BY_MEMORY:
-                support.decisions.cap_hit = support.decisions.memory_frozen = True
-            elif outcome.record.get("stopped") == STOPPED_AT_THE_CAP or int(n_final[0]) >= cap:
-                support.decisions.cap_hit = True
         if outcome.result is not None:
             alphas, betas, widths, status, _q_last = outcome.result
         else:
@@ -1218,16 +1093,7 @@ def block_Green_discovered(
     if (support.cap_hit or support.closed) and verbose and rank == 0:
         print(support.freeze_message(), flush=True)
     k_over_p = float("nan")
-    if pt2_scorer is not None and pt2_scorer.declined is not None:
-        if cap_info is not None:
-            cap_info["pt2"] = {"declined": pt2_scorer.declined}
-        if verbose and rank == 0:
-            print(
-                f"GF second-order growth rule unavailable ({pt2_scorer.declined}): the growth went on by the amplitude "
-                f"rule gf_prune_tol = {support._eta:g}",
-                flush=True,
-            )
-    elif pt2_scorer is not None:
+    if pt2_scorer is not None:
         sc = pt2_scorer
         n_rule = int(sc.admitted)
         n_first = max(int(support.retained_size) - n_seed - n_rule, 0)
@@ -1246,7 +1112,6 @@ def block_Green_discovered(
                 "rule_rows": n_rule,
                 "mesh_points": int(sc.zs0.size),
                 "mesh_points_kept": int(sc.kept.size),
-                "mesh_thinned": bool(sc.thinned),
                 "blocks": int(sc.blocks),
                 "last_admission": sc.last_admission,
                 "last_active": sc.last_active,
@@ -1261,8 +1126,7 @@ def block_Green_discovered(
                 last += f" (last above {gf_growth_score.PT2_ACTIVE_MASS:g} x gf_pt2_tol: {active})"
             print(
                 f"GF second-order growth: {n_first:,} rows from the first shell, {n_rule:,} from the rule, "
-                f"{sc.kept.size} of {sc.zs0.size} mesh points kept"
-                f"{' (halved to fit the memory)' if sc.thinned else ''}, last admission {last} of {sc.blocks}, "
+                f"{sc.kept.size} of {sc.zs0.size} mesh points kept, last admission {last} of {sc.blocks}, "
                 f"growth ended by {'closure under H' if why_stop == 'closed' else why_stop}",
                 flush=True,
             )
@@ -1288,18 +1152,11 @@ def block_Green_discovered(
         cap_info["n_vectors"] = int(sum(widths))  # Krylov vectors the final recurrence produced
         cap_info["matrix"] = matrix
         cap_info["passes"] = passes
-        if pt2_asked:
+        if pt2_scorer is not None:
             # Plain words for the per-unit summary, the one line every unit gets on rank 0's output (the unit's own
             # lines above are printed by its colour's root only).
-            from impurityModel.ed.options import DEFAULT_GF_PRUNE_TOL
-
-            declined = (cap_info.get("pt2") or {}).get("declined")
-            thinned = bool((cap_info.get("pt2") or {}).get("mesh_thinned"))
-            passes["growth_rule"] = (
-                f"second-order rule (gf_pt2_tol {pt2_tol:g}{', mesh halved to fit the memory' if thinned else ''})"
-                if declined is None
-                else f"amplitude rule {DEFAULT_GF_PRUNE_TOL:g}, not gf_pt2_tol {pt2_tol:g}: {declined}"
-            )
+            few = f", scored at {pt2_scorer.kept.size} frequencies to fit the memory" if pt2_scorer.thinned else ""
+            passes["growth_rule"] = f"second-order rule (gf_pt2_tol {pt2_tol:g}{few})"
         cap_info["k_over_p"] = k_over_p
     n_blocks = len(alphas)
     if not converged_flag[0] and rank == 0:

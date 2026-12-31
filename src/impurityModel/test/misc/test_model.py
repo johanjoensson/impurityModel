@@ -17,7 +17,7 @@ from impurityModel.ed.model import (
     atomic_u4,
 )
 from impurityModel.ed.operator_algebra import c2i, matrixToIOp
-from impurityModel.ed.options import DEFAULT_GF_PRUNE_TOL, DEFAULT_GF_REFINE_ROUNDS
+from impurityModel.ed.options import DEFAULT_GF_REFINE_ROUNDS
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", ".."))
 
@@ -325,36 +325,13 @@ def test_from_hdf5_with_dc_dataset_recovers_dc(tmp_path):
 
 def test_archive_records_and_replays_the_pruned_growth(tmp_path):
     archive = tmp_path / "impurityModel_data.h5"
-    _archive_with_attrs(archive, gf_prune_tol=1e-4, gf_first_shell_tol=1e-6)
+    _archive_with_attrs(archive, gf_pt2_tol=1e-4)
     solver = load_selfenergy_archive(str(archive))[3]
-    assert solver.gf_prune_tol == pytest.approx(1e-4) and solver.gf_first_shell_tol == pytest.approx(1e-6)
+    assert solver.gf_pt2_tol == pytest.approx(1e-4)
     archive = tmp_path / "old.h5"
     _write_synthetic_archive(str(archive))
     solver = load_selfenergy_archive(str(archive))[3]
-    assert solver.gf_prune_tol is None and solver.gf_first_shell_tol is None
-
-
-@pytest.mark.parametrize(
-    "kwargs,match",
-    [
-        (dict(gf_prune_tol=-1e-3), "non-negative"),
-        (dict(gf_prune_tol=0.0, gf_first_shell_tol=1e-3), "pruning is switched off"),
-        (dict(gf_prune_tol=1e-3, gf_first_shell_tol=-1.0), "non-negative"),
-    ],
-)
-def test_the_prune_options_refuse_what_would_be_silently_ignored(kwargs, match):
-    from impurityModel.ed.model import SolverOptions
-
-    with pytest.raises(ValueError, match=match):
-        SolverOptions(**kwargs)
-
-
-def test_the_prune_options_accept_the_defaults_and_a_relaxed_shell():
-    from impurityModel.ed.model import SolverOptions
-
-    assert SolverOptions().gf_prune_tol is None and SolverOptions().gf_first_shell_tol is None
-    assert SolverOptions(gf_first_shell_tol=1e-6).resolved_gf_prune_tol == DEFAULT_GF_PRUNE_TOL
-    assert SolverOptions(gf_prune_tol=1e-4, gf_first_shell_tol=0.0).gf_first_shell_tol == 0.0
+    assert solver.gf_pt2_tol is None
 
 
 def test_the_cost_budget_must_be_positive_and_defaults_to_off():
@@ -401,11 +378,7 @@ def test_the_refine_options_default_to_on_and_accept_a_valid_set():
     assert (ok.gf_refine_rounds, ok.gf_refine_tol, ok.gf_refine_swap) == (4, 1e-4, 0.5)
 
 
-def test_an_unset_pruning_is_the_default():
-    assert SolverOptions().resolved_gf_prune_tol == 0.0, "the second-order rule is the default"
-    assert SolverOptions(gf_pt2_tol=0.0).resolved_gf_prune_tol == DEFAULT_GF_PRUNE_TOL
-    assert SolverOptions(gf_prune_tol=0.0).resolved_gf_prune_tol == 0.0
-    assert SolverOptions(gf_prune_tol=2e-4).resolved_gf_prune_tol == 2e-4
+def test_the_number_of_refinement_rounds_is_the_one_asked_for():
     assert SolverOptions(gf_refine_rounds=0).resolved_gf_refine_rounds == 0
     assert SolverOptions(gf_refine_rounds=5).resolved_gf_refine_rounds == 5
 
@@ -426,11 +399,11 @@ def test_an_archive_group_without_the_current_version_is_refused(tmp_path):
 def test_the_options_written_to_an_archive_are_the_options_read_back(tmp_path):
     archive = tmp_path / "impurityModel_data.h5"
     basis_kwargs = {"dN": 3, "chain_restrict": False, "mixed_valence": "auto", "cost_budget": 2.0}
-    solver_kwargs = {"gf_prune_tol": 0.0, "gf_tol": 1e-7, "gf_refine_rounds": 0}
+    solver_kwargs = {"gf_pt2_tol": 0.0, "gf_tol": 1e-7, "gf_refine_rounds": 0}
     _write_synthetic_archive(str(archive), basis_kwargs=basis_kwargs, solver_kwargs=solver_kwargs)
     _, _, basis, solver, _ = load_selfenergy_archive(str(archive))
     assert (basis.dN, basis.chain_restrict, basis.mixed_valence, basis.cost_budget) == (3, False, "auto", 2.0)
-    assert (solver.gf_prune_tol, solver.gf_tol, solver.gf_refine_rounds) == (0.0, 1e-7, 0)
+    assert (solver.gf_pt2_tol, solver.gf_tol, solver.gf_refine_rounds) == (0.0, 1e-7, 0)
 
 
 def test_the_operator_set_round_trips_through_the_archive(tmp_path):

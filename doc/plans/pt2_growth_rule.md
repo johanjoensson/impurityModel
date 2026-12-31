@@ -3,6 +3,9 @@
 Status: prototype measured (gitignored `debug/pt2_growth/FINDINGS.md`, Steps 3g–3q); independent Opus review done
 2026-11-22 (verdict: proceed with conditions). No library code written yet. Branch `pt2-growth-prototype`.
 
+Since 2026-12-31 it is the only growth rule: the amplitude rule (`gf_prune_tol`, `gf_first_shell_tol`) and the grow mode
+of the refinement are gone. The rule as it is now: `doc/gf_support_pipeline.md`.
+
 ## The rule
 
 During pruned growth, after the `slaterWeightMin` cut and the whole first shell, a frontier determinant `f` gets

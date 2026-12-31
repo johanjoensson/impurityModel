@@ -109,18 +109,13 @@ basis is final the rows outside it are dropped and the matrix `P H P` is stored,
 that has no memory for the rows outside its seeds (`room_to_grow`) runs on `P H P` of the seeds alone and is reported
 as stopped by the memory.
 
-### Pruned growth (`gf_prune_tol`, default 1e-3)
+### Pruned growth (`gf_pt2_tol`, default 1e-3)
 
-A step admits a new determinant only if its largest amplitude on the normalised step block exceeds `gf_prune_tol`. The seeds' first H-shell is kept whole
-(`gf_first_shell_tol` relaxes it), which keeps the moments of `G` through `H^2`, hence the self-energy tail, exact.
-A deferred row is **not banned**: it stays in `F` with its matrix entries and enters a later step when a stronger path
-reaches it. After the growth the recurrence restarts from the seeds on the final support, so the result is the exact
-block Lanczos of `P H P`. `0` switches it off.
-
-It changes the retained set only where the cap leaves a choice: when the cap overflows in the first growth step (the
-seeds plus part of the first shell fill it), the cap's own top-K selection is already amplitude-ordered and pruning
-selects the same set. The synthetic metal of `doc/plans/gf_relevant_support.md` section 10 shows this at every cap
-where breadth-first fails there.
+A step admits only those of the determinants it reaches that matter for `G`. The seeds' first H-shell is kept whole,
+which keeps the moments of `G` through `H^2`, hence the self-energy tail, exact. A deferred row is **not banned**: it
+stays in `F` and enters a later step when it has gained weight. After the growth the recurrence restarts from the seeds
+on the final support, so the result is the exact block Lanczos of `P H P`. `0` switches the rule off: the unit then
+grows until it closes or reaches the cap.
 
 **The growth pass.** The cap and the memory limit freeze the support. A pruned unit whose support grew past the
 seeds then leaves the growth at once with the status `frozen` (`stop_at_freeze`): the driver restarts from the seeds
@@ -128,15 +123,7 @@ on the final support (the exact block Lanczos of `P H P`) anyway, so the frozen 
 (LMO unit 5: 2,066 such blocks after a freeze at block 3, repeated by a 2,080-block restart). Otherwise the growth runs
 until one of the stops in "How every recurrence ends" below. The unit line prints `growth=<blocks> blk/<s> s, restart=<blocks> blk/<s> s` so a run shows the split.
 
-**The admission rule.** A frontier determinant is admitted when one block's amplitude squared clears
-`gf_prune_tol**2`. An amplitude does not know at which frequency a determinant matters: one that matters only at a
-pole of the bath can be deferred, and is then recovered by the grow mode of the refinement below.
-
-### Second-order growth (`gf_pt2_tol`, default 1e-3)
-
-The default growth rule since 2026-11-25 (`gf_pt2_tol` unset is 1e-3; `0`, or setting `gf_prune_tol` /
-`gf_first_shell_tol`, asks for the amplitude rule). It replaces the amplitude rule (setting both is an error). After
-the `slaterWeightMin` cut and the whole first shell, a frontier determinant `f` gets
+**The rule.** After the `slaterWeightMin` cut and the whole first shell, a frontier determinant `f` gets
 
     s_f = max_k  sum_cols |rho_f(z_k)|^2 / |z_k - H_ff| / ||G_P(z_k)||,    rho = H X(z),  X = (z - H_PP)^-1 seed,
 
@@ -150,6 +137,12 @@ each of the first 10 scored blocks is dropped from the accumulator. Growth ends 
 admission, and at least 16 quiet blocks later; the restart on the final `P` is unchanged, so the retained set does not
 depend on that stop.
 
+A unit whose `G` is wanted at the Matsubara points only is scored on the line through the lowest of them, over the
+spectrum that its seeds see (`SeedWindow`: the bands `alpha -+ 2 beta` of a chain that goes on as the recurrence
+begins). `G` is analytic above that line, so its error there is at most the largest on the line. Scored at the
+Matsubara points themselves the growth stops far too soon: on cubic SrMnO3 (3 baths) the self-energy was then wrong by
+8e-4 (Matsubara) and 0.6 (real axis), against 5e-6 and 0.015 with the line.
+
 Measured meaning of the budget: the relative error `max|dG| / max|G|` of the unit. Scoring every block it stayed inside
 the budget on everything measured; every 4th block reaches 1.6x it on paramagnetic NiO. It is the better rule per row
 where a resonant minority of frontier rows exists (SMO, NiO) and neutral in rows on a metal (FCC Ni, where most of the
@@ -160,21 +153,17 @@ Cadence limit. Rows are scored from the accumulator the recurrence has built, no
 scoring every 4th block therefore admits the first rows late, and on a model small enough for the Krylov space to be
 used up in a few blocks the deferred rows carry no coherent weight (SIAM-6: 14 of 18 rows, relative error 1.6e-3 at
 `gf_pt2_tol` -> 0; every block gives the closure). The budget bounds the error only at the finest cadence.
-Two further limits: the unit's scoring accumulator (|K| x 31 x width complex) is freed when growth ends; and with
-`gf_pt2_tol` set the spectra and off-diagonal drivers hand the unit's frequency mesh to the convergence monitor as
-well, so its stopping rule differs from a run without the option.
+The unit's scoring accumulator (|K| x 31 x width complex) is freed when growth ends.
 
 Memory. The rule needs the discovered-key matrix, which must fit at the seeds, and its accumulator. Before each
 admission the unit asks how many more determinants there is memory for, at the price that those it has were measured to
 take. If not all rows that the rule lets in fit, the ones with the highest scores go in and the growth continues: the
 price falls as the support grows, so there is usually more room than it seemed. When there is room for less than a
-twentieth of the support, the scoring mesh gives way first: every other point goes (16 of 31 stay: half the
-accumulator's memory, measured on SMO unit 7 at twice the error of `G`). Only when there is no more room after that
-either does the growth end. The unit line names the rule that grew it, and whether the mesh was halved.
+twentieth of the support, the scoring mesh gives way first: every other point goes, down to 4 (31, 16, 8, 4 points: largest error of the
+self-energy of cubic SrMnO3 7.5e-4, 1.5e-3, 2.1e-3, 3.9e-3). Only when there is no more room after that either does the
+growth end. The unit line names the rule that grew it, and the number of points if the memory was short.
 
-Limits. A unit with no real-frequency evaluation mesh (Matsubara only), or
-one without the memory for even the halved mesh, falls back to the amplitude rule with `gf_prune_tol = 1e-3` and says
-so in its log. Refinement acts on cap-frozen units only. Unmeasured: complex
+Limits. Refinement acts on cap-frozen units only. Unmeasured: complex
 Hamiltonians, chunks wider than 2 states, cap-bound units other than SMO unit 7, Sigma on NiO and FCC Ni, NiO PM above
 about 50k rows, rank-count invariance on real archives, memory on NiO and FCC Ni.
 
@@ -183,8 +172,8 @@ about 50k rows, rank-count invariance on real archives, memory on NiO and FCC Ni
 For a unit the cap froze, up to `gf_refine_rounds` rounds of scoring the retained determinants (what their removal
 costs `G`) and the discovered ones (what admitting them gains, Epstein-Nesbet) on the matrix, swapping the least
 important retained for the most important discovered at the fixed cap, then one recurrence on the final support. A
-round stops when the estimated remaining gain falls below `gf_refine_tol` of `max|G|`. A unit the cap does not bind, a
-unit the memory limit froze, and a unit that is not in discovered mode are left alone (and the log says which). Cost:
+round stops when the estimated remaining gain falls below `gf_refine_tol` of `max|G|`. A unit the cap does not bind and
+a unit the memory limit froze are left alone (and the log says which). Cost:
 the scoring solves are the expense (about 2.7x the breadth-first Green's-function phase on the capped NiO units).
 `0` switches it off.
 
@@ -200,11 +189,11 @@ A frozen recurrence without full reorthogonalization on a support `P` used to st
 recurrence lost *local* orthogonality and the continued fraction carried a floor (~1e-6 of max|G| on LMO). Local
 reorthogonalization (`BlockLanczosCore.LOCAL_REORT`, 2026-12) removes it; past `|P|` vectors the recurrence still only
 re-finds ghosts, which is what this stop is for. Before the stop it ran until the divergence guard fired, at 2.5-5x
-`|P|` vectors. All three recurrence sites (the Python loop of `block_lanczos_discovered`,
-`_continue_on_array_kernel`, `gf_solvers._array_block_lanczos`) now stop with status `"exhausted"` once
+`|P|` vectors. Both recurrence sites (`block_lanczos_discovered` and
+`gf_solvers._array_block_lanczos`) now stop with status `"exhausted"` once
 `sum(widths) >= EXHAUSTED_VECTORS_OVER_P * |P|` (`gf_convergence.krylov_exhausted`, replicated on every rank).
 The status reaches `check_lanczos_convergence` as a WARN naming the exhaustion and the last relative change;
-compare that with `gf_tol` / `gf_real_tol`. The array continuation budgets in vectors, not blocks.
+compare that with `gf_tol` / `gf_real_tol`.
 
 ## How every recurrence ends
 
@@ -230,9 +219,8 @@ holds two clusters 120 Ry apart. If no other stop can be reached, the unit runs 
 `closed`, `stalled`, `frozen` and `frozen_small` end the growth pass, and the driver restarts from the seeds on the final `P`.
 A closed support also freezes (`SupportDecisions.freeze_closed`: frozen, not `cap_hit`), so a unit that does not
 prune continues frozen in the same pass. It is reported as `closed` (cap_info, `UnitRecord`): it holds every
-determinant `H` reaches. Closure is a replicated count, of
-the `K` rows outside `P` in discovered mode, and in the retained/none modes (`K = P`) of an `H` probe over all of
-`P` with random phases.
+determinant `H` reaches. Closure is a replicated count of
+the `K` rows outside `P`.
 
 **Small supports are solved exactly.** A frozen support of at most `GF_FULL_REORT_MAX = 1000` determinants
 (`gf_convergence.full_reort_fits`) runs its recurrence with full reorthogonalization: the restart on the discovered

@@ -153,14 +153,14 @@ def test_selfenergy_gf_tolerance_flags_reach_the_options_and_override_an_archive
     assert (looser.gf_tol, looser.gf_real_tol) == (1e-9, 1e-4)
 
 
-def test_the_prune_flags_override_the_archive_record():
+def test_the_growth_flag_overrides_the_archive_record():
     from impurityModel.ed.model import SolverOptions
 
-    args = _parse(selfenergy.add_arguments, ["h0.pickle", "--gf-prune-tol", "1e-4", "--gf-first-shell-tol", "1e-6"])
-    assert (args.gf_prune_tol, args.gf_first_shell_tol) == (1e-4, 1e-6)
+    args = _parse(selfenergy.add_arguments, ["h0.pickle", "--gf-pt2-tol", "1e-4"])
+    assert args.gf_pt2_tol == 1e-4
     recorded = SolverOptions()
     pruned = selfenergy.apply_solver_overrides(recorded, args)
-    assert pruned.gf_prune_tol == 1e-4 and pruned.gf_first_shell_tol == 1e-6
+    assert pruned.gf_pt2_tol == 1e-4
     untouched = selfenergy.apply_solver_overrides(pruned, _parse(selfenergy.add_arguments, ["h0.pickle"]))
     assert untouched == pruned
 

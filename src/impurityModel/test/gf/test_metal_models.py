@@ -81,11 +81,10 @@ def test_two_finite_caps_are_final():
     assert (policy.gs, policy.gf, policy.from_memory) == (300, 900, False)
 
 
-def test_the_toml_overrides_carry_the_pruning_options():
-    assert fr._solver_overrides(1e-3, None, None, None, None) == {"gf_prune_tol": 1e-3}
-    assert fr._solver_overrides(None, None, None, None, None) == {}
-    assert fr._solver_overrides(None, 0.1, 3, 0.2, 0.05) == {
-        "gf_first_shell_tol": 0.1,
+def test_the_toml_overrides_carry_the_growth_options():
+    assert fr._solver_overrides(1e-4, None, None, None) == {"gf_pt2_tol": 1e-4}
+    assert fr._solver_overrides(None, None, None, None) == {}
+    assert fr._solver_overrides(None, 3, 0.2, 0.05) == {
         "gf_refine_rounds": 3,
         "gf_refine_tol": 0.2,
         "gf_refine_swap": 0.05,
@@ -102,11 +101,11 @@ def test_the_replay_overrides_reach_the_options_built_from_a_toml_input(tmp_path
         swm=1e-6,
         cap=policy,
         cost_budget=None,
-        solver_overrides=fr._solver_overrides(1e-3, None, 2, None, None),
+        solver_overrides=fr._solver_overrides(1e-4, 2, None, None),
     )
     assert basis.truncation_threshold is policy
     assert basis.slater_weight_min == 1e-6
-    assert solver.gf_prune_tol == 1e-3 and solver.gf_refine_rounds == 2
+    assert solver.gf_pt2_tol == 1e-4 and solver.gf_refine_rounds == 2
     assert label == "m"
 
 

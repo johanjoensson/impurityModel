@@ -46,8 +46,6 @@ def _block_green_group(
     eval_meshes=None,
     conv_stats=None,
     unit_label=None,
-    prune_tol=None,
-    first_shell_tol=None,
     pt2_tol=None,
     refine=None,
 ):
@@ -130,8 +128,6 @@ def _block_green_group(
             cap_info=cap_info,
             eval_meshes=eval_meshes,
             info=info,
-            prune_tol=prune_tol,
-            first_shell_tol=first_shell_tol,
             pt2_tol=pt2_tol,
             refine=refine,
         )
@@ -294,8 +290,6 @@ def lanczos_unit_kernel(
     eval_meshes_for=None,
     refine_for=None,
     unit_ids=None,
-    prune_tol=None,
-    first_shell_tol=None,
     pt2_tol=None,
     refine=None,
 ):
@@ -333,10 +327,8 @@ def lanczos_unit_kernel(
     unit_ids : list of int, optional
         The global unit number of each entry of ``units`` (a subset re-solve), used for the unit's log label and
         trace note; ``None``: the position.
-    prune_tol, first_shell_tol : float, optional
-        Importance-pruned growth (:func:`gf_solvers.block_Green_sparse`); ``None``: the knobs.
     pt2_tol : float, optional
-        The second-order growth rule (replaces ``prune_tol``); ``None``: off.
+        The tolerance of the second-order growth rule (:func:`gf_solvers.block_Green_sparse`); ``None``: off.
     """
 
     def kernel(split_basis, u, seeds):
@@ -359,8 +351,6 @@ def lanczos_unit_kernel(
             eval_meshes=eval_meshes_for(unit) if eval_meshes_for is not None else None,
             conv_stats=conv_stats,
             unit_label=u if unit_ids is None else unit_ids[u],
-            prune_tol=prune_tol,
-            first_shell_tol=first_shell_tol,
             pt2_tol=pt2_tol,
             refine=refine_for(unit) if refine_for is not None else refine,
         )

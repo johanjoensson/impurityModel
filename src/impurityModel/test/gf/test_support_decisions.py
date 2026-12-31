@@ -17,7 +17,6 @@ from impurityModel.ed.gf_recurrence import _Admission
 from impurityModel.ed.ManyBodyUtils import SlaterDeterminant
 from impurityModel.ed.memory_estimate import reset_memory_warnings
 from impurityModel.ed.node_memory import MemoryLimit, Room
-from impurityModel.ed.options import DEFAULT_GF_PRUNE_TOL
 from impurityModel.test.gf.test_gf_lanczos_pruning import _seed_basis
 from impurityModel.test.support.memory import PretendProcess
 
@@ -184,7 +183,6 @@ def _growing(fits, weights, wanted=None, count=100, cap=10**6, prunes=True, scor
         decisions=d,
         prunes=prunes,
         scorer=scorer,
-        pt2=scorer is not None,
         matrix=SimpleNamespace(pending_bytes=0, n_k_local=0),
     )
     weights = np.asarray(weights, dtype=float)
@@ -229,46 +227,46 @@ def test_at_the_cap_the_memory_is_not_blamed(warnings_start_anew):
 
 
 class _Scorer:
-    thinned, acc, held_bytes = False, None, 0
+    """Has half of its mesh to give up, twice."""
+
+    held_bytes = 0
 
     def __init__(self, exists):
-        self.acc, self.released = (object() if exists else None), False
+        self.acc, self.thinned = (object() if exists else None), 0
 
     def thin(self):
-        self.thinned = True
+        self.thinned += 1
+        return self.thinned <= 2
 
     def bytes_for(self, n_rows, width):
         return 0
 
-    def release(self):
-        self.released = True
 
-
-def test_the_scoring_mesh_gives_way_before_the_growth_ends(warnings_start_anew):
+@pytest.mark.parametrize("exists", [True, False])
+def test_the_scoring_mesh_gives_way_before_the_growth_ends(warnings_start_anew, exists):
     rows = np.arange(50.0)
     # Room for 20 of 100: the growth goes on with the whole mesh.
-    admitted, d, s = _growing([20, 50], rows, scorer=_Scorer(True))
-    assert len(admitted) == 20 and not d.frozen and not s.scorer.thinned
+    admitted, d, s = _growing([20, 50], rows, scorer=_Scorer(exists))
+    assert len(admitted) == 20 and not d.frozen and s.scorer.thinned == 0
     # Room for 4: that would be the end of it.
-    admitted, d, s = _growing([4, 30], rows, scorer=_Scorer(True))
-    assert len(admitted) == 30 and not d.frozen and s.scorer.thinned
-    # Once only, and scores that exist are never dropped.
-    admitted, d, s = _growing([4, 3], rows, scorer=_Scorer(True))
-    assert len(admitted) == 3 and d.memory_frozen and s.scorer.thinned and s.pt2
+    admitted, d, s = _growing([4, 30], rows, scorer=_Scorer(exists))
+    assert len(admitted) == 30 and not d.frozen and s.scorer.thinned == 1
+    admitted, d, s = _growing([4, 3, 50], rows, scorer=_Scorer(exists))
+    assert len(admitted) == 50 and not d.frozen and s.scorer.thinned == 2
+    # There is no more to give up.
+    admitted, d, s = _growing([4, 3, 2, 50], rows, scorer=_Scorer(exists))
+    assert len(admitted) == 2 and d.memory_frozen and s.scorer is not None
 
 
-def test_scores_that_cannot_be_made_hand_the_growth_to_the_amplitude_rule(warnings_start_anew):
-    rows, scorer = np.arange(50.0), _Scorer(False)
-    support = _growing([4, 3, 50], rows, scorer=scorer)
-    admitted, d, s = support
-    assert len(admitted) == 50 and not d.frozen
-    assert s.scorer is None and not s.pt2 and scorer.thinned and scorer.released and "no memory" in scorer.declined
-    assert s._eta == DEFAULT_GF_PRUNE_TOL and s._eta2 == DEFAULT_GF_PRUNE_TOL**2
-    # Nothing to let in, but the scores are about to be made: they are looked at all the same.
+def test_scores_that_are_about_to_be_made_are_asked_for_with_nothing_to_let_in(warnings_start_anew):
     _admitted, d, s = _growing([-1, -1, 0], [], scorer=_Scorer(False))
-    assert s.scorer is None and not d.frozen
+    assert not d.frozen and s.scorer.thinned == 2
+    _admitted, d, s = _growing([-1], [], scorer=_Scorer(False))
+    assert d.memory_frozen
     _admitted, d, s = _growing([0], [], scorer=_Scorer(False))
-    assert s.scorer is not None and not s.scorer.thinned
+    assert not d.frozen and s.scorer.thinned == 0
+    _admitted, d, s = _growing([-1], [], scorer=_Scorer(True))
+    assert not d.frozen and s.scorer.thinned == 0, "they exist, and nothing is wanted"
 
 
 def test_a_growing_unit_counts_the_columns_it_has_yet_to_store():

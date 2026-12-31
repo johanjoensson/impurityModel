@@ -126,16 +126,10 @@ class BasisOptions:
             raise ValueError(f"cost_budget must be positive (or None to disable it), got {self.cost_budget}")
 
 
-#: The Green's-function support options a run uses when the options leave them unset (always):
-#: importance-pruned growth at this tolerance and this many swap-refinement rounds (a unit the cap does not bind is
-#: not refined). ``0`` switches either off. An unset option is an absent archive attribute and reads back as
-#: unset, so a replay uses these defaults.
-DEFAULT_GF_PRUNE_TOL = 1e-3
+#: What a run uses when these options are left unset. An unset option is an absent archive attribute and reads back as
+#: unset, so a replay uses these defaults. The refinement is of units that the cap binds.
 DEFAULT_GF_REFINE_ROUNDS = 3
-#: The second-order growth rule's tolerance when the options leave both growth rules unset: the default growth rule
-#: (2026-11-25). Measured on SMO removal units 4/5/7: max dG 7e-5..1.2e-4, causal self-energy, dSigma 7.6x below the
-#: amplitude rule at 1e-3. The amplitude rule (``DEFAULT_GF_PRUNE_TOL``) is its fallback where the rule cannot run (no
-#: real-frequency window, no memory even for a halved mesh) and what an explicit ``gf_prune_tol`` asks for.
+#: Measured on SMO removal units 4/5/7: max dG 7e-5..1.2e-4, causal self-energy.
 DEFAULT_GF_PT2_TOL = 1e-3
 
 
@@ -168,27 +162,13 @@ class SolverOptions:
         a full set of Green's-function work units whatever its weight. The ground-state report and
         the returned ``thermal_rho`` / ``rhos`` keep the whole ensemble: they describe the thermal
         state itself, not the subset the Green's function was built from.
-    gf_prune_tol : float or None
-        Importance-pruned growth of the sparse block-Lanczos Green's function: a step admits a new determinant only
-        if its largest amplitude on the normalised step block exceeds this (the ``mass`` prune rule reads it as a
-        fraction of the step's frontier weight instead), so a capped unit reaches a greater H-depth where the
-        amplitude is. A deferred determinant is not banned: it re-enters when a stronger path reaches it. ``None``
-        (default): :data:`DEFAULT_GF_PRUNE_TOL` (1e-3); ``0``: off (the unit then
-        grows until it closes or hits the determinant cap).
     gf_pt2_tol : float or None
-        Second-order importance rule for the pruned growth, **replacing** the amplitude rule: a frontier determinant is
-        scored by its coherent second-order weight, maximised over the unit's real-frequency window, and the growth
-        admits the highest scores until the score mass left out is at most this fraction (one collective tail cut).
-        A budget on the relative error of the unit's ``G``. In ``(0, 1)``, or ``0`` for off (the amplitude rule).
-        ``None`` (default): :data:`DEFAULT_GF_PT2_TOL` (1e-3), unless ``gf_prune_tol`` or ``gf_first_shell_tol`` is
-        set, which asks for the amplitude rule. Cannot be combined with ``gf_prune_tol`` (either value) or
-        ``gf_first_shell_tol``: the first shell is kept whole. A unit with no real-frequency window, or without the
-        memory for even a halved scoring mesh, grows by the amplitude rule at :data:`DEFAULT_GF_PRUNE_TOL` and says
-        so on its summary line. See ``doc/plans/pt2_growth_rule.md``.
-    gf_first_shell_tol : float or None
-        With ``gf_prune_tol``: the same cut for the seeds' first H-shell, which is kept whole by default (the
-        moments of G through ``H^2``, hence the self-energy tail, stay exact). ``>= 0``; ``None``:
-        0 by default. Needs ``gf_prune_tol``.
+        Second-order importance rule for the growth of the Green's functions' bases: a determinant that ``H`` reaches is
+        scored by its coherent second-order weight, maximised over the frequencies, and the growth admits the highest
+        scores until the score mass left out is at most this fraction (one collective tail cut). A budget on the
+        relative error of the unit's ``G``. What ``H`` reaches from the seeds in one step is always kept. In
+        ``(0, 1)``; ``0``: off (the unit then grows until it closes or hits the determinant cap); ``None`` (default):
+        :data:`DEFAULT_GF_PT2_TOL` (1e-3). See ``doc/plans/pt2_growth_rule.md``.
     gf_refine_rounds : int or None
         Swap refinement of a unit the determinant cap froze: up to this many rounds of scoring the retained and the
         discovered determinants on the discovered matrix and swapping the least important retained for the most
@@ -219,8 +199,6 @@ class SolverOptions:
     gf_real_tol: Optional[float] = None
     gf_min_weight: Optional[float] = None
     sigma_causality_tol: Optional[float] = None
-    gf_prune_tol: Optional[float] = None
-    gf_first_shell_tol: Optional[float] = None
     gf_pt2_tol: Optional[float] = None
     gf_refine_rounds: Optional[int] = None
     gf_refine_tol: Optional[float] = None
@@ -243,12 +221,6 @@ class SolverOptions:
             raise ValueError(f"sigma_causality_tol must be >= 0 (got {self.sigma_causality_tol!r})")
         if self.sigma_method not in config.SIGMA_METHODS:
             raise ValueError(f"sigma_method must be one of {config.SIGMA_METHODS} (got {self.sigma_method!r})")
-        for name in ("gf_prune_tol", "gf_first_shell_tol"):
-            value = getattr(self, name)
-            if value is None or (value == 0.0 and name == "gf_prune_tol"):
-                continue  # 0 is the explicit off
-            if not (math.isfinite(value) and value >= 0.0):
-                raise ValueError(f"{name} must be non-negative and finite (got {value!r}); omit it for the default")
         if self.gf_refine_rounds is not None and (
             isinstance(self.gf_refine_rounds, bool)
             or not isinstance(self.gf_refine_rounds, int)
@@ -263,44 +235,15 @@ class SolverOptions:
             raise ValueError(f"gf_refine_tol must be in (0, 1) (got {self.gf_refine_tol!r})")
         if self.gf_refine_swap is not None and not (0.0 < self.gf_refine_swap <= 0.5):
             raise ValueError(f"gf_refine_swap must be in (0, 0.5] (got {self.gf_refine_swap!r})")
-        if self.gf_pt2_tol is not None and self.gf_pt2_tol != 0.0:
-            if not (math.isfinite(self.gf_pt2_tol) and 0.0 < self.gf_pt2_tol < 1.0):
-                raise ValueError(
-                    f"gf_pt2_tol must lie in (0, 1), or be 0 for the amplitude rule (got {self.gf_pt2_tol!r})"
-                )
-            if self.gf_prune_tol is not None:
-                raise ValueError(
-                    "gf_pt2_tol replaces the amplitude rule gf_prune_tol; set one of them "
-                    f"(got gf_pt2_tol={self.gf_pt2_tol!r}, gf_prune_tol={self.gf_prune_tol!r})"
-                )
-            if self.gf_first_shell_tol is not None:
-                raise ValueError("gf_first_shell_tol does not apply to gf_pt2_tol: the first shell is kept whole")
-        if self.gf_first_shell_tol is not None and self.gf_prune_tol == 0.0:
-            raise ValueError("gf_first_shell_tol relaxes the first shell of pruned growth; pruning is switched off")
+        if self.gf_pt2_tol is not None and not 0.0 <= self.gf_pt2_tol < 1.0:
+            raise ValueError(f"gf_pt2_tol must lie in (0, 1), or be 0 for off (got {self.gf_pt2_tol!r})")
 
     @property
     def resolved_gf_pt2_tol(self):
-        """The second-order rule's tolerance a run uses, or ``None`` for the amplitude rule: ``gf_pt2_tol`` when set
-        (``0``: off), else :data:`DEFAULT_GF_PT2_TOL` unless an amplitude-rule option (``gf_prune_tol``,
-        ``gf_first_shell_tol``) is set."""
-        if self.gf_pt2_tol is not None:
-            return None if self.gf_pt2_tol == 0.0 else self.gf_pt2_tol
-        if self.gf_prune_tol is not None or self.gf_first_shell_tol is not None:
-            return None
-        return DEFAULT_GF_PT2_TOL
-
-    @property
-    def resolved_gf_prune_tol(self):
-        """The pruned-growth tolerance a run uses; ``None`` leaves pruning off.
-
-        An unset ``gf_prune_tol`` is :data:`DEFAULT_GF_PRUNE_TOL`, except under the second-order rule
-        (:attr:`resolved_gf_pt2_tol`), which replaces the amplitude rule (``0.0``: the amplitude rule is off).
-        """
-        if self.resolved_gf_pt2_tol is not None:
-            return 0.0
-        if self.gf_prune_tol is not None:
-            return self.gf_prune_tol
-        return DEFAULT_GF_PRUNE_TOL
+        """The second-order rule's tolerance a run uses, :data:`DEFAULT_GF_PT2_TOL` when unset; ``None``: off (0)."""
+        if self.gf_pt2_tol is None:
+            return DEFAULT_GF_PT2_TOL
+        return self.gf_pt2_tol or None
 
     @property
     def resolved_gf_refine_rounds(self):
@@ -570,28 +513,12 @@ OPTION_SPECS = (
     _spec("dense_cutoff", "solver", "int", "Dense matrix size cutoff", token="dense_cutoff"),
     _spec("sparse_green", "solver", "bool", "Sparse Green's function", flags={"dense_green": False}),
     _spec(
-        "gf_prune_tol",
-        "solver",
-        "float",
-        "GF pruned growth threshold",
-        token="gf_prune_tol",
-        unset="default (1e-3)",
-    ),
-    _spec(
-        "gf_first_shell_tol",
-        "solver",
-        "float",
-        "GF first-shell threshold",
-        token="gf_first_shell_tol",
-        unset="whole shell",
-    ),
-    _spec(
         "gf_pt2_tol",
         "solver",
         "float",
         "GF second-order growth tolerance",
         token="gf_pt2_tol",
-        unset="1e-3 (amplitude rule with gf_prune_tol / gf_first_shell_tol; 0 = off)",
+        unset="default (1e-3)",
     ),
     _spec(
         "gf_refine_rounds",
@@ -692,23 +619,11 @@ _CLI = {
     "chain_restrict": ("--no-chain-restrict", "Disable chain occupation restrictions."),
     "dense_cutoff": ("--dense-cutoff", "Use a dense eigensolver below this size."),
     "sparse_green": ("--no-sparse-green", "Disable the sparse block-Lanczos path."),
-    "gf_prune_tol": (
-        "--gf-prune-tol",
-        "Importance-pruned growth of the block-Lanczos Green's function: a step admits a new determinant only if "
-        "its largest amplitude on the normalised step block exceeds this. Deferred determinants are not banned. "
-        "(default: 1e-3; 0 is off; an archive that did not set it replays with the default).",
-    ),
-    "gf_first_shell_tol": (
-        "--gf-first-shell-tol",
-        "With pruning on: prune the seeds' first H-shell by this cut too (0 keeps it whole, the default; "
-        "the self-energy tail stays exact only then).",
-    ),
     "gf_pt2_tol": (
         "--gf-pt2-tol",
-        "Second-order growth rule replacing the amplitude rule: admit the determinants with the highest coherent "
-        "second-order weight until the weight left out is at most this fraction (a budget on the relative error "
-        "of G). In (0, 1), or 0 for the amplitude rule; not with --gf-prune-tol or --gf-first-shell-tol "
-        "(default: 1e-3, or the amplitude rule when either of those is given).",
+        "Growth rule of the Green's functions' bases: admit the determinants with the highest coherent second-order "
+        "weight until the weight left out is at most this fraction (a budget on the relative error of G). In (0, 1); "
+        "0 is off, the basis then grows until it is complete or at the cap (default: 1e-3).",
     ),
     "gf_refine_rounds": (
         "--gf-refine-rounds",
@@ -884,7 +799,7 @@ def _show(spec, value):
         return "on" if value else "off"
     if spec.kind == "cap":
         return "unlimited" if not value < float("inf") else f"{int(value):,} (final)"
-    if spec.name in ("gf_prune_tol", "gf_refine_rounds") and value == 0:
+    if spec.name in ("gf_pt2_tol", "gf_refine_rounds") and value == 0:
         return "off"
     return value
 

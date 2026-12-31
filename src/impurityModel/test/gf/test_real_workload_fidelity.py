@@ -85,26 +85,17 @@ def test_the_bath_fit_provenance_is_not_flagged(tmp_path):
 
 def test_retired_kernel_and_admission_attributes_are_reported_as_retired(tmp_path):
     """An archive from a bicgstab run replays on the one Lanczos path; its attributes are retired, not ignored."""
-    workload = load_workload(_archive(tmp_path / "b.h5", gf_method="bicgstab", gf_admission="outer", gf_admit_tol=1e-3))
+    workload = load_workload(_archive(tmp_path / "b.h5", gf_method="bicgstab", gf_admit_tol=1e-3, gf_prune_tol=1e-4))
     assert workload["ignored_attrs"] == []
-    assert workload["retired_attrs"] == ["gf_admission", "gf_admit_tol", "gf_method"]
+    assert workload["retired_attrs"] == ["gf_admit_tol", "gf_method", "gf_prune_tol"]
 
 
-def test_the_archived_prune_options_reach_the_solver_and_an_explicit_argument_beats_them(tmp_path):
-    archive = _archive(tmp_path / "p.h5", gf_prune_tol=1e-4, gf_first_shell_tol=1e-6)
-    workload = load_workload(archive)
+def test_the_archived_growth_tolerance_reaches_the_solver_and_an_explicit_argument_beats_it(tmp_path):
+    workload = load_workload(_archive(tmp_path / "p.h5", gf_pt2_tol=1e-4))
     assert workload["ignored_attrs"] == []
-    solver = build_options(workload)[3]
-    assert (solver.gf_prune_tol, solver.gf_first_shell_tol) == (1e-4, 1e-6)
-    solver = build_options(workload, gf_prune_tol=3e-3, gf_first_shell_tol=0.0)[3]
-    assert (solver.gf_prune_tol, solver.gf_first_shell_tol) == (3e-3, 0.0)
-
-
-def test_an_explicit_prune_tolerance_reaches_the_solver_options(tmp_path):
-    archive = _archive(tmp_path / "s.h5", gf_method="lanczos")
-    workload = load_workload(archive)
-    assert build_options(workload)[3].gf_prune_tol is None
-    assert build_options(workload, gf_prune_tol=1e-3)[3].gf_prune_tol == 1e-3
+    assert build_options(workload)[3].gf_pt2_tol == 1e-4
+    assert build_options(workload, gf_pt2_tol=3e-3)[3].gf_pt2_tol == 3e-3
+    assert build_options(load_workload(_archive(tmp_path / "s.h5")))[3].gf_pt2_tol is None
 
 
 def test_the_bath_fit_and_dc_cap_attributes_are_not_flagged(tmp_path):

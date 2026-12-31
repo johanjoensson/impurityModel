@@ -73,23 +73,23 @@ def _assert_ended_by_a_rule(info):
     assert passes["restart_blocks"] <= bound, (passes, n_p)
 
 
-@pytest.mark.parametrize("prune_tol", [None, 1e-3])
-def test_a_closed_support_ends_without_the_monitor(prune_tol, monkeypatch):
+@pytest.mark.parametrize("pt2_tol", [None, 1e-12])
+def test_a_closed_support_ends_without_the_monitor(pt2_tol, monkeypatch):
     """The fixture's 18 reachable determinants are a closed space: after the first steps nothing is left to admit."""
     _never_converging(monkeypatch)
-    _g, info = _run(prune_tol=prune_tol)
+    _g, info = _run(pt2_tol=pt2_tol)
     _assert_ended_by_a_rule(info)
     assert info["retained_size"] == 18
     assert info["proxy"].decisions.closed
     assert not info["cap_hit"], "a closed support is not cap-bound"
 
 
-@pytest.mark.parametrize("prune_tol", [0.5, 0.9])
-def test_a_growth_that_admits_nothing_more_ends_without_the_monitor(prune_tol, monkeypatch):
+@pytest.mark.parametrize("pt2_tol", [0.5, 0.01])
+def test_a_growth_that_admits_nothing_more_ends_without_the_monitor(pt2_tol, monkeypatch):
     """A cut far above the frontier's amplitudes defers rows that never cross it: the support stops growing without
     closing, and the growth ends ``stalled`` after ``|P|`` vectors without an admission."""
     _never_converging(monkeypatch)
-    _g, info = _run(prune_tol=prune_tol)
+    _g, info = _run(pt2_tol=pt2_tol)
     _assert_ended_by_a_rule(info)
     assert not info["closed"] and info["retained_size"] < 18, "premise: rows were deferred and never admitted"
 

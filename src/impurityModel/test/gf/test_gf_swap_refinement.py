@@ -40,7 +40,7 @@ def RefineSpec(**kw):
     return _RefineSpec(**kw)
 
 
-def _run(cap, refine=None, comm=None, prune_tol=None, memory=None):
+def _run(cap, refine=None, comm=None, pt2_tol=None, memory=None):
     basis = _seed_basis(cap=cap, comm=comm)
     basis.memory_limit = memory
     full = _seeds()
@@ -55,7 +55,7 @@ def _run(cap, refine=None, comm=None, prune_tol=None, memory=None):
         cap_info=info,
         eval_meshes=_mesh(),
         refine=refine,
-        prune_tol=prune_tol,
+        pt2_tol=pt2_tol,
     )
     return calc_G(alphas, betas, r, OMEGA, 0.0, DELTA), info
 
@@ -227,21 +227,21 @@ def test_a_refinement_whose_estimate_grows_falls_back_to_round_zeros_support(mon
     assert _gather(info["proxy"].retained_keys(), comm) == _gather(info0["proxy"].retained_keys(), comm)
 
 
-@pytest.mark.parametrize("prune_tol", [None, 1e-6])
+@pytest.mark.parametrize("pt2_tol", [None, 1e-6])
 @pytest.mark.parametrize("comm", COMMS)
-def test_a_unit_with_nothing_swappable_is_declined_before_any_scoring_is_computed(monkeypatch, comm, prune_tol):
+def test_a_unit_with_nothing_swappable_is_declined_before_any_scoring_is_computed(monkeypatch, comm, pt2_tol):
     """Review R4: when the exemption covers every retained row, the scoring tail is skipped: no scores, no swaps,
     breadth-first's G."""
     from impurityModel.ed import gf_refinement
 
-    g_breadth, _ = _run(10, comm=comm, prune_tol=prune_tol)
+    g_breadth, _ = _run(10, comm=comm, pt2_tol=pt2_tol)
     calls = _spy_scores(monkeypatch)
     monkeypatch.setattr(
         gf_refinement,
         "_exempt_pslots",
         lambda matrix, seed_keys, seed_block, extra: np.ones(matrix.n_p_local, dtype=bool),
     )
-    g_ref, info = _run(10, RefineSpec(rounds=3, tol=1e-12, swap=0.4), comm=comm, prune_tol=prune_tol)
+    g_ref, info = _run(10, RefineSpec(rounds=3, tol=1e-12, swap=0.4), comm=comm, pt2_tol=pt2_tol)
     assert "nothing is swappable" in info["refine"]["declined"], info["refine"]
     assert calls == [] and info["refine"]["swapped"] == []
     np.testing.assert_allclose(g_ref, g_breadth, atol=1e-10)
@@ -307,7 +307,7 @@ def test_seeds_that_are_not_real_up_to_a_phase_are_refined_with_the_conjugate_sh
 def test_a_pruned_unit_restarts_with_the_accumulator_and_is_refined(comm):
     """With pruning the first run is discarded and the restart carries the accumulator (the production default)."""
     truth, _ = _run(np.inf, comm=comm)
-    g_ref, info = _run(10, RefineSpec(rounds=6, tol=1e-12, swap=0.4), comm=comm, prune_tol=1e-6)
+    g_ref, info = _run(10, RefineSpec(rounds=6, tol=1e-12, swap=0.4), comm=comm, pt2_tol=1e-6)
     rec = info["refine"]
     assert rec["declined"] is None and info["retained_size"] == 10, rec
     assert np.isfinite(g_ref).all() and np.abs(g_ref - truth).max() < 1.0

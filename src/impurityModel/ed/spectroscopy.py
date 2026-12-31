@@ -463,8 +463,7 @@ def calc_spectroscopy(
     basis : BasisOptions
         Nominal occupation, determinant budget and ``tau = k_B * T``.
     solver : SolverOptions, optional
-        Supplies ``dense_cutoff`` and ``gf_pt2_tol``. ``None`` uses ``config.GS_DENSE_CUTOFF`` and the
-        amplitude rule.
+        Supplies ``dense_cutoff`` and ``gf_pt2_tol``. ``None``: the defaults of :class:`SolverOptions`.
     comm : mpi4py communicator
         The communicator every collective runs on.
     verbosity : int, optional

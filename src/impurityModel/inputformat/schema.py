@@ -998,35 +998,14 @@ _TABLE_LIST += [
         "Green's-function kernel and eigensolver settings.",
         (
             Key(
-                "gf_prune_tol",
-                Kind.DIMENSIONLESS,
-                None,
-                "Importance-pruned growth of the block-Lanczos Green's function: a step admits a new determinant "
-                "only if its largest amplitude on the normalised step block exceeds this, so a capped unit reaches "
-                "a greater H-depth where the amplitude is. A deferred determinant is not banned: it re-enters when "
-                "a stronger path reaches it. Absent is 1e-3; 0 switches pruning "
-                "off (the unit then grows until it closes or hits the determinant cap).",
-                minimum=0.0,
-            ),
-            Key(
-                "gf_first_shell_tol",
-                Kind.DIMENSIONLESS,
-                None,
-                "With gf_prune_tol: the same cut for the first H-shell of the seeds, which is kept whole by "
-                "default (the moments of G through H^2, hence the self-energy tail, stay exact). Absent takes 0. "
-                "Not with gf_prune_tol = 0.",
-                minimum=0.0,
-            ),
-            Key(
                 "gf_pt2_tol",
                 Kind.DIMENSIONLESS,
                 None,
-                "Second-order growth rule, replacing the amplitude rule gf_prune_tol: a frontier determinant is "
-                "scored by its coherent second-order weight over the unit's real-frequency window, and the growth "
-                "admits the highest scores until the score mass left out is at most this fraction (a budget on the "
-                "relative error of the unit's G). Absent: 1e-3, the default growth rule, unless gf_prune_tol or "
-                "gf_first_shell_tol is set (the amplitude rule); 0 switches it off. Not with gf_prune_tol or "
-                "gf_first_shell_tol.",
+                "Growth rule of the Green's functions' bases: a determinant that H reaches is scored by its coherent "
+                "second-order weight over the frequencies, and the growth admits the highest scores until the score "
+                "mass left out is at most this fraction (a budget on the relative error of the unit's G). What H "
+                "reaches from the seeds in one step is always kept. Absent is 1e-3; 0 switches the rule off (the "
+                "basis then grows until it is complete or at the determinant cap).",
                 minimum=0.0,
             ),
             Key(

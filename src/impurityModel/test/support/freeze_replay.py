@@ -191,8 +191,7 @@ def cap_policy(cap, gs_cap=None, gf_cap=None):
 
 
 def _solver_overrides(
-    prune_tol,
-    first_shell_tol,
+    pt2_tol,
     refine_rounds,
     refine_tol,
     refine_swap,
@@ -201,18 +200,13 @@ def _solver_overrides(
 
     :func:`real_workload.build_options`'s rule, on built options.
     """
-    out = {}
-    if prune_tol is not None:
-        out["gf_prune_tol"] = prune_tol
-    for key, value in (
-        ("gf_first_shell_tol", first_shell_tol),
-        ("gf_refine_rounds", refine_rounds),
-        ("gf_refine_tol", refine_tol),
-        ("gf_refine_swap", refine_swap),
-    ):
-        if value is not None:
-            out[key] = value
-    return out
+    values = {
+        "gf_pt2_tol": pt2_tol,
+        "gf_refine_rounds": refine_rounds,
+        "gf_refine_tol": refine_tol,
+        "gf_refine_swap": refine_swap,
+    }
+    return {key: value for key, value in values.items() if value is not None}
 
 
 def _toml_inputs(path, comm, verbosity, *, swm, cap, cost_budget, solver_overrides):
@@ -251,8 +245,7 @@ def _run(
     verbosity=1,
     cap="archive",
     units=None,
-    prune_tol=None,
-    first_shell_tol=None,
+    pt2_tol=None,
     cost_budget=None,
     refine_rounds=None,
     refine_tol=None,
@@ -274,7 +267,7 @@ def _run(
     ``units`` (a list of global unit indices, or ``"heaviest"``) solves
     only those Green's-function units and returns ``None`` after printing one ``UNIT`` line each.
 
-    ``prune_tol`` / ``first_shell_tol`` run pruned growth (``gf_prune_tol`` / ``gf_first_shell_tol``).
+    ``pt2_tol`` is ``SolverOptions.gf_pt2_tol``.
     ``refine_rounds`` / ``refine_tol`` / ``refine_swap`` swap-refine the units the cap froze;
     ``refine_stop_rtol`` / ``refine_max_shifts`` / ``refine_weighted`` set ``gf_refinement.REFINE_STOP_RTOL`` /
     ``REFINE_MAX_SHIFTS`` / ``REFINE_WEIGHTED`` (the residual the recurrence-fed scoring solutions must reach, the
@@ -312,8 +305,7 @@ def _run(
             cap=cap,
             cost_budget=cost_budget,
             solver_overrides=_solver_overrides(
-                prune_tol,
-                first_shell_tol,
+                pt2_tol,
                 refine_rounds,
                 refine_tol,
                 refine_swap,
@@ -346,8 +338,7 @@ def _run(
                 truncation_threshold=cap,
                 gf_tol="archive",
                 gf_real_tol="archive",
-                gf_prune_tol=prune_tol,
-                gf_first_shell_tol=first_shell_tol,
+                gf_pt2_tol=pt2_tol,
                 cost_budget=cost_budget,
                 gf_refine_rounds=refine_rounds,
                 gf_refine_tol=refine_tol,
@@ -403,7 +394,7 @@ def main(argv=None):
     r.add_argument("--gs-cap", default=None, type=int, help="ground-state determinant cap (separate from --gf-cap)")
     r.add_argument("--gf-cap", default=None, type=int, help="Green's-function unit cap (separate from --gs-cap)")
     r.add_argument("--units", default=None, help="comma list of GF unit indices, or 'heaviest': solve only those")
-    r.add_argument("--prune-tol", type=float, default=None, help="gf_prune_tol: pruned growth")
+    r.add_argument("--pt2-tol", type=float, default=None, help="gf_pt2_tol: tolerance of the pruned growth")
     r.add_argument("--refine-rounds", type=int, default=None, help="gf_refine_rounds: swap refinement of capped units")
     r.add_argument("--refine-tol", type=float, default=None, help="gf_refine_tol (needs --refine-rounds)")
     r.add_argument("--refine-swap", type=float, default=None, help="gf_refine_swap (needs --refine-rounds)")
@@ -418,7 +409,6 @@ def main(argv=None):
         help="weight each scoring shift's scores by |G0^-1|^2 (default off)",
     )
     r.add_argument("--cost-budget", type=float, default=None, help="BasisOptions.cost_budget (alpha); off when absent")
-    r.add_argument("--first-shell-tol", type=float, default=None, help="gf_first_shell_tol (needs --prune-tol)")
     r.add_argument(
         "--delta", type=float, default=None, help="real-axis broadening replacing the archive's (archive replays)"
     )
@@ -451,8 +441,7 @@ def main(argv=None):
         a.verbosity,
         cap,
         units,
-        a.prune_tol,
-        a.first_shell_tol,
+        a.pt2_tol,
         a.cost_budget,
         a.refine_rounds,
         a.refine_tol,

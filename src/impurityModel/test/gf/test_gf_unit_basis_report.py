@@ -305,8 +305,7 @@ def test_the_excited_window_is_printed_once_per_distinct_window(capfd):
 
 
 def test_offdiag_driver_hands_the_second_order_rule_and_its_window_to_the_growth(monkeypatch):
-    """``gf_pt2_tol`` + ``eval_omega`` reach ``block_Green_discovered`` as the rule and a real-frequency mesh, and
-    switch the amplitude default off; without them the driver is unchanged."""
+    """``gf_pt2_tol`` + ``eval_omega`` reach ``block_Green_discovered`` as the rule and a real-frequency mesh."""
     from impurityModel.ed import gf_recurrence
     from impurityModel.ed.greens_function import calc_Greens_function_with_offdiag
 
@@ -314,7 +313,7 @@ def test_offdiag_driver_hands_the_second_order_rule_and_its_window_to_the_growth
     real = gf_recurrence.block_Green_discovered
 
     def spy(*args, **kwargs):
-        seen.append((kwargs.get("pt2_tol"), kwargs.get("prune_tol"), kwargs.get("eval_meshes")))
+        seen.append((kwargs.get("pt2_tol"), kwargs.get("eval_meshes")))
         return real(*args, **kwargs)
 
     monkeypatch.setattr(gf_recurrence, "block_Green_discovered", spy)
@@ -338,9 +337,9 @@ def test_offdiag_driver_hands_the_second_order_rule_and_its_window_to_the_growth
             **extra,
         )
         assert seen
-        pt2, prune, meshes = seen[0]
+        pt2, meshes = seen[0]
         if extra:
-            assert pt2 == 1e-3 and prune == 0.0 and meshes is not None
+            assert pt2 == 1e-3 and meshes is not None
             assert np.allclose(np.unique(np.asarray(meshes[0]).real), omega)
         else:
-            assert not pt2 and prune > 0.0
+            assert not pt2 and meshes is None

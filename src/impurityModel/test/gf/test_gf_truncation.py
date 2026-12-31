@@ -471,12 +471,12 @@ def _assert_php_oracle(g, info, comm=None):
 
 
 def test_a_pruned_unit_that_the_cap_froze_is_exact_on_what_it_kept():
-    g, info = _run_capped(12, prune_tol=0.05)
+    g, info = _run_capped(12, pt2_tol=0.05)
     assert info["cap_hit"]
     _assert_php_oracle(g, info)
 
 
-@pytest.mark.parametrize("rule", [{}, {"prune_tol": 1e-3}])
+@pytest.mark.parametrize("rule", [{}, {"pt2_tol": 1e-3}])
 def test_a_unit_that_memory_froze_is_exact_on_what_it_kept(rule, monkeypatch):
     """With room for the start but none to grow into."""
     monkeypatch.setattr(SupportDecisions, "memory_for", lambda self, n_new, *more: 0)
@@ -486,7 +486,7 @@ def test_a_unit_that_memory_froze_is_exact_on_what_it_kept(rule, monkeypatch):
 
 
 @pytest.mark.parametrize("comm", COMMS)
-@pytest.mark.parametrize("rule", [{}, {"prune_tol": 1e-3}])
+@pytest.mark.parametrize("rule", [{}, {"pt2_tol": 1e-3}])
 def test_a_unit_without_the_memory_to_grow_at_all_runs_on_its_seeds(rule, comm, monkeypatch, empty_node):
     """The rows outside the basis are then never made: only ``P H P`` on the seeds, which the ground state left room
     for. A cap that the user has set is final: such a unit grows to it all the same."""

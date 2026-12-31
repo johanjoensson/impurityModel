@@ -65,7 +65,6 @@ from impurityModel.ed.gf_units import (
 )
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, inner_multi
-from impurityModel.ed.options import DEFAULT_GF_PRUNE_TOL
 from impurityModel.ed.solver_trace import note as _trace_note
 from impurityModel.ed.symmetries import widen_weighted_restrictions
 
@@ -550,8 +549,6 @@ def _gf_solve_units(
     slaterWeightMin,
     verbose_extra,
     subset=None,
-    gf_prune_tol=None,
-    gf_first_shell_tol=None,
     gf_pt2_tol=None,
     gf_refine=None,
     finished=None,
@@ -611,8 +608,6 @@ def _gf_solve_units(
         print_size=verbose_extra,
         eval_meshes_for=eval_meshes_for,
         refine_for=refine_for,
-        prune_tol=gf_prune_tol,
-        first_shell_tol=gf_first_shell_tol,
         pt2_tol=gf_pt2_tol,
         refine=gf_refine,
         unit_ids=None if subset is None else list(subset),
@@ -858,8 +853,6 @@ def get_Greens_function(
     operator_families=None,
     gf_tol: Optional[float] = None,
     gf_real_tol: Optional[float] = None,
-    gf_prune_tol: Optional[float] = None,
-    gf_first_shell_tol: Optional[float] = None,
     gf_pt2_tol: Optional[float] = None,
     gf_refine=None,
     finished_units=None,
@@ -876,10 +869,8 @@ def get_Greens_function(
     ``max(slaterWeightMin**2, 1e-6)`` on both axes; see :func:`gf_convergence._gf_axis_tols`).
 
     ``gf_refine`` (a :class:`gf_refinement.RefineSpec`, ``None``: off) swap-refines the units the cap froze.
-    ``gf_prune_tol`` / ``gf_first_shell_tol`` set the importance-pruned growth of the sparse units (``None``: the
-    default, :data:`DEFAULT_GF_PRUNE_TOL`, first shell whole; ``0`` switches pruning off, so the unit grows until it
-    closes or hits the determinant cap; see :class:`SolverOptions`). ``gf_pt2_tol`` (``None``: off) is the second-order
-    growth rule, which replaces the amplitude rule (:class:`SolverOptions`).
+    ``gf_pt2_tol`` is the tolerance of the second-order growth rule (:class:`SolverOptions`); without it (``None``, 0) a
+    unit grows until it closes or hits the determinant cap.
 
     ``finished_units`` (a :class:`~impurityModel.ed.restart.FinishedUnits`) holds the results of the units an earlier
     run of the same calculation finished; the others are solved and added to it one by one.
@@ -894,8 +885,6 @@ def get_Greens_function(
     rule is checked on it. ``None`` is exactly that plain family, so each block is
     ``len(block)`` wide.
     """
-    if gf_prune_tol is None:
-        gf_prune_tol = 0.0 if gf_pt2_tol else DEFAULT_GF_PRUNE_TOL  # the second-order rule replaces the amplitude rule
     plan = _gf_lanczos_plan(
         psis,
         es,
@@ -927,8 +916,6 @@ def get_Greens_function(
             slaterWeightMin,
             verbose_extra,
             subset=subset,
-            gf_prune_tol=gf_prune_tol,
-            gf_first_shell_tol=gf_first_shell_tol,
             gf_pt2_tol=gf_pt2_tol,
             gf_refine=gf_refine,
             finished=finished,
@@ -1047,11 +1034,10 @@ def calc_Greens_function_with_offdiag(
     slaterWeightMin : float
         Restrict the number of product states by looking at ``|amplitudes|^2``.
     gf_pt2_tol : float, optional
-        The second-order growth rule (see :class:`SolverOptions`); it replaces the amplitude default. It scores over
-        the real-frequency window ``eval_omega`` at broadening ``delta``; without ``eval_omega`` the unit has no
-        window and grows by the amplitude rule.
+        The tolerance of the second-order growth rule (see :class:`SolverOptions`); without it a unit grows until it
+        closes or hits the determinant cap.
     eval_omega : array, optional
-        The real frequencies the caller will evaluate ``G`` at (see ``gf_pt2_tol``).
+        The real frequencies the caller will evaluate ``G`` at: the recurrence converges and its basis grows for them.
     unit_report_label : str, optional
         When given, the completed calculation prints the maximum excited basis size its work
         units reached, under a heading naming this spectrum
@@ -1117,11 +1103,10 @@ def calc_Greens_function_with_offdiag(
         slaterWeightMin=slaterWeightMin,
         solver_verbose=verbose,
         print_size=verbose,
-        prune_tol=0.0 if gf_pt2_tol else DEFAULT_GF_PRUNE_TOL,  # the second-order rule replaces the amplitude rule
         pt2_tol=gf_pt2_tol,
         eval_meshes_for=(
             None
-            if not gf_pt2_tol or eval_omega is None
+            if eval_omega is None
             else lambda unit: _gf_eval_meshes(None, eval_omega, 0, delta, [es[ei] for ei in unit.chunk])
         ),
     )

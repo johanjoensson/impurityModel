@@ -49,7 +49,7 @@ def run_chain(
     comm=None, op=None, reort=None, verbose=False, cap=CAP, slater_min=0.0, kernel=None, memory=None, **kernel_kw
 ):
     """``block_Green_sparse`` on the chain from its two seeds, under the limit ``memory``: ``(alphas, betas, r,
-    cap_info)``; ``kernel_kw`` (``prune_tol``, ...) goes to the kernel."""
+    cap_info)``; ``kernel_kw`` (``pt2_tol``, ...) goes to the kernel."""
     basis = _basis(sorted({d for s in chain_seeds() for d in s}), comm, n_orb=N_ORB)
     basis.truncation_threshold, basis.memory_limit = cap, memory
     full = chain_seeds()

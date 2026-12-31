@@ -56,8 +56,6 @@ _CONSUMED_ATTRS = frozenset(
         "sparse_green",
         "gf_tol",
         "gf_real_tol",
-        "gf_prune_tol",
-        "gf_first_shell_tol",
         "gf_pt2_tol",
         "gf_refine_rounds",
         "gf_refine_tol",
@@ -81,6 +79,8 @@ _RETIRED_ATTRS = frozenset(
         "spin_flip_dj",
         "u_densify",
         "gf_prune_rule",
+        "gf_prune_tol",
+        "gf_first_shell_tol",
         "gf_growth_tol",
         "gf_growth_quiet",
         "gf_method",
@@ -301,8 +301,6 @@ def load_workload(name, cluster=None, iteration=None):
         "e_pt2_tol": _optional(attrs, "e_pt2_tol", float),
         "de2_min": _optional(attrs, "de2_min", float),
         "interaction_merges_blocks": _optional_bool(_attr(attrs, "interaction_merges_blocks")),
-        "gf_prune_tol": _optional(attrs, "gf_prune_tol", float),
-        "gf_first_shell_tol": _optional(attrs, "gf_first_shell_tol", float),
         "gf_pt2_tol": _optional(attrs, "gf_pt2_tol", float),
         "gf_refine_rounds": _optional(attrs, "gf_refine_rounds", int),
         "gf_refine_tol": _optional(attrs, "gf_refine_tol", float),
@@ -351,8 +349,7 @@ def build_options(
     gf_min_weight=None,
     gf_tol=None,
     gf_real_tol=None,
-    gf_prune_tol=None,
-    gf_first_shell_tol=None,
+    gf_pt2_tol=None,
     cost_budget=None,
     gf_refine_rounds=None,
     gf_refine_tol=None,
@@ -413,8 +410,6 @@ def build_options(
         gf_real_tol=workload["gf_real_tol"] if gf_real_tol == "archive" else gf_real_tol,
     )
     for key in (
-        "gf_prune_tol",
-        "gf_first_shell_tol",
         "gf_pt2_tol",
         "gf_refine_rounds",
         "gf_refine_tol",
@@ -423,11 +418,8 @@ def build_options(
         if workload.get(key) is not None:
             solver_kwargs[key] = workload[key]
     # An explicit argument beats the archive's record (the freeze-replay rig sweeps these).
-    if gf_prune_tol is not None:
-        solver_kwargs["gf_prune_tol"] = gf_prune_tol
-    if gf_first_shell_tol is not None:
-        solver_kwargs["gf_first_shell_tol"] = gf_first_shell_tol
     for key, value in (
+        ("gf_pt2_tol", gf_pt2_tol),
         ("gf_refine_rounds", gf_refine_rounds),
         ("gf_refine_tol", gf_refine_tol),
         ("gf_refine_swap", gf_refine_swap),
@@ -448,8 +440,7 @@ def run_selfenergy(
     gf_min_weight=None,
     gf_tol=None,
     gf_real_tol=None,
-    gf_prune_tol=None,
-    gf_first_shell_tol=None,
+    gf_pt2_tol=None,
     cost_budget=None,
     gf_refine_rounds=None,
     gf_refine_tol=None,
@@ -499,8 +490,7 @@ def run_selfenergy(
         gf_min_weight=gf_min_weight,
         gf_tol=gf_tol,
         gf_real_tol=gf_real_tol,
-        gf_prune_tol=gf_prune_tol,
-        gf_first_shell_tol=gf_first_shell_tol,
+        gf_pt2_tol=gf_pt2_tol,
         cost_budget=cost_budget,
         gf_refine_rounds=gf_refine_rounds,
         gf_refine_tol=gf_refine_tol,

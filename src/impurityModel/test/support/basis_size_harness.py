@@ -12,14 +12,12 @@ production driver ``get_Greens_function`` on an :class:`~aim_fixtures.AIM`, repo
   with a solver that simply stopped.
 
 Methods (``METHODS``): the admission-free baseline (``lanczos-cap``) and the importance-pruned variant
-(``lanczos-pruned``).
+(``lanczos-pruned``: the second-order rule at the tolerance ``eta``).
 """
 
 import contextlib
 import io
-import os
 import time
-from contextlib import contextmanager
 
 import numpy as np
 from mpi4py import MPI
@@ -31,22 +29,6 @@ from impurityModel.test.support.testtol import ORACLE_GF_TOL
 
 METHODS = ("lanczos-cap", "lanczos-pruned")
 NON_BINDING = 10**9  # a finite cap that never binds: installs the tracking proxy without truncating
-
-
-@contextmanager
-def env(**values):
-    """Set environment variables for the duration, restoring what was there (knobs are read lazily)."""
-    old = {k: os.environ.get(k) for k in values}
-    try:
-        for k, v in values.items():
-            os.environ[k] = str(v)
-        yield
-    finally:
-        for k, v in old.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
 
 
 class Mesh:
@@ -85,19 +67,13 @@ class Mesh:
             )
 
 
-def _knobs(method, cap, eta, shell_tol=0.0):
-    """Environment, ``get_Greens_function`` options and driver arguments that realize ``method`` at ``cap`` /
+def _knobs(method, cap, eta):
+    """``get_Greens_function`` options and driver arguments that realize ``method`` at ``cap`` /
     threshold ``eta``."""
-    shell = {"gf_first_shell_tol": float(shell_tol)} if shell_tol else {}
     if method == "lanczos-cap":
-        return dict(reort=True, slater=0.0, env={}, options={})
+        return dict(reort=True, slater=0.0, options={})
     if method == "lanczos-pruned":
-        return dict(
-            reort=True,
-            slater=0.0,
-            env={"APPLY_ROW_CHUNKS": 1},
-            options={"gf_prune_tol": float(eta), **shell},
-        )
+        return dict(reort=True, slater=0.0, options={"gf_pt2_tol": float(eta)})
     raise ValueError(f"unknown method {method!r}; expected one of {METHODS}")
 
 
@@ -167,15 +143,13 @@ def _errors(aim, mesh, G_mats, G_real, U):
     return out
 
 
-def run_cell(aim, mesh, method, cap=NON_BINDING, eta=0.0, shell_tol=0.0, comm=None):
+def run_cell(aim, mesh, method, cap=NON_BINDING, eta=0.0, comm=None):
     """One ``(method, cap, eta)`` cell: the basis it needed and how wrong it was.
 
     ``cap`` is the determinant budget (a finite value always: see ``NON_BINDING``); ``eta`` the
-    amplitude threshold of the pruned method;
-    ``shell_tol`` > 0 lets the pruned methods drop weak rows of the seeds' first H-shell too
-    (``gf_first_shell_tol``; 0 keeps it whole, which is what holds the ``Sigma`` tail exact).
+    tolerance of the pruned method.
     """
-    spec = _knobs(method, cap, eta, shell_tol)
+    spec = _knobs(method, cap, eta)
     omega = mesh.omega if mesh.has_real else None
     mats = mesh.matsubara if mesh.has_mats else None
     basis = aim.basis(sorted(aim.gs.keys()), truncation_threshold=cap, comm=comm if comm is not None else MPI.COMM_SELF)
@@ -187,7 +161,7 @@ def run_cell(aim, mesh, method, cap=NON_BINDING, eta=0.0, shell_tol=0.0, comm=No
 
         psis = distribute(basis, psis)
     t0 = time.perf_counter()
-    with env(**spec["env"]), solver_trace.tracing() as trace, contextlib.redirect_stdout(io.StringIO()):
+    with solver_trace.tracing() as trace, contextlib.redirect_stdout(io.StringIO()):
         G_mats, G_real, report = get_Greens_function(
             gf_tol=ORACLE_GF_TOL,
             matsubara_mesh=mats,
@@ -214,7 +188,7 @@ def run_cell(aim, mesh, method, cap=NON_BINDING, eta=0.0, shell_tol=0.0, comm=No
         G_mats, G_real, notes = comm.bcast((G_mats, G_real, notes) if comm.rank == 0 else None, root=0)
     full_m = G_mats[0] if mesh.has_mats else None
     full_r = G_real[0] if mesh.has_real else None
-    cell = {"method": method, "cap": int(cap), "eta": float(eta), "shell_tol": float(shell_tol), "wall": wall}
+    cell = {"method": method, "cap": int(cap), "eta": float(eta), "wall": wall}
     cell.update(_units(notes))
     cell.update(_errors(aim, mesh, full_m, full_r, aim.params.get("U", 8.0)))
     present = [cell[k] for k in ("dSigma_mats", "dSigma_real") if cell[k] is not None]
@@ -269,16 +243,13 @@ def run_grid(
     mesh,
     cap_fractions=DEFAULT_CAP_FRACTIONS,
     etas=DEFAULT_ETAS,
-    tie_shell=True,
     methods=METHODS,
     progress=None,
 ):
     """The full comparison on one fixture: closure sizes, the cap ladder, and the threshold ladders.
 
     Caps are fractions of the **measured** uncapped Lanczos basis, so the ladder always spans the
-    range that matters. Pruned methods run under a non-binding cap; with ``tie_shell`` their first-shell
-    cut equals their threshold (a permanent ban makes the first-shell cut a floor on the error of the
-    pruned Lanczos recurrence, so a ladder that moves only ``eta`` would not move the answer).
+    range that matters. Pruned methods run under a non-binding cap.
     ``progress`` is called with each finished cell, for long runs.
     """
     closure = closure_sizes(aim, mesh)
@@ -296,8 +267,7 @@ def run_grid(
     for cap in caps:
         add("lanczos-cap", cap=cap)
     for eta in etas:
-        shell = eta if tie_shell else 0.0
-        add("lanczos-pruned", eta=eta, shell_tol=shell)
+        add("lanczos-pruned", eta=eta)
     return {
         "closure": {m: c["size"] for m, c in closure.items()},
         "seed_size": closure["lanczos-cap"]["seed_size"],

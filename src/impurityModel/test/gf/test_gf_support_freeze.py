@@ -1,7 +1,6 @@
 r"""The unpruned growth of a sparse GF unit: with no cutoff it closes the sector, at a cap it freezes.
 
-(The support settle that used to stop a trickling unit early is gone: pruned growth, ``gf_prune_tol``, is the
-default depth filter, and an unpruned unit grows until it closes or hits the cap.)
+(Pruned growth, ``gf_pt2_tol``, is the default; an unpruned unit grows until it closes or hits the cap.)
 """
 
 import itertools

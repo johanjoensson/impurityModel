@@ -5,9 +5,7 @@ What these tests do and do not claim (``doc/plans/gf_basis_size_comparison.md``)
 * the machinery tests (always run, seconds) pin that a cell measures what it says -- every method
   reproduces the exact reference when uncapped, a binding cap is reported and costs accuracy, and
   the Pareto summary keeps only points that improve on every smaller basis;
-* the F-pos test is the **positive control**: a model built so that most of the closure is
-  determinants G does not need. If importance-ranked admission cannot shrink the basis *there* the
-  harness, not the physics, is at fault;
+* the pruned metal is the **positive control**: most of its closure is determinants that G does not need;
 * the benchmark (``-m benchmark``) prints the tables and does not assert what they say.
   Whether per-frequency solves need fewer determinants than Lanczos is the question it exists to
   answer, and a test that pinned the answer would only pin the first guess.
@@ -93,31 +91,6 @@ def test_pareto_keeps_only_points_that_improve_on_every_smaller_basis():
     assert smallest_size_below(front, 1e-6) is None
 
 
-# --- the positive control ------------------------------------------------------------------------
-
-
-@pytest.fixture(scope="module")
-def spectators():
-    """Two spectator levels per spin-orbital, coupled at 1e-5: the closure is ~2x what G needs."""
-    aim = build_nio_like(5, target_d9L=0.05, n_spectator=2)
-    return aim, Mesh(aim, OMEGA, MATSUBARA, DELTA, n_real=8, n_mats=4)
-
-
-def test_importance_admission_excludes_the_spectator_determinants(spectators):
-    """The positive control. With the first shell kept whole the spectator-hole rows are in the start
-    set (a coupling of 1e-5 still reaches the determinant), so nothing can be excluded; relaxing the
-    first-shell cut is what lets the admission see that they do not matter."""
-    aim, mesh = spectators
-    closure = run_cell(aim, mesh, "lanczos-cap")["size"]
-    whole = run_cell(aim, mesh, "lanczos-pruned", eta=1e-3)
-    assert whole["size"] == closure, "the strict first shell should hold every spectator row"
-    relaxed = run_cell(aim, mesh, "lanczos-pruned", eta=1e-3, shell_tol=1e-3)
-    # The Lanczos rule defers a row instead of banning it, so a deferred row re-enters when a stronger path reaches
-    # it: on this model 744 of 1012 are kept (the banned rule kept 340, at dSigma 1e-4 against 7e-13 here).
-    assert relaxed["size"] < 0.8 * closure
-    assert relaxed["dSigma_mats"] < 1e-3
-
-
 # --- F-metal: the semicircular-bath SIAM with a truncated ground state ---------------------------------
 
 
@@ -134,8 +107,16 @@ def metal():
 @pytest.mark.parametrize("method", METHODS)
 def test_metal_uncapped_every_method_reproduces_the_exact_reference(metal, method):
     aim, mesh = metal
-    cell = run_cell(aim, mesh, method)
+    cell = run_cell(aim, mesh, method, eta=1e-9)
     assert cell["unconverged"] == 0 and cell["dSigma"] < 1e-6
+
+
+def test_metal_pruned_leaves_out_what_the_green_function_does_not_need(metal):
+    """600 determinants in all: 352 at a tolerance of 1e-2, with an error of 1.4e-4 at the Matsubara points."""
+    aim, mesh = metal
+    closure = run_cell(aim, mesh, "lanczos-cap")["size"]
+    cell = run_cell(aim, mesh, "lanczos-pruned", eta=1e-2)
+    assert cell["size"] < 0.7 * closure and cell["dSigma_mats"] < 1e-3
 
 
 def test_metal_seeds_are_a_small_fraction_of_the_closure(metal):

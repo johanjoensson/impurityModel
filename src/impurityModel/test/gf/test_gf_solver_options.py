@@ -3,8 +3,7 @@
 These tests pin the contract at the layers the options pass through:
 
 * ``SolverOptions`` no longer carries the retired ``gf_method`` / ``gf_admission`` / ``gf_admit_tol``;
-* an unset prune tolerance reaches the kernel as the default, an explicit one as given;
-* the refinement spec reaches the kernel unchanged.
+* the growth tolerance and the refinement spec reach the kernel unchanged.
 """
 
 import pytest
@@ -19,22 +18,22 @@ def test_a_retired_option_is_refused(name):
         SolverOptions(**{name: "lanczos" if name == "gf_method" else None})
 
 
-def test_the_prune_options_reach_the_kernel_and_beat_the_default(monkeypatch):
+def test_the_growth_tolerance_reaches_the_kernel(monkeypatch):
     from impurityModel.ed import gf_engine
 
     seen = []
     real = gf_engine.block_Green_sparse
 
     def spy(*args, **kwargs):
-        seen.append((kwargs.get("prune_tol"), kwargs.get("first_shell_tol")))
+        seen.append(kwargs.get("pt2_tol"))
         return real(*args, **kwargs)
 
     monkeypatch.setattr(gf_engine, "block_Green_sparse", spy)
     _run_driver(None)
-    assert set(seen) == {(1e-3, None)}, "an unset tolerance reaches the kernel as the default"
+    assert set(seen) == {None}
     seen.clear()
-    _run_driver(None, extra={"gf_prune_tol": 1e-3, "gf_first_shell_tol": 1e-5})
-    assert set(seen) == {(1e-3, 1e-5)}
+    _run_driver(None, extra={"gf_pt2_tol": 1e-4})
+    assert set(seen) == {1e-4}
 
 
 def test_the_refine_spec_reaches_the_kernel(monkeypatch):

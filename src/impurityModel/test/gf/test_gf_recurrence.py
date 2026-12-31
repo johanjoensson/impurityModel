@@ -40,7 +40,7 @@ def test_two_runs_agree_bit_for_bit(comm):
 
 
 @pytest.mark.parametrize("comm", COMMS)
-@pytest.mark.parametrize("kw", [{"cap": 2500}, {"cap": 10**9, "slater_min": 1e-3}, {"cap": 10**9, "prune_tol": 2e-2}])
+@pytest.mark.parametrize("kw", [{"cap": 2500}, {"cap": 10**9, "slater_min": 1e-3}, {"cap": 10**9, "pt2_tol": 1e-3}])
 def test_growing_by_the_operator_gives_the_same_green_function(comm, kw, monkeypatch):
     """``MATVEC_APPLY_PLAN``: the products of the growing basis computed from the operator, not the stored columns."""
     from impurityModel.ed import stage_timer

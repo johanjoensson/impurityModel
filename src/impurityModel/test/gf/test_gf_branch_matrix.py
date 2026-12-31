@@ -148,8 +148,6 @@ def _run_cell(cell):
             occ_cutoff=1e-12,
             slaterWeightMin=0.0,
             sparse=cell["sparse"],
-            # the sparse cells want the plain, unpruned sparse Lanczos kernel
-            gf_prune_tol=0.0 if cell["sparse"] else None,
         )
 
     def check():

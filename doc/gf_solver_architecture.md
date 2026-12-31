@@ -91,9 +91,8 @@ Every interacting Green's function unit is one block-Lanczos recurrence, whose c
 `block_Green_sparse` (state)). The per-frequency solvers BiCGSTAB and GMRES are used only for the
 frequency-dependent right-hand sides of RIXS (`solve_shifted_block`, below).
 
-The basis a unit runs on is chosen by pruned growth: by the second-order rule (`gf_pt2_tol`, default `1e-3`), or by
-the amplitude rule (`gf_prune_tol`, `1e-3`) where the second-order rule cannot run. `gf_prune_tol = 0` grows until
-nothing is left to add or the cap is reached. See `doc/gf_support_pipeline.md`.
+The basis a unit runs on is chosen by pruned growth, by the second-order rule (`gf_pt2_tol`, default `1e-3`).
+`gf_pt2_tol = 0` grows until nothing is left to add or the cap is reached. See `doc/gf_support_pipeline.md`.
 The bath basis matters more than the solver: a chain-like geometry (e.g. the linked chain) shrinks the required
 basis by several times, but the closure of an unrestricted calculation does not change with it.
 

@@ -567,8 +567,6 @@ class _Calculation:
             occ_cutoff=options.occ_cutoff,
             slaterWeightMin=problem.slater_weight_min,
             sparse=solver.sparse_green,
-            gf_prune_tol=solver.resolved_gf_prune_tol,
-            gf_first_shell_tol=solver.gf_first_shell_tol,
             gf_pt2_tol=solver.resolved_gf_pt2_tol,
             gf_refine=refine,
             gf_tol=solver.gf_tol,

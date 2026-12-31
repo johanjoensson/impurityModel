@@ -557,23 +557,12 @@ def test_the_gf_tolerance_keys_reach_the_solver_options(written):
     assert build(load_input(written(SELFENERGY))).solver.gf_real_tol is None
 
 
-def test_the_prune_keys_reach_the_solver_options(written):
-    solver = build(load_input(written(SELFENERGY))).solver
-    assert solver.gf_prune_tol is None and solver.gf_first_shell_tol is None
-    text = SELFENERGY + "\n[solver]\ngf_prune_tol = 1e-4\ngf_first_shell_tol = 1e-6\n"
-    solver = build(load_input(written(text))).solver
-    assert (solver.gf_prune_tol, solver.gf_first_shell_tol) == (1e-4, 1e-6)
-
-
-@pytest.mark.parametrize(
-    "body,match",
-    [
-        ("gf_prune_tol = 0\ngf_first_shell_tol = 1e-3\n", "pruning is switched off"),
-    ],
-)
-def test_the_prune_keys_refuse_a_contradiction_by_name(written, body, match):
-    with pytest.raises(InputError, match=match):
-        build(load_input(written(SELFENERGY + "\n[solver]\n" + body)))
+def test_the_growth_tolerance_reaches_the_solver_options(written):
+    assert build(load_input(written(SELFENERGY))).solver.gf_pt2_tol is None
+    text = SELFENERGY + "\n[solver]\ngf_pt2_tol = 1e-4\n"
+    assert build(load_input(written(text))).solver.gf_pt2_tol == 1e-4
+    with pytest.raises(InputError, match="must lie in"):
+        build(load_input(written(SELFENERGY + "\n[solver]\ngf_pt2_tol = 1.5\n")))
 
 
 def test_the_cost_budget_reaches_the_basis_options(written):

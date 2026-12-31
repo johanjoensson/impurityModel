@@ -514,8 +514,6 @@ def block_Green_sparse(
     cap_info=None,
     eval_meshes=None,
     info=None,
-    prune_tol=None,
-    first_shell_tol=None,
     pt2_tol=None,
     refine=None,
 ):
@@ -536,8 +534,8 @@ def block_Green_sparse(
     The Krylov store of a reorthogonalized run is complex128; the ``krylov_dtype=complex64`` store belongs to the
     ManyBodyState block-Lanczos kernel (``BlockLanczos.block_lanczos``), which this GF no longer runs.
 
-    ``prune_tol`` / ``first_shell_tol``: importance-pruned growth (see :func:`gf_recurrence.block_Green_discovered`);
-    ``None``: no pruning, first shell kept whole. ``pt2_tol``: the second-order growth rule (replaces ``prune_tol``).
+    ``pt2_tol``: the tolerance of the second-order growth rule (see :func:`gf_recurrence.block_Green_discovered`);
+    ``None``: everything that the recurrence reaches is admitted.
 
     ``refine``: a :class:`gf_refinement.RefineSpec` with ``rounds > 0`` swap-refines a unit the cap froze.
 
@@ -561,8 +559,6 @@ def block_Green_sparse(
         cap_info=cap_info,
         eval_meshes=eval_meshes,
         info=info,
-        prune_tol=prune_tol,
-        first_shell_tol=first_shell_tol,
         pt2_tol=pt2_tol,
         refine=refine,
     )

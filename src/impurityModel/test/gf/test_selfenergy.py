@@ -793,12 +793,11 @@ def test_greens_function_moments_hubbard_atom():
 
 
 @pytest.mark.parametrize(
-    "solver_kwargs,prune,rounds,pt2",
+    "solver_kwargs,rounds,pt2",
     [
-        ({}, 0.0, 3, 1e-3),  # the defaults: the second-order growth rule (no amplitude rule) and swap refinement
-        (dict(gf_prune_tol=0.0, gf_refine_rounds=0), 0.0, 0, None),  # explicit off: no swaps, the shift tables stay
-        (dict(gf_prune_tol=5e-4, gf_refine_rounds=1), 5e-4, 1, None),
-        (dict(gf_pt2_tol=0.0), 1e-3, 3, None),  # the second-order rule off: the amplitude rule's default
+        ({}, 3, 1e-3),  # the defaults: the second-order growth rule and swap refinement
+        (dict(gf_pt2_tol=0.0, gf_refine_rounds=0), 0, None),  # explicit off: no swaps, the shift tables stay
+        (dict(gf_pt2_tol=5e-4, gf_refine_rounds=1), 1, 5e-4),
     ],
 )
 @patch("impurityModel.ed.gs_problem.solve_ground_state_stage")
@@ -806,7 +805,7 @@ def test_greens_function_moments_hubbard_atom():
 @patch("impurityModel.ed.sigma_estimators.get_sigma")
 @patch("impurityModel.ed.selfenergy.get_greens_function_moments", return_value=_identity_moments())
 def test_calc_selfenergy_hands_the_default_pruning_and_refinement_to_the_green_function(
-    _moments, mock_get_sigma, mock_get_gf, mock_calc_gs, solver_kwargs, prune, rounds, pt2
+    _moments, mock_get_sigma, mock_get_gf, mock_calc_gs, solver_kwargs, rounds, pt2
 ):
     mock_calc_gs.side_effect = _fake_calc_gs(
         [np.array([1.0])],
@@ -821,7 +820,6 @@ def test_calc_selfenergy_hands_the_default_pruning_and_refinement_to_the_green_f
     args["solver"] = replace(args["solver"], **solver_kwargs)
     selfenergy.calc_selfenergy(**args, comm=None)
     kwargs = mock_get_gf.call_args.kwargs
-    assert kwargs["gf_prune_tol"] == prune
     assert kwargs["gf_pt2_tol"] == pt2
     assert (None if kwargs["gf_refine"] is None else kwargs["gf_refine"].rounds) == rounds
     if rounds is not None:

@@ -17,7 +17,6 @@ from impurityModel.ed.gf_engine import lanczos_unit_kernel, states_by_group
 from impurityModel.ed.lie_algebra import ComponentReduction
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, applyOp, inner
 from impurityModel.ed.operator_algebra import c2i
-from impurityModel.ed.options import DEFAULT_GF_PRUNE_TOL
 
 # The RIXS drivers live in their own module; re-exported here for callers.
 from impurityModel.ed.rixs import calc_map, calc_tensor_map  # noqa: F401
@@ -208,8 +207,8 @@ def calc_spectra(
         identical order on every rank, so it may perform collectives on ``basis.comm``.
         Incompatible with ``equivalence_groups``.
     gf_pt2_tol : float, optional
-        The second-order growth rule (``SolverOptions.gf_pt2_tol``), scoring over the mesh ``w`` at broadening
-        ``delta``; it replaces the amplitude default. ``None``: the amplitude rule.
+        The tolerance of the second-order growth rule (``SolverOptions.gf_pt2_tol``), which scores over the mesh ``w``
+        at broadening ``delta``. ``None``: off.
     unit_report_label : str, optional
         When given, the completed calculation prints the maximum excited basis size each
         work unit reached -- one line per transition operator -- under a heading naming this
@@ -331,11 +330,8 @@ def calc_spectra(
         slaterWeightMin=slaterWeightMin,
         solver_verbose=verbose,
         print_size=verbose,
-        prune_tol=0.0 if gf_pt2_tol else DEFAULT_GF_PRUNE_TOL,  # the second-order rule replaces the amplitude rule
         pt2_tol=gf_pt2_tol,
-        eval_meshes_for=(
-            None if not gf_pt2_tol else lambda unit: _gf_eval_meshes(None, w, 0, delta, [es[ei] for ei in unit.chunk])
-        ),
+        eval_meshes_for=lambda unit: _gf_eval_meshes(None, w, 0, delta, [es[ei] for ei in unit.chunk]),
     )
 
     results = gf.run_units_distributed(
