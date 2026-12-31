@@ -254,8 +254,7 @@ def _spectra_of(states, tOps, meshes, changes, seed_transform, unit_report_label
         weighted_restrictions,
         reort=None,
         slaterWeightMin=states.slater_weight_min,
-        solver_verbose=states.verbose,
-        print_size=states.verbose,
+        verbose=states.verbose,
         pt2_tol=states.gf_pt2_tol,
         eval_meshes_for=lambda unit: _gf_eval_meshes(None, w, 0, delta, [states.es[ei] for ei in unit.chunk]),
     )
@@ -316,7 +315,7 @@ def _component_seed_moments(states, comp_ops):
     basis, comm = states.basis, states.comm
     m0 = np.zeros(m)
     m1 = np.zeros(m)
-    work = basis.clone(initial_basis=[], verbose=False, comm=comm)
+    work = basis.clone(initial_basis=[], verbose=0, comm=comm)
     for psi, wgt in zip(states.psis, states.ensemble.weights):
         seeds = [applyOp(op, psi) for op in comp_ops]
         # <seed_a|H|seed_a> reads H|seed_a> only on the seeds' supports: generate nothing else. The

@@ -144,9 +144,10 @@ def _undecided():
 @pytest.mark.parametrize("always, verbose, printed", [(True, 0, True), (False, 0, False), (False, 1, True)])
 def test_report_margin_warns_at_every_verbosity_only_for_the_production_walk(always, verbose, printed, capsys):
     from impurityModel.ed.sector_search import _report_margin
+    from impurityModel.ed.utils import Reporter
 
     diagnostics, winner = _undecided()
-    _report_margin(diagnostics, winner, verbose, always=always)
+    _report_margin(diagnostics, winner, Reporter(verbose), always=always)
     assert ("not separated" in capsys.readouterr().out) == printed
 
 

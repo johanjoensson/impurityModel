@@ -55,6 +55,7 @@ import numpy as np
 
 from impurityModel.ed.lie_algebra import extract_tensors
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator
+from impurityModel.ed.utils import V_RESULT, Reporter
 
 
 def _noninteracting_impurity_rho(h0_op, impurity_indices, n_spin_orbitals, tau):
@@ -149,13 +150,12 @@ def _warn_if_reference_saturated(n0, total_impurity_orbitals, advice, occ_tol=1e
     saturated = n0 >= total_impurity_orbitals - occ_tol or n0 <= occ_tol
     if rank != 0 or not saturated:
         return saturated
-    print(
-        f"WARNING: the DFT reference occupation N0 = {n0:.4f} is saturated at the "
+    Reporter(0).warn(
+        f"the DFT reference occupation N0 = {n0:.4f} is saturated at the "
         f"{'full' if n0 > occ_tol else 'empty'} impurity shell "
         f"(of {total_impurity_orbitals} spin-orbitals): the discretized bath places no "
         "impurity spectral weight across the Fermi level (typical for coarse "
-        f"valence-only bath fits), {advice}",
-        flush=True,
+        f"valence-only bath fits), {advice}"
     )
     return True
 
@@ -184,12 +184,11 @@ def _warn_if_reference_far_from_nominal(n0, nominal_total, advice, *, rank):
     """
     if rank != 0 or abs(n0 - nominal_total) <= _NOMINAL_GAP_ELECTRONS:
         return False
-    print(
-        f"WARNING: the DFT reference occupation N0 = {n0:.4f} lies {abs(n0 - nominal_total):.4f} "
+    Reporter(0).warn(
+        f"the DFT reference occupation N0 = {n0:.4f} lies {abs(n0 - nominal_total):.4f} "
         f"electrons from the nominal occupation {nominal_total}, i.e. it names a different charge "
         "state than the model was set up for. That is the signature of a diverging charge "
-        f"self-consistency loop, or of an archive iteration that has run away, {advice}",
-        flush=True,
+        f"self-consistency loop, or of an archive iteration that has run away, {advice}"
     )
     return True
 
@@ -217,14 +216,13 @@ def _warn_if_not_fermi_referenced(h0_op, n_spin_orbitals, *, rank):
     if rank != 0 or (energies.min() < 0.0 < energies.max()):
         return False
     side = "below" if energies.max() <= 0.0 else "above"
-    print(
-        f"WARNING: every one-body level of h0 lies {side} the Fermi level "
+    Reporter(0).warn(
+        f"every one-body level of h0 lies {side} the Fermi level "
         f"(spectrum {energies.min():.4f} .. {energies.max():.4f}), so the E_F = 0 convention this "
         "package asserts does not hold for this Hamiltonian. The DFT reference filling and every "
         "charge-sector comparison in the ground-state search are computed at chemical potential "
         "zero and are meaningless if the Fermi level is elsewhere. Check that h0 is the "
-        "Fermi-referenced KS Hamiltonian and that its units match tau.",
-        flush=True,
+        "Fermi-referenced KS Hamiltonian and that its units match tau."
     )
     return True
 
@@ -384,7 +382,7 @@ def report_continuum_reference(h_dft, hyb, hyb_fit, w, eim, tau, n0_disc, *, ran
     discretization_error = cont_true["n0"] - cont_fit["n0"]
     fit_consistency_check = cont_fit["n0"] - n0_disc
     n_orb = cont_true["n_orb"]
-    print(
+    Reporter(0)(
         "DC reference check (B1): discretized n0 (used by the criterion) = "
         f"{n0_disc:.4f}; continuum n0 from the true Delta(w) = {cont_true['n0']:.4f}; from the "
         f"fitted Delta(w) = {cont_fit['n0']:.4f}\n"
@@ -399,7 +397,7 @@ def report_continuum_reference(h_dft, hyb, hyb_fit, w, eim, tau, n0_disc, *, ran
         f"fitted {cont_fit['causality_violation']:.2e}\n"
         f"  dn0/dtau (true continuum) = {dn0_dtau_true:+.4f} per unit tau "
         "(large values flag a metal-like Fermi-smearing sensitivity)",
-        flush=True,
+        level=V_RESULT,
     )
     return {
         "n0_disc": n0_disc,

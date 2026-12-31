@@ -11,6 +11,7 @@ from typing import Optional
 
 from impurityModel.ed import product_state_representation as psr
 from impurityModel.ed.ManyBodyUtils import SlaterDeterminant
+from impurityModel.ed.utils import V_DEBUG, Reporter
 
 
 def _window_str(lo: int, hi: int) -> str:
@@ -90,7 +91,7 @@ def generate_initial_basis(
     nominal_impurity_occ: dict[int, int],
     *,
     frozen_occupations: Optional[set] = None,
-    verbose: bool = False,
+    say: Optional[Reporter] = None,
 ) -> list[SlaterDeterminant]:
     """Every way to put the nominal number of electrons on the impurity, with full valence and empty conduction baths.
 
@@ -109,8 +110,8 @@ def generate_initial_basis(
         Groups that keep exactly their nominal occupation (e.g. a bath-less core shell). Without this a core shell
         would drain into a lower valence shell (2p4 3d10 on the NiO L-edge), a sector that ``H`` does not connect
         to the physical one. A :class:`SeedWindow` lets its groups trade electrons with the others within its width.
-    verbose : bool
-        Print the size and the occupations.
+    say : Reporter
+        Prints the size and the occupations.
     """
     valence_baths = orbitals.bath[0]
     window = frozen_occupations if isinstance(frozen_occupations, SeedWindow) else None
@@ -162,11 +163,14 @@ def generate_initial_basis(
                 continue
             stack.append((g + 1, now, window_now, occupied + orbs))
 
-    if verbose:
+    if say is not None and say.enabled(V_DEBUG):
         # One line whatever the number of configurations, and indented: this is the detail behind one row of the
         # occupation search, which generates a basis for every trial.
         n_electrons = total + len(orbitals.valence_indices)
-        print(f"    seed basis: {len(basis)} determinants, {n_electrons} electrons, impurity occupation {total}")
+        say(
+            f"    seed basis: {len(basis)} determinants, {n_electrons} electrons, impurity occupation {total}",
+            level=V_DEBUG,
+        )
         groups = []
         for i, configurations in sorted(group_configurations.items()):
             if configurations:
@@ -174,7 +178,7 @@ def generate_initial_basis(
                 filled = sum(len(block) for block in valence_baths[i])
                 groups.append(f"{i}: imp {_window_str(min(occupations), max(occupations))}, val {filled}, con 0")
         if groups:
-            print(f"      per group -- {'; '.join(groups)}")
+            say(f"      per group -- {'; '.join(groups)}", level=V_DEBUG)
 
     return basis
 

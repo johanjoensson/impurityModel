@@ -24,6 +24,7 @@ from impurityModel.ed.dc_sector_context import (
 )
 from impurityModel.ed.dc_static import with_bathless_shells_at_nominal_fll
 from impurityModel.ed.mpi_root import collective_finally
+from impurityModel.ed.utils import V_SUMMARY, Reporter
 
 #: Energy tolerance for the gap criterion, as a fraction of the *measured* gap width.
 #:
@@ -112,8 +113,8 @@ def _warn_if_a_gap_edge_is_not_impurity_like(delta_plus, delta_minus, rank):
     if weakest >= GAP_EDGE_IMPURITY_FLOOR:
         return
     edge = "addition (N+1)" if name == "delta_+" else "removal (N-1)"
-    print(
-        f"WARNING: the {edge} edge this double counting was fixed against moves only {weakest:.3f} "
+    Reporter(0).warn(
+        f"the {edge} edge this double counting was fixed against moves only {weakest:.3f} "
         f"of an electron onto the impurity ({name}; below {GAP_EDGE_IMPURITY_FLOOR} is flagged). "
         "The N +- 1 sector energies carry no impurity projection, so what was centred on the Fermi "
         "level is the CLUSTER charge gap, and this edge is largely a state of the bath. Two very "
@@ -129,8 +130,7 @@ def _warn_if_a_gap_edge_is_not_impurity_like(delta_plus, delta_minus, rank):
         "against fixed_peak_dc if the OTHER edge is the responsive one. Note what this number is: "
         "a mu-response, not a spectral weight. A state orthogonal to c_d^dagger|0> by spin or "
         "irrep carries zero weight in A_imp while still moving fully with mu, and no value of "
-        "delta detects that -- only the weight diagnostic does.",
-        flush=True,
+        "delta detects that -- only the weight diagnostic does."
     )
 
 
@@ -224,34 +224,31 @@ def _size_gap_tolerance(width, mu_tol, bandwidth, rank=0):
         ``basis`` is one of ``measured_gap``, ``width_undefined``, ``width_negative``,
         ``width_capped`` -- recorded so the log says which of the four produced the number.
     """
+    say = Reporter(0, rank)
     if width is None:
         return mu_tol, "width_undefined"
     if width < 0.0:
-        if rank == 0:
-            print(
-                f"WARNING: the measured gap width is negative ({width:.6f}). E[N] is not the lowest "
-                "of the three sectors, so the centre walk settled on a charge state that is not "
-                "the lowest of its neighbours. The energy "
-                "tolerance falls back to the mu resolution; treat the reported gap width and "
-                "omega_+- as unreliable.",
-                flush=True,
-            )
+        say.warn(
+            f"the measured gap width is negative ({width:.6f}). E[N] is not the lowest "
+            "of the three sectors, so the centre walk settled on a charge state that is not "
+            "the lowest of its neighbours. The energy "
+            "tolerance falls back to the mu resolution; treat the reported gap width and "
+            "omega_+- as unreliable."
+        )
         return mu_tol, "width_negative"
     scaled = GAP_ENERGY_TOLERANCE_FRACTION * width
     tol = max(scaled, mu_tol)
     cap = max(GAP_ENERGY_TOLERANCE_MAX_FRACTION * bandwidth, mu_tol)
     if tol > cap:
-        if rank == 0:
-            print(
-                f"WARNING: the measured gap width {width:.6f} would set an energy tolerance of "
-                f"{tol:.4e}, more than {GAP_ENERGY_TOLERANCE_MAX_FRACTION:g} of the one-body "
-                f"bandwidth {bandwidth:.4f}. A tolerance that large cannot localize mu inside the "
-                "search's own range -- the criterion would accept the double-counting guess "
-                f"unchanged and report success. Capping at {cap:.4e}. The width is a second "
-                "difference of three independently truncated sector energies; a value this large "
-                "usually means the determinant cap is too tight for one of them.",
-                flush=True,
-            )
+        say.warn(
+            f"the measured gap width {width:.6f} would set an energy tolerance of "
+            f"{tol:.4e}, more than {GAP_ENERGY_TOLERANCE_MAX_FRACTION:g} of the one-body "
+            f"bandwidth {bandwidth:.4f}. A tolerance that large cannot localize mu inside the "
+            "search's own range -- the criterion would accept the double-counting guess "
+            f"unchanged and report success. Capping at {cap:.4e}. The width is a second "
+            "difference of three independently truncated sector energies; a value this large "
+            "usually means the determinant cap is too tight for one of them."
+        )
         return cap, "width_capped"
     # Which of the two terms the `max` actually returned. Reporting `measured_gap` whenever the
     # width was merely *defined* was wrong on both real workloads measured: NiO 15-bath sized
@@ -279,7 +276,7 @@ class _GapSearch:
 
     def __init__(self, ctx, offset, record):
         self.ctx, self.offset, self.record = ctx, offset, record
-        self.prints = ctx.verbose and ctx.rank == 0
+        self.say = Reporter(ctx.verbose, ctx.rank)
         self.mu_tol = bracket_width_tol(ctx.tau)
         #: How well the centre is to be placed (an energy); set by :meth:`size_tolerance`.
         self.energy_tol = None
@@ -302,13 +299,12 @@ class _GapSearch:
         """The gap centre ``(E[N+1] - E[N-1]) / 2``; ``None`` at a full or an empty shell."""
         n_center, e_add, e_rem = self.sectors(mu)
         if e_add is None or e_rem is None:
-            if self.prints:
+            if self.say.enabled(V_SUMMARY):
                 missing = "N+1" if e_add is None else "N-1"
-                print(f"mu={mu:.6f} n_center={n_center} {missing} sector unreachable: gap undefined here")
+                self.say(f"mu={mu:.6f} n_center={n_center} {missing} sector unreachable: gap undefined here")
             return None
         centre = 0.5 * (e_add - e_rem)
-        if self.prints:
-            print(f"mu={mu:.6f} n_center={n_center} gap centre=(E[N+1] - E[N-1])/2={centre:.6f}")
+        self.say(f"mu={mu:.6f} n_center={n_center} gap centre=(E[N+1] - E[N-1])/2={centre:.6f}")
         return centre
 
     def observable(self, mu):

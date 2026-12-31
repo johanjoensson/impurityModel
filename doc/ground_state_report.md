@@ -7,7 +7,8 @@ record (below). What follows depends on the verbosity (`impurityModel.ed.utils`)
 |---|---|
 | default (`V_RESULT`) | the terse run record |
 | `-v` (`V_SUMMARY`) | the record plus a compact physics summary (about 20 lines: manifold table, occupations, moments, correlation, screening, entanglement, convergence) |
-| `-vv` (`V_DETAIL`) | the full report described on this page, with the full bath density matrix and the per-trial occupation-search energies |
+| `-vv` (`V_DETAIL`) | the full report described on this page, with the full bath density matrix, and each symmetry class of the occupation search |
+| `-vvv` (`V_DEBUG`) | the same, with every expansion cycle and the memory of each phase |
 
 The full report is also written to a file at **every** verbosity when the caller passes
 `report_files` (`gs_report.ReportFiles`, e.g. `ReportFiles.for_label("Ni")`): the text
@@ -71,7 +72,7 @@ energies) and `observables.thermal_observable_value` (Casimirs, spin correlation
 
 These lines are printed while the ground-state sector and variational basis are being
 determined, before any observables. Everything in this section prints at `-v`, except
-the per-trial `seed basis` detail lines, which print at `-vv`.
+the per-trial `seed basis` detail lines, which print at `-vvv`.
 
 ### The orbital-group legend
 
@@ -142,7 +143,7 @@ per-group, so it gets its own `grp <i>` column in the table and is repeated in t
 result line. Sectors are deduplicated, so each distinct solve prints exactly one row
 however many times the walk revisited it.
 
-At `-vv` each row is preceded by the basis actually generated for that sector:
+At `-vvv` each row is preceded by the basis actually generated for that sector:
 
 ```text
     seed basis: 120 determinants, 17 electrons, impurity occupation 7
@@ -153,7 +154,7 @@ At `-vv` each row is preceded by the basis actually generated for that sector:
 occupation window it spans, and per group the impurity/valence/conduction occupation
 windows enumerated together with how many occupation patterns that came to.
 
-The full report (`-v` and above) starts with a full-width `Ground-state report` banner;
+The full report (`-vv` and above) starts with a full-width `Ground-state report` banner;
 every further part of it is introduced by a `-- <section> ----` rule (*Thermal
 expectation values*, *Eigenstates*, *Correlation strength*, *Screening*, *Configurations
 & entanglement*, *Density matrices*), in that fixed order. The overview under the banner

@@ -249,13 +249,18 @@ V_DEBUG = 3
 class Reporter:
     """Rank- and verbosity-gated print helper for driver-layer code.
 
-    Wraps an integer ``rank`` (never an ``mpi4py`` communicator, so this class cannot
-    perform a collective and stays safe to construct on every rank independently) and an
-    integer ``verbosity``. Intended for use above :func:`run_units_distributed` and
-    similar split-communicator boundaries -- under a split communicator "rank 0" is the
-    color root, not the world root, so a ``Reporter`` must always be built from the local
-    communicator's rank, never a cached world rank. Kernel- and GF-unit-level prints keep
-    their existing local-comm-derived rank gating rather than routing through this class.
+    The verbosity is passed down unchanged to every layer, and each message states its own level:
+
+    ============ ===========================================================================
+    `V_RESULT`   always: results, what a result rests on, warnings (:meth:`warn`), files written
+    `V_SUMMARY`  ``-v``: what each stage does and what came out of it
+    `V_DETAIL`   ``-vv``: the full ground-state report, each symmetry class and Green's-function unit
+    `V_DEBUG`    ``-vvv``: every cycle of an iteration, seeds, memory of each phase
+    ============ ===========================================================================
+
+    Build it with :meth:`on` from the communicator the code runs on: inside a group of ranks (a Green's-function
+    unit) that is the group's, whose rank 0 prints. It holds the rank, never the communicator, so it cannot
+    communicate, and may be built on one rank alone.
 
     Parameters
     ----------
@@ -266,17 +271,28 @@ class Reporter:
     """
 
     def __init__(self, verbosity: int, rank: int = 0):
-        self.verbosity = verbosity
+        self.verbosity = int(verbosity)
         self.rank = rank
+
+    @classmethod
+    def on(cls, comm, verbosity: int = 0) -> "Reporter":
+        """The reporter of the ranks of ``comm`` (``None``: a serial calculation). Only reads the rank."""
+        return cls(verbosity, 0 if comm is None else comm.rank)
 
     def enabled(self, level: int) -> bool:
         """Whether a message at ``level`` would be printed on this rank."""
         return self.rank == 0 and self.verbosity >= level
 
-    def __call__(self, msg: str = "", *, level: int = V_SUMMARY, flush: bool = False) -> None:
-        """Print ``msg`` if ``level`` is enabled at the current verbosity, on rank 0 only."""
+    def __call__(self, msg: str = "", *, level: int = V_SUMMARY) -> None:
+        """Print ``msg`` if ``level`` is enabled at the current verbosity, on rank 0 only.
+
+        Every line is flushed: what a run printed last must survive when the job is killed."""
         if self.enabled(level):
-            print(msg, flush=flush)
+            print(msg, flush=True)
+
+    def warn(self, msg: str) -> None:
+        """Print ``WARNING: msg`` at every verbosity, on rank 0 only."""
+        self(f"WARNING: {msg}", level=V_RESULT)
 
     def banner(self, title: str, *, level: int = V_SUMMARY) -> None:
         """``report_banner`` gated on ``level``."""

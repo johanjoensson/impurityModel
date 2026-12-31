@@ -126,7 +126,7 @@ def _report_phase_time(report, phase, t_start):
     Every phase ends in collectives, so the root rank's elapsed time is the phase's wall time to
     within the last collective's skew. No collective here: a timing line must not add one.
     """
-    report(f"Wall time: {phase} {time.perf_counter() - t_start:.1f} s", level=V_SUMMARY, flush=True)
+    report(f"Wall time: {phase} {time.perf_counter() - t_start:.1f} s", level=V_SUMMARY)
 
 
 def _member_coefficients(weights, kept_shares):
@@ -295,7 +295,7 @@ def selfenergy_from_ground_state(gs, meshes, solver, *, verbosity=0, release=Fal
     # Predicted-vs-measured peak feedback for re-calibrating the byte model on
     # production-size runs (doc/plans/truncation_reliability.md). Collective on comm,
     # so it runs unconditionally; only the printing is verbosity-gated.
-    log_peak_vs_predicted(ctx.memory_budget, comm=comm, verbose=verbosity > 0, label=ctx.cluster_label)
+    log_peak_vs_predicted(ctx.memory_budget, comm=comm, verbose=verbosity, label=ctx.cluster_label)
 
     gs_info = gs.gs_info
     ensemble = gs_info["ensemble"]
@@ -334,7 +334,7 @@ def selfenergy_from_ground_state(gs, meshes, solver, *, verbosity=0, release=Fal
         failing = block.failing(tol)
         texts += block.describe(failing, meshes)
         for text in block.describe({k: v for k, v in block.violations.items() if k not in failing}, meshes):
-            calculation.report(f"warning (within sigma_causality_tol = {tol:g}): {text}", level=V_RESULT, flush=True)
+            calculation.report(f"warning (within sigma_causality_tol = {tol:g}): {text}", level=V_RESULT)
     message = None
     if texts:
         texts.insert(
@@ -520,7 +520,7 @@ class _Calculation:
         for block in solved:
             text = block.lost_weight(self.moments[1])
             if text is not None:
-                self.report(f"warning: {text}", level=V_RESULT, flush=True)
+                self.report(f"warning: {text}", level=V_RESULT)
         return solved
 
     def _member_green(self, estimator, m, blocks, refine):
@@ -535,7 +535,7 @@ class _Calculation:
                 report(f"  {sorted(indices)} : {limits}", level=V_DETAIL)
         report.banner("Interacting Green's function")
         report(f"{label}Considering {len(m.es)} eigenstate(s) for the spectra.")
-        report("Calculating interacting Green's function ...", flush=True)
+        report("Calculating interacting Green's function ...")
         t_start = time.perf_counter()
         finished = None
         if self.restart is not None:
@@ -559,7 +559,7 @@ class _Calculation:
             occ_cutoff=options.occ_cutoff,
             slater_weight_min=problem.slater_weight_min,
             gf_pt2_tol=solver.resolved_gf_pt2_tol,
-            verbose=report.verbosity >= 1,
+            verbose=report.verbosity,
         )
         gs_matsubara, gs_realaxis, gf_report = get_Greens_function(
             states,
@@ -571,7 +571,6 @@ class _Calculation:
             gf_refine=refine,
             operator_families=lambda block: estimator.operator_families(block, self.sb),
             finished_units=finished,
-            verbose_extra=report.verbosity >= 2,
         )
         _report_phase_time(report, "Green's function", t_start)
         if gf_report is None:
@@ -629,7 +628,6 @@ class _Calculation:
                 ]
             ),
             level=V_RESULT,
-            flush=True,
         )
         improved = self.solve(ImprovedEstimator(self.moments[0]), failing)
         for k, block in zip(failing, improved):  # rank 0
@@ -643,7 +641,6 @@ class _Calculation:
             "A causal self-energy is not yet an accurate one. If these differences matter, make the ground state more "
             "accurate first (a smaller e_pt2_tol), then the Green's function (a smaller gf_pt2_tol).",
             level=V_RESULT,
-            flush=True,
         )
 
     def on_all_orbitals(self, matrix):

@@ -23,6 +23,7 @@ from impurityModel.ed.GMRES import block_gmres
 from impurityModel.ed.ManyBodyUtils import ManyBodyState
 from impurityModel.ed.memory_estimate import MATRIX_BATCH_ELEMENT_BYTES, stored_columns_bytes
 from impurityModel.ed.mpi_comm import matvec_column_chunk_width
+from impurityModel.ed.utils import V_DETAIL, Reporter
 
 # --- Shifted linear solves (RIXS R1 chain) -------------------------
 # The tunable parameters (atol, iteration bound, restarts, the GMRES fallback's restart
@@ -288,10 +289,12 @@ def _freeze_bicgstab_support(tmp_basis, hOp, seeds, n_cols, verbose):
     frozen_basis = tmp_basis.clone_from_keys(tmp_basis._keys)
     tmp_basis.clear()
     fits = _frozen_matrix_fits(frozen_basis, hOp, width=n_cols, work_blocks=_bicgstab_work_blocks())
-    if verbose and (comm is None or comm.rank == 0):
+    say = Reporter.on(comm, verbose)
+    if say.enabled(V_DETAIL):
         verdict = "fits" if fits else "would not fit; the solves stay sparse"
-        print(
-            f"BiCGSTAB support stalled at {frozen_basis.size:,} determinants: the P H P matrix {verdict}.", flush=True
+        say(
+            f"BiCGSTAB support stalled at {frozen_basis.size:,} determinants: the P H P matrix {verdict}.",
+            level=V_DETAIL,
         )
     if not fits:
         return None

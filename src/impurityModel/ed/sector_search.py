@@ -16,7 +16,7 @@ from impurityModel.ed.cap_policy import CapPolicy, resolve_cap_policy
 from impurityModel.ed.groundstate import calc_energy
 from impurityModel.ed.gs_connectivity import measure_gs_connectivity
 from impurityModel.ed.hartree_fock import hartree_fock_occupation
-from impurityModel.ed.utils import V_DETAIL, V_SUMMARY
+from impurityModel.ed.utils import V_RESULT, V_SUMMARY, Reporter
 
 
 class SectorRecord(NamedTuple):
@@ -111,7 +111,7 @@ class SectorSearch(NamedTuple):
     diagnostics: SectorDiagnostics | None = None
 
 
-def _report_margin(diagnostics, winner, verbose, always=True):
+def _report_margin(diagnostics, winner, say, always=True):
     """Print how firmly the winner beats its neighbours: one ``V_SUMMARY`` line, and at every verbosity when the
     order is not established (``margin < 1``) - unless `always` is False (a double-counting search, which walks once per
     trial shift and sits at a crossover by construction), when that too waits for `V_SUMMARY`. Rank 0 only; nothing
@@ -121,21 +121,20 @@ def _report_margin(diagnostics, winner, verbose, always=True):
     nbrs = "/".join(str(t) for t in diagnostics.neighbour_totals)
     error = "" if diagnostics.unknown_error else f", winner residual PT2 {winner.residual_pt2:.2e}"
     curv = "" if diagnostics.second_difference is None else f", second difference {diagnostics.second_difference:.4f}"
-    if diagnostics.undecided and (always or verbose >= V_SUMMARY):
+    if diagnostics.undecided and (always or say.enabled(V_SUMMARY)):
         lower = diagnostics.margin < 0
-        print(
-            f"WARNING: sector N_imp = {diagnostics.winner_total} is "
+        say.warn(
+            f"sector N_imp = {diagnostics.winner_total} is "
             + (
                 "not the lowest solved: a neighbour is lower"
                 if lower
                 else "not separated from its neighbour beyond the truncation error"
             )
             + f" (margin {diagnostics.margin:.2f} over N_imp = {nbrs}{error}{curv}). The comparison is not "
-            "established by the solves; raising the cap or tightening e_pt2_tol would decide it.",
-            flush=True,
+            "established by the solves; raising the cap or tightening e_pt2_tol would decide it."
         )
-    elif verbose >= V_SUMMARY and not diagnostics.undecided:
-        print(f"  margin to N_imp = {nbrs}: {diagnostics.margin:.3g}{error}{curv}", flush=True)
+    if not diagnostics.undecided:
+        say(f"  margin to N_imp = {nbrs}: {diagnostics.margin:.3g}{error}{curv}")
 
 
 def neighbour_gaps(solved, winner_total, tau):
@@ -204,10 +203,11 @@ def hartree_fock_seed_occupation(model, N0, *, verbose=False):
     occupation, energy, converged = hartree_fock_occupation(
         model.h_op, model.impurity_orbitals, model.bath_states, N0, frozen_occupations=model.frozen
     )
-    if verbose and model.on_root:
+    say = Reporter.on(model.comm, verbose)
+    if say.enabled(V_SUMMARY):
         status = "converged" if converged else "NOT converged"
         per_group = ", ".join(f"group {i} = {occupation[i]}" for i in sorted(occupation))
-        print(f"HF seed: impurity occupation {sum(occupation.values())} ({per_group}), E_HF = {energy:.3f}, {status}")
+        say(f"HF seed: impurity occupation {sum(occupation.values())} ({per_group}), E_HF = {energy:.3f}, {status}")
     return (occupation, converged) if model.comm is None else model.comm.bcast((occupation, converged), root=0)
 
 
@@ -286,7 +286,7 @@ class _Search:
         self.sector_energy, self.prune_window, self.handoff = sector_energy, prune_window, handoff
         #: ``{sector key: SectorRecord}`` in solve order. Numbers only, no basis is kept.
         self.records = {}
-        self.prints = verbose >= V_SUMMARY and model.on_root
+        self.say = Reporter.on(model.comm, verbose)
         self._printed = set()
         self._moving = [i for i in N0 if i not in (model.frozen_occupations or ())]
         self._frozen_keys = sorted(i for i in N0 if i in model.frozen)
@@ -310,7 +310,7 @@ class _Search:
             solved = calc_energy(
                 model,
                 occupation,
-                verbose=self.verbose >= V_DETAIL,
+                verbose=self.verbose,
                 prune_above=(
                     None if self.prune_window is None or not np.isfinite(lowest) else lowest + self.prune_window
                 ),
@@ -355,11 +355,10 @@ class _Search:
             found = sum(seed[i] for i in model.frozen_occupations)
             nominal = sum(N0[i] for i in model.frozen_occupations)
             if found != nominal:
-                print(
-                    f"WARNING: Hartree-Fock fills the bath-less shell(s) {sorted(model.frozen_occupations)} with "
+                self.say.warn(
+                    f"Hartree-Fock fills the bath-less shell(s) {sorted(model.frozen_occupations)} with "
                     f"{found} electrons, not the nominal {nominal}: the ground-state seed window is "
-                    "centred on the HF count. Check the nominal occupation and the double counting.",
-                    flush=True,
+                    "centred on the HF count. Check the nominal occupation and the double counting."
                 )
         if converged and not moved:
             return
@@ -369,9 +368,9 @@ class _Search:
                 f"re-freezing {sorted(model.frozen)} changed the impurity count "
                 f"{sum(seed.values())} -> {sum(start.values())}"
             )
-        print(
+        self.say(
             f"HF seed rejected ({why}); walking +-1 from the nominal occupation {sum(N0.values())} instead.",
-            flush=True,
+            level=V_RESULT,
         )
 
     def descend(self, occupation, energy):
@@ -420,15 +419,15 @@ class _Search:
                 f"no charge sector could be solved near the nominal impurity occupation {self.N0}: it does not fit "
                 f"the impurity's {model.group_sizes} orbitals per group."
             )
-        if self.prints:
+        if self.say.enabled(V_SUMMARY):
             # Only the total: the split over the groups is where the search came from, not a measurement.
             frozen = ", ".join(f"group {i} = {winner[i]}" for i in self._frozen_keys)
-            print(
+            self.say(
                 f"Ground state: impurity occupation {won.total}{f'  (frozen: {frozen})' if frozen else ''}, "
                 f"E_GS = {won.energy:.4f}"
             )
-            print("  per-group filling is not determined here -- see the impurity density matrix below")
-            print("=" * 80)
+            self.say("  per-group filling is not determined here -- see the impurity density matrix below")
+            self.say("=" * 80)
         if more_totals is not None:
             self.solve_totals(winner, more_totals)
         solved = tuple(self.records.values())
@@ -443,7 +442,7 @@ class _Search:
         if model.comm is not None:
             diagnostics = model.comm.bcast(diagnostics, root=0)
         if model.on_root:
-            _report_margin(diagnostics, won, self.verbose, always=self.sector_energy is None)
+            _report_margin(diagnostics, won, self.say, always=self.sector_energy is None)
         return SectorSearch(
             winner,
             won.energy,
@@ -460,11 +459,11 @@ class _Search:
         the other groups is where the search came from; printed, it reads like an orbital polarization, which it is
         not (the impurity density matrix of the report is)."""
         key = self.model.key(occupation)
-        if not self.prints or key in self._printed:
+        if not self.say.enabled(V_SUMMARY) or key in self._printed:
             return
         if not self._printed:
-            print("Impurity occupation search:")
-            print(f"  {'N_imp':>5}" + "".join(f"  {f'grp {i}':>7}" for i in self._frozen_keys) + f"  {'E':>14}")
+            self.say("Impurity occupation search:")
+            self.say(f"  {'N_imp':>5}" + "".join(f"  {f'grp {i}':>7}" for i in self._frozen_keys) + f"  {'E':>14}")
         self._printed.add(key)
         record = self.records.get(key)
         if record is not None and record.pruned:
@@ -472,4 +471,4 @@ class _Search:
             note = f"{note}  pruned: lowest bound {bound:.6f}, not solved past ranking".strip()
         row = f"  {sum(occupation.values()):>5d}" + "".join(f"  {occupation[i]:>7d}" for i in self._frozen_keys)
         row += f"  {energy:>14.6f}" if np.isfinite(energy) else f"  {'out of range':>14}"
-        print(f"{row}  {note}".rstrip(), flush=True)
+        self.say(f"{row}  {note}".rstrip())

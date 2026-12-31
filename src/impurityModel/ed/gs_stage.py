@@ -34,9 +34,7 @@ from impurityModel.ed.sector_ensemble import (
     resolve_mixed_valence,
 )
 from impurityModel.ed.spin_pairs import spin_layout
-from impurityModel.ed.utils import (
-    V_SUMMARY,
-)
+from impurityModel.ed.utils import V_RESULT, Reporter
 
 
 @dataclass(frozen=True)
@@ -162,8 +160,7 @@ class _MeasureVisitor:
         del blk
         # A rank that received no rows holds a width-0 block whose to_states() is []: keep len(es) states on every rank.
         states = states if states else [ManyBodyState(width=1) for _ in range(n)]
-        if basis.comm is None or basis.comm.rank == 0:
-            print(f"[N_imp={member.total}] ground state solved", flush=True)
+        basis.say(f"[N_imp={member.total}] ground state solved", level=V_RESULT)
         self.current = None
         return measurement, state.truncation, state.convergence, states, basis
 
@@ -205,8 +202,8 @@ def _report_what_exists(measure, exc, verbose, failed_in=None):
             header = f"PARTIAL GROUND-STATE REPORT: members N_imp={done} measured; failed at {where} {reason}"
         if failed_in is None and measure.measured:
             measure.report(measure.measured, verbose, partial=header)
-        elif comm is None or comm.rank == 0:
-            print(header, flush=True)
+        else:
+            Reporter.on(comm)(header, level=V_RESULT)
     except BaseException as printing:
         print(f"(partial report not printed: {type(printing).__name__}: {printing})", file=sys.stderr, flush=True)
 
@@ -491,14 +488,14 @@ def solve_ground_state_stage(problem: GroundStateProblem, *, verbose, report_fil
     """
     config.assert_uniform(problem.comm)
     layout, spec = problem.layout, problem.spec
-    on_rank_0 = problem.comm is None or problem.comm.rank == 0
+    say = Reporter.on(problem.comm, verbose)
     mixed_valence, switch_note = resolve_mixed_valence(spec.mixed_valence, driver_default="on")
-    if switch_note is not None and on_rank_0:
-        print(switch_note, flush=True)
+    if switch_note is not None:
+        say(switch_note, level=V_RESULT)
     spins = _spins_of(problem)
     spins_note = spins.provenance_note()
-    if spins_note is not None and verbose >= V_SUMMARY and on_rank_0:
-        print(spins_note, flush=True)
+    if spins_note is not None:
+        say(spins_note)
     restrictions = spec.weighted_restrictions(layout.bath_states, problem.h, layout.impurity_orbitals)
     measure = _MeasureVisitor(problem, spins)
     try:

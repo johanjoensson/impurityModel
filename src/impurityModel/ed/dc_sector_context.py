@@ -66,7 +66,7 @@ from impurityModel.ed.sector_ensemble import resolve_mixed_valence
 from impurityModel.ed.sector_solver import SectorPlanStore
 from impurityModel.ed.solver_basis import _per_group_occupation, solver_basis_for
 from impurityModel.ed.truncation_flags import cap_ever_hit
-from impurityModel.ed.utils import matrix_print
+from impurityModel.ed.utils import Reporter, matrix_print
 
 #: A bath-less shell the DC shift skips must lie at least this far (in the units of ``h0``) from the Fermi level.
 #: The shift acts on the hybridising shells (:attr:`solver_basis.SolverBasis.active_impurity_indices`), the rule
@@ -83,6 +83,7 @@ def _check_active_shells(sb, rank, verbosity, comm=None):
     replicated ``h0``, and rank 0's verdict is broadcast on ``comm`` (a boundary level on heterogeneous
     nodes must not split the ranks), so every rank raises or none does, before any other collective.
     """
+    say = Reporter.on(comm, verbosity)
     if sb.active_impurity_indices is None:
         return
     active = set(sb.active_impurity_indices)
@@ -110,12 +111,10 @@ def _check_active_shells(sb, rank, verbosity, comm=None):
         refusal = comm.bcast(refusal, root=0)
     if refusal is not None:
         raise ValueError(refusal)
-    if verbosity > 0 and rank == 0:
-        print(
-            f"DC shift acts on shell(s) {', '.join(hybridising)} (hybridizing); excluded: "
-            f"{', '.join(excluded) or 'none'} (no bath)",
-            flush=True,
-        )
+    say(
+        f"DC shift acts on shell(s) {', '.join(hybridising)} (hybridizing); excluded: "
+        f"{', '.join(excluded) or 'none'} (no bath)"
+    )
 
 
 def _active_nominal(sb):
@@ -294,6 +293,7 @@ def _reject_if_memory_bound(ctx, dc_rec, *, rank, allow_memory_bound=False):
     ``allow_memory_bound`` (the criteria's argument; ``allow_memory_bound`` on the RSPt double-counting line)
     downgrades the refusal to a warning.
     """
+    say = Reporter(0, rank)
     bound = _any_memory_bound(ctx)
     dc_rec["dc_memory_bound"] = "unknown" if bound is None else ("yes" if bound else "no")
     if not bound:
@@ -308,8 +308,7 @@ def _reject_if_memory_bound(ctx, dc_rec, *, rank, allow_memory_bound=False):
         "warnings above say how much PT2 importance each retained subspace left behind."
     )
     if allow_memory_bound:
-        if rank == 0:
-            print(f"WARNING: {message}", flush=True)
+        say.warn(message)
         return
     raise DoubleCountingUnreachable(message)
 
@@ -482,7 +481,7 @@ class _SectorContext:
     dense_cutoff: int
     bandwidth: float
     rank: int
-    verbose: bool
+    verbose: int
     #: The communicator every collective of the search runs on: the sector solves, the broadcasts that
     #: make their results replicated, and :func:`_calibrate_cap`. Set once by :func:`_prepare_sector_context`.
     comm: object
@@ -816,7 +815,7 @@ def _prepare_sector_context(
     n_imp = len(model.impurity_indices)
     dc_guess = extract_tensors(model.dc or {}, n_orb=n_imp, two_body=False)[0]
     rank = comm.rank
-    verbose = verbosity > 0
+    verbose = verbosity
 
     # Peak/gap measure the winning sector alone under every mode (auto, on and off): the switch is resolved here,
     # so a malformed value raises on every rank before any collective, but it no longer reaches the basis layer.
@@ -917,10 +916,10 @@ def _warn_if_a_neighbour_sector_is_thermal(excess, tau, rank, criterion):
     different state than the one this criterion placed on the Fermi level. ``excess`` is that neighbour's energy
     above the measured sector (``None`` when it is unreachable: nothing to warn about).
     """
-    if excess is not None and excess < float(energy_cut(tau)) and rank == 0:
-        print(
-            f"WARNING: {criterion} double counting measures one charge sector, but the nearest N+-1 sector lies "
+    say = Reporter(0, rank)
+    if excess is not None and excess < float(energy_cut(tau)):
+        say.warn(
+            f"{criterion} double counting measures one charge sector, but the nearest N+-1 sector lies "
             f"{excess:.4g} above it, inside the thermal window ({float(energy_cut(tau)):.4g}); the criterion is "
-            "ill-posed here and the self-energy ensemble will differ from the state it measured.",
-            flush=True,
+            "ill-posed here and the self-energy ensemble will differ from the state it measured."
         )

@@ -26,6 +26,7 @@ from impurityModel.ed.node_memory import format_bytes, settle_memory_limit
 from impurityModel.ed.paged_array import give_back, paged_zeros
 from impurityModel.ed.SparseScatter import shifted_update, shifted_update_many
 from impurityModel.ed.TSQR import DEFLATE_TOL_SEEDS
+from impurityModel.ed.utils import V_DEBUG, V_DETAIL, V_RESULT, Reporter
 from impurityModel.ed.work_queue import queue_progress
 
 
@@ -167,11 +168,9 @@ class SectorResolventCache:
             self._save_to_disk(basis, hOp)
             how = "eigendecomposed"
         self._n_builds += 1
-        if verbose:
-            print(
-                f"Sector resolvent cache: {how} a {len(basis)}-determinant sector (build {self._n_builds}).",
-                flush=True,
-            )
+        Reporter.on(basis.comm, verbose)(
+            f"Sector resolvent cache: {how} a {len(basis)}-determinant sector (build {self._n_builds}).", level=V_DETAIL
+        )
         return True
 
     def _disk_path(self, basis, hOp):
@@ -189,7 +188,7 @@ class SectorResolventCache:
             with np.load(path) as data:
                 evals, evecs = data["evals"], data["evecs"]
         except Exception as exc:  # unreadable/corrupt (e.g. a killed writer): rebuild
-            print(f"warning: ignoring unreadable sector cache file {path}: {exc}", flush=True)
+            Reporter(0).warn(f"ignoring unreadable sector cache file {path}: {exc}")
             return None
         if evecs.shape != (len(basis), len(basis)):
             return None
@@ -667,7 +666,7 @@ class KrylovShiftedResolvent:
             cap_info["retained_size"] = None
         comm = basis.comm
         mpi = comm is not None
-        rank = comm.rank if mpi else 0
+        say = Reporter.on(comm, verbose)
         n_rhs = len(rhs)
         zs = np.asarray(zs, dtype=complex)
         max_bytes = config.GF_KRYLOV_RECYCLE_MAX_BYTES.get()  # the same on every rank (config.assert_uniform)
@@ -713,7 +712,7 @@ class KrylovShiftedResolvent:
                 hOp,
                 lanczos_basis,
                 _no_convergence_check,
-                verbose=verbose,
+                verbose=verbose >= V_DEBUG,
                 reort=self._reort,
                 slaterWeightMin=slaterWeightMin,
                 max_iter=budget,
@@ -734,36 +733,33 @@ class KrylovShiftedResolvent:
             if np.max(res) <= atol * scale or status == "invariant_subspace":
                 break
             if status == "diverged":
-                if rank == 0:
-                    print(
-                        f"warning: shift-recycled Krylov resolvent diverged at relative residual "
-                        f"{np.max(res) / scale:.2e} (target {atol:.1e}); declining to the per-point solver.",
-                        flush=True,
-                    )
+                say.warn(
+                    f"shift-recycled Krylov resolvent diverged at relative residual "
+                    f"{np.max(res) / scale:.2e} (target {atol:.1e}); declining to the per-point solver."
+                )
                 return None
             # The next round roughly doubles the store.
             q_bytes = int(Q.memory_bytes())
             fits = memory.fits(comm, q_bytes)
             q_bytes = comm.allreduce(q_bytes, op=MPI.MAX) if mpi else q_bytes
             if not fits or (max_bytes is not None and 2 * q_bytes > max_bytes):
-                if rank == 0:
+                if say.enabled(V_RESULT):
                     why = "memory for that" if not fits else f"that under GF_KRYLOV_RECYCLE_MAX_BYTES={max_bytes}"
-                    print(
+                    say(
                         f"Shift-recycled Krylov resolvent declined: to come from {np.max(res) / scale:.2e} to "
                         f"{atol:.1e} it needs more than the {format_bytes(q_bytes)} of vectors each rank holds, and "
                         f"there is not {why}; falling back to the per-point solver.",
-                        flush=True,
+                        level=V_RESULT,
                     )
                 return None
             budget *= 2
 
-        if verbose and rank == 0:
-            print(
-                f"Shift-recycled Krylov resolvent: {len(zs)} shift(s) from one "
-                f"{int(np.sum(widths))}-vector recurrence "
-                f"(max relative residual {np.max(res) / scale:.2e}).",
-                flush=True,
-            )
+        say(
+            f"Shift-recycled Krylov resolvent: {len(zs)} shift(s) from one "
+            f"{int(np.sum(widths))}-vector recurrence "
+            f"(max relative residual {np.max(res) / scale:.2e}).",
+            level=V_DETAIL,
+        )
         # The store's leading sum(widths) columns are the Lanczos blocks (laid out by
         # true, deflated widths); the trailing residual block is excluded.
         n_keep = int(np.sum(widths))

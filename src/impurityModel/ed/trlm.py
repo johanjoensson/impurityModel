@@ -42,6 +42,7 @@ from impurityModel.ed.DistributedSparseMatrix import DistributedSparseMatrix
 from impurityModel.ed.memory_estimate import fewest_krylov_blocks, most_retained_blocks
 from impurityModel.ed.solver_trace import note as _trace_note
 from impurityModel.ed.solver_trace import timed as _trace_timed
+from impurityModel.ed.utils import V_DEBUG, Reporter
 
 __all__ = ["CollectiveDesync", "CorruptRitzVectors", "TRLMResult", "Window", "trlm"]
 
@@ -435,10 +436,10 @@ def trlm(
         May hold fewer pairs than requested when the space closes on an invariant subspace.
         Callers must use ``len(eigvals)``.
     """
+    say = Reporter.on(comm, verbose)
     from impurityModel.ed.BlockLanczosCore import block_lanczos
 
     mpi = comm is not None and getattr(comm, "size", 1) > 1
-    rank0 = (not mpi) or comm.rank == 0
     h_op = DistributedSparseMatrix.coerce(h_op, comm)
 
     psi0 = np.ascontiguousarray(psi0 if psi0.ndim == 2 else np.reshape(psi0, (-1, 1)), dtype=complex)
@@ -475,7 +476,7 @@ def trlm(
         h_op=h_op,
         converged=lambda a, b, **kw: False,
         max_iter=m,
-        verbose=verbose,
+        verbose=say.enabled(V_DEBUG),
         reort=True,
         return_widths=True,
         return_status=True,
@@ -490,8 +491,8 @@ def trlm(
     # The sweep can shrink blocks (rank-deficient beta -> deflation), so the subspace dimension is
     # sum(widths), not m_actual * p.
     total = width_synced_total(store.columns, widths, m_actual, p, "TRLM initial sweep")
-    if verbose and rank0 and total < m_actual * p:
-        print(f"[TRLM] Sweep deflated to dim {total} (< {m_actual * p}); continuing to the restart loop.", flush=True)
+    if total < m_actual * p:
+        say(f"[TRLM] Sweep deflated to dim {total} (< {m_actual * p}); continuing to the restart loop.", level=V_DEBUG)
     q_m = store.columns[:, total:].copy() if len(store) > total else None
     betas_off = trim_trailing_beta(betas, m_actual)
 
@@ -531,11 +532,9 @@ def trlm(
         t_scale = float(np.max(np.abs(theta))) if theta.size else 1.0
         stop_beta = max(float(tol), BREAKDOWN_TOL * t_scale)
 
-        if verbose and rank0:
-            print(
-                f"[TRLM] Restart {restart:3d} | MinEigval={theta[0]:.6f} | Metric={metric:.2e} | n_in={n_in}",
-                flush=True,
-            )
+        say(
+            f"[TRLM] Restart {restart:3d} | MinEigval={theta[0]:.6f} | Metric={metric:.2e} | n_in={n_in}", level=V_DEBUG
+        )
 
         done = metric < tol
         stagnated = monitor.update(restart, metric)
@@ -616,8 +615,7 @@ def trlm(
                 q_next = None
 
             if q_next is None or np.linalg.norm(beta_i, ord=2) <= stop_beta:
-                if verbose and rank0:
-                    print(f"[TRLM] Invariant subspace found during restart at block {i}.", flush=True)
+                say(f"[TRLM] Invariant subspace found during restart at block {i}.", level=V_DEBUG)
                 vals, vecs, n_in = _extract(T_full, store, off + w1, num_wanted, comm, window)
                 return TRLMResult(vals, vecs, "invariant_subspace_continuation", n_in, columns)
 
@@ -652,6 +650,5 @@ def trlm(
     if short and status not in STATUS_CONVERGED:
         status = "ceiling"
     vals, vecs, n_in = _extract(T_full, store, int(sum(cur_widths)), num_wanted, comm, window)
-    if verbose and rank0:
-        print(f"[TRLM] Final eigvals:\n{vals}", flush=True)
+    say(f"[TRLM] Final eigvals:\n{vals}", level=V_DEBUG)
     return TRLMResult(vals, vecs, status, n_in, columns)

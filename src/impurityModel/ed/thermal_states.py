@@ -27,8 +27,8 @@ class ThermalStates:
     gf_pt2_tol : float or None
         The tolerance of the second-order growth rule (``SolverOptions.gf_pt2_tol``). ``None`` or 0 keeps every
         determinant that is reached.
-    verbose : bool
-        Whether the solvers print their progress.
+    verbose : int
+        How much the solvers print (:class:`~impurityModel.ed.utils.Reporter`).
     """
 
     hOp: Any
@@ -39,7 +39,7 @@ class ThermalStates:
     occ_cutoff: float = 1e-12
     slater_weight_min: float = 0.0
     gf_pt2_tol: Optional[float] = None
-    verbose: bool = False
+    verbose: int = 0
 
     @property
     def comm(self):

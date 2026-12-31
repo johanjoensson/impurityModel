@@ -246,7 +246,7 @@ def test_the_deflating_fixture_really_deflates():
             max_subspace_blocks=6,
             tol=1e-10,
             max_restarts=100,
-            verbose=True,
+            verbose=3,
         )
 
     out = buf.getvalue()

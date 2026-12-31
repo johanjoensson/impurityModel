@@ -138,7 +138,7 @@ def solve_valence_ground_state(
         basis.truncation_threshold,
         sb.n_spin_orbitals,
         comm=comm,
-        verbose=verbosity > 0,
+        verbose=verbosity,
         label=cluster_label if cap_label is None else cap_label,
         log=log,
         connectivity=solver_basis_connectivity(sb, comm),
@@ -163,5 +163,5 @@ def solve_valence_ground_state(
 
     t_phase = time.perf_counter()
     result = solve() if restart is None else restart.ground_state(problem, basis.truncation_threshold, solve)
-    report(f"Wall time: ground state {time.perf_counter() - t_phase:.1f} s", level=V_SUMMARY, flush=True)
+    report(f"Wall time: ground state {time.perf_counter() - t_phase:.1f} s", level=V_SUMMARY)
     return result

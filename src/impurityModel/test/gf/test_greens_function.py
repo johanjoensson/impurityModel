@@ -188,7 +188,6 @@ def test_get_Greens_function_matsubara_none():
         ThermalStates(hOp, [psi], es, tau, basis, verbose=True, occ_cutoff=1e-6),
         Meshes(matsubara_mesh, omega_mesh, delta),
         blocks,
-        verbose_extra=True,
     )
 
     if gs_mat is not None and len(gs_mat) > 0:

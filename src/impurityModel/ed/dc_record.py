@@ -28,6 +28,8 @@ from contextlib import contextmanager
 
 import numpy as np
 
+from impurityModel.ed.utils import Reporter
+
 RECORD_HEADER = "=== impurityModel double-counting ==="
 RECORD_FOOTER = "====================================="
 
@@ -445,7 +447,7 @@ def recording(criterion, *, rank, report=None):
                 report.update(record)
             emit(record, rank=rank)
         except Exception as exc:
-            print(f"WARNING: could not format the double-counting record ({exc!r}); the calculation is unaffected.")
+            Reporter(0).warn(f"could not format the double-counting record ({exc!r}); the calculation is unaffected.")
 
 
 def project_search_report(record, search_report):

@@ -21,6 +21,7 @@ from impurityModel.ed.node_memory import (
     release_freed_heap,
     reset_peak_rss,
 )
+from impurityModel.ed.utils import V_DETAIL
 
 #: How much dearer a determinant is taken to be in a larger basis than it has been so far: the part of the growth that
 #: is left out for it. From one size to the next the price has changed by up to 1.4 times, mostly by a few percent.
@@ -351,7 +352,7 @@ class MemoryGuard:
             f"memory there is: with {n:,} of them {used}. Tightening {self._was(previous)} to that size.",
             root=self._root,
             kind="gs-memory",
-            force=self.basis.verbose,
+            force=self.basis.say.enabled(V_DETAIL),
         )
 
 

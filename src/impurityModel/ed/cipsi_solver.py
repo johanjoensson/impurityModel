@@ -36,6 +36,7 @@ from impurityModel.ed.packed_keys import PackedKeys
 from impurityModel.ed.solver_trace import note as _trace_note
 from impurityModel.ed.solver_trace import timed as _trace_timed
 from impurityModel.ed.split_product import rows_reached
+from impurityModel.ed.utils import V_DETAIL, V_RESULT
 
 #: Headroom, in states, on the number of eigenstates one CIPSI cycle asks the eigensolver to retain
 #: initially (:func:`_manifold_request`). The window solve grows its retention past it on demand.
@@ -455,8 +456,7 @@ class CIPSISolver:
         (the retired multi-rank ARPACK fallback could, under multithreaded BLAS: measured -n3 hang).
         """
         if self.basis.size > self.basis.truncation_threshold and H is not None:
-            if self.basis.verbose and (self.basis.comm is None or self.basis.comm.rank == 0):
-                print("Truncating basis!")
+            self.basis.say("Truncating basis!", level=V_DETAIL)
             # Rank over the requested manifold. A `Within` request keeps the whole near-degenerate
             # ground manifold, so the truncation does not bias the retained determinants toward one
             # member of a multiplet; a `Lowest` request keeps the support of one state, which is all
@@ -1144,16 +1144,16 @@ class CIPSISolver:
             if len(idx) < eig.n_in:
                 e_ref, psi_refs = e_ref[idx], psi_refs.select(idx)
                 psi_refs.prune_rows(0.0)
-            if not eig.certified and (self.basis.comm is None or self.basis.comm.rank == 0):
+            if not eig.certified and self.basis.say.enabled(V_RESULT):
                 what = (
                     "the lowest eigenstate"
                     if lowest
                     else f"the {len(e_ref)} eigenstates within {max_energy:.3g} of the lowest"
                 )
-                print(
+                self.basis.say(
                     f"warning: {what} could not be certified (solver status {eig.status!r})."
                     + ("" if lowest else " A degenerate manifold may be missing copies."),
-                    flush=True,
+                    level=V_RESULT,
                 )
             _trace_note(
                 "thermal_manifold",

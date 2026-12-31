@@ -39,6 +39,7 @@ from mpi4py import MPI
 
 from impurityModel.ed import config, solver_trace
 from impurityModel.ed.mpi_root import collective_finally, everyone_is_here
+from impurityModel.ed.utils import V_RESULT, Reporter
 
 
 class DoubleCountingUnreachable(RuntimeError):
@@ -207,6 +208,7 @@ def resolve_cap_at_max(quantity, tol, *, memory_cap, bound_probe=None, verbose=F
         reusing caches keyed on the evaluation must clear them. ``_calibrate_cap``
         does exactly that, comparing its own ``cached_cap`` against this ``cap``.
     """
+    say = Reporter.on(comm, verbose)
     cap = memory_cap
     rungs = []
     status = None
@@ -233,8 +235,7 @@ def resolve_cap_at_max(quantity, tol, *, memory_cap, bound_probe=None, verbose=F
             )
         cap = max(int(cap) // 2, min_cap)
         status = "memory_retreat"
-        if verbose and rank == 0:
-            print(f"dc cap: evaluation ran out of memory; retreating to {cap:,} determinants", flush=True)
+        say(f"dc cap: evaluation ran out of memory; retreating to {cap:,} determinants")
 
     rungs.append((cap, value))
 
@@ -245,12 +246,10 @@ def resolve_cap_at_max(quantity, tol, *, memory_cap, bound_probe=None, verbose=F
     # and reports a measured drift, where the optimistic reading would report convergence the run
     # never established.
     if bound is False:
-        if verbose and rank == 0:
-            print(
-                f"dc cap: {cap:,} determinants did not bind any sector -- the answer is converged "
-                "in the cap (any remaining error is the PT2 residual / slaterWeightMin, not the cap).",
-                flush=True,
-            )
+        say(
+            f"dc cap: {cap:,} determinants did not bind any sector -- the answer is converged "
+            "in the cap (any remaining error is the PT2 residual / slaterWeightMin, not the cap)."
+        )
         return cap, 0.0, rungs, (status or "unbound")
 
     half = max(int(cap) // 2, min_cap)
@@ -260,17 +259,16 @@ def resolve_cap_at_max(quantity, tol, *, memory_cap, bound_probe=None, verbose=F
         rungs.append((half, value_half))
         if value is not None and value_half is not None:
             drift = abs(value - value_half)
-    if rank == 0:
+    if say.enabled(V_RESULT):
         inside = (
             ""
             if drift is None or tol is None
             else (f" ({'within' if drift <= tol else 'OUTSIDE'} the criterion's tol {tol:.2e})")
         )
         drift_text = "unmeasured" if drift is None else f"{drift:.2e}"
-        print(
-            f"WARNING: dc cap: the expansion was cap-bound at {cap:,} determinants, so the answer "
-            f"may not be converged; it moved {drift_text} between {half:,} and {cap:,}{inside}.",
-            flush=True,
+        say.warn(
+            f"dc cap: the expansion was cap-bound at {cap:,} determinants, so the answer "
+            f"may not be converged; it moved {drift_text} between {half:,} and {cap:,}{inside}."
         )
     return cap, drift, rungs, (status or "cap_bound")
 
@@ -301,20 +299,19 @@ def _report_unattainable_target(mu, g, step, target, width_tol):
     mu_low, g_low, mu_high, g_high = step
     jump = abs((g_high + target) - (g_low + target))
     distance = min(abs(mu - mu_low), abs(mu - mu_high))
-    print(
-        f"WARNING: no double-counting shift attains the requested target {target}. The observable "
+    Reporter(0).warn(
+        f"no double-counting shift attains the requested target {target}. The observable "
         f"steps from {g_low + target:.4f} to {g_high + target:.4f} (a jump of {jump:.4f}) across a "
         f"discontinuity at mu = {0.5 * (mu_low + mu_high):.6f} -- a charge-sector boundary -- and "
         f"the target lies inside that gap. Returning the closer side: observable "
-        f"{g + target:.4f} at mu = {mu:.6f}, missing by {abs(g):.4f}.",
-        flush=True,
+        f"{g + target:.4f} at mu = {mu:.6f}, missing by {abs(g):.4f}."
     )
-    print(
+    Reporter(0)(
         f"         That mu sits {distance:.2e} from the boundary (bracket resolved to "
         f"{width_tol:.1e}), so the charge state there is knife-edge: the downstream solve may "
         "fall either side, and a dc carried across self-consistency iterations from this point "
         "can limit-cycle between charge states. Prefer an explicitly reachable target.",
-        flush=True,
+        level=V_RESULT,
     )
 
 
@@ -339,6 +336,8 @@ def _find_nominal_sector_point(evaluate, nominal_sector, *, initial_step, max_sh
     float or None
         A ``mu`` inside the nominal sector, or ``None`` when no ``|mu| <= max_shift`` attains it.
     """
+
+    say = Reporter(verbose, rank)
 
     def sector(mu):
         return evaluate(mu)[1]
@@ -372,12 +371,10 @@ def _find_nominal_sector_point(evaluate, nominal_sector, *, initial_step, max_sh
             break
         step *= 2
 
-    if verbose and rank == 0:
-        print(
-            f"The nominal charge sector {nominal_sector} is not reached by any |mu| <= {max_shift}; "
-            f"the search reached sector {far_sector} at mu = {far:.4f}.",
-            flush=True,
-        )
+    say(
+        f"The nominal charge sector {nominal_sector} is not reached by any |mu| <= {max_shift}; "
+        f"the search reached sector {far_sector} at mu = {far:.4f}."
+    )
     return None
 
 
@@ -548,6 +545,7 @@ def _solve_dc_shift(
     DoubleCountingUnreachable
         The target cannot be attained. Raised identically on every rank.
     """
+    say = Reporter.on(comm, verbose)
     record = report if report is not None else {}
     points = _Evaluations(observable, target, sector_of, width_tol, comm)
 
@@ -630,13 +628,12 @@ def _solve_dc_shift(
             record["sector_verdict"] = status if status != "nominal_sector" else None
             record["plateau"] = plateau
             record["evaluations"] = len(points)
-            if status == "outside_nominal_sector" and rank == 0:
-                print(
-                    f"WARNING: the requested target has no solution in the nominal charge sector "
+            if status == "outside_nominal_sector":
+                say.warn(
+                    f"the requested target has no solution in the nominal charge sector "
                     f"{nominal_sector} (reached at mu = {seed:.4f}). Falling back to the solution "
                     f"nearest the double-counting guess: mu = {mu:.6f}, sector {points(mu)[1]}. "
-                    "calc_selfenergy will find that sector at the returned dc.",
-                    flush=True,
+                    "calc_selfenergy will find that sector at the returned dc."
                 )
             return mu
         if step is not None and best_step is None:

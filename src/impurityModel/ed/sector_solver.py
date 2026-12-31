@@ -73,6 +73,7 @@ from impurityModel.ed.symmetries import (
 )
 from impurityModel.ed.thermal_union import add_classes
 from impurityModel.ed.truncation_flags import cap_ever_hit, is_cap_bound
+from impurityModel.ed.utils import V_DETAIL, V_RESULT
 
 
 def manifold_deficit(plan, verdicts, es, psis, basis):
@@ -420,6 +421,7 @@ class _ThermalWindow:
         self.expand_kwargs, self.dense_cutoff, self.slater_weight_min = expand_kwargs, dense_cutoff, slater_weight_min
         self.comm = seed.comm
         self.on_root = self.comm is None or self.comm.rank == 0
+        self.say = seed.say
         self.cap = seed.truncation_threshold
         #: The most determinants there seems to be memory for: where a basis starts, or, for a block, ends.
         self.memory_cap = np.inf
@@ -465,7 +467,7 @@ class _ThermalWindow:
         eig = getattr(solver, "eig", None)
         return es, psis, solver.basis.size < self.dense_cutoff or eig is None or bool(eig.certified)
 
-    def solve(self, verbose):
+    def solve(self):
         """Solve for the states of the window, on the union of the classes or block by block."""
         union = self.seed.clone()
         solver = self._prepare(union, self.orbits)
@@ -475,13 +477,12 @@ class _ThermalWindow:
         blocks = None
         if not whole:
             self.union_cut = {"classes": len(self.kept)}
-            if verbose and self.on_root:
-                print(
-                    f"  thermal window: starts at the {'memory limit' if by_memory else 'cap'} ({union.size:,} of "
-                    f"{int(self.start_cap):,} determinants): the "
-                    f"{len(self.kept)} class(es) inside the window were cut to a common share",
-                    flush=True,
-                )
+            self.say(
+                f"  thermal window: starts at the {'memory limit' if by_memory else 'cap'} ({union.size:,} of "
+                f"{int(self.start_cap):,} determinants): the "
+                f"{len(self.kept)} class(es) inside the window were cut to a common share",
+                level=V_DETAIL,
+            )
             n_orb = self.seed.num_spin_orbitals
             blocks = _label_blocks(self.plan, self.kept, self.seed, self.orbits, conserved_parities(self.h_op), n_orb)
         n_blocks = 0 if blocks is None else len(set(blocks[1].values()))
@@ -490,7 +491,7 @@ class _ThermalWindow:
             # members live in different blocks is degenerate to each solve's convergence (review S2).
             self.memory_cap = self._room(solver, blocks=n_blocks)
             del union, solver
-            sizes = self._solve_by_blocks(*blocks, verbose=verbose)
+            sizes = self._solve_by_blocks(*blocks)
             self.union_cut["per_label"] = n_blocks
             self._warn_split(sizes, by_memory)
             return
@@ -503,7 +504,7 @@ class _ThermalWindow:
         if by_memory:
             self.union_cut = None
 
-    def _solve_by_blocks(self, nodes_of, block_of, verbose):
+    def _solve_by_blocks(self, nodes_of, block_of):
         """Solve the window one block of hard labels at a time (:func:`_label_blocks`) and merge the states. Returns the
         sizes of the blocks' bases.
 
@@ -534,11 +535,11 @@ class _ThermalWindow:
                 bound = min(_state_bound(v, self.verdicts) for v in verdicts_of[block])
                 reach = min(reach, max(self.group_tol, min(b.es[0] for b in solved) + self.width - bound))
             solved.append(self._solve_block(block, classes.pop(block), labels_of[block], nodes_of, solved, reach))
-            if verbose and self.on_root:
+            if self.say.enabled(V_DETAIL):
                 done = solved[len(solved) - 1]
-                print(
+                self.say(
                     f"  thermal window, block {block}: {done.size:,} determinants, {len(done.es)} state(s)",
-                    flush=True,
+                    level=V_DETAIL,
                 )
         self._merge_blocks(solved)
         return [b.size for b in solved]
@@ -684,26 +685,24 @@ class _ThermalWindow:
                 if self.orbits is not None
                 else "the selection or a truncation broke it (no symmetry orbits were built here)"
             )
-            print(
+            self.say(
                 f"ERROR: the thermal manifold splits the {spins} multiplet(s) of its lowest level by "
                 f"{split['spread']:.2e}, above the solve's own accuracy {split['roundoff']:.1e}. The Hamiltonian has "
                 f"total-spin symmetry, so its eigenstates cannot split this way: {cause}. Thermal averages and the "
                 "Green's functions built on these states can carry a spurious spin polarization.",
-                flush=True,
+                level=V_RESULT,
             )
         if found < expected:
-            print(
-                f"WARNING: the thermal manifold holds {found} states of its lowest level, but certification "
+            self.say.warn(
+                f"the thermal manifold holds {found} states of its lowest level, but certification "
                 f"found that level in rows that make at least {expected}: thermal averages over it are "
-                f"misweighted. {_raise_cap_advice(verdicts, widen='widen the thermal window')}",
-                flush=True,
+                f"misweighted. {_raise_cap_advice(verdicts, widen='widen the thermal window')}"
             )
         if in_window < in_window_expected:
-            print(
-                f"WARNING: the thermal window holds {in_window} states, but certification found classes in it that "
+            self.say.warn(
+                f"the thermal window holds {in_window} states, but certification found classes in it that "
                 f"make at least {in_window_expected}: states of the higher levels are missing. "
-                f"{_raise_cap_advice(verdicts, widen='narrow the thermal window')}",
-                flush=True,
+                f"{_raise_cap_advice(verdicts, widen='narrow the thermal window')}"
             )
 
 
@@ -758,11 +757,10 @@ def solve_certified(
     again, only the thermal union and its window solve.
     """
     comm = basis.comm
-    verbose_memory = bool(verbose) and (comm is None or comm.rank == 0)
     settings = {"expand_kwargs": expand_kwargs, "dense_cutoff": dense_cutoff, "slater_weight_min": slater_weight_min}
 
     def certify(within, prune_above=None):
-        with measured_phase("class expansions", comm, verbose=verbose_memory) as phase:
+        with measured_phase("class expansions", comm, verbose=verbose) as phase:
             result = certify_sector(
                 h_op,
                 basis,
@@ -792,8 +790,8 @@ def solve_certified(
     else:
         verdicts, kept = certify(float(manifold.max_energy))[4:]  # not the winner's solve, which only takes room here
     window = _ThermalWindow(h_op, basis, plan, manifold.max_energy, verdicts, kept, orbits, **settings)
-    with measured_phase("thermal window", comm, verbose=verbose_memory) as phase:
-        window.solve(verbose)
+    with measured_phase("thermal window", comm, verbose=verbose) as phase:
+        window.solve()
         phase.dets = window.basis.size
     window.check()
     return window.es, window.psis, window.basis, window.solver, verdicts

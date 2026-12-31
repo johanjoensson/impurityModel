@@ -25,6 +25,7 @@ from impurityModel.ed.node_memory import (
     reset_peak_rss,
 )
 from impurityModel.ed.TSQR import tsqr
+from impurityModel.ed.utils import Reporter
 
 
 def _distributed_seed_qr(basis, psi_arr, slaterWeightMin=0):
@@ -671,6 +672,7 @@ def _sanitize_continued_fraction(alphas, betas, rank=0):
 
     Returns the (possibly shortened) ``(alphas, betas)`` and warns when a tail is dropped.
     """
+    say = Reporter(0, rank)
     norm_max = 0.0
     keep = len(alphas)
     for i in range(len(alphas)):
@@ -686,12 +688,10 @@ def _sanitize_continued_fraction(alphas, betas, rank=0):
             break
         norm_max = max(norm_max, a_norm, b_norm)
     if keep < len(alphas):
-        if rank == 0:
-            print(
-                f"warning: discarding {len(alphas) - keep} corrupted block(s) from the "
-                f"Green's-function continued fraction before computing the self-energy.",
-                flush=True,
-            )
+        say.warn(
+            f"discarding {len(alphas) - keep} corrupted block(s) from the "
+            f"Green's-function continued fraction before computing the self-energy."
+        )
         return alphas[:keep], betas[:keep]
     return alphas, betas
 

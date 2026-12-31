@@ -34,6 +34,7 @@ from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, Occu
 from impurityModel.ed.mpi_comm import gather_distributed_results
 from impurityModel.ed.mpi_root import collective_finally, everyone_is_here, raise_on_every_rank, ranks_text
 from impurityModel.ed.node_memory import format_bytes, release_freed_heap, settle_memory_limit
+from impurityModel.ed.utils import V_DETAIL, V_RESULT, V_SUMMARY, Reporter
 from impurityModel.ed.work_queue import UnitQueue, queue_order
 
 #: How Green's-function units are handed to the MPI colors. ``"queue"``: equal-width colors take the
@@ -341,7 +342,7 @@ def _seed_row_counts(comm, unit_seeds):
     return np.split(total, np.cumsum([len(seeds) for seeds in unit_seeds])[:-1])
 
 
-def _plan_split(basis, unit_seeds, unit_weights, hOp, cap, growth):
+def _plan_split(basis, unit_seeds, unit_weights, hOp, cap, growth, say):
     """Decide on the :class:`_SplitPlan` and print it (collective on ``basis.comm``).
 
     ``growth`` is the memory each rank may take. More groups mean less memory for each unit. The queue balances better
@@ -388,26 +389,24 @@ def _plan_split(basis, unit_seeds, unit_weights, hOp, cap, growth):
             in_transit = batch
         else:
             max_groups, group_ranks = pack(False)
-            if comm.rank == 0:
-                print(
-                    f"GF scheduler: static instead of queue -- the queue sends every group of ranks all "
-                    f"{seed_rows:,} seed rows: {format_bytes(held)}/rank held plus "
-                    f"{format_bytes(batch)} in transit per batch on the smallest group of "
-                    f"{narrowest} rank(s), {format_bytes(held + batch)} in all, more than "
-                    f"{_QUEUE_SEED_HEADROOM_SHARE:g} x the {format_bytes(growth)} a rank may take.",
-                    flush=True,
-                )
+            say(
+                f"GF scheduler: static instead of queue -- the queue sends every group of ranks all "
+                f"{seed_rows:,} seed rows: {format_bytes(held)}/rank held plus "
+                f"{format_bytes(batch)} in transit per batch on the smallest group of "
+                f"{narrowest} rank(s), {format_bytes(held + batch)} in all, more than "
+                f"{_QUEUE_SEED_HEADROOM_SHARE:g} x the {format_bytes(growth)} a rank may take.",
+                level=V_RESULT,
+            )
             held = None
     # Printed every time and flushed before the split, so that a run killed inside it leaves these numbers behind.
-    if comm.rank == 0:
-        print(
-            f"GF split: {len(unit_seeds)} units on {1 if group_ranks is None else len(group_ranks)} group(s) of ranks, "
-            f"{'queue' if any_unit else 'static'}; {seed_rows:,} seed rows, "
-            f"~{format_bytes(in_transit)}/rank in transit"
-            + ("" if held is None else f", ~{format_bytes(held)}/rank held")
-            + f"; each rank may take {format_bytes(growth)} of memory.",
-            flush=True,
-        )
+    say(
+        f"GF split: {len(unit_seeds)} units on {1 if group_ranks is None else len(group_ranks)} group(s) of ranks, "
+        f"{'queue' if any_unit else 'static'}; {seed_rows:,} seed rows, "
+        f"~{format_bytes(in_transit)}/rank in transit"
+        + ("" if held is None else f", ~{format_bytes(held)}/rank held")
+        + f"; each rank may take {format_bytes(growth)} of memory.",
+        level=V_RESULT,
+    )
     return _SplitPlan(any_unit, max_groups, expected_dets)
 
 
@@ -458,7 +457,7 @@ def _split_ranks(basis, unit_seeds, unit_weights, plan):
     return _RankGroups(basis.comm, split_basis, mine, roots, n_units, units, [seeds[a:b] for a, b in pairwise(ends)])
 
 
-def _print_groups(groups, plan, basis, unit_weights, cap):
+def _print_groups(groups, plan, basis, unit_weights, cap, say):
     """The ``determinant cap:`` line, with the groups and whether memory allowed fewer of them (rank 0)."""
     layout = f"{len(unit_weights)} units on {len(groups.roots)} group(s) of {groups.ranks} ranks"
     if plan.any_unit and len(groups.roots) > 1:
@@ -475,7 +474,7 @@ def _print_groups(groups, plan, basis, unit_weights, cap):
             )
     line = _describe_gf_cap(basis, cap, layout)
     if line is not None:
-        print(line, flush=True)
+        say(line)
 
 
 def _open_queue(groups, order):
@@ -492,7 +491,7 @@ def _open_queue(groups, order):
     return queue, _units_from_queue(queue, order, groups.basis.comm, first)
 
 
-def _count_queued_units(groups, queue, n_mine):
+def _count_queued_units(groups, queue, n_mine, say):
     """Fill in how many units each group took from the queue, and print it (collective)."""
     counts = np.zeros(len(groups.roots), dtype=np.int64)
     if groups.rank == 0:
@@ -500,15 +499,13 @@ def _count_queued_units(groups, queue, n_mine):
     groups.comm.Allreduce(MPI.IN_PLACE, counts, op=MPI.SUM)
     groups.n_units = [int(c) for c in counts]
     # A long wait means rank 0 computed without calling queue_progress: a hook site is missing.
-    # Printed every time, so a clean run is told apart from one that never measured.
     longest_wait = groups.comm.allreduce(queue.max_wait, op=MPI.MAX)
-    if groups.comm.rank == 0:
-        blocked = longest_wait > _QUEUE_WAIT_REPORT_SECONDS
-        print(
-            f"GF unit queue: units per group of ranks {groups.n_units}; longest wait for a unit {longest_wait:.2f} s"
-            + (" -- rank 0 ran that long without queue_progress" if blocked else ""),
-            flush=True,
-        )
+    blocked = longest_wait > _QUEUE_WAIT_REPORT_SECONDS
+    say(
+        f"GF unit queue: units per group of ranks {groups.n_units}; longest wait for a unit {longest_wait:.2f} s"
+        + (" -- rank 0 ran that long without queue_progress" if blocked else ""),
+        level=V_RESULT if blocked else V_SUMMARY,
+    )
 
 
 def _collect_results(groups, units, results, reduce_fn):
@@ -540,12 +537,12 @@ def _collect_results(groups, units, results, reduce_fn):
     return True
 
 
-def _run_units_serially(basis, unit_seeds, kernel, reduce_fn, cap, memory):
+def _run_units_serially(basis, unit_seeds, kernel, reduce_fn, cap, memory, say):
     """:func:`run_units_distributed` on one rank."""
     with _gf_settings(basis, cap, memory):  # the kernels clone `basis`
         line = _describe_gf_cap(basis, cap, f"{len(unit_seeds)} units, serial")
         if line is not None:
-            print(line, flush=True)
+            say(line)
         results = []
         for u, seeds in enumerate(unit_seeds):
             result = kernel(basis, u, seeds)
@@ -564,7 +561,7 @@ def run_units_distributed(
     kernel: Callable,
     *,
     hOp: Optional[ManyBodyOperator],
-    verbose: bool = False,
+    verbose: int = 0,
     reduce_fn: Optional[Callable] = None,
     unit_windows: Optional[list] = None,
 ) -> list | bool | None:
@@ -615,21 +612,22 @@ def run_units_distributed(
     # color runs it and whenever.
     memory = settle_memory_limit(basis.comm, enforced=_memory_may_stop_a_unit(basis))
     cap = gf_cap(basis)
+    say = Reporter.on(basis.comm, verbose)
     if basis.comm is None or basis.comm.size <= 1:
-        return _run_units_serially(basis, unit_seeds, kernel, reduce_fn, cap, memory)
+        return _run_units_serially(basis, unit_seeds, kernel, reduce_fn, cap, memory, say)
 
     comm = basis.comm
-    plan = _plan_split(basis, unit_seeds, unit_weights, hOp, cap, memory.growth)
+    plan = _plan_split(basis, unit_seeds, unit_weights, hOp, cap, memory.growth, say)
     groups = _split_ranks(basis, unit_seeds, unit_weights, plan)
     # One group has nothing to balance, so it needs no counter.
     use_queue = plan.any_unit and len(groups.roots) > 1
     queue = None
-    if verbose and comm.rank == 0:
+    if say.enabled(V_DETAIL):
         width = max((len(seeds) for seeds in unit_seeds), default=1)
-        print(f"New unit roots: {groups.roots}")
-        print(f"Units per group of ranks: {'taken from a shared queue' if use_queue else groups.n_units}")
-        print(f"Ranks per group: {groups.ranks} (block width={width}).", flush=True)
-        print("=" * 80, flush=True)
+        say(f"New unit roots: {groups.roots}", level=V_DETAIL)
+        say(f"Units per group of ranks: {'taken from a shared queue' if use_queue else groups.n_units}", level=V_DETAIL)
+        say(f"Ranks per group: {groups.ranks} (block width={width}).", level=V_DETAIL)
+        say("=" * 80, level=V_DETAIL)
 
     def release():
         """What only all ranks together can free; left to Python's garbage collector it would go rank by rank."""
@@ -641,7 +639,7 @@ def run_units_distributed(
     # The basis of the group is `basis` itself when there is a single one.
     with _gf_settings(groups.basis, cap, memory), collective_finally(comm, release):
         if comm.rank == 0:
-            _print_groups(groups, plan, basis, unit_weights, cap)
+            _print_groups(groups, plan, basis, unit_weights, cap, say)
 
         results = []
         unit_times = []  # (unit, start, end, passes) seconds from t0, on every rank of the group
@@ -663,16 +661,13 @@ def run_units_distributed(
             queue, units = _open_queue(groups, order)
         units = _run_group_units(units, run_unit, queue, groups.basis.comm, comm)
         if queue is not None:
-            _count_queued_units(groups, queue, len(units))
+            _count_queued_units(groups, queue, len(units), say)
 
         timing = groups.gather(unit_times)
-        if comm.rank == 0:
-            if timing:
-                print(plain_unit_summary(list(timing)), flush=True)
-            for line in format_unit_timing(
-                list(timing), groups.n_units, verbose=bool(verbose), colour_ranks=groups.ranks
-            ):
-                print(line, flush=True)
+        if comm.rank == 0 and timing:
+            say(plain_unit_summary(list(timing)), level=V_RESULT)
+            for line in format_unit_timing(list(timing), groups.n_units, verbose=True, colour_ranks=groups.ranks):
+                say(line)
         return _collect_results(groups, units, results, reduce_fn)
 
 
@@ -716,11 +711,11 @@ def _run_group_units(units, run_unit, queue, group, comm):
         error = exc
         if group.rank == 0 and group.size < comm.size:
             # At once: the other groups can take long over the units they are in.
-            print(
+            Reporter(0)(
                 f"ERROR on {ranks_text(range(comm.rank, comm.rank + group.size))}: {type(exc).__name__}: {exc}\n"
                 "The other groups finish the work units they are in, then the calculation stops.\n"
                 + traceback.format_exc(),
-                flush=True,
+                level=V_RESULT,
             )
     if queue is not None:
         # Rank 0 may run out of units while other groups are still mid-unit: it answers their remaining

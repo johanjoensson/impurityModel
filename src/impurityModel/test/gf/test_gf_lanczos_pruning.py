@@ -179,7 +179,7 @@ def test_the_pruned_set_and_its_depths_do_not_depend_on_the_rank_count(tau, slat
 
 
 def test_a_pruned_growth_is_reported(capfd):
-    _run(1e-3, verbose=True)
+    _run(1e-3, verbose=2)
     assert "GF pruned growth" in capfd.readouterr().out
 
 

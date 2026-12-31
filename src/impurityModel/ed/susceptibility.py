@@ -54,7 +54,7 @@ from impurityModel.ed.observables import make_impurity_casimir_operators, make_s
 from impurityModel.ed.sector_ensemble import resolve_mixed_valence
 from impurityModel.ed.spin_pairs import spin_layout as resolve_spin_layout
 from impurityModel.ed.thermal_states import ThermalStates
-from impurityModel.ed.utils import report_banner
+from impurityModel.ed.utils import V_RESULT, Reporter, report_banner
 
 DEGENERACY_TOL = MANIFOLD_TOL
 
@@ -508,7 +508,9 @@ def calc_susceptibility_workflow(
         print_susceptibility_summary(result)
         if output_filename is not None:
             save_susceptibility(result, output_filename)
-            print(f"\nSusceptibilities written to {output_filename} (cluster '{cluster_label}').")
+            Reporter(verbosity)(
+                f"\nSusceptibilities written to {output_filename} (cluster '{cluster_label}').", level=V_RESULT
+            )
     return result
 
 
@@ -538,7 +540,7 @@ def susceptibility_from_ground_state(gs, meshes, *, verbosity=0, n_matsubara=64,
             member.basis,
             occ_cutoff=ctx.basis_options.occ_cutoff,
             slater_weight_min=problem.slater_weight_min,
-            verbose=verbosity >= 1,
+            verbose=verbosity,
         )
         member_results[member.realised_index] = calc_susceptibility(
             states,

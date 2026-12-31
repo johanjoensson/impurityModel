@@ -894,7 +894,7 @@ def test_a_verbose_certification_reports_each_class_by_pass_and_ends_with_a_tabl
     h_op = _hamiltonian()
     basis = _seed(h_op, None)
     plan = certification_plan(h_op, basis)
-    certify_sector(h_op, basis, plan, expand_kwargs=EXPAND, dense_cutoff=1000, slater_weight_min=0, verbose=True)
+    certify_sector(h_op, basis, plan, expand_kwargs=EXPAND, dense_cutoff=1000, slater_weight_min=0, verbose=2)
     out = capsys.readouterr().out
     n_expanded = sum(1 for job in plan.jobs if job.image_of is None)
     assert out.count("[pass 1]") == n_expanded

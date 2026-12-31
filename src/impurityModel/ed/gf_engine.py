@@ -25,6 +25,7 @@ from impurityModel.ed.ManyBodyUtils import OccupationWindow
 from impurityModel.ed.node_memory import format_bytes, peak_rss_bytes, reset_peak_rss
 from impurityModel.ed.solver_trace import note as _trace_note
 from impurityModel.ed.symmetries import weighted_parts
+from impurityModel.ed.utils import V_DETAIL, Reporter
 
 #: What the unit that just finished on this rank's colour did, for the unit-timing table (``gf_units``), which
 #: gathers it with the unit's start and end times. A side channel because the kernels return only the results.
@@ -152,7 +153,8 @@ def _block_green_group(
         wall_seconds=float(seconds),
         **passes,
     )
-    if verbose and (comm is None or comm.rank == 0):
+    say = Reporter.on(comm, verbose)
+    if say.enabled(V_DETAIL):
         label = f"unit {unit_label}" if unit_label is not None else "unit"
         # n_blocks counts the blocks of the recurrence the Green's function is read from. growth= is the first run
         # (until the support froze, then its frozen continuation) and restart=
@@ -163,12 +165,12 @@ def _block_green_group(
             if passes
             else ""
         )
-        print(
+        say(
             f"  {label}: excited basis {retained_size:,} determinants "
             f"(cap={cap:,.0f}, cap_hit={cap_stats['cap_hit']}{csr}) n_blocks={n_blocks} "
             f"seed-local[min,max]=[{local_min:,},{local_max:,}] "
             f"largest VmHWM={format_bytes(peak)} ({peak_kind}) wall={seconds:.1f} s",
-            flush=True,
+            level=V_DETAIL,
         )
     return alphas, betas, r, cap_stats, conv_stats
 
@@ -223,9 +225,7 @@ def lanczos_unit_kernel(
     *,
     reort,
     slaterWeightMin,
-    solver_verbose=False,
-    print_windows=False,
-    print_size=False,
+    verbose=0,
     eval_meshes_for=None,
     refine_for=None,
     unit_ids=None,
@@ -251,12 +251,8 @@ def lanczos_unit_kernel(
         The (widened) weighted restrictions shared by every unit.
     reort, slaterWeightMin
         Passed to :func:`_block_green_group`.
-    solver_verbose : bool
-        Its ``verbose`` (the per-unit memory line and the solver's own prints).
-    print_windows : bool
-        Print the unit's windows before solving (the self-energy driver at ``-v``).
-    print_size : bool
-        Print the unit's excited basis size after solving.
+    verbose : int
+        How much each unit prints (:class:`~impurityModel.ed.utils.Reporter`).
     refine_for : callable, optional
         ``refine_for(unit)`` gives the unit's :class:`~impurityModel.ed.gf_refinement.RefineSpec` (its scoring shifts in
         the unit's frame); overrides ``refine``.
@@ -272,9 +268,6 @@ def lanczos_unit_kernel(
 
     def kernel(split_basis, u, seeds):
         unit = units[u]
-        unit_rank0 = split_basis.comm is None or split_basis.comm.rank == 0
-        if print_windows and unit_rank0:
-            print_excited_windows(unit_windows[u], weighted_window)
         alphas, betas, r, cap_stats, conv_stats = _block_green_group(
             split_basis,
             hOp,
@@ -282,7 +275,7 @@ def lanczos_unit_kernel(
             reort,
             unit.delta,
             slaterWeightMin,
-            solver_verbose,
+            verbose,
             unit_windows[u],
             weighted_window,
             eval_meshes=eval_meshes_for(unit) if eval_meshes_for is not None else None,
@@ -290,8 +283,6 @@ def lanczos_unit_kernel(
             pt2_tol=pt2_tol,
             refine=refine_for(unit) if refine_for is not None else refine,
         )
-        if print_size and unit_rank0:
-            print(f"Expanded excited state basis contains {cap_stats['retained_size']} elements.")
         # The coefficients, cap and convergence records ride back together: only the ranks of the
         # color that ran this unit see them locally, and the gather of the kernel's return value
         # is the one path that carries every unit's result to rank 0.

@@ -20,6 +20,7 @@ from impurityModel.ed.dc_sector_context import (
     _warn_if_a_neighbour_sector_is_thermal,
 )
 from impurityModel.ed.dc_static import with_bathless_shells_at_nominal_fll
+from impurityModel.ed.utils import V_SUMMARY, Reporter
 
 
 def fixed_peak_dc(
@@ -159,6 +160,7 @@ def fixed_peak_dc(
             cap_ledger=cap_ledger,
         )
         rank, verbose, tau = ctx.rank, ctx.verbose, ctx.tau
+        say = Reporter(verbose, rank)
 
         # The residual *is* a sector energy difference, so it inherits the E_F = 0 convention every
         # sector comparison silently depends on -- the same reason fixed_occupation_dc checks it.
@@ -202,12 +204,11 @@ def fixed_peak_dc(
             e_upper = ctx.sector_energy(h_op, mu, n_upper)
             e_lower = ctx.sector_energy(h_op, mu, n_lower)
             if e_upper is None or e_lower is None:
-                if verbose and rank == 0:
+                if say.enabled(V_SUMMARY):
                     missing = "N+1" if e_upper is None else "N-1"
-                    print(f"mu={mu:.6f} n_center={n_center} {missing} sector unreachable: peak undefined here")
+                    say(f"mu={mu:.6f} n_center={n_center} {missing} sector unreachable: peak undefined here")
                 return None
-            if verbose and rank == 0:
-                print(f"mu={mu:.6f} n_center={n_center} E_upper - E_lower={e_upper - e_lower:.6f}")
+            say(f"mu={mu:.6f} n_center={n_center} E_upper - E_lower={e_upper - e_lower:.6f}")
             return e_upper - e_lower
 
         # `ctx.bandwidth` is the one-body spectrum's own spread -- not a penalty value divided by the

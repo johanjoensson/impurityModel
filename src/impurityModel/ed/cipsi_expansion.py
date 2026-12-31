@@ -22,7 +22,7 @@ from impurityModel.ed.node_memory import (
 )
 from impurityModel.ed.solver_trace import note as _trace_note
 from impurityModel.ed.solver_trace import timed as _trace_timed
-from impurityModel.ed.utils import Heartbeat
+from impurityModel.ed.utils import V_DEBUG, V_DETAIL, V_RESULT, Heartbeat
 
 
 def _discard_weight_tol(slaterWeightMin):
@@ -78,7 +78,7 @@ class Expansion:
         self.dense_cutoff, self.slater_weight_min = dense_cutoff, slater_weight_min
         self.lowest = isinstance(manifold, Lowest)
         self.on_root = self.basis.comm is None or self.basis.comm.rank == 0
-        self.prints = self.basis.verbose and self.on_root
+        self.say = self.basis.say
         # A cycle at the cap must gain the accuracy asked for to count as progress; below it, one is enough to stop.
         settle_tol = max(float(cap_e_tol), float(e_pt2_tol or 0.0))
         self.refiner = CapRefiner(settle_tol, max_cap_cycles, patience=1 if settle_tol > float(cap_e_tol) else 2)
@@ -261,11 +261,11 @@ class Expansion:
         self.guard.note_truncation()
         cap = int(self.guard.threshold)
         self._truncate(max(cap - n_new, cap // 2, 1))
-        if self.prints:
-            print(
-                f"------> Basis truncated! (cycle {self.cap_cycles}: kept "
-                f"{self.solver.last_truncation['retained']:,} determinants, admitting {n_new:,} candidates)"
-            )
+        self.say(
+            f"------> Basis truncated! (cycle {self.cap_cycles}: kept "
+            f"{self.solver.last_truncation['retained']:,} determinants, admitting {n_new:,} candidates)",
+            level=V_DETAIL,
+        )
         return self.solver.last_truncation["discarded_weight"]
 
     def _truncate(self, target=None):
@@ -296,8 +296,7 @@ class Expansion:
         if self.cap_cycles > 0 or guard.limited or self.orbit_stalled:
             self._record_truncation()
         self._report_convergence()
-        if self.prints:
-            print(f"After expansion, the basis contains {self.basis.size} elements.", flush=True)
+        self.say(f"After expansion, the basis contains {self.basis.size} elements.", level=V_DEBUG)
 
     def _report_cycle(self, cycle_start, old_size, n_new):
         """Say what the cycle did, and return what its peak left of the memory limit (see :meth:`_cycle_memory`)."""
@@ -308,17 +307,16 @@ class Expansion:
                 f"GS expansion cycle {self.cycle}: {old_size:,} -> {old_size + n_new:,} determinants, "
                 f"residual_pt2={sel.get('residual_pt2', 0.0):.2e}"
             )
-        if self.prints:
-            print(
-                f"  cycle {self.cycle}: basis={old_size:,} p={_psi_ref_width(self.psi_refs):,} "
-                f"Hpsi_rows={sel.get('hpsi_rows', 0):,} candidates={sel.get('n_candidates', 0):,} "
-                f"admitted={sel.get('n_admitted', 0):,} new={n_new:,} "
-                f"subthreshold_de2_mass={sel.get('subthreshold_de2_mass', 0.0):.3e} "
-                f"residual_pt2={sel.get('residual_pt2', 0.0):.3e} "
-                f"local[min,max]=[{local_min:,},{local_max:,}] VmHWM={format_bytes(peak_rss)} "
-                f"(anon={format_bytes(anon_rss)} shm={format_bytes(shmem_rss)})",
-                flush=True,
-            )
+        self.say(
+            f"  cycle {self.cycle}: basis={old_size:,} p={_psi_ref_width(self.psi_refs):,} "
+            f"Hpsi_rows={sel.get('hpsi_rows', 0):,} candidates={sel.get('n_candidates', 0):,} "
+            f"admitted={sel.get('n_admitted', 0):,} new={n_new:,} "
+            f"subthreshold_de2_mass={sel.get('subthreshold_de2_mass', 0.0):.3e} "
+            f"residual_pt2={sel.get('residual_pt2', 0.0):.3e} "
+            f"local[min,max]=[{local_min:,},{local_max:,}] VmHWM={format_bytes(peak_rss)} "
+            f"(anon={format_bytes(anon_rss)} shm={format_bytes(shmem_rss)})",
+            level=V_DEBUG,
+        )
         return peak_room
 
     def _cut_basis_for_window(self, eig):
@@ -416,20 +414,19 @@ class Expansion:
                 f"({why}); discarded candidates carry {rep['discarded_de2_mass']:.3e} of PT2 importance.",
                 root=self.on_root,
                 kind="gs-cap",
-                force=self.basis.verbose,
+                force=self.say.enabled(V_DETAIL),
             )
-        elif self.on_root and self.basis.verbose:
-            print(
+        else:
+            self.say(
                 f"  (the cap of {rep['threshold']:,} was reached and the last cycle re-admitted what it cut; "
                 "the final basis is not cap-bound, but its residual was not re-measured on the kept basis)",
-                flush=True,
+                level=V_DETAIL,
             )
-        if self.on_root and self.basis.verbose:
-            print(
-                f"  ({rep['cycles']} refinement cycle(s); {rep['n_candidates_last']:,} "
-                "candidates considered in the last cycle)",
-                flush=True,
-            )
+        self.say(
+            f"  ({rep['cycles']} refinement cycle(s); {rep['n_candidates_last']:,} "
+            "candidates considered in the last cycle)",
+            level=V_DETAIL,
+        )
 
     def _report_convergence(self):
         """Record (and warn about) how far the expansion is from PT2 convergence.
@@ -462,7 +459,12 @@ class Expansion:
             "converged": converged,
             "limited_by": limited_by,
         }
-        if converged is False and self.on_root and not self.solver.stopped_early and not memory_warnings_quiet():
+        if (
+            converged is False
+            and not self.solver.stopped_early
+            and not memory_warnings_quiet()
+            and self.say.enabled(V_RESULT)
+        ):
             reason = {
                 "memory": "the memory limit held the basis",
                 "cap": "the truncation_threshold cap held the basis",
@@ -471,18 +473,16 @@ class Expansion:
             if not residual_current and residual <= e_pt2_tol:
                 # Below tolerance, but on a basis the final truncation has since changed: unverified, not
                 # large. Saying "not converged ... 3e-9 against 1e-8" read as a contradiction.
-                print(
-                    f"WARNING: CIPSI ground state not certified converged: {reason}; its residual PT2 energy "
+                self.say.warn(
+                    f"CIPSI ground state not certified converged: {reason}; its residual PT2 energy "
                     f"{residual:.3e} was within e_pt2_tol={e_pt2_tol:.1e} before the final truncation, but the "
-                    f"kept basis was not re-measured and may carry more.",
-                    flush=True,
+                    f"kept basis was not re-measured and may carry more."
                 )
                 return
             when = "" if residual_current else " (measured before the last truncation; the kept basis may carry more)"
-            print(
-                f"WARNING: CIPSI ground state not converged: {reason} with a residual PT2 energy of "
+            self.say.warn(
+                f"CIPSI ground state not converged: {reason} with a residual PT2 energy of "
                 f"{residual:.3e}{when} against e_pt2_tol={e_pt2_tol:.1e}. The reference energies are "
                 f"variational upper bounds; the residual estimates how far above the converged "
-                f"energies they lie.",
-                flush=True,
+                f"energies they lie."
             )

@@ -53,6 +53,7 @@ from impurityModel.ed.memory_estimate import K_OVER_P_ESTIMATE, matrix_need_byte
 from impurityModel.ed.node_memory import release_freed_heap
 from impurityModel.ed.stage_timer import stage
 from impurityModel.ed.TSQR import DEFLATE_TOL_SEEDS, spectral_norm, tsqr
+from impurityModel.ed.utils import V_DEBUG, V_DETAIL, Reporter
 
 #: Fields of :class:`DiscoveredSupport` that live on its :class:`SupportDecisions` (the names callers read).
 _FORWARDED = {
@@ -868,10 +869,10 @@ class _UnitSolve:
     rank.
     """
 
-    def __init__(self, hOp, basis, q_local, *, delta, reort, slater_weight_min, eval_meshes, pt2_tol, refine, prints):
+    def __init__(self, hOp, basis, q_local, *, delta, reort, slater_weight_min, eval_meshes, pt2_tol, refine, say):
         self.comm = basis.comm
         self.delta, self.eval_meshes, self.slater_weight_min = delta, eval_meshes, slater_weight_min
-        self.reort, self.pt2_tol, self.prints = reort, pt2_tol, prints
+        self.reort, self.pt2_tol, self.say = reort, pt2_tol, say
         self.refine_spec = refine
         self.refining = refine is not None and refine.rounds > 0
         self.monitor = None  # of the recurrence that gives G
@@ -910,6 +911,7 @@ class _UnitSolve:
             self.monitor,
             slater_weight_min=self.slater_weight_min,
             deflate_tol=DEFLATE_TOL_SEEDS,
+            verbose=self.say.enabled(V_DEBUG),
             reort=reort,
             frontier_wanted=frontier_wanted,
             max_blocks=_GROWTH_MAX_BLOCKS if max_blocks is None else max_blocks,
@@ -954,8 +956,7 @@ class _UnitSolve:
 
     def _decline(self, why, said="declined"):
         self.report.refine = {"declined": why, "rounds": 0, "swapped": [], "gain": []}
-        if self.prints:
-            print(f"GF refinement {said}: {why.removeprefix('not attempted: ')}", flush=True)
+        self.say(f"GF refinement {said}: {why.removeprefix('not attempted: ')}", level=V_DETAIL)
 
     def plan_refinement(self):
         """Prepare to swap determinants of a unit the cap stopped, or say why not. The restart then also computes the
@@ -1070,8 +1071,7 @@ class _UnitSolve:
             _seed_block_on_final_slots,
         )
         self.report.refine = outcome.record
-        if self.prints:
-            print(_refine_line(outcome.record), flush=True)
+        self.say(_refine_line(outcome.record), level=V_DETAIL)
         if outcome.result is None:
             self.monitor = monitor  # the result is still the one from before
             return run
@@ -1081,12 +1081,11 @@ class _UnitSolve:
         """Record how many determinants were reached per one kept, and print it (collective)."""
         reached, kept = _global_k_and_p(self.matrix, self.comm)
         self.report.k_over_p = float(reached) / max(float(kept), 1.0)
-        if self.prints:
-            print(
-                f"GF pruned growth: |K| = {int(reached):,}, |P| = {int(kept):,}, "
-                f"|K|/|P| = {self.report.k_over_p:.2f}, admitted per depth {self.support.depth_histogram()}",
-                flush=True,
-            )
+        self.say(
+            f"GF pruned growth: |K| = {int(reached):,}, |P| = {int(kept):,}, "
+            f"|K|/|P| = {self.report.k_over_p:.2f}, admitted per depth {self.support.depth_histogram()}",
+            level=V_DETAIL,
+        )
 
     def _report_growth(self):
         """Record what the second-order rule did, and print it."""
@@ -1111,26 +1110,24 @@ class _UnitSolve:
         # For the summary line every unit gets on rank 0's output.
         few = f", scored at {rule.kept.size} frequencies to fit the memory" if rule.thinned else ""
         report.passes["growth_rule"] = f"second-order rule (gf_pt2_tol {self.pt2_tol:g}{few})"
-        if not self.prints:
-            return
         last = "never" if rule.last_admission is None else f"block {rule.last_admission}"
         if rule.last_admission is not None and rule.last_active != rule.last_admission:
             # Admissions from a frontier within PT2_ACTIVE_MASS tau did not keep the growth alive: say so, or a
             # stop long after "twice the last admission" reads as a broken rule.
             active = "none" if rule.last_active is None else f"block {rule.last_active}"
             last += f" (last above {gf_growth_score.PT2_ACTIVE_MASS:g} x gf_pt2_tol: {active})"
-        print(
+        self.say(
             f"GF second-order growth: {n_first:,} rows from the first shell, {n_rule:,} from the rule, "
             f"{rule.kept.size} of {rule.zs0.size} mesh points kept, last admission {last} of {rule.blocks}, "
             f"growth ended by {'closure under H' if stop == 'closed' else stop}",
-            flush=True,
+            level=V_DETAIL,
         )
 
     def finish(self, run, r):
         """The coefficients of ``run``, trimmed, and the report (collective)."""
         support, report, monitor = self.support, self.report, self.monitor
-        if self.prints and (support.cap_hit or support.closed):
-            print(support.freeze_message(), flush=True)
+        if support.cap_hit or support.closed:
+            self.say(support.freeze_message(), level=V_DETAIL)
         if self.scorer is not None:
             self._report_growth()
         if self.grows and support.prunes and np.isnan(report.k_over_p):  # else counted before the restart
@@ -1166,11 +1163,10 @@ def _warn_unconverged(report):
         )
     else:
         why = "the block budget ran out before the monitor's tolerance was met"
-    print(
-        f"warning: block Green's function did not reach the convergence tolerance {report.tol:.1e}; the "
+    Reporter(0).warn(
+        f"block Green's function did not reach the convergence tolerance {report.tol:.1e}; the "
         f"block-Lanczos recurrence stopped after {report.n_blocks} block(s) ({why}). The continued "
-        "fraction uses the subspace built so far.",
-        flush=True,
+        "fraction uses the subspace built so far."
     )
 
 
@@ -1181,7 +1177,7 @@ def block_Green(
     delta,
     reort=None,
     slaterWeightMin=0,
-    verbose=True,
+    verbose=0,
     eval_meshes=None,
     pt2_tol=None,
     refine=None,
@@ -1223,7 +1219,7 @@ def block_Green(
         eval_meshes=eval_meshes,
         pt2_tol=0.0 if pt2_tol is None else float(pt2_tol),
         refine=refine,
-        prints=bool(verbose) and on_root,
+        say=Reporter.on(basis.comm, verbose),
     )
     run = unit.grow()
     unit.plan_refinement()

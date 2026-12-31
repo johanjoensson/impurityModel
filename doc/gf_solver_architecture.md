@@ -183,7 +183,7 @@ builders); `rixs.py` owns the whole RIXS half.
 `run_units_distributed` records, for every unit, its group of ranks and its start/end offsets from a common
 `t0` (taken after a barrier right before the loop). The records are gathered on every rank and rank 0
 prints one tail summary: the measured makespan, the busy share of each group, and the longest unit
-with its share of the makespan. With `verbose` it adds one line per unit. Use it to tell a load-balance
+with its share of the makespan, then one line per unit (from `-v` on). Use it to tell a load-balance
 problem (one group busy, the others idle, as in SMO3 at 1M) from a uniformly slow loop.
 
 ## Diagnostics

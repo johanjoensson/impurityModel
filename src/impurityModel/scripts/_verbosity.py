@@ -15,7 +15,8 @@ def add_verbosity_argument(parser):
         "--verbose",
         action="count",
         default=0,
-        help="Increase output detail (-v stage summaries, -vv per-restart/round, -vvv per-iteration).",
+        help="Print more: -v what each stage did, -vv also each symmetry class and Green's-function unit, "
+        "-vvv every cycle.",
     )
 
 

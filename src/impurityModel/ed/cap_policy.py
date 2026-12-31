@@ -26,6 +26,7 @@ from impurityModel.ed.node_memory import (
     reset_memory_warnings,
     settle_memory_limit,
 )
+from impurityModel.ed.utils import V_RESULT, V_SUMMARY, Reporter
 
 #: Certify every sector solve (:mod:`impurityModel.ed.sector_solver`): split the seed by the hard
 #: symmetry labels ``H`` conserves, expand every symmetry class inside the seed window, keep the lowest.
@@ -213,6 +214,7 @@ def log_memory_budget(
     dict
         ``{"available_per_rank", "gs_peak", "fits"}`` (``gs_peak`` is ``None`` when uncapped).
     """
+    say = Reporter.on(comm, verbose)
     if gs_num_wanted is None:
         gs_num_wanted = resolve_gs_num_wanted()
     if connectivity is None:
@@ -220,7 +222,6 @@ def log_memory_budget(
     if nnz_per_state is None:
         nnz_per_state = connectivity.nnz_per_state
     ranks = comm.size if comm is not None else 1
-    rank = comm.rank if comm is not None else 0
     available = (settle_memory_limit(comm) if memory is None else memory).free
     uncapped = truncation_threshold is None or not (truncation_threshold < float("inf"))
     gs = None
@@ -237,23 +238,22 @@ def log_memory_budget(
         )
         fits = gs <= available
     prefix = f"{label}: " if label else ""
-    if verbose and rank == 0:
+    if say.enabled(V_SUMMARY):
         if uncapped:
-            print(f"{prefix}ground-state cap unlimited; {format_bytes(available)}/rank available.", flush=True)
+            say(f"{prefix}ground-state cap unlimited; {format_bytes(available)}/rank available.")
         else:
-            print(
+            say(
                 f"{prefix}ground-state cap {int(truncation_threshold):,}: predicted per-rank peak "
-                f"{format_bytes(gs)}, {format_bytes(available)}/rank available.",
-                flush=True,
+                f"{format_bytes(gs)}, {format_bytes(available)}/rank available."
             )
         if not uncapped:
-            print(f"{prefix}{connectivity.describe()}.", flush=True)
-    if warn_if_over and not uncapped and not fits and rank == 0:
-        print(
+            say(f"{prefix}{connectivity.describe()}.")
+    if warn_if_over and not uncapped and not fits:
+        say(
             f"{prefix}WARNING determinant cap: the ground-state cap {int(truncation_threshold):,} is predicted to "
             f"need {format_bytes(gs)}/rank against {format_bytes(available)} available; it is kept as set. "
             "(This prediction can be far off at scale; a warning follows if too much is actually used.)",
-            flush=True,
+            level=V_RESULT,
         )
     return {"available_per_rank": available, "gs_peak": gs, "fits": fits}
 
@@ -374,6 +374,7 @@ def resolve_cap_policy(
         The resolved policy and :func:`log_memory_budget`'s return value (``None`` when
         nothing was logged).
     """
+    say = Reporter.on(comm, verbose)
     reset_memory_warnings()
     policy = CapPolicy.coerce(requested)
     unresolved = policy.gs is None
@@ -409,10 +410,10 @@ def resolve_cap_policy(
             memory=memory,
         )
     resolved = CapPolicy(gs=gs, gf=policy.gf, from_memory=from_memory, memory=memory)
-    if log != "never" and (comm is None or comm.rank == 0):
+    if log != "never" and say.enabled(V_RESULT):
         # Whatever the verbosity: the one line that says which cap governs and who set it.
         prefix = f"{label}: " if label else ""
-        print(f"{prefix}determinant cap: {describe_gs_cap(resolved)}", flush=True)
+        say(f"{prefix}determinant cap: {describe_gs_cap(resolved)}", level=V_RESULT)
     return resolved, budget
 
 
@@ -472,17 +473,17 @@ def log_peak_vs_predicted(memory_budget, comm=None, verbose=True, label=""):
     int
         Measured peak RSS in bytes (communicator-wide maximum).
     """
+    say = Reporter.on(comm, verbose)
     measured = peak_rss_bytes(0)  # of the whole run
     if comm is not None and comm.size > 1:
         measured = comm.allreduce(measured, op=MPI.MAX)
-    if verbose and (comm is None or comm.rank == 0):
+    if say.enabled(V_SUMMARY):
         prefix = f"{label}: " if label else ""
         gs = (memory_budget or {}).get("gs_peak")
         predicted = "uncapped" if gs is None else f"{format_bytes(gs)} (ground state)"
-        print(
+        say(
             f"{prefix}measured per-rank peak RSS {format_bytes(measured)} (includes the Python/import floor); "
-            f"predicted {predicted}.",
-            flush=True,
+            f"predicted {predicted}."
         )
     return measured
 
@@ -497,11 +498,11 @@ def _main():
 
     comm = MPI.COMM_WORLD if MPI.COMM_WORLD.size > 1 else None
     memory = settle_memory_limit(comm)
-    if comm is None or comm.rank == 0:
-        print(
-            f"{format_bytes(memory.free)} free for each rank ({memory.node_ranks} on this node); "
-            f"it may take {format_bytes(memory.growth)} of it"
-        )
+    Reporter.on(comm)(
+        f"{format_bytes(memory.free)} free for each rank ({memory.node_ranks} on this node); "
+        f"it may take {format_bytes(memory.growth)} of it",
+        level=V_RESULT,
+    )
     cap = suggest_gs_truncation_threshold(args.n_spin_orbitals, comm=comm, room=memory.growth)
     log_memory_budget(cap, args.n_spin_orbitals, comm=comm, label="auto", memory=memory)
 

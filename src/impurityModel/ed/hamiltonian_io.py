@@ -15,6 +15,7 @@ import numpy as np
 
 from impurityModel.ed import atomic_physics, h0_format, op_parser, symmetries
 from impurityModel.ed.operator_algebra import addOps, assert_hermitian, c2i, i2c
+from impurityModel.ed.utils import V_SUMMARY, Reporter
 
 
 def get_noninteracting_hamiltonian_operator(
@@ -68,6 +69,7 @@ def get_noninteracting_hamiltonian_operator(
     hOperator : dict
         The total non-interacting Hamiltonian operator.
     """
+    say = Reporter(verbose, rank)
     hx, hy, hz = hField
 
     # Magnetic field, on the valence shell only.
@@ -84,8 +86,7 @@ def get_noninteracting_hamiltonian_operator(
     # Read the non-relativistic non-interacting Hamiltonian operator from file.
     h0_operator = read_h0_operator(h0_filename, nBaths, nValBaths, rank=rank, verbose=verbose, valence_l=valence_l)
 
-    if rank == 0 and verbose:
-        print(f"Non-interacting, non-relativistic Hamiltonian (h0): {len(h0_operator)} terms.")
+    say(f"Non-interacting, non-relativistic Hamiltonian (h0): {len(h0_operator)} terms.")
     operators.append(h0_operator)
     return addOps(operators)
 
@@ -183,6 +184,7 @@ def flat_h0_to_labelled(parsed, nBaths, path=None, rank=0, verbose=True):
         its shell's ``l`` is not one of ``nBaths``; or if its bath count disagrees with
         ``nBaths[l]``.
     """
+    say = Reporter(verbose, rank)
     if parsed.basis != "spherical":
         raise RuntimeError(
             f"{path or parsed.header.get('producer')}: header basis is {parsed.basis!r}, not "
@@ -237,17 +239,17 @@ def flat_h0_to_labelled(parsed, nBaths, path=None, rank=0, verbose=True):
     if rank == 0 and parsed.contains_soc is False:
         violations = symmetries.check_kramers_degeneracy(parsed.to_matrix())
         if violations:
-            print(
-                f"WARNING: {path or parsed.header.get('producer')}: {len(violations)} "
+            say.warn(
+                f"{path or parsed.header.get('producer')}: {len(violations)} "
                 f"odd-multiplicity eigenvalue cluster(s) -- this h0 breaks time-reversal "
                 f"(Kramers) symmetry. The header declares no spin-orbit coupling, so this is not "
                 "the expected SOC-driven loss of exact degeneracy -- it usually means the cluster "
                 "is genuinely spin-polarised or field-dressed, or that the bath fit that produced "
                 "the file has a problem (see doc/h0_file_format.md, Basis and spin ordering)."
             )
-            if verbose:
+            if say.enabled(V_SUMMARY):
                 detail = ", ".join(f"E={v['energy']:.4g} (x{v['multiplicity']})" for v in violations)
-                print(f"  clusters: {detail}")
+                say(f"  clusters: {detail}")
 
     shell = OrderedDict({l: n_bath_in_file})
     operator = {}

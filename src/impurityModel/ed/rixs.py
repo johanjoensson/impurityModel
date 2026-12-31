@@ -42,6 +42,7 @@ from impurityModel.ed.symmetries import (
     widen_weighted_restrictions,
 )
 from impurityModel.ed.thermal_states import ThermalStates
+from impurityModel.ed.utils import V_SUMMARY, Reporter
 
 
 def _rixs_win_chunk(n_eigen: int, n_win: int, comm_size: int) -> int:
@@ -116,6 +117,7 @@ def _rixs_map_adaptive(map_fn, wIns, comm, tol, verbose):
     each adaptive solve pays more bicgstab iterations than a dense-sweep point; the
     win is the ~5-10x reduction in the number of solves.
     """
+    say = Reporter.on(comm, verbose)
     wIns = np.asarray(wIns)
     n = len(wIns)
     root = comm is None or comm.rank == 0
@@ -200,12 +202,12 @@ def _rixs_map_adaptive(map_fn, wIns, comm, tol, verbose):
         recon = barycentric_eval(wIns[np.asarray(unsolved)], x_solved[support], weights, F_full[support])
         for k, idx in enumerate(unsolved):
             gs[:, :, idx, :] = recon[k].reshape(n_i, n_o, n_l)
-    if verbose:
-        print(
+    if say.enabled(V_SUMMARY):
+        say(
             f"Adaptive RIXS wIn sampling: solved {len(solved)}/{n} points in {n_rounds} rounds "
             f"({len(last_fit[0]) if unsolved else 0} support points; tol {tol:g})."
         )
-        print(f"  solved wIn: {np.array2string(np.sort(wIns[np.asarray(solved)]), precision=4, max_line_width=100)}")
+        say(f"  solved wIn: {np.array2string(np.sort(wIns[np.asarray(solved)]), precision=4, max_line_width=100)}")
     return gs
 
 
@@ -253,26 +255,26 @@ def _report_rixs_solver_stats(stats, comm, verbose):
     r1_total = counts["r1_spectral"] + counts["r1_recycled"] + counts["r1_bicgstab"]
     r2_total = counts["r2_cache"] + counts["r2_lanczos"]
     n_unconverged = counts["r1_unconverged"] + counts["r2_unconverged"]
-    if verbose:
-        print(
+    say = Reporter(verbose)
+    if say.enabled(V_SUMMARY):
+        say(
             f"RIXS solver summary: R1 {r1_total} solves "
             f"({counts['r1_spectral']} spectral / {counts['r1_recycled']} recycled / "
             f"{counts['r1_bicgstab']} bicgstab ({counts['r1_frozen']} on a frozen P H P, "
             f"{counts['r1_frozen_fallbacks']} back to sparse) / {counts['r1_gmres']} gmres / "
             f"{counts['r1_unconverged']} unconverged); "
             f"R2 {r2_total} evals ({counts['r2_cache']} cache / {counts['r2_lanczos']} lanczos, "
-            f"{counts['r2_unconverged']} unconverged, worst d_g {worst_d_g:.2e})",
-            flush=True,
+            f"{counts['r2_unconverged']} unconverged, worst d_g {worst_d_g:.2e})"
         )
     elif n_unconverged > 0:
-        warning = (
-            f"WARNING: RIXS solver: {n_unconverged} of {r1_total + r2_total} solves did not "
+        text = (
+            f"RIXS solver: {n_unconverged} of {r1_total + r2_total} solves did not "
             f"reach the convergence tolerance (worst d_g {worst_d_g:.2e}); rerun with -v for "
             "the per-tier breakdown."
         )
         # stderr too: under the RSPt interface rank 0's stdout goes to a per-cluster file nobody reads when a job dies.
-        print(warning, flush=True)
-        print(warning, file=sys.__stderr__ or sys.stderr, flush=True)
+        say.warn(text)
+        print(f"WARNING: {text}", file=sys.__stderr__ or sys.stderr, flush=True)
 
 
 class _R1SolverChain:
@@ -452,12 +454,11 @@ class _R1SolverChain:
         return psi2_all
 
     def _warn_unconverged(self, info, win, comm):
-        if not info["converged"] and (comm is None or comm.rank == 0):
-            print(
-                f"warning: RIXS intermediate resolvent at wIn = {win:.6g} (eigenstate {self.eigenstate}) "
+        if not info["converged"]:
+            Reporter.on(comm).warn(
+                f"RIXS intermediate resolvent at wIn = {win:.6g} (eigenstate {self.eigenstate}) "
                 f"stopped unconverged at relative residual "
-                f"{info.get('rel_residual', float('nan')):.2e} (after GMRES escalation).",
-                flush=True,
+                f"{info.get('rel_residual', float('nan')):.2e} (after GMRES escalation)."
             )
 
 
@@ -482,7 +483,7 @@ def _final_state_green(states, seeds, green_basis, w_loss, e_state, delta, solve
         green_basis,
         delta,
         slaterWeightMin=states.slater_weight_min,
-        verbose=False,
+        verbose=0,
         warn=False,
         eval_meshes=_gf_eval_meshes(None, w_loss, 0, delta, [e_state]),
         pt2_tol=states.gf_pt2_tol,
@@ -675,7 +676,7 @@ def _rixs_map_flat(sweep, wIns):
             green_basis = split_basis.clone(
                 initial_basis=[],
                 window=OccupationWindow(excited_restrictions, excited_weighted_restrictions),
-                verbose=False,
+                verbose=0,
                 comm=sub_comm.Clone() if sub_comm is not None else None,
             )
             green_basis_cache[id(split_basis)] = green_basis
@@ -684,7 +685,7 @@ def _rixs_map_flat(sweep, wIns):
         tmp_basis = split_basis.clone(
             initial_basis=[],
             window=OccupationWindow(tmp_restrictions_per_e[e], excited_weighted_restrictions),
-            verbose=False,
+            verbose=0,
             comm=sub_comm.Clone() if sub_comm is not None else None,
         )
         # The clone is freed with the unit, on an error every rank of the color shares too (review ledger M4).

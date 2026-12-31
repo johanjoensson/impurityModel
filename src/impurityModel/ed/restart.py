@@ -32,6 +32,7 @@ from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState
 from impurityModel.ed.mpi_root import from_root, on_every_rank
 from impurityModel.ed.truncation_flags import is_cap_bound
+from impurityModel.ed.utils import V_RESULT, Reporter
 
 #: A part that stopped at the memory limit is computed again when the free memory of the whole job is this many times
 #: what it was. Below that it is used as it is: a restart on the same nodes must get further, not start over.
@@ -166,6 +167,7 @@ class RestartFolder:
         self.path = Path(path)
         self.comm = comm
         self.rank = 0 if comm is None else comm.rank
+        self.say = Reporter(0, self.rank)
         self.size = 1 if comm is None else comm.size
         self.token = None  # stamps the ground state in use and everything computed from it
         self.memory = None  # bytes that were free for the whole job when it started
@@ -224,7 +226,7 @@ class RestartFolder:
                 self._delete("double_counting", "ground_state", "states-*", "unit-*", "*.part")
                 self.path.rmdir()
             except OSError as error:
-                print(f"warning: {self.path} could not be removed: {error}", flush=True)
+                Reporter(0).warn(f"{self.path} could not be removed: {error}")
 
     # --- ground state ---------------------------------------------------------------------------------------------
 
@@ -429,17 +431,16 @@ class RestartFolder:
 
     def _give_up(self, reason):
         """Every rank: store nothing more. The calculation itself goes on."""
-        if self.writable and self.rank == 0:
-            print(
+        if self.writable:
+            self.say(
                 f"warning: the finished parts of this calculation cannot be saved to {self.path} ({reason}). It goes "
                 "on, but it cannot be continued if it is stopped.",
-                flush=True,
+                level=V_RESULT,
             )
         self.writable = False
 
     def _say(self, text):
-        if self.rank == 0:
-            print(f"Restart: {text}", flush=True)
+        self.say(f"Restart: {text}", level=V_RESULT)
 
 
 def replace_file(path, first_line, payload):
@@ -526,10 +527,9 @@ class FinishedUnits:
             replace_file(folder.unit_file(name), b"", stored)
         except Exception as error:
             folder.units_writable = False
-            print(
-                f"warning: a finished Green's-function calculation could not be saved to {folder.path} "
-                f"({type(error).__name__}: {error}). The run goes on.",
-                flush=True,
+            Reporter(0).warn(
+                f"a finished Green's-function calculation could not be saved to {folder.path} "
+                f"({type(error).__name__}: {error}). The run goes on."
             )
 
 

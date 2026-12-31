@@ -7,6 +7,7 @@ pretty-printers promise.
 
 import numpy as np
 import pytest
+from mpi4py import MPI
 
 from impurityModel.ed.utils import (
     REPORT_WIDTH,
@@ -236,3 +237,23 @@ def test_reporter_banner_and_rule_are_gated(capsys):
     r.banner("Title", level=V_SUMMARY)
     out = capsys.readouterr().out
     assert "Title" in out and "=" * REPORT_WIDTH in out
+
+
+def test_a_warning_is_printed_at_every_verbosity(capsys):
+    Reporter(V_RESULT).warn("the basis is too small")
+    Reporter(V_DEBUG, rank=1).warn("another rank")
+    assert capsys.readouterr().out == "WARNING: the basis is too small\n"
+
+
+@pytest.mark.mpi
+def test_the_reporter_of_a_group_of_ranks_prints_on_the_first_rank_of_the_group(capsys):
+    comm = MPI.COMM_WORLD
+    alone = comm.Split(comm.rank)
+    try:
+        Reporter.on(alone, V_SUMMARY)("mine")
+        Reporter.on(comm, V_SUMMARY)("ours")
+        Reporter.on(None, True)("serial, and True counts as -v")
+    finally:
+        alone.Free()
+    lines = capsys.readouterr().out.splitlines()
+    assert lines == ["mine", *(["ours"] if comm.rank == 0 else []), "serial, and True counts as -v"]

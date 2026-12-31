@@ -65,13 +65,17 @@ Save what they print and start it with `run`; `--emit-toml` prints it without th
 is not on `PATH`. Every sub-command runs identically under MPI (`mpiexec -n N ...`). See
 `impurityModel <subcommand> --help` for the full option set.
 
-By default every sub-command prints a terse run record: the ground-state summary, per-stage
-one-liners and timings, and any warnings -- not the full observable report. Pass `-v` for a compact
-ground-state summary (about 20 lines) and per-block Green's-function diagnostics, `-vv` for the
-full ground-state report and per-restart/per-round solver detail, or `-vvv` for per-iteration
-Lanczos diagnostics. The full report is also written to `ground_state-<label>.txt` / `.json`
-beside the `.dat` outputs at every verbosity. (`-v` used to jump
-straight to today's `-vv`; if a script parses stdout, re-check it against the new default.)
+How much is printed:
+
+| option | what is added |
+|---|---|
+| none | the results: ground-state energy, occupation and convergence, the size each Green's-function unit reached, warnings, the files written |
+| `-v` | what each stage did: the occupation search, a compact ground-state summary (about 20 lines), the time of each stage and unit, all convergence checks |
+| `-vv` | the full ground-state report, each symmetry class and each Green's-function unit |
+| `-vvv` | every expansion cycle and Lanczos restart, and the memory of each phase |
+
+The full report is also written to `ground_state-<label>.txt` / `.json`
+beside the `.dat` outputs at every verbosity.
 
 ### When a run is stopped
 

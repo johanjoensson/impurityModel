@@ -11,7 +11,7 @@ from impurityModel.ed.ManyBodyUtils import ManyBodyOperator
 from impurityModel.ed.observables import resolve_shell_ls, shell_index_of_orbitals
 from impurityModel.ed.spin_pairs import spin_layout as resolve_spin_layout
 from impurityModel.ed.symmetries import classify_bath_occupation, group_orbitals_by_blocks, impurity_block_structure
-from impurityModel.ed.utils import format_index_ranges
+from impurityModel.ed.utils import V_RESULT, V_SUMMARY, Reporter, format_index_ranges
 
 
 @dataclass(frozen=True)
@@ -236,6 +236,7 @@ def prepare_solver_basis(
     non-impurity orbitals exactly once raises ``ValueError``.
     """
     # construct local, interacting, hamiltonian (in the caller's input/correlated basis B)
+    say = Reporter(verbosity, rank)
     h_input = assemble_interacting_operator(h0, dc, u)
     # The *non-interacting part of the Hamiltonian actually diagonalised* -- h0 with the double
     # counting already removed, not the raw KS block. This is what the self-energy is extracted
@@ -266,7 +267,6 @@ def prepare_solver_basis(
     # Derive the bath orbitals (complement of the impurity set) and their initial occupation: the caller's
     # split when there is one, else the filled-bath density matrix (a bath orbital at least half filled is
     # valence, initially occupied; the rest are conduction, initially empty).
-    say = (lambda msg: print(msg, flush=True)) if rank == 0 and verbosity > 0 else None
     derived_valence, derived_conduction = classify_bath_occupation(
         h, impurity_indices, n_orb=n_spin_orbitals, h0_matrix=h_matrix, report=say if bath_split is None else None
     )
@@ -275,7 +275,7 @@ def prepare_solver_basis(
     else:
         valence_flat, conduction_flat = _flatten_bath_split(bath_split, impurity_indices, n_spin_orbitals)
         differ = sorted(set(valence_flat) ^ set(derived_valence))
-        if differ and say is not None:
+        if differ:
             say(
                 "Bath split supplied by the caller differs from the filled-bath occupation rule for orbitals "
                 + format_index_ranges(differ)
@@ -289,7 +289,7 @@ def prepare_solver_basis(
         impurity_indices,
         h0_matrix=h_matrix,
         interaction_merges_blocks=interaction_merges_blocks,
-        report=(lambda msg: print(msg, flush=True)) if rank == 0 and verbosity > 0 else None,
+        report=say,
     )
 
     # Group the flat orbital lists into orbital-symmetry manifolds (the inequivalent blocks and
@@ -308,15 +308,13 @@ def prepare_solver_basis(
         h0_matrix=h_matrix,
         merged=merged_groups,
     )
-    if merged_groups and rank == 0:
-        # Printed at every verbosity: it changes what the per-group occupation windows mean.
-        for parts in merged_groups:
-            print(
-                "Impurity orbital groups "
-                + " and ".join(format_index_ranges(orbs) for orbs in parts)
-                + " merged: one bath component hops to both, so no window can be set per group.",
-                flush=True,
-            )
+    for parts in merged_groups:  # at every verbosity: it changes what the per-group occupation windows mean
+        say(
+            "Impurity orbital groups "
+            + " and ".join(format_index_ranges(orbs) for orbs in parts)
+            + " merged: one bath component hops to both, so no window can be set per group.",
+            level=V_RESULT,
+        )
     impurity_shell_index = shell_has_bath = active_impurity_indices = None
     if multishell:
         local = shell_index_of_orbitals(rot_to_spherical, shell_ls)
@@ -339,19 +337,19 @@ def prepare_solver_basis(
         for i in valence_baths
     }
 
-    if verbosity > 0 and rank == 0:
+    if say.enabled(V_SUMMARY):
         # The group keys below are the labels every later occupation report speaks in (the
         # occupation search, the basis-generation windows, the frozen-shell notes). Printed
         # once, here, where the grouping is derived -- without this legend an integer key says
         # nothing about which orbitals it stands for.
-        print(f"Block structure: {len(block_structure.blocks)} blocks, solving in the basis supplied by the caller")
-        print("Impurity orbital groups:")
-        print(f"  {'group':>5}  {'orbitals':<20} {'imp':>4} {'val':>4} {'con':>4} {'nominal':>7}")
+        say(f"Block structure: {len(block_structure.blocks)} blocks, solving in the basis supplied by the caller")
+        say("Impurity orbital groups:")
+        say(f"  {'group':>5}  {'orbitals':<20} {'imp':>4} {'val':>4} {'con':>4} {'nominal':>7}")
         for i in sorted(impurity_orbitals):
             orbs = sorted(orb for block in impurity_orbitals[i] for orb in block)
             n_val = sum(len(block) for block in valence_baths[i])
             n_con = sum(len(block) for block in conduction_baths[i])
-            print(f"  {i:>5}  {format_index_ranges(orbs):<20} {len(orbs):>4} {n_val:>4} {n_con:>4} {nominal_occ[i]:>7}")
+            say(f"  {i:>5}  {format_index_ranges(orbs):<20} {len(orbs):>4} {n_val:>4} {n_con:>4} {nominal_occ[i]:>7}")
     if multishell:
         shell_has_bath = dict.fromkeys(range(len(shell_ls)), False)
         for k in impurity_orbitals:

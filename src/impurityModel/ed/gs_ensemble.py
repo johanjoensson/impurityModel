@@ -32,7 +32,7 @@ from impurityModel.ed.sector_search import NEIGHBOUR_GAP_WARN, find_ground_state
 from impurityModel.ed.sector_solver import GsHandoff, SectorPlanStore
 from impurityModel.ed.symmetries import PARITY_TERM_TOL
 from impurityModel.ed.truncation_flags import is_cap_bound
-from impurityModel.ed.utils import V_DETAIL
+from impurityModel.ed.utils import V_RESULT, Reporter
 
 
 def _agree_on_switch(mixed_valence, comm):
@@ -53,6 +53,7 @@ def member_refusal(member, truncation, convergence, comm):
     raw ``truncation_report`` (``None`` when not capped), ``convergence`` its ``convergence_report``. The verdict
     is taken from rank 0's reports and broadcast; the broadcast is unconditional on every rank of ``comm``.
     """
+    say = Reporter.on(comm)
     memory_bound = bool(truncation and truncation.get("memory_bound"))
     convergence = convergence or {}
     verdict = (
@@ -66,14 +67,13 @@ def member_refusal(member, truncation, convergence, comm):
     memory_bound, unconverged, residual, limited_by = verdict
     if memory_bound:
         return f"the N_imp = {member.total} member's thermal solve is held by the memory limit"
-    if unconverged and (comm is None or comm.rank == 0):
+    if unconverged and say.enabled(V_RESULT):
         detail = f"residual PT2 {residual:.2e}" if residual is not None else "no residual"
         if limited_by:
             detail += f", limited by {limited_by}"
-        print(
-            f"WARNING: the N_imp = {member.total} ensemble member's thermal solve is not converged ({detail}); "
-            "it is merged, and the occupation weights carry the corresponding interval.",
-            flush=True,
+        say.warn(
+            f"the N_imp = {member.total} ensemble member's thermal solve is not converged ({detail}); "
+            "it is merged, and the occupation weights carry the corresponding interval."
         )
     return None
 
@@ -198,12 +198,11 @@ def _warn_frozen_leak(model):
         largest, total = frozen_shell_leak(model.h_op, model.impurity_orbitals, model.frozen)
         scale = max((abs(c) for c in model.h_op.values()), default=0.0)
         if largest > PARITY_TERM_TOL * scale:
-            print(
-                f"WARNING: H does not conserve the electron count of the frozen shell(s) {sorted(model.frozen)}: "
+            Reporter.on(model.comm).warn(
+                f"H does not conserve the electron count of the frozen shell(s) {sorted(model.frozen)}: "
                 f"terms moving charge in or out of them reach {largest:.2e} (sum {total:.2e}). The freeze pins only "
                 "the seed, so the solve can leak charge out of the shell. Freeze only a shell H conserves (the X-ray "
-                "core of a spectra Hamiltonian), or leave it unfrozen.",
-                flush=True,
+                "core of a spectra Hamiltonian), or leave it unfrozen."
             )
 
 
@@ -221,13 +220,11 @@ def _announce_uncertified(model, occupation):
     if not any(isinstance(k, tuple) and k[0] == key for k in plan_store.uncertified):
         return
     plan_store.announced_uncertified.add(key)
-    if model.on_root:
-        print(
-            f"WARNING: the ground-state sector {key} was solved by a single expansion, not certified: its seed is "
-            "above GS_CERTIFY_MAX_SEED, so the expansion may have closed in an excited symmetry class. Raise "
-            "GS_CERTIFY_MAX_SEED to certify it.",
-            flush=True,
-        )
+    Reporter.on(model.comm).warn(
+        f"the ground-state sector {key} was solved by a single expansion, not certified: its seed is "
+        "above GS_CERTIFY_MAX_SEED, so the expansion may have closed in an excited symmetry class. Raise "
+        "GS_CERTIFY_MAX_SEED to certify it."
+    )
 
 
 def solve_member(model, search, *, verbose, warn_neighbours, handoff=None):
@@ -243,7 +240,7 @@ def solve_member(model, search, *, verbose, warn_neighbours, handoff=None):
     # The resolved policy, not what the caller passed: the walk announced it once.
     model = dataclasses.replace(model, truncation_threshold=search.cap_policy)
     es, psis, basis, solver = solve_sector(
-        model, search.occupation, Within.thermal(model.tau), verbose=verbose >= V_DETAIL, handoff=handoff
+        model, search.occupation, Within.thermal(model.tau), verbose=verbose, handoff=handoff
     )
     # The sector this search settled on. It cannot be recovered from the basis: the CIPSI expansion
     # widened the impurity occupation window (build_excited_restrictions is called with
@@ -278,13 +275,11 @@ def solve_member(model, search, *, verbose, warn_neighbours, handoff=None):
     if widened and report is not None and report.get("converged"):
         report["converged"] = False
         report["limited_by"] = "manifold_widened"
-        if model.on_root:
-            print(
-                f"WARNING: the thermal manifold ({len(es)} states) is wider than the {n_references} "
-                "reference states the CIPSI expansion converged; the residual PT2 energy does not "
-                "cover the rest.",
-                flush=True,
-            )
+        Reporter.on(model.comm).warn(
+            f"the thermal manifold ({len(es)} states) is wider than the {n_references} "
+            "reference states the CIPSI expansion converged; the residual PT2 energy does not "
+            "cover the rest."
+        )
     if report is not None and search.diagnostics is not None:
         # How firmly the winning sector beat its N +- 1 neighbours (MV 3): in the convergence record, so the
         # ground-state JSON and the self-energy's info carry it next to the WARNING. Replicated (broadcast above).
@@ -330,11 +325,10 @@ def _warn_near_neighbours(model, search, kept_totals=None, why=None):
         f"N_imp = {n}: {abs(g):.2f} tau {'above' if g >= 0 else 'BELOW'}" for n, g in sorted(near.items())
     )
     held = f"N_imp = {d.winner_total}" if len(kept) == 1 else f"N_imp = {sorted(kept)}"
-    print(
-        f"WARNING: the thermal state is taken at {held}, but a neighbouring sector lies "
+    Reporter.on(model.comm).warn(
+        f"the thermal state is taken at {held}, but a neighbouring sector lies "
         f"within the thermal window ({where} N_imp = {d.winner_total}, tau = {tau:.4g}); its Boltzmann "
-        f"weight (> 1e-4) is not in the ground state: {why or _SINGLE_SECTOR_WHY}.",
-        flush=True,
+        f"weight (> 1e-4) is not in the ground state: {why or _SINGLE_SECTOR_WHY}."
     )
 
 
@@ -410,6 +404,7 @@ def solve_charge_sector_ensemble(
     EnsembleResult
     """
     comm, tau = model.comm, model.tau
+    say = Reporter.on(comm, verbose)
     config.assert_uniform(model.comm)  # collective: a rank-divergent env knob is an error, not a deadlock
     mixed_valence = bool(mixed_valence)
     _agree_on_switch(mixed_valence, comm)
@@ -445,11 +440,9 @@ def solve_charge_sector_ensemble(
                 refused_reason=f"the edge sector(s) {list(plan.needs)} could not be solved",
                 needs=(),
             )
-        if plan.refused_reason is not None and announce_refusal and (comm is None or comm.rank == 0):
-            print(
-                f"WARNING: mixed_valence: keeps the single N_imp = {plan.members[0].total} "
-                f"sector: {plan.refused_reason}.",
-                flush=True,
+        if plan.refused_reason is not None and announce_refusal:
+            say.warn(
+                f"mixed_valence: keeps the single N_imp = {plan.members[0].total} sector: {plan.refused_reason}."
             )
     else:
         plan = winner_plan(search.solved, winner_total, tau)
@@ -481,13 +474,13 @@ def solve_charge_sector_ensemble(
             # valid one-member ensemble, so it is visited alone.
             reason = bad
             kept_members = plan.members[: max(index, 1)]
-            if announce_refusal and (comm is None or comm.rank == 0):
+            if announce_refusal:
                 held = (
                     f"the single N_imp = {kept_members[0].total} sector"
                     if len(kept_members) == 1
                     else f"the N_imp = {[m.total for m in kept_members]} members solved before it"
                 )
-                print(f"WARNING: mixed_valence: keeps {held}: {reason}.", flush=True)
+                say.warn(f"mixed_valence: keeps {held}: {reason}.")
             if warn_neighbours:
                 # The kept members were solved as ensemble members, without the single-sector note (review 7c).
                 _warn_near_neighbours(model, search, kept_totals=[m.total for m in kept_members], why=reason)
@@ -512,12 +505,12 @@ def solve_charge_sector_ensemble(
     # The walk ranked the sectors by a lowest level solved with the walk's own (looser) basis. The thermal solves
     # may find another member lowest; the dominant member is the realised lowest (review H-MV6), so this is a
     # note, not an error. Computed before the sort.
-    if int(np.argmin(realised)) != 0 and (comm is None or comm.rank == 0):
-        print(
+    if int(np.argmin(realised)) != 0:
+        say(
             "NOTE: the thermal solves rank the charge sectors differently from the walk (realised lowest "
             f"energies {['%.6f' % e for e in realised]} for totals {[m.total for m in members]}); "
             "the dominant member is the realised lowest.",
-            flush=True,
+            level=V_RESULT,
         )
     order = [int(k) for k in np.argsort(np.asarray(realised), kind="stable")]  # stable: one order everywhere
     members = tuple(members[k] for k in order)
@@ -539,13 +532,12 @@ def solve_charge_sector_ensemble(
     interval = _ensemble_interval(members, realised, z, truncations_residuals, tau, comm)
     n_avg = float(weights @ np.array([m.total for m in members], dtype=float))
     wide = interval is not None and interval[1] - interval[0] > config.ENSEMBLE_WEIGHT_ERROR_MAX
-    if wide and announce_refusal and (comm is None or comm.rank == 0):
-        print(
-            f"WARNING: the occupation <N_imp> = {n_avg:.3f} is fixed only to [{interval[0]:.3f}, "
+    if wide and announce_refusal:
+        say.warn(
+            f"the occupation <N_imp> = {n_avg:.3f} is fixed only to [{interval[0]:.3f}, "
             f"{interval[1]:.3f}] e: the members' energies carry truncation error (residual PT2 times "
             f"{ENSEMBLE_RESIDUAL_FACTOR:g}, calibrated, not a bound; tau = {tau:.3g}). Raise the determinant "
-            "cap (truncation_threshold) to narrow it.",
-            flush=True,
+            "cap (truncation_threshold) to narrow it."
         )
     return EnsembleResult(
         members,

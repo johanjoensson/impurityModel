@@ -25,6 +25,7 @@ from impurityModel.ed.sector_solver import solve_certified
 from impurityModel.ed.seed_sectors import _images as seed_images
 from impurityModel.ed.seed_sectors import gather_seed
 from impurityModel.ed.truncation_flags import cap_ever_hit, is_cap_bound
+from impurityModel.ed.utils import V_DETAIL, Reporter
 
 #: Residual Epstein-Nesbet PT2 energy a *converged* solve is expanded to: the production ground
 #: state, and every sector energy a double-counting criterion differences.
@@ -251,7 +252,7 @@ def _report_orbit_notes(orbits, basis):
     for note in orbits.notes:
         if note not in _REPORTED_ORBIT_NOTES:
             _REPORTED_ORBIT_NOTES.add(note)
-            print(f"  WARNING: symmetry orbit closure is degraded: {note}", flush=True)
+            Reporter.on(comm).warn(f"symmetry orbit closure is degraded: {note}")
 
 
 def widen_by_single_excitations(basis, *, max_seed):
@@ -380,6 +381,7 @@ class _CertifiedSolve:
     def __init__(self, model, N0, manifold, basis, verbose, prune_above, handoff):
         self.model, self.N0, self.manifold = model, N0, manifold
         self.verbose, self.prune_above, self.handoff = verbose, prune_above, handoff
+        self.say = Reporter.on(model.comm, verbose)
         self.store = model.plan_store
         self.lowest = isinstance(manifold, Lowest)
         self.window = 0.0 if self.lowest else float(manifold.max_energy)
@@ -444,19 +446,17 @@ class _CertifiedSolve:
     def _not_certified(self, why):
         if self.store is not None:
             self.store.uncertified.add(self.key)
-        if self.verbose and self.model.on_root:
-            print(
-                f"  sector {self.key[0]}: {why} GS_CERTIFY_MAX_SEED = {config.GS_CERTIFY_MAX_SEED.get():,}; "
-                "solved by one expansion, not certified",
-                flush=True,
-            )
+        self.say(
+            f"  sector {self.key[0]}: {why} GS_CERTIFY_MAX_SEED = {config.GS_CERTIFY_MAX_SEED.get():,}; "
+            "solved by one expansion, not certified",
+            level=V_DETAIL,
+        )
 
     def solve(self, expand_kwargs):
         """``(SectorSolve, number of classes with a verdict)``: every class that may matter expanded, then the
         manifold. Collective."""
         model, store = self.model, self.store
-        if self.verbose and model.on_root:
-            print(f"  sector {self.key[0]}: {describe_plan(self.plan)}", flush=True)
+        self.say(f"  sector {self.key[0]}: {describe_plan(self.plan)}", level=V_DETAIL)
         orbits = _orbits_for(model, self.basis, self.manifold)
         # The walk certifies for the thermal window and files the certificate; the thermal solve of the same sector,
         # shift and operator takes it instead of certifying again. `take` is collective and reached on every rank
@@ -516,12 +516,11 @@ class _CertifiedSolve:
             return
         if store is not None:
             store.overtake = overtake if store.overtake is None else max(store.overtake, overtake)
-        if overtake > WINDOW_OVERTAKE_WARN and self.model.on_root:
-            print(
-                f"WARNING: sector {self.key[0]}: a symmetry class overtook a lower-lying one by "
+        if overtake > WINDOW_OVERTAKE_WARN:
+            self.say.warn(
+                f"sector {self.key[0]}: a symmetry class overtook a lower-lying one by "
                 f"{overtake:.2f} of the seed window: a class outside the window could win the same "
-                "way. Raise GS_CERTIFY_WINDOW_FACTOR to check.",
-                flush=True,
+                "way. Raise GS_CERTIFY_WINDOW_FACTOR to check."
             )
 
 

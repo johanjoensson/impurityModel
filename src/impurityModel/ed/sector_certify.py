@@ -29,6 +29,7 @@ from impurityModel.ed.symmetries import (
 )
 from impurityModel.ed.thermal_union import KeptClass, state_weights
 from impurityModel.ed.truncation_flags import is_cap_bound
+from impurityModel.ed.utils import V_DETAIL, Reporter
 
 #: A class expansion whose state has left its seed span (seed weight below
 #: :data:`seed_sectors.DRIFT_TOL`) stops once its energy has settled (:data:`LEAK_PLATEAU_TOL`) this
@@ -639,7 +640,7 @@ class _Certification:
         #: What every expansion takes unchanged (:func:`_expand_job`).
         self.settings = settings
         self.comm = basis.comm if basis.is_distributed else None
-        self.verbose = verbose and (self.comm is None or self.comm.rank == 0)
+        self.say = Reporter.on(self.comm, verbose)
         self.verdict_of = {}
         #: Hard label -> the energies its classes reached.
         self.finished = {}
@@ -708,8 +709,7 @@ class _Certification:
             v = self.verdict_of[q]
             if v.ranking_cap is None and _bound(v) - lowest > self.reach + _bound_error(v):
                 self._drop(q)
-        if self.verbose:
-            self._print_expansion(k, ranking)
+        self._print_expansion(k, ranking)
 
     def rank(self, only):
         """Pass 1, over the jobs ``only`` (``None``: all). A mirror job is never expanded: asking for it asks for the
@@ -727,12 +727,11 @@ class _Certification:
         bound = sector_lower_bound(self.verdict_of.values())
         if bound > above:
             self.pruned_at = bound
-            if self.verbose:
-                print(
-                    f"  pass 2 skipped: the sector's lowest bound {bound:.8f} is "
-                    f"{1e3 * (bound - above):.3f} mRy above the walk's lowest energy plus its window",
-                    flush=True,
-                )
+            self.say(
+                f"  pass 2 skipped: the sector's lowest bound {bound:.8f} is "
+                f"{1e3 * (bound - above):.3f} mRy above the walk's lowest energy plus its window",
+                level=V_DETAIL,
+            )
 
     def continue_contenders(self):
         """Pass 2, most promising first."""
@@ -754,12 +753,12 @@ class _Certification:
                 k in contenders if v.ranking_cap is not None else v.lower - self.lowest <= self.reach + _bound_error(v)
             )
 
-        if self.verbose and candidates:
+        if candidates and self.say.enabled(V_DETAIL):
             n_in = sum(1 for k in candidates if reaches(k))
-            print(
+            self.say(
                 f"  pass 2: {n_in} of {len(candidates)} ranked class(es) reach E_min + {self.reach:.4g} (+ their error "
                 f"bars); {len(candidates) - n_in} cut",
-                flush=True,
+                level=V_DETAIL,
             )
         for k in candidates:
             if reaches(k):
@@ -771,7 +770,7 @@ class _Certification:
         for k, job in enumerate(self.plan.jobs):
             if job.image_of in self.verdict_of:
                 self.verdict_of[k] = replace(self.verdict_of[job.image_of], job=job)
-        if self.verbose and self.verdict_of:
+        if self.verdict_of and self.say.enabled(V_DETAIL):
             self._print_table()
 
     def classes_in_window(self):
@@ -823,23 +822,23 @@ class _Certification:
             if verdict.ranked
             else f"PT2 {verdict.residual_pt2:.1e}"
         )
-        print(
+        self.say(
             f"  [pass {1 if ranking else 2}] {label}{cls}: E = {verdict.energy:.8f} ({verdict.n_dets:,} "
             f"determinants{bound}, {error}, {seconds[len(seconds) - 1]:.0f} s){note}",
-            flush=True,
+            level=V_DETAIL,
         )
 
     def _print_table(self):
-        print("  class table: label, class, E, E-E_min [mRy], dets, PT2, bound, passes, seconds", flush=True)
+        self.say("  class table: label, class, E, E-E_min [mRy], dets, PT2, bound, passes, seconds", level=V_DETAIL)
         for k in sorted(self.verdict_of):
             v, job = self.verdict_of[k], self.plan.jobs[k]
             tag = f"2Sz={job.two_sz} parity={''.join(map(str, job.parity))} class {job.seed_class}"
             bound = "memory" if v.memory_bound else ("cap" if v.cap_bound else "-")
             spent = self.seconds.get(job.image_of if k not in self.seconds else k, [])
-            print(
+            self.say(
                 f"    {tag}: {v.energy:.8f}  {1e3 * (v.energy - self.lowest):9.3f}  {v.n_dets:>10,}  "
                 f"{v.residual_pt2:.1e}  {bound}  {len(spent)}  {sum(spent):.0f}",
-                flush=True,
+                level=V_DETAIL,
             )
 
 

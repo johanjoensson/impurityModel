@@ -1,10 +1,11 @@
 """Parse / dispatch tests for the umbrella CLI (:mod:`impurityModel.scripts.cli`).
 
-No solver is invoked -- these only exercise argument parsing and sub-command dispatch, so a
+Except for the last test no solver is invoked: argument parsing and sub-command dispatch, so a
 ``--help``/flag regression is cheap to catch.
 """
 
 import sys
+from pathlib import Path
 
 import pytest
 from mpi4py import MPI
@@ -118,3 +119,55 @@ def test_cli_requires_a_subcommand():
 def test_cli_rejects_unknown_subcommand():
     with pytest.raises(SystemExit):
         cli.main(["does-not-exist"])
+
+
+@pytest.mark.mpi
+def test_each_verbosity_prints_what_the_one_below_does_and_more(tmp_path, monkeypatch, capfd):
+    """The level reaches every layer unchanged: two that print the same mean that a layer made it a yes or no."""
+    monkeypatch.chdir(MPI.COMM_WORLD.bcast(str(tmp_path)))
+    h0 = Path(__file__).parents[1] / "h0_io" / "golden_h0_v1_rydberg.h0"
+    text = f"""
+[format]
+version = [1, 0]
+[units]
+energy = "Ry"
+[hamiltonian.file]
+path = "{h0}"
+[[shell]]
+l = 0
+role = "valence"
+nominal_occupation = 1
+[interaction.slater]
+F_vv = [0.3]
+[temperature]
+tau = 0.002
+[selfenergy]
+cluster = "Q"
+[selfenergy.real_axis]
+enabled = false
+[selfenergy.matsubara]
+enabled = true
+n_points = 5
+"""
+    if MPI.COMM_WORLD.rank == 0:
+        Path("in.toml").write_text(text)
+    MPI.COMM_WORLD.Barrier()
+    said = []
+    for flags in ([], ["-v"], ["-vv"], ["-vvv"]):
+        cli.main(["run", "in.toml", *flags])
+        said.append(capfd.readouterr().out)
+    if MPI.COMM_WORLD.rank != 0:
+        assert not any("Ground state" in out for out in said)
+        return
+    # What is new at each level, by the first level it is printed at.
+    first = {
+        "E0 = ": 0,
+        "Maximum excited basis": 0,
+        "Impurity occupation search:": 1,
+        "Excited restrictions:": 1,
+        "[pass 1]": 2,
+        "  cycle 0:": 3,
+    }
+    for level, out in enumerate(said):
+        for line, at in first.items():
+            assert (line in out) == (level >= at), (line, level)

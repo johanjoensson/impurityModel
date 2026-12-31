@@ -21,6 +21,7 @@ from impurityModel.ed.mpi_comm import (
     routed_index_lookup,
 )
 from impurityModel.ed.packed_keys import PackedKeys
+from impurityModel.ed.utils import V_DEBUG, Reporter
 
 
 def collective_top_k_bounds(scores, k, comm):
@@ -347,7 +348,7 @@ class Basis:
         chain_restrict=False,
         split_threshold=1.0,
         comm=None,
-        verbose=False,
+        verbose=0,
     ):
         """The basis of the given determinants; :meth:`from_occupation` makes one from an impurity occupation.
 
@@ -378,8 +379,8 @@ class Basis:
             participation ratio of the costs times this. ``0``: never split.
         comm : MPI.Comm, optional
             The communicator the determinants are spread over by their hash; ``None``: serial.
-        verbose : bool, default False
-            Whether solves in this basis print.
+        verbose : int, default 0
+            How much solves in this basis print (:class:`~impurityModel.ed.utils.Reporter`).
         """
         #: The impurity and bath orbitals (:class:`~impurityModel.ed.basis_generation.SpinOrbitals`).
         self.orbitals = SpinOrbitals(impurity_orbitals, bath_states)
@@ -396,7 +397,7 @@ class Basis:
         self.tau = tau
         self.chain_restrict = chain_restrict
         self.split_threshold = split_threshold
-        self.verbose = verbose
+        self.verbose = int(verbose)
         self.comm = comm
         self.is_distributed = comm is not None and comm.size > 1
 
@@ -420,12 +421,11 @@ class Basis:
         """The seed basis of an impurity occupation: every arrangement of ``nominal_impurity_occ`` electrons, with
         full valence and empty conduction baths (:func:`~impurityModel.ed.basis_generation.generate_initial_basis`).
         ``settings`` are those of the constructor."""
-        comm = settings.get("comm")
         determinants = generate_initial_basis(
             SpinOrbitals(impurity_orbitals, bath_states),
             nominal_impurity_occ,
             frozen_occupations=frozen_occupations,
-            verbose=settings.get("verbose", False) and (comm is None or comm.rank == 0),
+            say=Reporter.on(settings.get("comm"), settings.get("verbose", 0)),
         )
         return cls(impurity_orbitals, bath_states, determinants, **settings)
 
@@ -448,6 +448,11 @@ class Basis:
     def weighted_restrictions(self):
         """The window's weighted bounds, ``[({orbital: weight}, (min, max)), ...]`` or ``None``."""
         return self.window.weighted_restrictions
+
+    @property
+    def say(self):
+        """The :class:`~impurityModel.ed.utils.Reporter` of the ranks this basis is on."""
+        return Reporter.on(self.comm, self.verbose)
 
     def clone(self, initial_basis=None, *, window=INHERIT, verbose=None, comm=None):
         """A new basis with the settings of this one.
@@ -756,8 +761,7 @@ class Basis:
             if n_new_states == 0 or self.size + n_new_states > self.truncation_threshold:
                 break
             self.add_states(pending)
-        if self.verbose and (self.comm is None or self.comm.rank == 0):
-            print(f"After expansion, the basis contains {self.size} elements.")
+        self.say(f"After expansion, the basis contains {self.size} elements.", level=V_DEBUG)
 
     def index(self, val: SlaterDeterminant | bytes | Iterable[SlaterDeterminant | bytes]) -> int | Iterator[int]:
         """Find the global index of a Slater determinant in the basis.

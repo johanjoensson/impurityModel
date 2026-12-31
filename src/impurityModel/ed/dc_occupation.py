@@ -45,6 +45,7 @@ from impurityModel.ed.sector_ensemble import resolve_mixed_valence
 from impurityModel.ed.sector_solver import SectorPlanStore
 from impurityModel.ed.solver_basis import solver_basis_for
 from impurityModel.ed.truncation_flags import cap_ever_hit
+from impurityModel.ed.utils import V_RESULT, Reporter
 
 
 @dataclass
@@ -153,7 +154,7 @@ def _prepare_occupation_context(model, basis, solver, *, comm, verbosity=0, cap_
     tau = basis.tau
     chain_restrict = basis.chain_restrict
     dense_cutoff = solver.dense_cutoff
-    verbose = verbosity > 0
+    verbose = verbosity
 
     # Derive the same solver-basis layout calc_selfenergy uses (the DC search must measure its
     # observable on the same sector/basis the downstream selfenergy solve will use, or "fixed"
@@ -389,6 +390,7 @@ class _OccupationSearch:
         self.ctx, self.target, self.unreachable, self.record = ctx, target, unreachable, record
         self.occ_tol, self.initial_step, self.max_shift, self.verbose = occ_tol, initial_step, max_shift, verbose
         self.rank = ctx.comm.rank
+        self.say = Reporter(verbose, self.rank)
         self.width_tol = bracket_width_tol(ctx.tau)
         #: Whether ``n(mu)`` is searched as one continuous function instead of inside one charge state.
         self.continuous = False
@@ -401,8 +403,7 @@ class _OccupationSearch:
         with solver_trace.labelled(mu=mu), solver_trace.timed("dc_evaluation") as evaluation_fields:
             n, _e0, sector = _evaluate_occupation_and_energy_at_mu(self.ctx, mu, self.verbose)
             self.occupation_at[mu], self.sector_at[mu] = n, sector
-            if self.verbose and self.rank == 0:
-                print(f"mu={mu:.6f} n={n:.6f} n0={self.ctx.n0:.6f}")
+            self.say(f"mu={mu:.6f} n={n:.6f} n0={self.ctx.n0:.6f}")
             evaluation_fields["n"] = n
             return n
 
@@ -472,12 +473,12 @@ class _OccupationSearch:
         ``n(mu)`` is continuous across it (review H-MV12). Every rank comes here together: what decides it is
         broadcast."""
         report = self.record.search
-        if self.rank == 0:
+        if self.say.enabled(V_RESULT):
             lo, hi = report["collapsed_bracket"]
-            print(
+            self.say(
                 f"fixed_occupation_dc: the occupation steps between mu = {lo:.6f} and {hi:.6f} where the "
                 "dominant ensemble member changes; searching the grand-canonical n(mu) continuously.",
-                flush=True,
+                level=V_RESULT,
             )
         # n(mu) is smooth over ~tau here, so a bracket as wide as tau would read a steep but continuous step as a
         # discontinuity: resolve mu to the accuracy that pins n to occ_tol.
@@ -518,12 +519,11 @@ class _OccupationSearch:
         """The self-energy will find the sector of the returned shift. Following the search into another charge state is
         allowed here (unlike in the peak criterion), and a thermal average need not equal the winner's total."""
         sector, nominal_total = self.sector_at[mu], sum(self.ctx.N0.values())
-        if self.rank == 0 and sector != nominal_total and not self.continuous:
-            print(
-                f"WARNING: fixed_occupation_dc found mu = {mu:.6f} (dc = dc_guess + mu), but the "
+        if sector != nominal_total and not self.continuous:
+            self.say.warn(
+                f"fixed_occupation_dc found mu = {mu:.6f} (dc = dc_guess + mu), but the "
                 f"walk's winning sector there totals {sector}, not the nominal occupation "
-                f"{nominal_total}. calc_selfenergy will find this same sector at the returned dc.",
-                flush=True,
+                f"{nominal_total}. calc_selfenergy will find this same sector at the returned dc."
             )
 
     def _record_the_ensembles(self, mu):
@@ -534,25 +534,23 @@ class _OccupationSearch:
             widest = max(flagged, key=lambda iv: iv[1] - iv[0])
             record.update(ensemble_weight_interval=[round(x, 4) for x in widest], ensemble_flagged_points=len(flagged))
         n_refused, reasons = self._record_refusals()
-        if n_refused and self.rank == 0:
-            print(
-                f"WARNING: fixed_occupation_dc: the charge-sector ensemble was refused at {n_refused} of "
+        if n_refused:
+            self.say.warn(
+                f"fixed_occupation_dc: the charge-sector ensemble was refused at {n_refused} of "
                 f"{len(self.occupation_at)} trial shifts ({'; '.join(reasons)}). Those points use the winning sector "
-                "alone, so n(mu) is not the grand-canonical average there and the result is flagged.",
-                flush=True,
+                "alone, so n(mu) is not the grand-canonical average there and the result is flagged."
             )
         variance = (ctx.ensemble_variance_at or {}).get(mu)
         if variance is None:
             return
         within, between = variance
         record.update(var_n_intra_sector=within, var_n_inter_sector=between)
-        if between > within and self.rank == 0:
-            print(
-                f"WARNING: at the double-counting shift the fluctuation of the impurity occupation is mostly "
+        if between > within:
+            self.say.warn(
+                f"at the double-counting shift the fluctuation of the impurity occupation is mostly "
                 f"between charge sectors (Var N = {between:.3g} between, {within:.3g} within): the bath "
                 "lacks states near E_F to screen a charge change, so the occupation is set by the sector "
-                "energies' alignment and this dc is only as good as that gap.",
-                flush=True,
+                "energies' alignment and this dc is only as good as that gap."
             )
 
 
@@ -665,7 +663,7 @@ def fixed_occupation_dc(
             occ_tol=occ_tol,
             initial_step=initial_step,
             max_shift=max_shift,
-            verbose=verbosity > 0,
+            verbose=verbosity,
         )
         # Held by the record, so that its emit can read the search's own verdict after a failure too.
         dc_rec.search = {}

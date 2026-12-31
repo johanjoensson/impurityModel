@@ -51,6 +51,7 @@ from mpi4py import MPI
 from impurityModel.ed import config
 from impurityModel.ed.ManyBodyUtils import ManyBodyState, SlaterDeterminant, applyOp
 from impurityModel.ed.mpi_root import from_root
+from impurityModel.ed.utils import V_DETAIL, Reporter
 
 #: Relative size of an off-diagonal element, in the eigenbasis of ``X``, that joins two seed
 #: eigenvectors into one class. Exact symmetry zeros sit at roundoff (~1e-15 relative), genuine
@@ -276,7 +277,6 @@ def seed_class_plan(h_op, basis, *, max_seed=1000, verbose=False):
     if n0 == 0 or n0 > max_seed:
         return None
     seed = gather_seed(basis)
-    rank = comm.rank if comm is not None else 0
 
     def _build_plan():
         a, m, _b, _outside = seed_matrices(h_op, seed, basis.window)
@@ -290,29 +290,27 @@ def seed_class_plan(h_op, basis, *, max_seed=1000, verbose=False):
         return SeedClassPlan(seed, classes, window, penalty, ok)
 
     plan = from_root(comm, _build_plan)
-    if verbose and rank == 0:
-        print_plan(plan)
+    print_plan(plan, Reporter.on(comm, verbose))
     return plan
 
 
-def print_plan(plan):
+def print_plan(plan, say):
     n_exp = len(plan.expanded)
-    print(
+    say(
         f"Seed symmetry classes: {len(plan.classes)} found over {len(plan.seed)} seed determinants, "
         f"{n_exp} outside a partner set (window {plan.window:.4g})",
-        flush=True,
+        level=V_DETAIL,
     )
     if not plan.coupled_ok:
-        print(
-            "warning: every draw of the class-finding combination hit an accidental degeneracy; "
-            "two symmetry classes may have been merged, and one of them is then not expanded.",
-            flush=True,
+        say.warn(
+            "every draw of the class-finding combination hit an accidental degeneracy; "
+            "two symmetry classes may have been merged, and one of them is then not expanded."
         )
     e0 = plan.classes[0].energy
     for k, c in enumerate(plan.classes):
-        print(
+        say(
             f"  class {k:3d}: dim={c.span.shape[1]:4d} E_seed-E_min={c.energy - e0:.6f} sigma={c.sigma:.4g} {c.status}",
-            flush=True,
+            level=V_DETAIL,
         )
 
 

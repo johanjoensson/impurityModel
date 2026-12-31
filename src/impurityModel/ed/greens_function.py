@@ -63,6 +63,7 @@ from impurityModel.ed.options import Meshes
 from impurityModel.ed.solver_trace import note as _trace_note
 from impurityModel.ed.symmetries import widen_weighted_restrictions
 from impurityModel.ed.thermal_states import ThermalStates
+from impurityModel.ed.utils import V_DETAIL, V_RESULT, V_SUMMARY, Reporter
 
 
 def build_full_greens_function(block_gf, block_structure: BlockStructure):
@@ -404,13 +405,9 @@ class GFPlan:
     widths: list
 
 
-def _gf_lanczos_plan(
-    states, meshes, blocks, dN, gf_tol=None, gf_real_tol=None, operator_families=None, verbose_extra=False
-):
-    """Validate the options, build the excited-sector windows and enumerate the work units. Collective.
-
-    At ``states.verbose`` the chain windows print as one line; ``verbose_extra`` adds one line per chain."""
-    basis, verbose = states.basis, states.verbose and states.is_root
+def _gf_lanczos_plan(states, meshes, blocks, dN, gf_tol=None, gf_real_tol=None, operator_families=None):
+    """Validate the options, build the excited-sector windows and enumerate the work units. Collective."""
+    basis, say = states.basis, Reporter.on(states.comm, states.verbose)
     # Resolved (and validated) here, before any collective, so a bad value fails on every rank at once.
     axis_tols = _gf_axis_tols(states.slater_weight_min, gf_tol, gf_real_tol)
     # Excited-sector restrictions are independent of the orbital block and of the spectral side
@@ -421,18 +418,15 @@ def _gf_lanczos_plan(
     excited_restrictions, excited_weighted_restrictions = _build_excited_restrictions(
         states, changes, zones_out=chain_zones
     )
-    if verbose and basis.chain_restrict:
+    if basis.chain_restrict:
         # Which sites carry which window (the occupation windows below are just their union): the same text a
         # comparison of two cutoffs or two iterations reads.
-        print(format_chain_zones(chain_zones, verbose=verbose_extra), flush=True)
-    # The per-unit kernels print the restrictions only when they exist, so an unrestricted run
-    # would otherwise be silent -- indistinguishable from restrictions lost somewhere.
-    if verbose:
-        if excited_restrictions is None:
-            reason = " (dN unset: no occupation window)" if dN is None else ""
-            print(f"Excited restrictions: none{reason}", flush=True)
-        if excited_weighted_restrictions is None:
-            print("Weight restrictions: none", flush=True)
+        say(format_chain_zones(chain_zones, verbose=say.enabled(V_DETAIL)))
+    # Said also when there are none: silence could mean that they were lost somewhere.
+    if excited_restrictions is None:
+        say("Excited restrictions: none" + (" (dN unset: no occupation window)" if dN is None else ""))
+    if excited_weighted_restrictions is None:
+        say("Weight restrictions: none")
 
     # Per-state excited windows (see _gf_per_state_restrict). Built on the full basis before the
     # split, from globally-reduced density matrices, so every rank holds the identical list and can
@@ -479,9 +473,7 @@ def _gf_lanczos_plan(
         basis=basis,
     )
     unit_weights = unit_cost_weights(unit_seeds, basis.comm)
-    if verbose:
-        # Once per distinct window, on the world root. The per-unit dump (now -vv) printed the same
-        # restrictions for every unit on every colour root: six copies per log on the NiO run.
+    if say.enabled(V_SUMMARY):
         for window in distinct_windows(unit_restrictions):
             print_excited_windows(window, None)
         print_excited_windows(None, excited_weighted_restrictions)
@@ -515,7 +507,7 @@ def _describe_units(plan):
     ]
 
 
-def _gf_solve_units(plan, *, subset=None, reort=None, refine=None, finished=None, verbose_extra=False):
+def _gf_solve_units(plan, *, subset=None, reort=None, refine=None, finished=None):
     """Run the plan's Lanczos work units through the distribution engine; the gathered per-unit results on
     the root rank, ``None`` elsewhere. ``subset`` (global unit indices, replicated) runs only those units;
     the results are then positional over the subset, in its order. ``finished(unit, result, cut_short)`` is called on
@@ -561,9 +553,7 @@ def _gf_solve_units(plan, *, subset=None, reort=None, refine=None, finished=None
         plan.excited_weighted_restrictions,
         reort=reort,
         slaterWeightMin=states.slater_weight_min,
-        solver_verbose=verbose_extra,
-        print_windows=verbose_extra,
-        print_size=verbose_extra,
+        verbose=states.verbose,
         eval_meshes_for=eval_meshes_for,
         refine_for=refine_for,
         pt2_tol=states.gf_pt2_tol,
@@ -579,14 +569,12 @@ def _gf_solve_units(plan, *, subset=None, reort=None, refine=None, finished=None
             finished(u if subset is None else subset[u], result, cut_short)
         return result
 
-    # This unit-level dump belongs at -vv (verbose_extra): the roots/per-color summary is
-    # detail beyond the -v per-block roll-up the caller already prints.
     return run_units_distributed(
         states.basis,
         unit_seeds,
         unit_weights,
         solve_unit,
-        verbose=verbose_extra,
+        verbose=states.verbose,
         unit_windows=unit_restrictions,
         hOp=states.hOp,
     )
@@ -791,13 +779,11 @@ def get_Greens_function(
     reort=None,
     operator_families=None,
     finished_units=None,
-    verbose_extra: bool = False,
 ):
     """
     The interacting Green's function of every block of orbitals in ``blocks``, on ``meshes``. Collective.
 
-    ``dN`` limits how many electrons the impurity may gain or lose in the excited states (``None``: no limit);
-    ``verbose_extra`` prints each unit.
+    ``dN`` limits how many electrons the impurity may gain or lose in the excited states (``None``: no limit).
 
     Returns ``(gs_matsubara, gs_realaxis, report)`` on the root rank, where ``report`` is a
     :class:`gf_diagnostics.DiagnosticReport` of per-block convergence/consistency checks
@@ -823,14 +809,10 @@ def get_Greens_function(
     rule is checked on it. ``None`` is exactly that plain family, so each block is
     ``len(block)`` wide.
     """
-    plan = _gf_lanczos_plan(
-        states, meshes, blocks, dN, gf_tol, gf_real_tol, operator_families, verbose_extra=verbose_extra
-    )
+    plan = _gf_lanczos_plan(states, meshes, blocks, dN, gf_tol, gf_real_tol, operator_families)
 
     def solve(subset=None, finished=None):
-        return _gf_solve_units(
-            plan, subset=subset, reort=reort, refine=gf_refine, finished=finished, verbose_extra=verbose_extra
-        )
+        return _gf_solve_units(plan, subset=subset, reort=reort, refine=gf_refine, finished=finished)
 
     results = solve() if finished_units is None else finished_units.complete(_describe_units(plan), solve)
     return _gf_assemble(plan, results)
@@ -924,7 +906,7 @@ def calc_Greens_function_with_offdiag(
         in the serial path); ``(None, None, None)`` elsewhere.
     """
 
-    basis, verbose = states.basis, states.verbose
+    basis, say = states.basis, Reporter.on(states.comm, states.verbose)
     excited_restrictions, excited_weighted_restrictions = _build_excited_restrictions(states, changes or ShellChanges())
     # Optional conserved-charge sector confinement (symmetries.transition_sector_restrictions):
     # pins the seed's charge sector on top of the per-shell occupation window, pruning
@@ -932,10 +914,10 @@ def calc_Greens_function_with_offdiag(
     # can only tighten the excited basis, never loosen it.
     if extra_restrictions:
         excited_restrictions = intersect_sector_window(excited_restrictions, extra_restrictions)
-    if verbose and excited_restrictions is not None and states.is_root:
-        print("Excited state restrictions:")
+    if excited_restrictions is not None and say.enabled(V_SUMMARY):
+        say("Excited state restrictions:")
         for indices, occupations in excited_restrictions.items():
-            print(f"---> {sorted(indices)} : {occupations}")
+            say(f"---> {sorted(indices)} : {occupations}")
 
     # One operator group holding the whole tOps block.
     units, unit_seeds, unit_restrictions = enumerate_gf_units(
@@ -955,8 +937,7 @@ def calc_Greens_function_with_offdiag(
         excited_weighted_restrictions,
         reort=None,
         slaterWeightMin=states.slater_weight_min,
-        solver_verbose=verbose,
-        print_size=verbose,
+        verbose=states.verbose,
         pt2_tol=states.gf_pt2_tol,
         eval_meshes_for=(
             None
@@ -969,7 +950,7 @@ def calc_Greens_function_with_offdiag(
         unit_seeds,
         unit_weights,
         kernel,
-        verbose=verbose,
+        verbose=states.verbose,
         unit_windows=unit_restrictions,
         hOp=states.hOp,
     )
@@ -1049,7 +1030,7 @@ def save_Greens_function(gs, omega_mesh, label, cluster_label, e_scale=1, tol=1e
             if np.any(np.abs(gs[:, row, column]) > tol):
                 off_diags.append((row, column))
 
-    print(f"Writing {label}{axis_label}-{cluster_label} to files")
+    Reporter(0)(f"Writing {label}{axis_label}-{cluster_label} to files", level=V_RESULT)
     directory = "." if directory is None else directory
     with (
         open(os.path.join(directory, f"real-{label}{axis_label}-{cluster_label}.dat"), "w") as fg_real,

@@ -35,6 +35,7 @@ from impurityModel.ed.lie_algebra import extract_tensors, rotate_two_body, tenso
 from impurityModel.ed.observables import shell_column_slices, shell_index_of_orbitals
 from impurityModel.ed.sigma import get_Sigma_static
 from impurityModel.ed.symmetries import bath_anchors
+from impurityModel.ed.utils import V_RESULT, Reporter
 
 
 def _model_u4_dense(model):
@@ -328,6 +329,7 @@ def with_bathless_shells_at_nominal_fll(model, nominal_occ, *, rank):
     Single shell, every shell with a bath, or none with a bath (the search refuses that case itself):
     ``model`` unchanged.
     """
+    say = Reporter(0, rank)
     if not _is_multishell(model):
         return model
     has_bath = shells_with_bath(model)
@@ -347,12 +349,12 @@ def with_bathless_shells_at_nominal_fll(model, nominal_occ, *, rank):
         dc[r, :] = 0.0
         dc[:, r] = 0.0
         dc[np.ix_(r, r)] = fll[np.ix_(r, r)]
-        if rank == 0:
+        if say.enabled(V_RESULT):
             level = float(np.real(np.trace(fll[np.ix_(r, r)]))) / len(r)
-            print(
+            say(
                 f"DC of the bath-less shell l={model.shell_ls[a]}: FLL at the nominal occupations, "
                 f"level {level:.6f} (the search does not shift it).",
-                flush=True,
+                level=V_RESULT,
             )
     return dataclasses.replace(model, dc=tensors_to_operator(dc).to_dict())
 

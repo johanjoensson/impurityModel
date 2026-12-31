@@ -122,7 +122,7 @@ def probe_basis_cost(model, basis, *, comm=None, det_budget=PROBE_DET_BUDGET, ve
                 dataclasses.replace(sector_model, truncation_threshold=cap),
                 sb.nominal_occ,
                 Lowest(),
-                verbose=verbosity > 1,
+                verbose=verbosity,
             )
         report = solved.solver.convergence_report or {}
         residual = report.get("residual_pt2")

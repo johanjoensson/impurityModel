@@ -36,6 +36,7 @@ from impurityModel.ed.options import (
     XASOptions,
     XPSOptions,
 )
+from impurityModel.ed.utils import V_SUMMARY, Reporter
 
 __all__ = [
     "BasisOptions",
@@ -635,6 +636,7 @@ class ImpurityModel:
             :meth:`from_h0_text`); or if the header's ``valence_bath`` count disagrees with
             ``val_shells[l]`` for the shell it describes.
         """
+        say = Reporter(verbose, rank)
         expected_shells = {valence_l} if core_l is None else {core_l, valence_l}
         if set(shells) != expected_shells:
             raise ValueError(
@@ -728,14 +730,14 @@ class ImpurityModel:
                 conduction_baths[l] = [[bath_offset + n_val + i for i in range(n_bath - n_val)]]
                 offset += n_bath
 
-        if rank == 0 and verbose:
-            print("Orbital layout (spin-orbital indices):")
+        if say.enabled(V_SUMMARY):
+            say("Orbital layout (spin-orbital indices):")
             for l in shells:
-                print(
+                say(
                     f"  l = {l}: impurity {impurity_orbitals[l]}, "
                     f"valence bath {valence_baths[l]}, conduction bath {conduction_baths[l]}"
                 )
-            print("Constructing the Hamiltonian operator ...")
+            say("Constructing the Hamiltonian operator ...")
 
         hOp = get_hamiltonian_operator(
             shells,

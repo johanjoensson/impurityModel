@@ -544,14 +544,14 @@ def solve_spectroscopy_ground_state(
     # Measure how many physical processes the Hamiltonian contains.
     report(f"Hamiltonian contains {len(hOp)} terms.", level=V_RESULT)
     # Many body basis for the ground state
-    report("Creating the many-body basis ...", level=V_RESULT, flush=True)
+    report("Creating the many-body basis ...", level=V_RESULT)
     tau = basis.tau
     # None = "as many determinants as fit in RAM". Collective on comm; only the printing depends on the verbosity.
     cap_policy, _logged = resolve_cap_policy(
         basis.truncation_threshold,
         model.n_spin_orbitals,
         comm=comm,
-        verbose=verbosity > 0,
+        verbose=verbosity,
         label="ground-state basis",
         log="derived",
         connectivity=lambda: measure_gs_connectivity(
@@ -639,7 +639,7 @@ def spectroscopy_from_ground_state(sgs, *, verbosity=V_RESULT, release=False):
             basis=member_basis,
             occ_cutoff=basis.occ_cutoff,
             slater_weight_min=basis.slater_weight_min,
-            verbose=verbosity >= 1,
+            verbose=verbosity,
             gf_pt2_tol=(SolverOptions() if solver is None else solver).resolved_gf_pt2_tol,
             layout=layout,
         )
@@ -647,7 +647,7 @@ def spectroscopy_from_ground_state(sgs, *, verbosity=V_RESULT, release=False):
 
     report.banner("Spectra", level=V_RESULT)
     report(f"Considering {len(es)} eigenstate(s) for the spectra.", level=V_RESULT)
-    report("Calculating spectra ...", level=V_RESULT, flush=True)
+    report("Calculating spectra ...", level=V_RESULT)
     member_results = [None] * len(gs.members)
     for member in sorted(gs.members, key=lambda m: m.visit_index):
         member_results[member.realised_index] = spectra_of(member.es, member.states, member.basis)

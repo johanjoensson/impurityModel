@@ -26,6 +26,7 @@ from mpi4py import MPI
 
 from impurityModel.ed import config, solver_trace
 from impurityModel.ed.mpi_comm import node_group
+from impurityModel.ed.utils import V_DEBUG, Reporter
 
 # cgroup v1 reports "no limit" as a huge number (PAGE_COUNTER_MAX); anything this large
 # is unlimited in practice.
@@ -510,6 +511,7 @@ def measured_phase(name, comm=None, *, verbose=False):
     prints one line when ``verbose``, and a ``gs_phase_memory`` trace note records it either way:
     this is the measurement the cap model is checked against (``estimate_gs_peak_bytes``).
     """
+    say = Reporter.on(comm, verbose)
     record = PhaseMemory(name)
     ranks = comm.size if comm is not None else 1
     start = reset_peak_rss()
@@ -530,7 +532,7 @@ def measured_phase(name, comm=None, *, verbose=False):
         dets=int(record.dets),
         ranks=int(ranks),
     )
-    if verbose and (comm is None or comm.rank == 0):
+    if say.enabled(V_DEBUG):
         if record.own_peak:
             per = record.bytes_per_det(ranks)
             detail = f"+{format_bytes(record.increment)} over the {format_bytes(record.resident)} resident"
@@ -538,7 +540,7 @@ def measured_phase(name, comm=None, *, verbose=False):
                 detail += f", {per / 1024:.1f} kB per local determinant on {record.dets:,}"
         else:
             detail = "peak not isolable on this system (cumulative VmHWM)"
-        print(f"memory, {name}: peak {format_bytes(record.peak)} ({detail})", flush=True)
+        say(f"memory, {name}: peak {format_bytes(record.peak)} ({detail})", level=V_DEBUG)
 
 
 def _phase_reduce(a, b):
