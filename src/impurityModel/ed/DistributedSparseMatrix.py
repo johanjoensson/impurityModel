@@ -76,6 +76,9 @@ from impurityModel.ed.work_queue import queue_progress
 #: Matrix elements per collective key lookup in :meth:`DistributedSparseMatrix.grow`.
 _GROW_BATCH = memory_estimate.MATRIX_BATCH_ELEMENTS
 
+#: Determinants whose diagonal elements :meth:`DistributedSparseMatrix.k_diagonal` works out at once.
+_DIAGONAL_BATCH = 1 << 16
+
 #: Determinants in the first plan a matrix builds columns from, which shows how many elements a column has.
 _FIRST_PLAN = 256
 
@@ -1157,10 +1160,12 @@ class DistributedSparseMatrix:
             # last call are computed (the growth rule asks at every scored decision; all of K each time was a quarter
             # of the growth's wall time on SMO).
             m = len(self._k_diag)
-            new, order = self._in_key_order(np.arange(m, n))
             diag = np.empty(n, dtype=complex)
             diag[:m] = self._k_diag
-            diag[m + order] = self.hop.diagonal(new)
+            for begin in range(m, n, _DIAGONAL_BATCH):  # a determinant takes several times its element on the way
+                slots = np.arange(begin, min(begin + _DIAGONAL_BATCH, n))
+                new, order = self._in_key_order(slots)
+                diag[slots[order]] = self.hop.diagonal(new)
             diag.flags.writeable = False
             self._k_diag = diag
         return self._k_diag

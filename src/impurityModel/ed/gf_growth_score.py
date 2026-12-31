@@ -45,6 +45,9 @@ PT2_FOLD_BATCH = 8
 #: cadences) are those of ``complex128`` to within 9 rows of 14,243 and ``G`` is the same to three digits, at half the
 #: accumulator's memory. (A test that checks the accumulator against dense algebra sets ``complex``.)
 PT2_ACC_DTYPE = np.complex64
+#: What a decision holds for every row beside the accumulator: the diagonal element (16 B), and the row's number, score
+#: and energy, with copies of them while the cut is looked for.
+_DECISION_BYTES_PER_ROW = 70
 #: A mesh point whose share of the frontier's score mass is below this on each of the first
 #: :data:`PT2_DROP_BLOCKS` scored blocks that carry mass is dropped from the accumulator (``0``: never drop).
 PT2_DROP_SHARE = 1e-3
@@ -270,15 +273,20 @@ class GrowthScorer:
         return self.blocks - last >= max(PT2_QUIET_BLOCKS, last)
 
     def bytes_for(self, n_rows, width):
-        """What the accumulator takes for ``n_rows`` rows of this rank; before it exists, for a recurrence that starts
-        with blocks of ``width`` columns."""
+        """What scoring takes for ``n_rows`` rows of this rank: the accumulator (before it exists, for a recurrence that
+        starts with blocks of ``width`` columns) and, until a decision has shown it, what a decision needs beside it:
+        its own arrays and the products that wait for it."""
+        first = 0 if self.scored else n_rows * (_DECISION_BYTES_PER_ROW + 16 * width * (self.every - 1))
+        return self._accumulator_bytes(n_rows, width) + first
+
+    def _accumulator_bytes(self, n_rows, width=0):
         columns = 2 * width if self.acc is None else self.acc.columns
         return n_rows * self.kept.size * columns * np.dtype(PT2_ACC_DTYPE).itemsize
 
     @property
     def held_bytes(self):
         """What the accumulator holds on this rank: the rows in use."""
-        return 0 if self.acc is None else self.bytes_for(self.acc.n_rows, 0)
+        return 0 if self.acc is None else self._accumulator_bytes(self.acc.n_rows)
 
     def release(self):
         """Drop the accumulator, the stash, the queue and the coefficient lists (GBs on a large unit); the counters

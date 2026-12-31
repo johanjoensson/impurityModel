@@ -81,8 +81,8 @@ _UNMEASURED_NNZ_PER_STATE = 100
 #: (``cipsi_solver._STATES_AT_ONCE``, :data:`_SELECTION_STATES`): couplings, energies, the scores before and after.
 _SELECTION_BYTES_PER_PAIR = 50
 _SELECTION_STATES = 4
-#: Putting the columns of a matrix in order holds them twice, and while they are built a batch of elements takes this much
-#: each on top. Measured on NiO and SrMnO3 from 4,000 to 100,000 determinants: 140 to 390 and 420 to 2,300 B per
+#: Putting the columns of a matrix in order holds them twice, and while they are built a batch of elements takes this
+#: much each on top. Measured on NiO and SrMnO3 from 4,000 to 100,000 determinants: 140 to 390 and 420 to 2,300 B per
 #: determinant in all, of 10 and 15 to 27 elements.
 _MATRIX_BUILD_FACTOR = 2
 _GS_BATCH_ELEMENT_BYTES = 40

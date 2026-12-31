@@ -328,6 +328,7 @@ def test_the_accumulators_price_is_what_it_takes():
     from impurityModel.ed.gf_shift_recycling import ShiftedGalerkin
 
     sc = GrowthScorer(np.linspace(-1, 1, 31) + 0.1j, 1e-3, None)
+    sc.scored = 1  # what a decision needs beside it is the next test's
     assert sc.bytes_for(1000, 3) == 1000 * 31 * (3 + 3) * 8 and sc.held_bytes == 0
     sc.thin()
     assert sc.bytes_for(1000, 3) == 1000 * 16 * (3 + 3) * 8
@@ -340,6 +341,50 @@ def test_the_accumulators_price_is_what_it_takes():
     ), "the width of a recurrence yet to start is no matter"
     sc.acc.step(rng.standard_normal((100, 2)) + 0j, alpha[:2, :2], beta)
     assert sc.held_bytes == sc.acc.nbytes == 100 * 16 * (3 + 2) * 8, "a column has gone"
+
+
+def test_the_first_decision_takes_what_it_is_priced_at():
+    """Its rows are those of all determinants reached, eight times the seeds of a large SrMnO3 unit, and nothing has
+    shown yet what it takes. The products of the blocks since the last decision wait for it; then come its own ones."""
+    from impurityModel.ed.manybody_basis import collective_mass_cutoff
+    from impurityModel.test.support.memory import resident_peak
+
+    rows, width = 400_000, 2
+    sc = GrowthScorer(np.linspace(-1, 1, 16) + 0.1j, 1e-3, None, every=4)
+    price = sc.bytes_for(rows, width)
+    rng = np.random.default_rng(0)
+    products = [rng.standard_normal((rows, 2 * width)) for _ in range(3)]
+    alpha, beta = np.eye(width, dtype=complex), 0.5 * np.eye(width, dtype=complex)
+    slots = np.arange(rows)
+
+    def decide():
+        for block in range(4):
+            sc.stash(products[block % 3].view(complex).copy())
+            if block < 3:
+                sc.fold(alpha, beta)
+        diagonal = np.ones(rows, dtype=complex)
+        sc.fold(alpha, beta)
+        s, _mass = sc.scores(slots, diagonal.real[slots])
+        return (s > collective_mass_cutoff(s, 0.5 * s.sum(), None)) & (s > 0.0)
+
+    chosen, taken = resident_peak(decide)
+    assert chosen.any() and not chosen.all()
+    # The product the decision is about is not in the price: what the growth has taken so far has one like it.
+    assert 0.8 * price < taken - 16 * width * rows < price, (taken / rows, price / rows)
+    sc.note_decision(0)
+    assert sc.bytes_for(rows, width) == sc.held_bytes, "from now on it is measured"
+
+
+def test_the_diagonal_of_K_takes_little_more_than_itself(monkeypatch):
+    from impurityModel.ed import DistributedSparseMatrix as dsm
+    from impurityModel.test.support.memory import resident_peak
+
+    matrix = dsm.DistributedSparseMatrix(ManyBodyOperator({((o, "c"), (o, "a")): 0.1 * o for o in range(64)}), 1)
+    keys = np.unique(np.random.default_rng(0).integers(0, 2**63, 600_000, dtype=np.uint64))
+    matrix._slots_of_packed(keys)
+    diagonal, taken = resident_peak(matrix.k_diagonal)
+    assert len(diagonal) == len(keys) and np.count_nonzero(diagonal) == len(keys)
+    assert taken < 30 * len(keys), taken / len(keys)
 
 
 @pytest.mark.parametrize("exists", [False, True])

@@ -73,6 +73,7 @@ def test_a_growing_unit_is_priced_with_its_scores():
     n_k = int(np.ceil(K_OVER_P_ESTIMATE * n_p))
     scorer = GrowthScorer(np.linspace(-1, 1, gf_growth_score.PT2_MESH_POINTS) + 0.1j, 1e-3, None)
     scorer.thin()
+    scorer.scored = 1
     matrix = matrix_need_bytes(n_p, n_k, fanout, n_ranks * n_k, n_ranks, width)
     assert unit_need_bytes(n_dets, n_ranks, fanout, width) == matrix + scorer.bytes_for(n_k, width)
     needs = [unit_need_bytes(n_dets, ranks, fanout, width) for ranks in range(1, 9)]

@@ -60,8 +60,8 @@ _KEPT_MATRIX_SHARE = 0.1
 
 #: Bytes per stored image entry of a ``keep_frontier`` matrix as priced before it is built: 8 B for the element plus
 #: the share of the key store its frontier rows add, 21 B on UO2 (78k local determinants). Priced too low, a matrix near
-#: the cap is built and fails the keep test on its real size, every capped cycle. Each solver also raises its own price to what its
-#: last build measured (:meth:`CIPSISolver._frontier_matrix_fits`).
+#: the cap is built and fails the keep test on its real size, every capped cycle. Each solver also raises its own
+#: price to what its last build measured (:meth:`CIPSISolver._frontier_matrix_fits`).
 _FRONTIER_BYTES_PER_ENTRY = 30
 
 #: Generic start columns per eigensolve (``R``); raised to ``max_multiplicity + 1`` after a solve that found more.
