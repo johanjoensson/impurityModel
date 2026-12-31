@@ -137,7 +137,7 @@ def test_the_hook_in_the_recurrence_tracks_a_growing_support(cap, monkeypatch):
         return out
 
     monkeypatch.setattr(gf_recurrence, "block_lanczos_discovered", wrapped)
-    _a, _b, _r, info = run_chain(cap=cap, kernel=gf_recurrence.block_Green_discovered, matrix_mode="discovered")
+    _a, _b, _r, info = run_chain(cap=cap)
     g, matrix, q0 = made["last"], info["matrix"], made["q0"]
     sols = g.solutions()
     assert len(sols) == len(ZS) and sols[0].shape[1] == q0.shape[1]

@@ -104,10 +104,10 @@ admitted one has reached (`K ⊇ P`). `M V` for `V` on `P` is exactly `H V`; the
 frontier amplitudes on which admission decides. Admitting `D` costs one apply of `H` to `|D>`, so the apply work of a
 unit is one apply per determinant ever admitted, not one per step per retained determinant.
 
-The matvec mode is decided once per unit, collectively, from the priced memory (`choose_matrix_mode`, printed with
-`-v`): **discovered** (the matrix above; needed by swap refinement), **retained** (the `P H P` matrix built at the
-freeze), or **none** (the operator is applied every block). Admission, the cut semantics, TSQR and the convergence
-monitor are the same code in all three.
+While the basis grows, `M V` is computed from an operator plan and no matrix is stored (`MATVEC_APPLY_PLAN`). Once the
+basis is final the rows outside it are dropped and the matrix `P H P` is stored, a third of the size or less. A unit
+that has no memory for the rows outside its seeds (`room_to_grow`) runs on `P H P` of the seeds alone and is reported
+as stopped by the memory.
 
 ### Pruned growth (`gf_prune_tol`, default 1e-3)
 
@@ -172,7 +172,7 @@ twentieth of the support, the scoring mesh gives way first: every other point go
 accumulator's memory, measured on SMO unit 7 at twice the error of `G`). Only when there is no more room after that
 either does the growth end. The unit line names the rule that grew it, and whether the mesh was halved.
 
-Limits. A unit with no real-frequency evaluation mesh (Matsubara only), one whose matrix mode is not `discovered`, or
+Limits. A unit with no real-frequency evaluation mesh (Matsubara only), or
 one without the memory for even the halved mesh, falls back to the amplitude rule with `gf_prune_tol = 1e-3` and says
 so in its log. Refinement acts on cap-frozen units only. Unmeasured: complex
 Hamiltonians, chunks wider than 2 states, cap-bound units other than SMO unit 7, Sigma on NiO and FCC Ni, NiO PM above

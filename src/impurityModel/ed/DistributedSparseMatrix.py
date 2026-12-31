@@ -514,8 +514,7 @@ class DistributedSparseMatrix:
 
     def admit_keys(self, keys):
         """Admit ``keys`` to ``P`` **without** applying the operator: the columns are empty until
-        :meth:`build_columns`. The matrix-free modes use the matrix as their slot manager (P slots, the key
-        store, the live mask) and build it once at the freeze. Returns the new P slots. Not collective in
+        :meth:`build_columns`. Returns the new P slots. Not collective in
         itself, but advances the epoch: every rank calls it, each with its own keys."""
         self._need_keys("admit_keys")
         kslots = self._new_kslots(keys)

@@ -6,6 +6,8 @@ and with a ``slaterWeightMin`` cutoff the support trickles -- a few determinants
 blocks -- instead of closing.
 """
 
+import functools
+
 import numpy as np
 
 from impurityModel.ed.basis_transcription import build_dense_matrix
@@ -69,8 +71,14 @@ def run_chain(
 
 
 def exact_chain_g(keys, seed=3):
-    """G(w) = V^dag ((w + i delta) - H)^{-1} V on the span of ``keys`` (determinants), by one eigh."""
-    basis = _basis(sorted(keys), None, n_orb=N_ORB)
+    """G(w) = V^dag ((w + i delta) - H)^{-1} V on the span of ``keys`` (determinants), by one eigh; the last few are
+    remembered (13 s for the whole sector)."""
+    return _exact_chain_g(tuple(sorted(keys)), seed)
+
+
+@functools.lru_cache(maxsize=4)
+def _exact_chain_g(keys, seed):
+    basis = _basis(list(keys), None, n_orb=N_ORB)
     h = np.asarray(build_dense_matrix(basis, chain_operator(seed=seed)))
     index = {bytes(d.to_bytearray()[:2]): i for i, d in enumerate(basis.local_basis)}
     v = np.zeros((h.shape[0], len(chain_seeds())), dtype=complex)
@@ -80,4 +88,6 @@ def exact_chain_g(keys, seed=3):
     assert not np.any(h.imag), "premise: a real Hamiltonian (a real eigh is ~10x cheaper)"
     e, u = np.linalg.eigh(h.real)
     uv = u.conj().T @ v
-    return np.einsum("ki,wk,kj->wij", uv.conj(), 1.0 / ((OMEGA[:, None] + 1j * DELTA) - e[None, :]), uv)
+    g = np.einsum("ki,wk,kj->wij", uv.conj(), 1.0 / ((OMEGA[:, None] + 1j * DELTA) - e[None, :]), uv)
+    g.flags.writeable = False
+    return g

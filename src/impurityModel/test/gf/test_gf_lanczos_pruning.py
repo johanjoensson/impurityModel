@@ -123,19 +123,17 @@ def test_a_relaxed_first_shell_prunes_it_and_stays_exact(monkeypatch, shell_tol)
     np.testing.assert_allclose(G, _dense_G_on(_retained(info), z), atol=1e-9)
 
 
-@pytest.mark.parametrize("mode", ["discovered", "retained", "none"])
 @pytest.mark.parametrize("cap", [14, 16])
-def test_a_unit_the_cap_froze_after_a_deferred_row_came_back_is_still_exact(monkeypatch, mode, cap):
+def test_a_unit_the_cap_froze_after_a_deferred_row_came_back_is_still_exact(monkeypatch, cap):
     """At eta=0.225 a row deferred at one step enters a later one, and the cap then freezes the support: the
-    first pass is the Lanczos of no single operator, in every matvec mode, until the restart from the seeds on the
-    final ``P`` (a frozen retained unit has renumbered its slots, so the seed block follows its keys)."""
+    first pass is the Lanczos of no single operator, until the restart from the seeds on the final ``P``."""
     from impurityModel.ed import gf_recurrence
     from impurityModel.test.support.gf_switches import set_gf_switches
 
     # Above GF_FULL_REORT_MAX (forced): the negative control below must reach the unreorthogonalized first pass.
-    set_gf_switches(monkeypatch, matrix_mode=mode, full_reort_max=0)
+    set_gf_switches(monkeypatch, full_reort_max=0)
     G, info, z = _run(monkeypatch, 0.225, cap=cap)
-    assert info["cap_hit"] and info["engine"] == mode
+    assert info["cap_hit"]
     np.testing.assert_allclose(G, _dense_G_on(_retained(info), z), atol=1e-9)
     monkeypatch.setattr(gf_recurrence, "_needs_restart", lambda support, n_seed: False)
     G, info, z = _run(monkeypatch, 0.225, cap=cap)
@@ -222,25 +220,6 @@ def test_the_pruned_retained_set_does_not_depend_on_the_rank_count(monkeypatch, 
     assert _retained(info, comm) == _retained(serial)
 
 
-@pytest.mark.mpi
-@pytest.mark.parametrize("mode", ["discovered", "retained", "none"])
-@pytest.mark.parametrize("eta", [0.45, 0.7])
-def test_every_matrix_mode_admits_the_same_pruned_support(monkeypatch, mode, eta):
-    """The amplitude cut keeps the same support in every matrix mode, at every rank count (an empty rank appears
-    at three)."""
-    from impurityModel.test.support.gf_switches import set_gf_switches
-
-    comm = MPI.COMM_WORLD
-    set_gf_switches(monkeypatch, matrix_mode="discovered")
-    G_ref, ref, z = _run(monkeypatch, eta, comm=comm)
-    set_gf_switches(monkeypatch, matrix_mode=mode)
-    G, info, _z = _run(monkeypatch, eta, comm=comm)
-    assert info["engine"] == mode
-    assert _retained(info, comm) == _retained(ref, comm)
-    np.testing.assert_allclose(G, G_ref, atol=1e-9)
-    np.testing.assert_allclose(G, _dense_G_on(_retained(info, comm), z), atol=1e-9)
-
-
 def test_a_unit_with_peak_shifts_reports_G_at_them_and_one_without_reports_nothing(monkeypatch):
     from impurityModel.ed.gf_refinement import RefineSpec
 
@@ -260,15 +239,14 @@ def test_a_unit_with_peak_shifts_reports_G_at_them_and_one_without_reports_nothi
             assert "peak_shifts" not in info["passes"]
 
 
-@pytest.mark.parametrize("mode", ["discovered", "retained", "none"])
-def test_a_freeze_ends_the_growth_at_the_freeze_and_G_is_bitwise_the_one_of_the_frozen_continuation(monkeypatch, mode):
+def test_a_freeze_ends_the_growth_at_the_freeze_and_G_is_bitwise_the_one_of_the_frozen_continuation(monkeypatch):
     """The restart on the final ``P`` discards the growth pass's frozen continuation, so growth stops at the freeze.
     The answer is the restart's, so it must not move by one bit against the run that continued to the end."""
     from impurityModel.ed import gf_recurrence
     from impurityModel.test.support.gf_switches import set_gf_switches
 
     # Above GF_FULL_REORT_MAX (forced): a small frozen support leaves as "frozen_small" for the exact restart first.
-    set_gf_switches(monkeypatch, matrix_mode=mode, full_reort_max=0)
+    set_gf_switches(monkeypatch, full_reort_max=0)
     G, info, z = _run(monkeypatch, 0.225, cap=14)
     assert info["cap_hit"] and info["passes"]["growth_stop"] == "frozen"
     np.testing.assert_allclose(G, _dense_G_on(_retained(info), z), atol=1e-9)

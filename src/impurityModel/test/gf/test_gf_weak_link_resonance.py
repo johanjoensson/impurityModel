@@ -145,10 +145,10 @@ def test_grow_mode_stops_when_the_next_admission_would_not_fit_in_the_memory(mod
     grown = _refined(aim, mesh, monkeypatch, 0.1, rounds=8, swap=0.5)
     assert grown["dSigma_real"] < 1e-6 and not grown["cap_hit"]
     asked = []
-    monkeypatch.setattr(MemoryLimit, "fits", lambda self, comm, need: asked.append(need))
+    monkeypatch.setattr(MemoryLimit, "fits", lambda self, comm, need: asked.append(need) or len(asked) <= 2)
     starved = _refined(aim, mesh, monkeypatch, 0.1, rounds=8, swap=0.5)
-    # Half as many are tried each time, and fewer need less.
-    assert len(asked) > 1 and 0 < asked[1] < asked[0]
+    # The matrix and the scores are asked for first. Then half as many are tried each time, and fewer need less.
+    assert len(asked) > 3 and 0 < asked[3] < asked[2]
     # It is the memory that stopped it, not a refinement that never ran, and the unit's report has it ...
     assert _RECORDS and all(r["stopped"] == STOPPED_BY_MEMORY for r, _, _ in _RECORDS)
     assert starved["cap_hit"] and starved["size"] < grown["size"] < starved["cap"]

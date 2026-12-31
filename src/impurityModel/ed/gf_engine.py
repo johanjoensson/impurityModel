@@ -150,14 +150,11 @@ def _block_green_group(
             "memory_frozen": bool(cap_info.get("memory_frozen", False)),
             # The support is the whole space H reaches from the seeds: final, and not limited by the cap.
             "closed": bool(cap_info.get("closed", False)),
-            "csr_fallback": bool(cap_info.get("csr_fallback", False)),
-            "csr_seconds": float(cap_info.get("csr_seconds", 0.0)),
             # Blocks and seconds of the first run and of the restart on the final P (gf_recurrence).
             "passes": cap_info.get("passes"),
-            # |K| / |P| of a discovered-matrix unit (nan elsewhere): what ``matrix_need_bytes`` prices
+            # |K| / |P| of a unit that grew by a rule (nan elsewhere): what ``matrix_need_bytes`` prices
             # at K_OVER_P_ESTIMATE.
             "k_over_p": cap_info.get("k_over_p", float("nan")),
-            "engine": cap_info.get("engine"),
         }
         if cap_info.get("refine") is not None:
             cap_stats["refine"] = cap_info["refine"]
@@ -211,7 +208,6 @@ def _block_green_group(
         retained_size=int(retained_size) if retained_size is not None else None,
         cap=float(cap) if np.isfinite(cap) else None,
         cap_hit=bool(cap_stats["cap_hit"]),
-        csr_fallback=bool(cap_stats.get("csr_fallback", False)),
         n_blocks=int(n_blocks) if n_blocks is not None else None,
         peak_rss_bytes=int(peak),
         peak_is_unit_transient=bool(peak_is_own),
@@ -222,7 +218,7 @@ def _block_green_group(
         label = f"unit {unit_label}" if unit_label is not None else "unit"
         retained_display = f"{retained_size:,}" if retained_size is not None else "n/a"
         # n_blocks counts the blocks of the recurrence the Green's function is read from. growth= is the first run
-        # (the operator applied every block until the support froze, then its frozen continuation) and restart=
+        # (until the support froze, then its frozen continuation) and restart=
         # the rerun from the seeds on the final support, each with its own blocks and wall.
         passes = cap_stats.get("passes")
         csr = (

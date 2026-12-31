@@ -157,7 +157,7 @@ def _solve_only(units, comm):
                 print(
                     f"UNIT {u}: blocks {len(a)} retained {cap_stats.get('retained_size')} "
                     f"cap_hit {cap_stats.get('cap_hit')} memory_frozen {cap_stats.get('memory_frozen')} "
-                    f"engine {cap_stats.get('engine')} converged {conv_stats.get('converged')}",
+                    f"converged {conv_stats.get('converged')}",
                     flush=True,
                 )
                 if cap_stats.get("refine") is not None:
@@ -249,7 +249,6 @@ def _run(
     swm=None,
     comm=None,
     verbosity=1,
-    matrix_mode="auto",
     cap="archive",
     units=None,
     prune_tol=None,
@@ -285,11 +284,8 @@ def _run(
     from impurityModel.ed import selfenergy
 
     selfenergy.DEFAULT_CAUSALITY_TOL = 1e9  # non-fatal: the Sigma comes out whatever it is
-    from impurityModel.ed import gf_solvers
-    from impurityModel.test.support import real_workload as rw
-
-    gf_solvers._MATRIX_MODE = matrix_mode  # harness switch, identical on every rank
     from impurityModel.ed import gf_refinement
+    from impurityModel.test.support import real_workload as rw
 
     for name, value in (
         ("REFINE_STOP_RTOL", refine_stop_rtol),
@@ -403,7 +399,6 @@ def main(argv=None):
     r.add_argument("--iteration", type=int, default=1)
     r.add_argument("--cluster", default=None)
     r.add_argument("--swm", type=float, default=None)
-    r.add_argument("--matrix-mode", default="auto", choices=["auto", "discovered", "retained", "none"])
     r.add_argument("--cap", default="archive", help="pin truncation_threshold to this integer")
     r.add_argument("--gs-cap", default=None, type=int, help="ground-state determinant cap (separate from --gf-cap)")
     r.add_argument("--gf-cap", default=None, type=int, help="Green's-function unit cap (separate from --gs-cap)")
@@ -454,7 +449,6 @@ def main(argv=None):
         a.swm,
         MPI.COMM_WORLD,
         a.verbosity,
-        a.matrix_mode,
         cap,
         units,
         a.prune_tol,

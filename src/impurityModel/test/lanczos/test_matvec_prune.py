@@ -4,7 +4,7 @@ row's summed amplitude (``apply_and_redistribute``, ``block_apply``), not on the
 The oracle is a serial ``apply_block(v, cutoff)`` over the whole block, which sees every row's
 whole sum. The multi-rank tests split the input rows over the ranks by position, not by owner, so
 determinants reached from rows on different ranks arrive as partial sums -- the case the cut is
-about. ``test_gf_apply_row_chunking.py`` covers the block-Lanczos step itself.
+about.
 """
 
 import itertools

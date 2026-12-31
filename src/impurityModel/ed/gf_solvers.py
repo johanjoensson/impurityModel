@@ -192,10 +192,6 @@ _GF_BICGSTAB_RESTART_PROGRESS = 0.5
 #: Test seam, not a user knob: the per-frequency (BiCGSTAB, RIXS R1) closure freeze is always on. A test turns it
 #: off here (``test/support/gf_switches.py``) to exercise the plain path it replaces.
 _BICGSTAB_CLOSURE_FREEZE = True
-#: Test/measurement seam: the matvec mode of the sparse-kernel GF's recurrence (``gf_recurrence``). ``"auto"``
-#: prices it per unit (``gf_recurrence.choose_matrix_mode``); ``"discovered"``, ``"retained"`` and ``"none"``
-#: force a mode. Measurements: ``doc/plans/gf_relevant_support.md``.
-_MATRIX_MODE = "auto"
 #: Restarts granted to a non-converged BiCGSTAB point (the current iterate warm-starts each) before the GMRES fallback.
 _GF_BICGSTAB_RESTARTS = 10
 #: Restart cycles GMRES gets before the point is reported as unconverged.
@@ -449,9 +445,6 @@ _CSR_FANOUT_SAMPLE = 256
 #: Lanczos blocks of ``N_local x width`` the array kernel holds at once at reort off (the
 #: current and previous block, the product, the next block).
 _CSR_KERNEL_VECTORS = 4
-#: Floor of the frozen-basis recurrence's first block budget (the measured SrMnO3 units converged
-#: in 174-429 blocks); the array kernel's doubling raises it when a unit needs more.
-_CSR_INITIAL_BLOCKS = 256
 
 
 def _frozen_matrix_need(n_local, fanout, n_global, n_ranks, width, work_blocks=_CSR_KERNEL_VECTORS):
@@ -510,12 +503,6 @@ def _frozen_matrix_fits(frozen_basis, hOp, width=1, work_blocks=_CSR_KERNEL_VECT
     return memory.fits(comm, _frozen_matrix_need(n_local, fanout, frozen_basis.size, n_ranks, width, work_blocks))
 
 
-def _csr_continue_budget(start):
-    """First block budget of a continuation after ``start`` sparse blocks: the kernel preallocates its
-    coefficient buffers at it, and a run that spends it continues from its tail at twice the budget."""
-    return max(_CSR_INITIAL_BLOCKS, 2 * start)
-
-
 def block_Green_sparse(
     hOp,
     psi_arr,
@@ -534,15 +521,14 @@ def block_Green_sparse(
 ):
     """
     Calculate one block of the Greens function: the block-Lanczos recurrence on the determinants the seeds
-    reach, grown step by step (:func:`gf_recurrence.block_Green_discovered`, which this forwards to with the
-    matvec mode ``_MATRIX_MODE`` -- ``"auto"`` prices it per unit; a test forces one).
+    reach, grown step by step (:func:`gf_recurrence.block_Green_discovered`, which this forwards to).
 
     When the cap, or the memory the unit keeps to (``basis.memory_limit``), freezes the support, the recurrence carries
-    on on the frozen ``P H P`` (the array kernel over its matrix in the ``"retained"`` mode) -- exact on ``P``.
+    on on the frozen ``P H P`` -- exact on ``P``.
 
     ``basis.truncation_threshold`` caps the number of Slater determinants the recurrence may touch; ``np.inf``
     (the ``Basis`` default) leaves the growth bounded only by ``slaterWeightMin`` and the restrictions. Pass a
-    dict as ``cap_info`` to receive the unit's record back (``cap_hit``, ``retained_size``, ``engine``, ``proxy``
+    dict as ``cap_info`` to receive the unit's record back (``cap_hit``, ``retained_size``, ``proxy``
     -- the support policy -- and the rest of :func:`gf_recurrence.block_Green_discovered`'s keys).
     ``retained_size`` is the global determinant count the recurrence ran on, ``0`` when there was no seed to run
     one.
@@ -553,8 +539,7 @@ def block_Green_sparse(
     ``prune_tol`` / ``first_shell_tol``: importance-pruned growth (see :func:`gf_recurrence.block_Green_discovered`);
     ``None``: no pruning, first shell kept whole. ``pt2_tol``: the second-order growth rule (replaces ``prune_tol``).
 
-    ``refine``: a :class:`gf_refinement.RefineSpec` with ``rounds > 0`` swap-refines a unit the cap froze; it needs
-    the discovered matrix, so ``"auto"`` keeps that mode when it fits.
+    ``refine``: a :class:`gf_refinement.RefineSpec` with ``rounds > 0`` swap-refines a unit the cap froze.
 
     ``eval_meshes`` is the caller's evaluation mesh per axis (see :func:`_gf_eval_meshes`), which
     the convergence monitor tests ``G`` on. ``None`` leaves it on the spectral-edge fallback, which
@@ -576,7 +561,6 @@ def block_Green_sparse(
         cap_info=cap_info,
         eval_meshes=eval_meshes,
         info=info,
-        matrix_mode=_MATRIX_MODE,
         prune_tol=prune_tol,
         first_shell_tol=first_shell_tol,
         pt2_tol=pt2_tol,

@@ -4,7 +4,7 @@ The monitor's relative-change tolerance can sit below the rounding floor of an u
 (NiO 2p+3d, 0 bath states: the real-axis change stalls at 1e-8..1e-7 against a tolerance of 1e-9). A recurrence
 whose only way out is the monitor then never ends. That is what happened when the support was *closed*: ``H``
 mapped the seeds' determinants into themselves, nothing could ever be admitted, the support never froze, and every
-frozen-support stop (``exhausted``, the plateau, the array-kernel hand-off) stayed out of reach.
+frozen-support stop (``exhausted``, the plateau) stayed out of reach.
 
 The stand-in monitor here never converges and has no plateau hook, so only the recurrence's own stops can end a unit.
 The budget seam ``gf_recurrence._GROWTH_MAX_BLOCKS`` turns a missing stop into ``"max_iter"`` instead of a hang.
@@ -18,7 +18,6 @@ from impurityModel.ed import gf_convergence, gf_recurrence
 from impurityModel.ed.gf_solvers import block_Green_sparse
 from impurityModel.ed.greens_function import calc_G
 from impurityModel.test.gf.test_gf_truncation import (
-    _MODES,
     DELTA,
     OMEGA,
     _assert_php_oracle,
@@ -74,11 +73,9 @@ def _assert_ended_by_a_rule(info):
     assert passes["restart_blocks"] <= bound, (passes, n_p)
 
 
-@pytest.mark.parametrize("mode", _MODES)
 @pytest.mark.parametrize("prune_tol", [None, 1e-3])
-def test_a_closed_support_ends_without_the_monitor(mode, prune_tol, monkeypatch):
+def test_a_closed_support_ends_without_the_monitor(prune_tol, monkeypatch):
     """The fixture's 18 reachable determinants are a closed space: after the first steps nothing is left to admit."""
-    set_gf_switches(monkeypatch, matrix_mode=mode)
     _never_converging(monkeypatch)
     _g, info = _run(prune_tol=prune_tol)
     _assert_ended_by_a_rule(info)
@@ -87,23 +84,19 @@ def test_a_closed_support_ends_without_the_monitor(mode, prune_tol, monkeypatch)
     assert not info["cap_hit"], "a closed support is not cap-bound"
 
 
-@pytest.mark.parametrize("mode", _MODES)
 @pytest.mark.parametrize("prune_tol", [0.5, 0.9])
-def test_a_growth_that_admits_nothing_more_ends_without_the_monitor(mode, prune_tol, monkeypatch):
+def test_a_growth_that_admits_nothing_more_ends_without_the_monitor(prune_tol, monkeypatch):
     """A cut far above the frontier's amplitudes defers rows that never cross it: the support stops growing without
     closing, and the growth ends ``stalled`` after ``|P|`` vectors without an admission."""
-    set_gf_switches(monkeypatch, matrix_mode=mode)
     _never_converging(monkeypatch)
     _g, info = _run(prune_tol=prune_tol)
     _assert_ended_by_a_rule(info)
     assert not info["closed"] and info["retained_size"] < 18, "premise: rows were deferred and never admitted"
 
 
-@pytest.mark.parametrize("mode", _MODES)
-def test_a_small_closed_support_is_solved_exactly(mode, monkeypatch):
+def test_a_small_closed_support_is_solved_exactly(monkeypatch):
     """Below ``GF_FULL_REORT_MAX`` the frozen recurrence is reorthogonalized: it ends on a genuine invariant subspace
     and its continued fraction is the dense resolvent on the support, whatever the monitor says."""
-    set_gf_switches(monkeypatch, matrix_mode=mode)
     _never_converging(monkeypatch)
     g, info = _run()
     _assert_ended_by_a_rule(info)
@@ -111,11 +104,9 @@ def test_a_small_closed_support_is_solved_exactly(mode, monkeypatch):
     np.testing.assert_allclose(g, _dense_reference_on(info["proxy"].retained_keys()), atol=1e-10)
 
 
-@pytest.mark.parametrize("mode", _MODES)
-def test_a_large_closed_support_ends_exhausted(mode, monkeypatch):
+def test_a_large_closed_support_ends_exhausted(monkeypatch):
     """Above the bound (forced here: ``GF_FULL_REORT_MAX = 0``) the frozen recurrence stays unreorthogonalized and
     ends ``exhausted`` after ``|P|`` vectors."""
-    set_gf_switches(monkeypatch, matrix_mode=mode)
     monkeypatch.setattr(gf_convergence, "GF_FULL_REORT_MAX", 0)
     _never_converging(monkeypatch)
     _g, info = _run()
@@ -124,12 +115,10 @@ def test_a_large_closed_support_ends_exhausted(mode, monkeypatch):
 
 
 @pytest.mark.mpi
-@pytest.mark.parametrize("mode", _MODES)
-def test_a_closed_support_ends_on_every_rank(mode, monkeypatch):
+def test_a_closed_support_ends_on_every_rank(monkeypatch):
     """Multi-rank (an empty rank at -n 3): closure is decided on the replicated frontier count, so every rank stops
     on the same block and the result is the dense resolvent."""
     comm = MPI.COMM_WORLD
-    set_gf_switches(monkeypatch, matrix_mode=mode)
     _never_converging(monkeypatch)
     g, info = _run(comm=comm)
     _assert_ended_by_a_rule(info)
@@ -160,7 +149,7 @@ def test_a_scoring_run_whose_residual_cannot_be_met_ends_exhausted(comm, monkeyp
     monkeypatch.setenv("APPLY_ROW_CHUNKS", "1")
     # With the local pass this 10-determinant support ends on its exact invariant subspace after 5 blocks (measured);
     # off, it emulates a production-sized support, which reaches |P| vectors first.
-    set_gf_switches(monkeypatch, matrix_mode="discovered", full_reort_max=0, local_reort=False)
+    set_gf_switches(monkeypatch, full_reort_max=0, local_reort=False)
     _never_converging(monkeypatch)
     calls = _spy_recurrences(monkeypatch)
     _g, info = swap._run(10, swap.RefineSpec(rounds=2, tol=1e-12, swap=0.4, stop_rtol=1e-300), comm=comm)

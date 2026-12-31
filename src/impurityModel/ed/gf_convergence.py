@@ -151,7 +151,7 @@ def krylov_exhausted(n_vectors, n_dim):
     """Whether ``n_vectors`` Lanczos vectors exhaust a space of ``n_dim`` (replicated inputs, replicated verdict).
 
     The one predicate behind the ``"exhausted"`` status at every site that runs a frozen recurrence without
-    reorthogonalization (the matrix-free loop, the array-kernel continuation, the dense/CSR fallback)."""
+    reorthogonalization (``gf_recurrence``'s and the dense one)."""
     return n_dim > 0 and n_vectors >= EXHAUSTED_VECTORS_OVER_P * n_dim
 
 

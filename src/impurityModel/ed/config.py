@@ -162,10 +162,9 @@ APPLY_ROW_CHUNKS = Knob(
     default=4,
     minimum=1,
     group="units",
-    doc="""How many row chunks a sparse matvec splits its reference block into before applying `H` and
-    redistributing: the block-Lanczos step's `H q` (`_lanczos_step.pxi`) and the CIPSI selection round
-    (`CIPSISolver._apply_block_and_redistribute`). `1` applies the whole block at once. With `n` chunks one
-    chunk's rows are applied, redistributed and accumulated in turn, so only one chunk's raw apply output,
+    doc="""How many row chunks a CIPSI selection round (`CIPSISolver._apply_block_and_redistribute`) splits its
+    reference block into before applying `H` and redistributing. `1` applies the whole block at once. With `n`
+    chunks one chunk's rows are applied, redistributed and accumulated in turn, so only one chunk's raw apply output,
     packed send buffer and receive buffer are alive at a time (measured on SrMnO3: the one-shot selection
     round holds 6x the owned candidate block, 243 MiB vs 673 at 4 chunks; `doc/plans/dc_smo_memory.md`,
     round 6). The result is exact up to floating-point summation order -- the same class of difference a

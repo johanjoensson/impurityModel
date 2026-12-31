@@ -16,12 +16,11 @@ from impurityModel.test.support.testtol import ORACLE_E_PT2_TOL
 
 @pytest.fixture(autouse=True)
 def _restore_what_the_rig_sets(monkeypatch):
-    """``freeze_replay.run`` sets process-wide state (the causality tolerance, the prune rule, the matrix mode):
+    """``freeze_replay.run`` sets process-wide state (the causality tolerance):
     undo it after each test, or the self-energy tests that run later see a causality tolerance of 1e9."""
-    from impurityModel.ed import gf_solvers, selfenergy
+    from impurityModel.ed import selfenergy
 
     monkeypatch.setattr(selfenergy, "DEFAULT_CAUSALITY_TOL", selfenergy.DEFAULT_CAUSALITY_TOL)  # the rig sets 1e9
-    monkeypatch.setattr(gf_solvers, "_MATRIX_MODE", gf_solvers._MATRIX_MODE)
 
 
 def test_the_h0_matrix_is_a_semicircular_star_per_orbital():

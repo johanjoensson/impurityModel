@@ -7,15 +7,17 @@ of this is the same on any number of ranks.
 """
 
 import types
+from itertools import pairwise
 
 import numpy as np
 import pytest
 from mpi4py import MPI
 
-from impurityModel.ed import gf_recurrence, node_memory
+from impurityModel.ed import gf_growth_score, gf_recurrence, node_memory
 from impurityModel.ed.gf_convergence import _gf_eval_meshes
+from impurityModel.ed.gf_growth_score import GrowthScorer
 from impurityModel.ed.greens_function import calc_G
-from impurityModel.ed.memory_estimate import reset_memory_warnings
+from impurityModel.ed.memory_estimate import K_OVER_P_ESTIMATE, matrix_need_bytes, reset_memory_warnings
 from impurityModel.ed.node_memory import MemoryLimit
 from impurityModel.test.support.comms import COMMS
 from impurityModel.test.support.gf_chain_fixtures import DELTA, OMEGA, SECTOR, exact_chain_g, run_chain
@@ -100,10 +102,12 @@ def test_a_pruned_unit_fills_its_memory_and_is_exact_on_what_it_kept(rule, limit
 
 @pytest.mark.parametrize("comm", COMMS)
 def test_a_unit_that_is_not_pruned_stops_at_the_first_row_that_does_not_fit(comm):
-    """Its rows are all in the basis: the limit holds exactly this many."""
+    """What fills the memory is the rows of the matrix: those of the basis, and those it reached last."""
     g, keys, info, steps = _run("not pruned", 1500 * ROW, comm)
-    assert info["memory_frozen"] and len(keys) == 1500
-    assert list(np.flatnonzero(steps[:, 1] < steps[:, 2])) == [len(steps) - 1]
+    _before, new, wanted, held = steps.T
+    assert info["memory_frozen"] and 0.6 * 1500 < len(keys) < 1500
+    assert 0.8 * 1500 * ROW <= held.max() <= 1500 * ROW
+    assert list(np.flatnonzero(new < wanted)) == [len(steps) - 1]
     np.testing.assert_allclose(g, exact_chain_g(keys), atol=1e-8)
 
 
@@ -126,3 +130,18 @@ def test_what_is_kept_does_not_depend_on_the_number_of_ranks(rule, limit):
     g, keys, info, _steps = _run(rule, limit, comm if comm.size > 1 else None)
     assert info["memory_frozen"] and keys == one
     np.testing.assert_allclose(g, g_one, atol=1e-9)
+
+
+def test_a_growing_unit_is_priced_with_its_scores():
+    """This is what decides how many units run side by side. The mesh is the smallest that the growth goes on with."""
+    n_dets, n_ranks, fanout, width = 1_000_000, 7, 20.0, 3
+    n_p = int(np.ceil(n_dets / n_ranks))
+    n_k = int(np.ceil(K_OVER_P_ESTIMATE * n_p))
+    scorer = GrowthScorer(np.linspace(-1, 1, gf_growth_score.PT2_MESH_POINTS) + 0.1j, 1e-3, None)
+    scorer.thin()
+    scorer.scored = 1
+    matrix = matrix_need_bytes(n_p, n_k, fanout, n_ranks * n_k, n_ranks, width)
+    need = gf_recurrence.unit_need_bytes
+    assert need(n_dets, n_ranks, fanout, width) == matrix + scorer.bytes_for(n_k, width)
+    needs = [need(n_dets, ranks, fanout, width) for ranks in range(1, 9)]
+    assert all(more > less for more, less in pairwise(needs)), "the ranks of a group share it"

@@ -74,9 +74,7 @@ def test_the_shell_mask_is_the_first_shell_the_guard_kept(monkeypatch, comm, rul
 
 @pytest.mark.parametrize("comm", COMMS)
 def test_the_k_over_p_ratio_is_reported_under_pruning_only(monkeypatch, comm):
-    from impurityModel.test.support.gf_switches import set_gf_switches
 
-    set_gf_switches(monkeypatch, matrix_mode="discovered")
     _G, pruned = _run(monkeypatch, 0.3, "amplitude", comm=comm)
     kept = len(_retained(pruned, comm))
     assert pruned["proxy"].retained_size == kept
@@ -95,9 +93,7 @@ def test_pruned_growth_stays_shallower_than_a_negligible_cut(monkeypatch, comm):
     basis = _seed_basis(cap=np.inf, comm=comm)
     full = _seeds()
     seeds = _redistribute_as_width1(basis, full if comm is None or comm.rank == 0 else None, len(full))
-    from impurityModel.test.support.gf_switches import set_gf_switches
 
-    set_gf_switches(monkeypatch, matrix_mode="discovered")
     knob, opt = {}, {}
     block_Green_sparse(_siam_6(), seeds, basis, DELTA, verbose=False, cap_info=knob, prune_tol=1e-9)
     block_Green_sparse(_siam_6(), seeds, basis, DELTA, verbose=False, cap_info=opt, prune_tol=0.3)
@@ -113,10 +109,7 @@ def test_the_pruned_set_and_depths_do_not_depend_on_the_rank_count(monkeypatch, 
     the serial run's at every rank count (computed in-test), and a second run at this rank count is bit-identical."""
     from mpi4py import MPI
 
-    from impurityModel.test.support.gf_switches import set_gf_switches
-
     comm = MPI.COMM_WORLD
-    set_gf_switches(monkeypatch, matrix_mode="discovered")
     G0, serial = _run(monkeypatch, tol, rule, cap=cap)
     G1, dist = _run(monkeypatch, tol, rule, cap=cap, comm=comm)
     G2, _again = _run(monkeypatch, tol, rule, cap=cap, comm=comm)
@@ -126,13 +119,7 @@ def test_the_pruned_set_and_depths_do_not_depend_on_the_rank_count(monkeypatch, 
     assert np.array_equal(G1, G2)
 
 
-@pytest.mark.parametrize("mode", ["discovered", "retained", "none"])
-def test_every_matrix_mode_reports_its_pruned_growth(monkeypatch, capfd, mode):
-    """The retained and matrix-free modes prune like the discovered one; a replay that prunes in them must say so
-    (a log with no pruned-growth line read as 'the flag was dropped')."""
-    from impurityModel.ed import gf_solvers
-
-    monkeypatch.setattr(gf_solvers, "_MATRIX_MODE", mode)
+def test_a_pruned_growth_is_reported(capfd):
     basis = _seed_basis(cap=np.inf, comm=None)
     full = _seeds()
     seeds = _redistribute_as_width1(basis, full, len(full))

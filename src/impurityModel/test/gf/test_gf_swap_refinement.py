@@ -4,9 +4,13 @@ resolvent of the whole reachable space."""
 import numpy as np
 import pytest
 
+from impurityModel.ed import gf_shift_recycling
+from impurityModel.ed.gf_primitives import SupportDecisions
 from impurityModel.ed.gf_refinement import RefineSpec as _RefineSpec
+from impurityModel.ed.gf_shift_recycling import ShiftedGalerkin
 from impurityModel.ed.gf_solvers import block_Green_sparse
 from impurityModel.ed.greens_function import calc_G
+from impurityModel.ed.node_memory import MemoryLimit
 from impurityModel.test.gf.test_gf_truncation import _redistribute_as_width1
 from impurityModel.test.support.comms import COMMS
 from impurityModel.test.support.gf_oracles import DELTA, OMEGA, _dense_G_on, _seed_basis, _seeds, _siam_6
@@ -36,8 +40,9 @@ def RefineSpec(**kw):
     return _RefineSpec(**kw)
 
 
-def _run(cap, refine=None, comm=None, prune_tol=None):
+def _run(cap, refine=None, comm=None, prune_tol=None, memory=None):
     basis = _seed_basis(cap=cap, comm=comm)
+    basis.memory_limit = memory
     full = _seeds()
     seeds = _redistribute_as_width1(basis, full if comm is None or comm.rank == 0 else None, len(full))
     info = {}
@@ -83,7 +88,33 @@ def test_a_refinement_that_finds_nothing_to_swap_leaves_the_unit_alone(comm):
     g_breadth, _ = _run(17, comm=comm)
     g_ref, info = _run(17, RefineSpec(rounds=3, tol=1e-12, swap=0.4), comm=comm)
     assert info["refine"]["swapped"] == [] and info["refine"]["rounds"] == 0
-    np.testing.assert_allclose(g_ref, g_breadth, atol=1e-10)  # another matvec mode: equal to rounding
+    np.testing.assert_allclose(g_ref, g_breadth, atol=1e-10)  # another matrix: equal to rounding
+
+
+@pytest.mark.parametrize("comm", COMMS)
+def test_a_refinement_whose_scores_do_not_fit_is_declined(comm, monkeypatch):
+    """The unit keeps what it has grown to, and says why. What is asked for is what the scores take."""
+    asked, made = [], []
+
+    def fits(self, comm, need):
+        asked.append(need)
+        return len(asked) == 1  # what it takes to grow; the next question is about the scores
+
+    class Scores(ShiftedGalerkin):
+        def step(self, *args):
+            super().step(*args)
+            made.append(self.nbytes)
+
+    refine = RefineSpec(rounds=1, tol=1e-12, swap=0.4)
+    monkeypatch.setattr(gf_shift_recycling, "ShiftedGalerkin", Scores)
+    _run(10, refine, comm=comm)
+    monkeypatch.setattr(MemoryLimit, "fits", fits)
+    monkeypatch.setattr(SupportDecisions, "memory_for", lambda self, n_new, *more: n_new)
+    g_breadth, _ = _run(10, comm=comm)
+    g, info = _run(10, refine, comm=comm, memory=MemoryLimit(2**62))
+    assert "no memory for its scores" in info["refine"]["declined"] and not info["memory_frozen"]
+    assert len(asked) == 2 and asked[1] == made[0]
+    np.testing.assert_allclose(g, g_breadth, atol=1e-10)
 
 
 def test_no_refinement_without_a_cap_hit():

@@ -28,9 +28,8 @@ import numpy as np
 from mpi4py import MPI
 from scipy.linalg.blas import zgemm as _zgemm
 
-from impurityModel.ed import BlockLanczosCore, config, gf_growth_score
-from impurityModel.ed.basis_transcription import comm_support_filter
-from impurityModel.ed.BlockLanczosCore import apply_and_redistribute, divergence_guard
+from impurityModel.ed import BlockLanczosCore, gf_growth_score
+from impurityModel.ed.BlockLanczosCore import divergence_guard
 from impurityModel.ed.DistributedSparseMatrix import DistributedSparseMatrix
 from impurityModel.ed.gf_convergence import (
     _gf_monitor_tol,
@@ -47,7 +46,7 @@ from impurityModel.ed.gf_primitives import (
     calc_G,
 )
 from impurityModel.ed.ManyBodyUtils import ManyBodyState
-from impurityModel.ed.memory_estimate import K_OVER_P_ESTIMATE, format_bytes, matrix_need_bytes
+from impurityModel.ed.memory_estimate import K_OVER_P_ESTIMATE, matrix_need_bytes
 from impurityModel.ed.node_memory import release_freed_heap
 from impurityModel.ed.stage_timer import stage
 from impurityModel.ed.TSQR import DEFLATE_TOL_SEEDS, spectral_norm, tsqr
@@ -72,9 +71,6 @@ class DiscoveredSupport:
     caps_growth = True
     tracks_support = True
     apply_filter = None
-    #: The matvec mode that actually ran, when it is not the one chosen (a retained unit whose ``P H P`` matrix no
-    #: longer fit at the freeze continues matrix-free).
-    mode_ran = None
 
     def __init__(self, matrix, decisions, eta=None, first_shell_tol=0.0, pt2=False):
         self.matrix = matrix
@@ -146,8 +142,7 @@ for _name, _attr in _FORWARDED.items():
 _WORTH_GROWING = 0.05
 #: How many times its starting basis a unit's ``P`` is priced at when the cap is larger. Measured |P| / seeds: SMO
 #: units 1 and 4 2.2 and 3.3 (cap 4e6, |P| 161k and 409k), SMO cubic heavy units 1.7 (|P| 3.6-4.4M of a 21M cap, which
-#: the factor 10 priced at the cap: every one ran matrix-free and refused the second-order rule); a unit that
-#: outgrows the price stops at the memory limit, reported as such.
+#: a factor 10 would price at the cap); a unit that outgrows the price stops at the memory limit, reported as such.
 GROWTH_PRICE_FACTOR = 4
 
 
@@ -162,48 +157,20 @@ def unit_need_bytes(n_dets, n_ranks, fanout, width):
     return matrix_need_bytes(n_p, n_k, fanout, n_k * n_ranks, n_ranks, width) + scores
 
 
-def choose_matrix_mode(basis, hop, cap, width, memory, report=None, want_discovered=True, refine_shifts=0, pt2=False):
-    """The matvec mode of a unit, decided once and collectively before its first step.
-
-    ``"discovered"`` when ``want_discovered`` (a consumer of the frontier rows: a pruned growth, swap refinement) and
-    the discovered-key matrix is expected to fit (``memory``, a :class:`~impurityModel.ed.node_memory.MemoryLimit`;
-    ``None`` always fits), else ``"retained"``: never ``"none"``, which only the freeze decides, where the ``P H P``
-    matrix is priced against the real ``P`` (``_ApplyEngine._fits_now``).
-
-    The matrix is priced at :data:`GROWTH_PRICE_FACTOR` times the starting basis, or at the cap if that is less: a cap
-    far above anything the unit will reach says nothing about its size. The growth itself is held by what is measured.
-    ``refine_shifts`` (the number of scoring shifts a refinement will accumulate, conjugates included) adds its
-    accumulator's ``2 * shifts * |P| * width`` complex numbers: a unit whose matrix fits without them runs the retained
-    mode, without a refinement. ``pt2`` (the second-order growth rule is asked for) prices it at the starting basis
-    alone: the rule needs the frontier rows, and the unit simply stops growing where the memory is used up.
-
-    ``report`` (a dict) receives what the decision used: ``n_dets``, ``priced_from``, ``fanout`` and the
-    :class:`~impurityModel.ed.node_memory.Room` left. The arguments must be the same on all ranks. **Collective.**
-    """
+def room_to_grow(basis, hop, width):
+    """Whether there is memory for the matrix of ``hop`` on ``basis`` *with* the rows it reaches from there, which a
+    unit needs to grow at all; if not, it stays on its seeds. Without a limit, and with a cap the user has set, which
+    is final, always. Replicated; **collective** when there is a limit."""
     from impurityModel.ed.gf_solvers import mean_fanout
 
-    if memory is None or not want_discovered:
-        return "discovered" if want_discovered else "retained"
+    memory = basis.memory_limit
+    if memory is None or not memory.watched or not memory.enforced:
+        return True
     comm = basis.comm if basis.is_distributed else None
     n_ranks = comm.size if comm is not None else 1
-    fanout = mean_fanout(basis, hop)
-
-    def room_at(n_dets):
-        n_p = int(np.ceil(n_dets / n_ranks))
-        n_k = int(K_OVER_P_ESTIMATE * n_p)
-        need = matrix_need_bytes(n_p, n_k, fanout, n_k * n_ranks, n_ranks, width)
-        return memory.room(comm, need + 2 * refine_shifts * n_p * width * 16)
-
-    seeds = int(basis.size)
-    if pt2:
-        n_dets, priced_from = seeds, "the seeds; it grows until the memory is used up"
-    else:
-        n_dets = max(seeds, int(min(cap, GROWTH_PRICE_FACTOR * seeds)))
-        priced_from = f"{GROWTH_PRICE_FACTOR} x the seeds" if n_dets == GROWTH_PRICE_FACTOR * seeds else "the cap"
-    room = room_at(n_dets)
-    if report is not None:
-        report.update(n_dets=n_dets, priced_from=priced_from, fanout=fanout, room=room)
-    return "discovered" if room.left >= 0 else "retained"
+    n_p = int(np.ceil(basis.size / n_ranks))
+    n_k = int(K_OVER_P_ESTIMATE * n_p)
+    return memory.fits(comm, matrix_need_bytes(n_p, n_k, mean_fanout(basis, hop), n_k * n_ranks, n_ranks, width))
 
 
 def _allreduce(comm, array, op=MPI.SUM):
@@ -464,17 +431,24 @@ class _OutputBuffer:
 
 
 class _MatrixEngine:
-    """Matvec mode ``"discovered"``: ``w = M q`` over every K row, ``grow`` for what admission takes."""
+    """The products of the recurrence: ``w = M q`` over every K row while the support grows, ``grow`` for what admission
+    takes, and ``P H P`` once it is final.
 
-    def __init__(self, matrix, admission):
+    ``frontier_wanted``: somebody reads the rows outside ``P`` after the growth (a refinement). Otherwise they are
+    dropped from the matrix with the first product on the final support: it then scatters only what it keeps."""
+
+    def __init__(self, matrix, admission, frontier_wanted=False):
         self.matrix = matrix
         self.admission = admission
+        self.frontier_wanted = frontier_wanted
         self._out = _OutputBuffer()
 
     def apply(self, block):
         matrix, admission = self.matrix, self.admission
         d = admission.d
         if d.frozen:
+            if matrix.keep_frontier and not self.frontier_wanted:
+                matrix.drop_frontier()  # the P slots stay; replicated, like ``frozen``
             return matrix.matvec(block, rows="P", out=self._out.get(matrix.n_p_local, block.shape[1]))
         w_k = matrix.matvec(block, rows="all")
         if admission.support.scorer is not None:
@@ -496,159 +470,6 @@ class _MatrixEngine:
         return w_p
 
 
-class _FrozenFilter:
-    """The slice of the support-policy protocol ``apply_and_redistribute`` reads, for a frozen ``P``: the apply
-    is filtered to ``P``, the chunks are redistributed, and nothing is decided (the engine projects)."""
-
-    frozen = True
-
-    def __init__(self, basis, keep):
-        self._basis = basis
-        self.apply_filter = keep
-
-    def __getattr__(self, name):  # the basis's own redistribute methods (a test basis has only the scalar one)
-        return getattr(self._basis, name)
-
-    def begin_step(self):
-        pass
-
-    def transport(self, raw):
-        return self._basis.redistribute_block(raw)
-
-    def decide(self, w, cutoff):
-        return w
-
-
-class _ApplyEngine:
-    """Matvec modes ``"retained"`` and ``"none"``: ``w`` is the operator applied to the block and routed to
-    the row owners (the ManyBodyState kernel's matvec), the matrix is only the slot manager of ``P``
-    (``keep_frontier=False``, ``admit_keys``: ``K = P``). ``"retained"`` builds the ``P H P`` columns once,
-    when the support freezes, and runs the frozen recurrence on them; ``"none"`` applies the operator to
-    every block, frozen or not, and projects onto ``P``. The frontier is the applied rows outside ``P``;
-    their ids are row numbers of the applied block."""
-
-    def __init__(self, matrix, admission, hop, basis, retained):
-        self.matrix = matrix
-        self.admission = admission
-        self.hop = hop
-        self.basis = basis
-        self.retained = retained
-        self._built = False
-        self._width = 1  # raised to the block width by apply(); array_operator may run first (restart)
-        self._out = _OutputBuffer()
-        self._filter = None
-        self._n_chunks = int(config.APPLY_ROW_CHUNKS.get() or 1)
-
-    def _applied(self, x):
-        """``H x`` as a ManyBodyState routed to the owners (no cut: the frontier is cut at admission).
-
-        Once the support is frozen the output is read on ``P`` only, so the operator is applied through a filter
-        of ``P`` and never generates the other rows (as the ManyBodyState kernel's frozen support does)."""
-        matrix = self.matrix
-        keys, kslots = matrix.sorted_k()
-        p_slot = matrix.k_to_p_slot()[kslots]
-        amps = np.zeros((matrix.n_k_local, x.shape[1]), dtype=complex)
-        amps[p_slot >= 0] = x[p_slot[p_slot >= 0]]
-        block = ManyBodyState.from_keys_and_amps(keys, amps)
-        redistribute = matrix.comm is not None
-        policy = self.basis
-        if self.admission.d.frozen and redistribute:
-            if self._filter is None:
-                # Collective, entered on the same step by every rank: ``frozen`` is replicated.
-                self._filter = _FrozenFilter(self.basis, comm_support_filter([keys], matrix.comm))
-            policy = self._filter
-        return apply_and_redistribute(self.hop, block, policy, 0.0, redistribute, self._n_chunks if redistribute else 1)
-
-    def _fits_now(self):
-        """Whether the ``P H P`` matrix about to be built fits in the memory that is left at the freeze. Replicated;
-        **collective** when there is a limit."""
-        from impurityModel.ed.gf_solvers import _frozen_matrix_need, mean_fanout
-
-        matrix, d = self.matrix, self.admission.d
-        if d.memory is None:
-            return True
-        n_ranks = matrix.comm.size if matrix.comm is not None else 1
-        fanout = mean_fanout(self.basis, self.hop)
-        need = _frozen_matrix_need(matrix.n_p_local, fanout, int(d.global_count), n_ranks, self._width)
-        return d.memory.fits(matrix.comm, need)
-
-    def array_operator(self, width=None):
-        """``(operator, order)``: the frozen ``P H P`` for the array kernel with its P slots renumbered in key order
-        (``order[i]`` is the old slot now numbered ``i``); ``None`` unless ``"retained"``. Builds the columns.
-        ``width`` is the block width the matrix will be applied to (``_fits_now`` prices the work arrays at it)."""
-        if not self.retained:
-            return None
-        if width is not None:
-            # A restart reaches the freeze at block 0, before any apply() has set the width: price the matrix at
-            # the block width it will actually run, not at 1.
-            self._width = int(width)
-        if not self._fits_now():
-            self.retained = False
-            self.admission.support.mode_ran = "none"
-            return None
-        order = self.matrix.sort_p_slots()
-        if not self._built:
-            self.matrix.build_columns()
-            self._built = True
-        return self.matrix, order
-
-    def _closed_under_h(self):
-        """Whether ``H P`` lies inside ``P``. This mode keeps no frontier (``K = P``), and a block's image says only
-        where *its* support goes, so the question is put to ``H`` applied to every row of ``P`` at once, with
-        random phases (an exact cancellation is then a measure-zero event). Asked only on a step whose own image
-        had no row outside ``P`` on any rank. **Collective**; replicated verdict."""
-        matrix = self.matrix
-        rng = np.random.default_rng(0x5EED + (matrix.comm.rank if matrix.comm is not None else 0))
-        probe = np.exp(2j * np.pi * rng.random((matrix.n_p_local, 1)))
-        probe[~matrix.alive()] = 0.0
-        applied = self._applied(probe)
-        outside = int(np.count_nonzero(matrix.slots_of(applied) < 0))
-        return not int(self.admission.d.allreduce_sum(outside))
-
-    def apply(self, x):
-        matrix, admission = self.matrix, self.admission
-        d = admission.d
-        self._width = x.shape[1]
-        if d.frozen and self.retained and not self._built and not self._fits_now():
-            # The reort-on path never reaches array_operator, so the freeze re-pricing happens here (collective:
-            # every rank gets here on the same step, ``frozen`` being replicated).
-            self.retained = False
-            admission.support.mode_ran = "none"
-        if d.frozen and self.retained:
-            if not self._built:
-                matrix.build_columns()
-                self._built = True
-            return matrix.matvec(x, rows="P", out=self._out.get(matrix.n_p_local, x.shape[1]))
-        with stage("grow_apply"):
-            applied = self._applied(x)
-        with stage("grow_keys"):
-            amps = np.asarray(applied)
-            kslots = matrix.slots_of(applied)
-        in_p = kslots >= 0
-        k_to_p = matrix.k_to_p_slot()
-        w_p = np.zeros((matrix.n_p_local, x.shape[1]), dtype=complex)
-        in_rows = np.flatnonzero(in_p)
-        p_slot = k_to_p[kslots[in_rows]]
-        live = p_slot >= 0
-        w_p[p_slot[live]] = amps[in_rows[live]]
-        if d.frozen:
-            return w_p
-        f_ids = np.flatnonzero(~in_p)
-        if not int(d.allreduce_sum(len(f_ids))) and self._closed_under_h():
-            d.freeze_closed()
-            return w_p
-        with stage("decide"):
-            ids = admission.decide(f_ids, amps[f_ids], lambda sel: [applied.key_at(int(i)) for i in sel])
-        if int(d.allreduce_sum(len(ids))):
-            new = matrix.admit_keys([applied.key_at(int(i)) for i in ids])
-            w_new = np.zeros((matrix.n_p_local, x.shape[1]), dtype=complex)
-            w_new[: w_p.shape[0]] = w_p
-            rows = applied.find_rows_packed(matrix.keys_of(matrix.p_to_k_slot()[new]).flat, matrix.cps)
-            w_new[new] = amps[rows]
-            w_p = w_new
-        return w_p
-
-
 def _global_k_and_p(matrix, comm):
     """Global ``(|K|, |P| live)`` of ``matrix``. **Collective** on a distributed ``comm``."""
     sizes = np.array([matrix.n_k_local, matrix.n_alive_local], dtype=np.int64)
@@ -667,73 +488,13 @@ def _arm_plateau(converged):
         arm()
 
 
-def _continue_on_array_kernel(
-    operator, comm, converged, alphas, betas, widths, blocks, deflate_tol, stage_name, local_reort=None
-):
-    """The recurrence carried on by the array kernel (``BlockLanczosCore.block_lanczos``) over the frozen
-    ``P H P`` ``operator``, from the blocks ``[x_prev, x]`` (``x_prev`` ``None`` on the first step; the list is
-    emptied) the growth loop stopped at: what the frozen continuation of the ManyBodyState kernel has always
-    run. ``local_reort`` is forwarded to the kernel. Returns what :func:`block_lanczos_discovered` does."""
-    from impurityModel.ed.BlockLanczosCore import block_lanczos
-    from impurityModel.ed.gf_solvers import _csr_continue_budget
-
-    start = len(alphas)
-    n_dim = operator.shape[0]
-    x_prev, x = blocks
-    blocks.clear()
-    tail = (np.zeros(x.shape, dtype=complex) if x_prev is None else x_prev, x)
-    x_prev = x = None
-    alphas, betas, widths = np.array(alphas), np.array(betas), list(widths)
-    n_before = sum(widths)  # vectors built before the hand-off, on a support that was still growing: not counted
-
-    def blocks_left():
-        # The budget is in *vectors* of the space left, spent at the width the recurrence has now: blocks of
-        # width p reach n_dim after n_dim / p of them, not n_dim (which ran 5x |P| vectors at width 5).
-        rem = max(n_dim - (sum(widths) - n_before), 1)
-        return max(1, -(-rem // max(int(widths[len(widths) - 1]) if widths else 1, 1)))
-
-    budget = min(_csr_continue_budget(start), blocks_left())
-    while True:
-        with stage(stage_name):
-            alphas, betas, last_q, widths, status, tail = block_lanczos(
-                psi0=None,
-                h_op=operator,
-                converged=converged,
-                reort=False,
-                store_krylov=False,
-                verbose=False,
-                comm=comm,
-                alphas_init=alphas,
-                betas_init=betas,
-                tail=tail,
-                block_widths_init=widths,
-                max_iter=budget,
-                return_widths=True,
-                return_status=True,
-                return_tail=True,
-                deflate_tol=deflate_tol,
-                local_reort=local_reort,
-            )
-        if status != "max_iter":
-            break
-        if krylov_exhausted(sum(widths) - n_before, n_dim):
-            # |P| vectors without the kernel finding an invariant subspace or the monitor's tolerance: at reort
-            # off the space is used up and only ghosts follow. NOT "invariant_subspace":
-            # that would claim the continued fraction is exact, which an unreorthogonalized run cannot. ``widths``
-            # and ``n_dim`` are replicated, so every rank reaches the same verdict.
-            status = "exhausted"
-            break
-        budget = min(2 * budget, blocks_left())
-    return alphas, betas, widths, status, last_q
-
-
 def block_lanczos_discovered(
     matrix,
     support,
     q0,
     converged,
     *,
-    engine=None,
+    frontier_wanted=False,
     slater_weight_min=0.0,
     verbose=False,
     deflate_tol=-1.0,
@@ -770,12 +531,12 @@ def block_lanczos_discovered(
     ``"frozen"`` on the first block after the support froze (the cap or the memory guard), provided it returns true:
     the caller restarts from the seeds on the frozen ``P`` anyway, so the frozen continuation of the growth would be
     discarded. A run that starts frozen (a restart, a rerun) never stops this way. The caller **must** run that restart.
-    ``local_reort`` (``None``: :data:`~impurityModel.ed.BlockLanczosCore.LOCAL_REORT`) is forwarded to every step, the
-    array-kernel continuation included; it is moot with ``reort``.
+    ``local_reort`` (``None``: :data:`~impurityModel.ed.BlockLanczosCore.LOCAL_REORT`) is forwarded to every step; it is
+    moot with ``reort``. ``frontier_wanted``: see :class:`_MatrixEngine`.
     """
     comm = matrix.comm
     admission = _Admission(support, slater_weight_min)
-    engine = _MatrixEngine(matrix, admission) if engine is None else engine(matrix, admission)
+    engine = _MatrixEngine(matrix, admission, frontier_wanted)
     d = support.decisions
     n = q0.shape[1]
     alphas = np.zeros((16, n, n), dtype=complex)
@@ -810,34 +571,11 @@ def block_lanczos_discovered(
             status = "frozen_small"
             break
         if stop_at_freeze is not None and d.frozen and not frozen_on_entry and stop_at_freeze():
-            # ``d.frozen`` is replicated, so every rank leaves on the same block, before the frozen continuation (and
-            # its array-kernel handoff) that the restart would throw away: on LMO unit 5 that continuation was 2,066
-            # blocks after a freeze at block 3, repeated by a 2,080-block restart.
+            # ``d.frozen`` is replicated, so every rank leaves on the same block, before the frozen continuation that
+            # the restart would throw away: on LMO unit 5 that continuation was 2,066 blocks after a freeze at block
+            # 3, repeated by a 2,080-block restart.
             status = "frozen"
             break
-        if d.frozen and not reort and hasattr(engine, "array_operator"):
-            handed = engine.array_operator(n_curr)
-            if handed is not None:
-                operator, order = handed
-                n_rows = x.shape[0]
-                # The blocks travel in a list the callee empties, and this frame lets go of its own: the
-                # kernel runs with one copy of each, not two.
-                blocks = [None if x_prev is None else _pad_rows(x_prev, n_rows)[order], x[order]]
-                x = x_prev = None
-                if shifted is None:
-                    _arm_plateau(converged)
-                return _continue_on_array_kernel(
-                    operator,
-                    comm,
-                    converged,
-                    alphas[:it],
-                    betas[:it],
-                    widths,
-                    blocks,
-                    deflate_tol,
-                    "frozen_kernel",
-                    local_reort=local_reort,
-                )
         diag = {}
         alpha, x_next, beta, k = lanczos_step(
             engine.apply,
@@ -962,8 +700,9 @@ def block_lanczos_discovered(
         # guard (the shifted ``exhausted`` flag reports it).
         if d.frozen and not reort and krylov_exhausted(n_vectors - n_curr, d.global_count):
             # Frozen P, no reorthogonalization, |P| vectors spent and the monitor still not satisfied: the run is
-            # past |P| vectors it only re-finds ghosts. ``n_vectors`` and ``d.global_count`` are replicated (see
-            # _continue_on_array_kernel).
+            # past |P| vectors it only re-finds ghosts. NOT "invariant_subspace": that would claim the continued
+            # fraction is exact, which an unreorthogonalized run cannot. ``n_vectors`` and ``d.global_count`` are
+            # replicated, so every rank reaches the same verdict.
             status = "exhausted"
             if shifted is not None:
                 shifted.exhausted = True
@@ -988,13 +727,13 @@ def start_discovered(
     *,
     eta=None,
     first_shell_tol=0.0,
-    mode="discovered",
+    grows=True,
     pt2=False,
 ):
     """The matrix, the support and the seed block on ``P0 = basis``.
 
-    Admits every determinant of ``basis`` (a ``grow`` of its local keys; ``admit_keys``, with no operator
-    application, in the ``"retained"`` and ``"none"`` modes) and returns
+    Admits every determinant of ``basis`` and, unless it ``grows`` (:func:`room_to_grow`), builds ``P H P`` on them, the
+    smallest matrix there is to run on, with the support final: stopped by the memory. Returns
     ``(matrix, support, q0)`` with ``q0`` the seed block ``psi_dense_local`` (rows in ``basis.local_basis``
     order) permuted to the matrix's P-slot order. The support grows to at most ``cap`` determinants and keeps to
     ``basis.memory_limit``. **Collective.**
@@ -1003,16 +742,16 @@ def start_discovered(
     cps = (basis.n_bytes + 7) // 8
     # While the basis grows, only products over all of K are needed: the columns can wait, and whoever asks for memory
     # counts them (``_Admission._scores_and_columns``).
-    matrix = DistributedSparseMatrix(
-        hop, cps, comm, keep_frontier=(mode == "discovered"), plan_width=psi_dense_local.shape[1]
-    )
+    matrix = DistributedSparseMatrix(hop, cps, comm, keep_frontier=grows, plan_width=psi_dense_local.shape[1])
     decisions = SupportDecisions(comm, cap, int(basis.size), memory=basis.memory_limit)
     support = DiscoveredSupport(matrix, decisions, eta=eta, first_shell_tol=first_shell_tol, pt2=pt2)
     seeds = basis.packed_keys()
-    if mode == "discovered":
+    if grows:
         matrix.grow(seeds)
     else:
         matrix.admit_keys(seeds)
+        matrix.build_columns()
+        decisions.freeze_on_memory()
     return matrix, support, _seed_block_on_final_slots(matrix, seeds, np.asarray(psi_dense_local, dtype=complex))
 
 
@@ -1112,7 +851,6 @@ def block_Green_discovered(
     cap_info=None,
     eval_meshes=None,
     info=None,
-    matrix_mode="auto",
     prune_tol=None,
     first_shell_tol=None,
     pt2_tol=None,
@@ -1121,17 +859,11 @@ def block_Green_discovered(
     """One block of the Green's function from the recurrence on a discovered-key matrix.
 
     The counterpart of ``gf_solvers.block_Green_sparse`` with the same arguments and return value
-    ``(alphas, betas, r)``; ``cap_info`` additionally gets ``engine`` (the matvec mode that ran:
-    ``"discovered"``, ``"retained"`` or ``"none"``) and ``matrix`` (the :class:`DistributedSparseMatrix` in the
-    ``"discovered"`` mode, else ``None``; never put it in ``cap_stats``). A swap
-    refinement (``refine``) reads the discovered frontier, which is what ``"auto"`` needs the
-    ``"discovered"`` mode for: without one it takes the cheaper ``"retained"`` mode (the frozen phase then runs on
-    the array kernel over ``P H P``). ``matrix_mode`` picks the matvec: the discovered-key matrix, the operator
-    applied each step with the ``P H P`` matrix built at the freeze (``"retained"``), or the operator applied
-    every block (``"none"``). ``prune_tol`` / ``first_shell_tol`` (``None``: off / whole) are the pruned growth's
+    ``(alphas, betas, r)``; ``cap_info`` additionally gets ``matrix``, the :class:`DistributedSparseMatrix` it ended on
+    (never put it in ``cap_stats``). ``prune_tol`` / ``first_shell_tol`` (``None``: off / whole) are the pruned growth's
     cut and its first-shell cut. ``refine`` (a :class:`~impurityModel.ed.gf_refinement.RefineSpec` with ``rounds > 0``)
     swaps the least important retained determinants of a unit the cap froze for the most important discovered ones
-    (``"discovered"`` mode only; the record lands in ``cap_info["refine"]``). The determinant cap is
+    (the record lands in ``cap_info["refine"]``). The determinant cap is
     ``basis.truncation_threshold`` and the memory the unit keeps to is ``basis.memory_limit``; ``prune_tol > 0`` turns
     on importance pruning; ``pt2_tol`` (``None``: off) is the
     second-order rule that replaces it (``doc/plans/pt2_growth_rule.md``). A frontier row is admitted when one block's
@@ -1153,9 +885,6 @@ def block_Green_discovered(
         cap_info["cap_hit"] = False
         cap_info["retained_size"] = None
         cap_info["proxy"] = None
-        cap_info["engine"] = "none"
-        cap_info["csr_fallback"] = False
-        cap_info["csr_seconds"] = 0.0
         cap_info["passes"] = None
         cap_info["matrix"] = None
     if len(basis) == 0 or n == 0:
@@ -1179,60 +908,17 @@ def block_Green_discovered(
     if first_shell_tol is None:
         first_shell_tol = 0.0
     resolved_reort = False if reort is None else bool(reort)
-    if matrix_mode not in ("auto", "discovered", "retained", "none"):
-        raise ValueError(f"matrix_mode must be 'auto', 'discovered', 'retained' or 'none', got {matrix_mode!r}")
-    # The second-order rule needs a real-frequency window to score over and the discovered matrix (its frontier rows,
-    # ``H_ff`` and ``H X`` over every K row). A unit that cannot have them grows by the amplitude rule at its
-    # default, said in one line. Every input is replicated, so every rank takes the same branch.
+    # The second-order rule needs a real-frequency window to score over. A unit without one grows by the amplitude rule
+    # at its default, said in one line. Every input is replicated, so every rank takes the same branch.
     pt2_asked = pt2_tol > 0.0
     pt2_zs, pt2_why = (None, None)
-
-    def _fall_back(why):
-        nonlocal pt2_zs, pt2_why, prune_tol
-        from impurityModel.ed.options import DEFAULT_GF_PRUNE_TOL
-
-        pt2_zs, pt2_why, prune_tol = None, why, DEFAULT_GF_PRUNE_TOL
-
     if pt2_asked:
-        pt2_zs, why = pt2_mesh(eval_meshes)
+        pt2_zs, pt2_why = pt2_mesh(eval_meshes)
         if pt2_zs is None:
-            _fall_back(why)
-        elif matrix_mode in ("retained", "none"):
-            _fall_back(f"matrix mode {matrix_mode} was forced")
+            from impurityModel.ed.options import DEFAULT_GF_PRUNE_TOL
 
-    def _choose(pt2_on):
-        report: dict = {}
-        refine_on = refine is not None and refine.rounds > 0
-        mode = choose_matrix_mode(
-            basis,
-            hOp,
-            cap,
-            len(psi_arr),
-            basis.memory_limit,
-            report,
-            # A pruned unit grows on the discovered-key matrix whether or not it refines: stored growth blocks cost
-            # a fraction of matrix-free ones (NiO unit 3 at 6 ranks: 40 s against 287 s of growth).
-            pt2_on or prune_tol > 0.0 or (refine is not None and refine.rounds > 0 and bool(refine.shifts)),
-            # Upper bound of len(ScoringPlan.accumulator_shifts): need_y is decided later, from the seeds.
-            (2 * (len(refine.shifts) + (len(refine.checks) if refine.verify else 0)) if refine_on else 0),
-            pt2=pt2_on,
-            # The second-order scores are not priced here: they take |K| x the mesh, and |K| is known at the first
-            # decision (``_Admission._memory_for``); a guessed |K| at the cap refused every SMO unit.
-        )
-        return mode, report
-
-    if matrix_mode == "auto":
-        matrix_mode, report = _choose(pt2_zs is not None)
-        if pt2_zs is not None and matrix_mode != "discovered":
-            _fall_back("the discovered matrix did not fit")
-            matrix_mode, report = _choose(False)
-        if verbose and rank == 0 and report:
-            print(
-                f"GF matvec mode {matrix_mode}: with the matrix of {report['n_dets']:,} determinants "
-                f"({report['priced_from']}), {report['fanout']:.1f} elements each, a rank would hold "
-                f"{format_bytes(report['room'].held)} and may hold {format_bytes(report['room'].limit)}.",
-                flush=True,
-            )
+            prune_tol = DEFAULT_GF_PRUNE_TOL
+    grows = room_to_grow(basis, hOp, n)
     if pt2_asked and pt2_zs is None and cap_info is not None:
         cap_info["pt2"] = {"declined": pt2_why}
     if pt2_asked and pt2_zs is None and verbose and rank == 0:
@@ -1248,22 +934,19 @@ def block_Green_discovered(
         cap,
         eta=prune_tol if prune_tol > 0.0 else None,
         first_shell_tol=first_shell_tol if prune_tol > 0.0 else 0.0,
-        mode=matrix_mode,
+        grows=grows,
         pt2=pt2_zs is not None,
     )
     pt2_scorer = None
     if pt2_zs is not None:
         pt2_scorer = support.scorer = GrowthScorer(pt2_zs, pt2_tol, comm)
         pt2_scorer.n_start = support.retained_size
-    engine = (
-        None if matrix_mode == "discovered" else lambda m, a: _ApplyEngine(m, a, hOp, basis, matrix_mode == "retained")
-    )
     t0 = time.perf_counter()
     n_seed = support.retained_size
     # The seeds' P slots, for a restart on the final P: a pruned unit restarts, and so may a small one (the exact
     # reorthogonalized run), which a seed set above GF_FULL_REORT_MAX can never become.
     seed_keys = matrix.p_keys() if support.prunes or full_reort_fits(n_seed) else None
-    refining = refine is not None and refine.rounds > 0 and matrix_mode == "discovered"
+    refining = refine is not None and refine.rounds > 0
     seeds_initial = (matrix.p_keys(), q0.copy()) if refining else None
     operator_real = all(np.imag(amp) == 0 for _term, amp in hOp.items())  # replicated: every rank holds hOp
     plan, acc = None, None
@@ -1289,7 +972,7 @@ def block_Green_discovered(
         slater_weight_min=slaterWeightMin,
         deflate_tol=DEFLATE_TOL_SEEDS,
         reort=resolved_reort,
-        engine=engine,
+        frontier_wanted=refining,
         max_blocks=_GROWTH_MAX_BLOCKS,
         small_exact=not resolved_reort,
         # The restart below is certain once a pruned growth froze on a support larger than the seeds'
@@ -1309,21 +992,8 @@ def block_Green_discovered(
     # froze) and the restart on the final P. Rank-local clocks; the caller reports rank 0's.
     passes = {"growth_blocks": len(widths), "growth_seconds": time.perf_counter() - t0, "growth_stop": growth_status}
     passes.update(restart_blocks=0, restart_seconds=0.0)
-    if (
-        refine is not None
-        and refine.rounds > 0
-        and (
-            (support.cap_hit and not (refining and not support.memory_frozen))
-            # a pruned unit below its cap that runs on another matrix mode: its refinement (grow mode) cannot start
-            or (support.prunes and not support.cap_hit and not refining)
-        )
-    ):
-        why = (
-            f"matrix mode {matrix_mode} (the discovered matrix and the scoring accumulator did not fit, or the mode "
-            "was forced)"
-            if matrix_mode != "discovered"
-            else ("the memory was used up" if support.memory_frozen else "the growth ended below the cap")
-        )
+    if refining and support.memory_frozen:
+        why = "the memory was used up"
         if cap_info is not None:
             cap_info["refine"] = {"declined": f"not attempted: {why}", "rounds": 0, "swapped": [], "gain": []}
         if verbose and rank == 0:
@@ -1375,6 +1045,12 @@ def block_Green_discovered(
         # Only the accumulator's growth: what there is of it is held already (it is freed after the admission).
         return memory.fits(comm, after - before + n_shifts * add * len(psi_arr) * 16)
 
+    def _scores_fit(n_shifts):
+        """Whether there is room for the two blocks that a refinement keeps for each of its shifts. Replicated;
+        **collective** when there is a limit."""
+        memory = support.decisions.memory
+        return memory is None or memory.fits(comm, 2 * n_shifts * matrix.n_p_local * q0.shape[1] * 16)
+
     if refining and (support.cap_hit or grow_room is not None) and not support.memory_frozen:
         matrix.store_columns()  # the refinement reads them, on some paths before any product
         from impurityModel.ed.gf_refinement import STOPPED_AT_THE_CAP, STOPPED_BY_MEMORY, scoring_plan
@@ -1395,6 +1071,13 @@ def block_Green_discovered(
         elif grow_room is None and not _swappable_gate():
             plan = None
             _decline_nothing_swappable()
+        elif not _scores_fit(len(plan.accumulator_shifts)):
+            plan = None
+            why = "there is no memory for its scores"
+            if cap_info is not None:
+                cap_info["refine"] = {"declined": why, "rounds": 0, "swapped": [], "gain": []}
+            if verbose and rank == 0:
+                print(f"GF refinement declined: {why}", flush=True)
         else:
             acc = ShiftedGalerkin(plan.accumulator_shifts, matrix.n_p_local)
     # A small frozen support is solved exactly: a reorthogonalized restart from the seeds, which ends on a genuine
@@ -1414,10 +1097,9 @@ def block_Green_discovered(
     if _needs_restart(support, n_seed) or acc is not None or exact:
         # A row the cut deferred can enter a later step, so the recurrence above ran on a support that grew under
         # it. Restart from the seeds on the final P, which is then the exact resolvent of P H P (what the banned
-        # rule of the ManyBodyState kernel got by never admitting a row twice). A unit the cap froze has had its P
-        # slots renumbered in key order for the handoff, so the seed block follows its keys. A refining unit
+        # rule of the ManyBodyState kernel got by never admitting a row twice). A refining unit
         # restarts too: the scoring solutions are accumulated on that run, which is on the final P.
-        if matrix_mode == "discovered" and acc is None:
+        if matrix.keep_frontier and acc is None:
             # Only a refinement reads the rows outside P after the growth, and none follows (``acc`` is replicated):
             # drop them, so the restart's matvec scatters the P H P entries alone. Measured on SMO unit 12, the
             # frontier's entries and their K -> P lookups were most of a restart block. ``k_sizes`` keeps the
@@ -1441,7 +1123,7 @@ def block_Green_discovered(
             slater_weight_min=slaterWeightMin,
             deflate_tol=DEFLATE_TOL_SEEDS,
             reort=resolved_reort or exact,
-            engine=engine,
+            frontier_wanted=refining,
             shifted=acc,
             shifted_rtol=None if plan is None else plan.stop_rtol,
             # Reorthogonalized, |P| vectors span the space (width >= 1): two more blocks see the breakdown.
@@ -1473,7 +1155,7 @@ def block_Green_discovered(
                 slater_weight_min=slaterWeightMin,
                 deflate_tol=DEFLATE_TOL_SEEDS,
                 reort=resolved_reort or full_reort_fits(int(n_live[0])),
-                engine=engine,
+                frontier_wanted=True,
                 shifted=shifted,
                 shifted_rtol=shifted_rtol,
                 score_only=score_only,
@@ -1531,20 +1213,11 @@ def block_Green_discovered(
             converged_flag, delta_min, last_dg, plateau_cell[0] = monitor_state
         if verbose and rank == 0:
             print(_refine_line(outcome.record), flush=True)
-    seconds = time.perf_counter() - t0
     if status in ("converged", "invariant_subspace"):
         converged_flag[0] = True
     if (support.cap_hit or support.closed) and verbose and rank == 0:
         print(support.freeze_message(), flush=True)
     k_over_p = float("nan")
-    # The retained and matrix-free modes prune too (the cut is in the policy), but they hold no K store to size.
-    if (support.prunes or support.mode_ran == "none") and matrix_mode != "discovered" and verbose and rank == 0:
-        # The fall-back to matrix-free applies is a silent slowdown otherwise: say it, pruned or not.
-        print(
-            f"GF {'pruned growth' if support.prunes else 'growth'}: |P| = {support.retained_size:,}, "
-            f"matrix mode {support.mode_ran or matrix_mode}, admitted per depth {support.depth_histogram()}",
-            flush=True,
-        )
     if pt2_scorer is not None and pt2_scorer.declined is not None:
         if cap_info is not None:
             cap_info["pt2"] = {"declined": pt2_scorer.declined}
@@ -1593,9 +1266,9 @@ def block_Green_discovered(
                 f"growth ended by {'closure under H' if why_stop == 'closed' else why_stop}",
                 flush=True,
             )
-    if matrix_mode == "discovered" and support.prunes:
+    if grows and support.prunes:
         # A deferred row stays in K, so under pruning |K|/|P| is unbounded in principle: report it. The sums are
-        # collective and the branch is replicated (mode and pruning are), never gated on the verbose rank.
+        # collective and the branch is replicated, never gated on the verbose rank.
         # Measured before the restart dropped the rows outside P, when it did (``k_sizes`` is replicated).
         sizes = k_sizes if k_sizes is not None else _global_k_and_p(matrix, comm)
         k_over_p = float(sizes[0]) / max(float(sizes[1]), 1.0)
@@ -1611,13 +1284,9 @@ def block_Green_discovered(
         cap_info["memory_frozen"] = support.memory_frozen
         cap_info["closed"] = support.closed  # the support is the whole space H reaches (final, not cap-bound)
         cap_info["proxy"] = support
-        cap_info["engine"] = support.mode_ran or matrix_mode
         cap_info["status"] = "plateau" if status == "converged" and plateau_cell[0][0] else status
         cap_info["n_vectors"] = int(sum(widths))  # Krylov vectors the final recurrence produced
-        cap_info["matrix"] = matrix if matrix_mode == "discovered" else None
-        # Whether the frozen recurrence ran on a stored matrix (``csr_seconds`` is then the unit's recurrence wall).
-        cap_info["csr_fallback"] = bool(support.decisions.frozen and cap_info["engine"] != "none")
-        cap_info["csr_seconds"] = seconds
+        cap_info["matrix"] = matrix
         cap_info["passes"] = passes
         if pt2_asked:
             # Plain words for the per-unit summary, the one line every unit gets on rank 0's output (the unit's own
