@@ -378,10 +378,12 @@ class ClassPenalty:
 
 
 def class_weight(plan, cls, basis, psis):
-    """Fraction of the state's seed weight that lies inside ``cls``'s span (collective)."""
-    (state,) = psis.select([0]).to_states() if psis.width > 1 else psis.to_states()
-    local = {tuple(int(c) for c in det): complex(row[0]) for det, row in state.items()}
-    vec = np.array([local.get(det, 0.0) for det in plan.seed], dtype=complex)
+    """Fraction of the seed weight of the first state of ``psis`` that lies inside ``cls``'s span (collective)."""
+    words = basis.chunks_per_state
+    rows = psis.find_rows_packed(np.array(plan.seed, dtype=np.uint64).reshape(-1), words)
+    here = rows < len(psis)
+    vec = np.zeros(len(plan.seed), dtype=complex)
+    vec[here] = np.asarray(psis).reshape(len(psis), psis.width)[rows[here], 0]
     comm = _comm_of(basis)
     if comm is not None:
         comm.Allreduce(MPI.IN_PLACE, vec, op=MPI.SUM)
