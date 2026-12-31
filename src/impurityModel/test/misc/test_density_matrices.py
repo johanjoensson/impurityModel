@@ -12,9 +12,12 @@ import numpy as np
 import pytest
 from mpi4py import MPI
 
-from impurityModel.ed.density_matrices import _group_rows, build_density_matrices, occupation_moments, occupations
+from impurityModel.ed import density_matrices, node_memory
+from impurityModel.ed.density_matrices import build_density_matrices, group_rows, occupation_moments, occupations
 from impurityModel.ed.ManyBodyUtils import ManyBodyState, SlaterDeterminant
 from impurityModel.ed.mpi_comm import graph_alltoall_block
+from impurityModel.ed.node_memory import MemoryLimit
+from impurityModel.test.support.memory import resident_peak
 from impurityModel.test.support.reference_density_matrices import reference_density_matrices
 
 N_ORB = 11  # two bytes: signs and bit order across a byte boundary
@@ -169,27 +172,82 @@ def test_occupation_moments_are_the_first_two_moments_of_the_subset_popcount(mod
     np.testing.assert_allclose(occupations(basis, psis, subset).sum(axis=1), n1, atol=1e-12)
 
 
-@pytest.mark.parametrize("nbytes", [1, 5, 8, 9, 14, 17])
-def test_group_rows_is_the_partition_of_equal_rows(nbytes):
-    """Equal rows share an id and different rows never do, for widths on and off a uint64 word boundary.
-
-    Rows differ only in their *last* byte as often as in their first, so a comparison that drops the padded
-    tail word (or the first word) merges distinct keys.
-    """
-    rng = np.random.default_rng(nbytes)
-    base = rng.integers(0, 256, size=(40, nbytes), dtype=np.uint8)
-    base[1::4] = base[0::4]
-    base[1::4, nbytes - 1] ^= 1  # a twin that differs in the last byte only
-    base[2::4] = base[0::4]
-    base[2::4, 0] ^= 1  # ... and one that differs in the first byte only
-    keys = base[rng.integers(0, len(base), 500)]
-    group = _group_rows(keys)
-    _, expected = np.unique(keys, axis=0, return_inverse=True)
-    expected = np.asarray(expected).reshape(-1)
-    assert group.max() + 1 == expected.max() + 1
-    pairs = np.unique(np.stack([group, expected], axis=1), axis=0)
-    assert len(pairs) == group.max() + 1  # a bijection between the two numberings
+@pytest.mark.parametrize("words", [1, 2, 3])
+def test_group_rows_is_the_partition_of_equal_rows(words):
+    """Equal rows share an id and different rows never do. Some differ only in their last bit, some in their first."""
+    rng = np.random.default_rng(words)
+    base = rng.integers(0, 2**64, size=(40, words), dtype=np.uint64)
+    base[1::4] = base[2::4] = base[0::4]
+    base[1::4, words - 1] ^= np.uint64(1)
+    base[2::4, 0] ^= np.uint64(1 << 63)
+    rows = base[rng.integers(0, len(base), 500)]
+    group = group_rows(rows)
+    _, expected = np.unique(rows, axis=0, return_inverse=True)
+    np.testing.assert_array_equal(group, np.asarray(expected).reshape(-1))  # both in the order of the sorted rows
 
 
 def test_group_rows_of_no_rows_is_empty():
-    assert _group_rows(np.zeros((0, 3), dtype=np.uint8)).shape == (0,)
+    assert group_rows(np.zeros((0, 3), dtype=np.uint64)).shape == (0,)
+
+
+def _many_determinants(n_dets, width, n_orb=100, n_el=40):
+    """``n_dets`` determinants with random amplitudes, on one rank."""
+    rng = np.random.default_rng(5)
+    chosen = np.argsort(rng.random((n_dets, n_orb)), axis=1)[:, :n_el]
+    bits = np.zeros((n_dets, 128), dtype=np.uint8)
+    np.put_along_axis(bits, chosen, 1, axis=1)
+    keys = [SlaterDeterminant.from_bytes(row.tobytes()) for row in np.packbits(bits, axis=1)]
+    block = ManyBodyState.from_keys(keys)
+    amps = rng.standard_normal((n_dets, width)) + 1j * rng.standard_normal((n_dets, width))
+    return _FakeBasis(None, n_orb), ManyBodyState.from_keys_and_amps(block, amps)
+
+
+def test_occupied_reads_the_determinants_as_they_are():
+    _basis, block = _many_determinants(50, 1)
+    bits = density_matrices.occupied(density_matrices.key_words(block, 100), 100)
+    for row, det in zip(bits, block.keys()):
+        as_bytes = bytes(det.to_bytearray())
+        assert row.tolist() == [as_bytes[i // 8] >> (7 - i % 8) & 1 for i in range(100)]
+
+
+def test_the_determinants_may_be_unpacked_a_few_at_a_time(monkeypatch):
+    basis = _FakeBasis(None)
+    dets, amps = _global_states(3, n_dets=200)  # of 330: most of them are one hop from many others
+    block = ManyBodyState.from_states([ManyBodyState({_det(d): a for d, a in zip(dets, column)}) for column in amps.T])
+
+    def measured(rounds):
+        rho = build_density_matrices(basis, block, rounds=rounds)
+        return rho, occupations(basis, block), occupation_moments(basis, block, [1, 10])
+
+    everything = measured(1)
+    monkeypatch.setattr(density_matrices, "_ROWS_AT_ONCE", 7)
+    for whole, pieces in zip(everything, measured(5)):
+        np.testing.assert_allclose(pieces, whole, atol=1e-10)
+
+
+def test_the_density_matrices_take_no_more_memory_than_there_is(monkeypatch):
+    """They took up to 31 kB for a determinant, where the solve before them needs 2 kB. In a container of 1 GiB that
+    killed a NiO calculation after its ground state was found."""
+    basis, block = _many_determinants(20_000, 4)
+    build_density_matrices(basis, block)  # the libraries take their own memory once
+    taken = []
+    for room in (8 * 2**20, 64 * 2**20):
+        monkeypatch.setattr(
+            density_matrices, "settle_memory_limit", lambda comm, room=room: MemoryLimit(0, growth=4 * room)
+        )
+        _rho, peak = resident_peak(lambda: build_density_matrices(basis, block))
+        taken.append(peak)
+        assert peak < 1.5 * room + 12 * 2**20
+    assert taken[0] < 0.5 * taken[1]
+
+
+@pytest.mark.mpi
+def test_every_rank_works_with_the_same_amount_of_memory(monkeypatch):
+    """The number of rounds, each of them collective, depends on it."""
+    comm = MPI.COMM_WORLD
+    monkeypatch.setattr(node_memory, "node_available_bytes", lambda: (1 + comm.rank) * 2**24 * comm.size)
+    monkeypatch.setenv("MEMORY_FRACTION", "0.5")
+    found = comm.allgather(density_matrices.work_bytes(comm))
+    assert len(set(found)) == 1 and 0 < found[0] <= 2**24 // 8 * comm.size
+    monkeypatch.setattr(node_memory, "node_available_bytes", lambda: 2**50)
+    assert density_matrices.work_bytes(comm) == 256 * 2**20

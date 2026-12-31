@@ -441,6 +441,26 @@ def routed_index_lookup(keys, chunks_per_state, resolve, comm):
     return result
 
 
+def exchange_rows(comm, send_counts, *arrays):
+    """Send rows of several arrays to the ranks that are to have them, and return the received arrays.
+
+    The rows of each array are ordered by destination, ``send_counts[r]`` of them for rank ``r``, and arrive ordered by
+    the rank they come from, in the order they had there. The arrays need one length, not one type or row shape. For
+    data that goes from every rank to about every other, as what is spread by a hash does. **Collective on** ``comm``.
+    """
+    send_counts = np.asarray(send_counts, dtype=np.int64)
+    recv_counts = np.empty(comm.size, dtype=np.int64)
+    comm.Alltoall(send_counts, recv_counts)
+    received = []
+    for array in map(np.ascontiguousarray, arrays):
+        out = np.empty((int(recv_counts.sum()), *array.shape[1:]), dtype=array.dtype)
+        row = MPI.BYTE.Create_contiguous(int(array.dtype.itemsize * np.prod(array.shape[1:], dtype=np.int64))).Commit()
+        comm.Alltoallv([array, send_counts, row], [out, recv_counts, row])
+        row.Free()
+        received.append(out)
+    return received
+
+
 def graph_alltoall_block(
     block: "ManyBodyState",
     n_bytes: int,

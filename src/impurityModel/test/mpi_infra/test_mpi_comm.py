@@ -21,7 +21,7 @@ from impurityModel.ed.basis_transcription import build_sparse_matrix
 from impurityModel.ed.density_matrices import build_density_matrices
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant
-from impurityModel.ed.mpi_comm import empty_clone, graph_alltoall, is_empty
+from impurityModel.ed.mpi_comm import empty_clone, exchange_rows, graph_alltoall, is_empty
 from impurityModel.test.support.testtol import inner_atol
 
 # ---------------------------------------------------------------------------
@@ -95,6 +95,19 @@ def test_empty_clone_set():
 # ---------------------------------------------------------------------------
 # Serial graph_alltoall (size == 1 fast-path)
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.mpi
+def test_exchange_rows_brings_every_row_to_its_rank():
+    """Rank ``r`` sends ``r + d`` rows to rank ``d``, so that one pair exchanges nothing, of arrays of several kinds."""
+    comm = MPI.COMM_WORLD
+    counts = np.arange(comm.size) + comm.rank
+    label = np.array([(comm.rank, d, i) for d in range(comm.size) for i in range(counts[d])], np.int16).reshape(-1, 3)
+    got, value = exchange_rows(comm, counts, label, label[:, 2] + 1j * comm.rank)
+    want = np.array([(r, comm.rank, i) for r in range(comm.size) for i in range(r + comm.rank)]).reshape(-1, 3)
+    np.testing.assert_array_equal(got, want)
+    np.testing.assert_array_equal(value, want[:, 2] + 1j * want[:, 0])
+    assert got.dtype == np.int16
 
 
 def test_graph_alltoall_serial_passthrough():
