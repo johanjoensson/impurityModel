@@ -209,17 +209,14 @@ class CapPolicy:
 
 
 class CapLedger:
-    """Carries one resolved auto cap between the calls of a calculation (P10).
+    """The automatic determinant cap that a call settled on, for its caller: ``resolved``, or ``None`` where the user
+    set the cap.
 
-    An auto cap is sized from free memory *now*, so the double-counting search, the self-energy it
-    feeds and each DMFT iteration used to run at different caps. The caller keeps one ledger per
-    calculation: ``ceiling`` is what an earlier call resolved (it can only lower a later auto cap), and
-    ``resolved`` is what this call resolved, to be stored and replayed as the next call's ceiling.
-    Neither touches a cap the user set.
+    It is a record and limits nothing: every call sizes its own cap to the memory that is free when it starts. A
+    ``ceiling``, the cap of an earlier call, is accepted from callers that pass one and has no effect.
     """
 
     def __init__(self, ceiling=None):
-        self.ceiling = ceiling
         self.resolved = None
 
 
@@ -843,8 +840,7 @@ def resolve_cap_policy(
         which every driver measures on the same solver basis so that the double-counting search and the
         self-energy size the same cap. ``None`` falls back to the SrMnO3 constants and the log says so.
     ledger : CapLedger, optional
-        Only an auto cap is affected: it is lowered to ``ledger.ceiling`` when that is smaller (the ceiling is
-        rank 0's, broadcast), and the cap resolved here is stored in ``ledger.resolved``.
+        An automatic cap resolved here is stored in ``ledger.resolved``.
 
     Returns
     -------
@@ -870,15 +866,9 @@ def resolve_cap_policy(
         connectivity = connectivity()
     elif callable(connectivity):
         connectivity = None
-    held_by_ceiling = None
     if unresolved:
         gs = suggest_gs_truncation_threshold(n_spin_orbitals, comm=comm, connectivity=connectivity, room=memory.growth)
         if ledger is not None:
-            ceiling = ledger.ceiling if comm is None else comm.bcast(ledger.ceiling, root=0)
-            if ceiling is not None:
-                if int(ceiling) < gs:
-                    held_by_ceiling = (int(gs), int(ceiling))
-                gs = min(gs, int(ceiling))
             ledger.resolved = gs
     budget = None
     if log == "always" or (log == "derived" and unresolved):
@@ -896,7 +886,7 @@ def resolve_cap_policy(
     if log != "never" and (comm is None or comm.rank == 0):
         # Whatever the verbosity: the one line that says which cap governs and who set it.
         prefix = f"{label}: " if label else ""
-        print(f"{prefix}determinant cap: {describe_gs_cap(resolved, held_by_ceiling)}", flush=True)
+        print(f"{prefix}determinant cap: {describe_gs_cap(resolved)}", flush=True)
     return resolved, budget
 
 
@@ -917,27 +907,15 @@ def _ranking_sentence(policy):
     )
 
 
-def describe_gs_cap(policy, held_by_ceiling=None):
-    """The ground-state half of a :class:`CapPolicy`, in words, for the ``determinant cap:`` line.
-
-    ``held_by_ceiling`` is ``(sized, ceiling)`` when an earlier call's :class:`CapLedger` ceiling lowered this
-    auto cap below what the memory probe alone would have allowed; the line then says so.
-    """
+def describe_gs_cap(policy):
+    """The ground-state half of a :class:`CapPolicy`, in words, for the ``determinant cap:`` line."""
     ranking = _ranking_sentence(policy)
     if policy.source == "user":
         return f"GS {int(policy.gs):,} (set by you; final -- memory checks warn, never lower it){ranking}"
     if policy.source == "unlimited":
         return "GS unlimited (the memory limit may still hold a basis lower)"
-    held = (
-        ""
-        if held_by_ceiling is None
-        else (
-            f"; held to {held_by_ceiling[1]:,} by an earlier solve's ceiling "
-            f"(memory alone allowed {held_by_ceiling[0]:,})"
-        )
-    )
     return (
-        f"GS {int(policy.gs):,} (auto, sized from available memory for the ground state alone{held}; "
+        f"GS {int(policy.gs):,} (auto, sized from available memory for the ground state alone; "
         f"the memory limit may hold it lower){ranking}"
     )
 

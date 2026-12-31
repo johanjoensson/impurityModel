@@ -506,8 +506,6 @@ def run_selfenergy(
         gf_refine_tol=gf_refine_tol,
         gf_refine_swap=gf_refine_swap,
     )
-    from impurityModel.ed.memory_estimate import CapLedger
-
     return calc_selfenergy(
         model,
         meshes,
@@ -516,7 +514,6 @@ def run_selfenergy(
         comm=comm,
         verbosity=verbosity,
         cluster_label=workload["label"],
-        cap_ledger=CapLedger(ceiling=workload.get("dc_cap")),
     )
 
 

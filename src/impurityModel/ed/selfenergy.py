@@ -229,8 +229,7 @@ def calc_selfenergy(
     cluster_label : str, optional
         Label for the cluster.
     cap_ledger : impurityModel.ed.memory_estimate.CapLedger, optional
-        Carries an auto ground-state cap between calls (P10): its ``ceiling`` lowers this call's auto cap and
-        ``resolved`` receives the cap used. A cap the user set is never touched.
+        Its ``resolved`` receives the automatic ground-state cap; it stays ``None`` when the user set the cap.
     report_dir : str or Path, optional
         Where the ground-state report files go; ``None``: the current directory.
 

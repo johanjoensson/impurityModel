@@ -484,8 +484,8 @@ class _SectorContext:
     cap_from_memory: bool = False
     #: The :class:`~impurityModel.ed.node_memory.MemoryLimit` the cap was sized to: every sector solve keeps to it.
     memory: object = None
-    #: The calculation's :class:`~impurityModel.ed.memory_estimate.CapLedger`; :func:`_calibrate_cap` records the cap it
-    #: settled on, which is what a later call may not exceed (P10).
+    #: The caller's :class:`~impurityModel.ed.memory_estimate.CapLedger`; :func:`_calibrate_cap` records in it the cap
+    #: the search settled on.
     cap_ledger: object = None
     n_center_at: dict | None = None
     #: ``(mu, n_trial) -> _SectorSolution | None``. Filled by :meth:`sector_solve`, which never

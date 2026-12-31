@@ -134,18 +134,6 @@ def test_the_replayed_iteration_is_the_one_whose_dc_cap_is_used(tmp_path, capsys
     assert (first["iteration"], first["dc_cap"]) == (1, 111)
 
 
-def test_the_archived_dc_cap_reaches_the_cap_ledger(tmp_path, monkeypatch):
-    from impurityModel.test.support import real_workload
-
-    seen = {}
-    monkeypatch.setattr(real_workload, "calc_selfenergy", lambda *a, **kw: seen.update(kw) or {})
-    workload = load_workload(_archive(tmp_path / "a.h5", **{"DC ground state cap": 4321}))
-    real_workload.run_selfenergy(workload, comm=None)
-    assert seen["cap_ledger"].ceiling == 4321
-    real_workload.run_selfenergy(load_workload(_archive(tmp_path / "b.h5")), comm=None)
-    assert seen["cap_ledger"].ceiling is None
-
-
 def _same(a, b):
     if isinstance(a, dict):
         return a.keys() == b.keys() and all(_same(a[k], b[k]) for k in a)

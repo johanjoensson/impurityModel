@@ -8,6 +8,7 @@ import pytest
 from mpi4py import MPI
 
 from impurityModel.ed import mpi_root
+from impurityModel.ed.dc_search import resolve_cap_at_max
 from impurityModel.ed.mpi_root import FailedElsewhere, collective_finally, everyone_is_here, raise_on_every_rank
 from impurityModel.inputformat.reader import InputError
 from impurityModel.scripts import cli
@@ -68,6 +69,17 @@ def test_a_rank_that_fails_alone_skips_the_collective_cleanup(comm_with_a_missin
         with pytest.raises(ValueError), collective_finally(comm_with_a_missing_rank, lambda: freed.append(1)):
             raise ValueError("on this rank only")
     assert not freed
+
+
+@pytest.mark.mpi
+@needs_two_ranks
+def test_a_rank_that_runs_out_of_memory_alone_does_not_ask_the_others_to_retreat(comm_with_a_missing_rank):
+    def quantity(cap):
+        raise MemoryError("on this rank only")
+
+    if COMM.rank == COMM.size - 1:
+        with pytest.raises(MemoryError, match="on this rank only"):
+            resolve_cap_at_max(quantity, 1e-2, memory_cap=8000, comm=comm_with_a_missing_rank)
 
 
 @pytest.mark.mpi

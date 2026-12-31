@@ -38,7 +38,7 @@ import numpy as np
 from mpi4py import MPI
 
 from impurityModel.ed import config, solver_trace
-from impurityModel.ed.mpi_root import collective_finally
+from impurityModel.ed.mpi_root import collective_finally, everyone_is_here
 
 
 class DoubleCountingUnreachable(RuntimeError):
@@ -166,11 +166,10 @@ def resolve_cap_at_max(quantity, tol, *, memory_cap, bound_probe=None, verbose=F
     only in that case, to give ``drift`` a measured value.
 
     **On failure to fit.** ``memory_cap`` is a prediction, so the ceiling can be unaffordable in
-    practice. A :class:`MemoryError` from ``quantity`` is caught, **broadcast**, and the cap
-    halved -- every rank retreating together, because a rank-local retreat would put the ranks on
-    different collective paths (the deadlock class this module's callers document). This cannot
-    catch a hard OOM kill by the operating system, which is not a Python exception; it covers the
-    allocation failures that surface as one.
+    practice. When ``quantity`` ends in a :class:`MemoryError` on any rank, all ranks halve the cap
+    together. A rank that runs out of memory in the middle of the evaluation, while the others still
+    wait for it there, raises instead. This cannot catch a hard OOM kill by the operating system,
+    which is not a Python exception; it covers the allocation failures that surface as one.
 
     Parameters
     ----------
@@ -215,11 +214,14 @@ def resolve_cap_at_max(quantity, tol, *, memory_cap, bound_probe=None, verbose=F
             value = quantity(cap)
             failed = False
         except MemoryError:
+            if not everyone_is_here(comm):
+                raise  # the others are still in the evaluation and will never answer
             failed = True
-        # Broadcast before branching: a rank-local retreat sends ranks down different collective
-        # paths. `bcast` of a bool is cheap next to the evaluation that just ran.
+        else:
+            everyone_is_here(comm, patience=math.inf)
+        # One verdict: a rank that retreated alone would take another path through the collective calls.
         if comm is not None:
-            failed = comm.bcast(failed, root=0)
+            failed = comm.allreduce(failed, op=MPI.MAX)
         if not failed:
             break
         if cap <= min_cap:

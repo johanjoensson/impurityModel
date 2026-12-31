@@ -2,10 +2,11 @@
 
 What is under test is the rule that picks the determinant cap: run at the ceiling, ask whether it
 stopped any sector, and if so run once more at half the cap. It has nothing to do with what an
-evaluation costs, so no eigensolver or MPI communicator is involved here.
+evaluation costs, so no eigensolver is involved here.
 """
 
 import pytest
+from mpi4py import MPI
 
 from impurityModel.ed.dc_search import resolve_cap_at_max
 
@@ -70,6 +71,25 @@ def test_the_cap_halves_when_the_ceiling_cannot_be_evaluated():
     assert seen[:3] == [512_000, 256_000, 128_000]
     assert cap == 128_000
     assert status == "memory_retreat", "a retreat must be reported, never silently absorbed"
+
+
+@pytest.mark.mpi
+def test_every_rank_retreats_when_one_of_them_runs_out_of_memory():
+    """Only rank 0's verdict used to count: another rank that had failed went on without a value."""
+    comm = MPI.COMM_WORLD
+    seen = []
+
+    def quantity(cap):
+        seen.append(cap)
+        if cap > 128_000 and comm.rank == comm.size - 1:
+            raise MemoryError("synthetic")
+        return 1.0
+
+    cap, _drift, rungs, status = resolve_cap_at_max(
+        quantity, 1e-2, memory_cap=512_000, bound_probe=lambda: False, comm=comm
+    )
+    assert seen == [512_000, 256_000, 128_000]
+    assert (cap, rungs, status) == (128_000, [(128_000, 1.0)], "memory_retreat")
 
 
 def test_a_ceiling_unevaluable_even_at_the_floor_raises_rather_than_looping():
