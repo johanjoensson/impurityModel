@@ -221,12 +221,12 @@ def multiplet_split(plan, verdicts, es, psis, basis, roundoff, *, certified=True
     return split
 
 
-def _record_union_cut(solver, union_cut, cap, retained, by_memory=False):
+def _record_union_cut(solver, union_cut, cap, retained):
     """Say in the solver's reports what the cap did to the thermal union (review S3).
 
     A union that left out or cut a class is a truncated basis: ``truncation_report`` gets ``union_cut``, and the
     convergence report is no longer ``converged``. The ``manifold_check`` rides on the convergence report, which
-    is what reaches the ground-state JSON. ``by_memory``: ``cap`` is what the memory allows, not the determinant cap.
+    is what reaches the ground-state JSON.
     """
     conv = solver.convergence_report
     if conv is None:
@@ -266,7 +266,6 @@ def _record_union_cut(solver, union_cut, cap, retained, by_memory=False):
             conv["limited_by"] = conv.get("limited_by") or why
         return
     report.update(cap_hit=True, cap_bound=True, union_cut=dict(union_cut), retained=int(retained))
-    report["memory_bound"] = bool(report.get("memory_bound") or by_memory)
     report.setdefault("threshold", int(cap) if cap is not None and np.isfinite(cap) else int(retained))
     solver.truncation_report = report
     conv["converged"] = False
@@ -592,7 +591,8 @@ def solve_certified(
     and the symmetry orbits of every class inside the window (:func:`~impurityModel.ed.thermal_union.add_classes`),
     expanded for the window. The window solve costs more per determinant than a class expansion, so the basis's cap
     bounds the union too: where it does not fit, the window is solved block by block
-    (:func:`_solve_window_per_label`), or, with one block, every class is cut to the same share. Collective.
+    (:func:`_solve_window_per_label`), or, with one block, every class is cut to the same share, from which the
+    expansion goes on under the cap and in the memory there is. Collective.
 
     ``prune_above`` is :func:`certify_sector`'s, for ``Lowest`` only (a ``Within`` solve is never pruned).
 
@@ -675,7 +675,7 @@ def solve_certified(
         if not whole:
             if verbose_memory:
                 print(
-                    f"  thermal window: held at the {'memory limit' if by_memory else 'cap'} ({merged.size:,} of "
+                    f"  thermal window: starts at the {'memory limit' if by_memory else 'cap'} ({merged.size:,} of "
                     f"{int(min(cap, memory_cap)):,} determinants): the "
                     f"{len(kept)} class(es) inside the window were cut to a common share",
                     flush=True,
@@ -730,8 +730,12 @@ def solve_certified(
             certified = per_label["certified"]
         else:
             kept.clear()
-            # Whole, it may grow as far as the memory guard of the expansion lets it.
-            solver.expand(h_op, manifold, memory_cap=memory_cap if by_memory and not whole else None, **expand_kwargs)
+            # What memory seemed to have room for was where to start: the guard measures the window's own steps, and the
+            # basis grows as far as it lets it. That finds more determinants for the states it has; a class whose states
+            # the cut has lost altogether stays missing, and the count of the window's states below says so.
+            solver.expand(h_op, manifold, **expand_kwargs)
+            if by_memory:
+                union_cut = None
             es, psis = solver.get_eigenvectors(
                 h_op,
                 manifold,
@@ -768,7 +772,7 @@ def solve_certified(
     solver.manifold_check.update(
         window_found=in_window, window_expected=in_window_expected, window_complete=in_window >= in_window_expected
     )
-    _record_union_cut(solver, union_cut, min(cap, memory_cap), merged.size, by_memory)
+    _record_union_cut(solver, union_cut, min(cap, memory_cap), merged.size)
     if found < expected and (basis.comm is None or basis.comm.rank == 0):
         print(
             f"WARNING: the thermal manifold holds {found} states of its lowest level, but certification "

@@ -159,37 +159,41 @@ def test_a_block_is_not_larger_than_where_memory_stopped_the_one_before(monkeypa
 
 
 @pytest.mark.parametrize("comm", COMMS)
-def test_a_window_in_one_block_is_cut_to_what_the_memory_allows(comm, monkeypatch):
+def test_a_window_in_one_block_starts_where_the_memory_allows_and_grows(comm, monkeypatch):
+    """The room was guessed from the solves of other bases. Held to it, a run ended its ground state at 225,000
+    determinants with a fifth of its memory unused."""
+    whole, _expansions, _asked = _solve(monkeypatch, comm, UNION, one_block=True, cap=np.inf)
     result, expansions, _asked = _solve(monkeypatch, comm, 200, one_block=True)
     start, cap, end = expansions[-1]
-    assert start <= 200 and cap == 200 and end <= 200
-    report = result.solver.truncation_report
-    assert report["memory_bound"] and report["cap_bound"] and report["threshold"] == 200
-    # Of a cap that is smaller still, memory is not the reason.
+    assert start <= 200 and cap is None and end > 200
+    assert "union_cut" not in (result.solver.truncation_report or {}), "nothing is left out in the end"
+    assert result.solver.convergence_report["converged"] and result.solver.manifold_check["window_complete"]
+    np.testing.assert_allclose(result.es, whole.es, atol=1e-7)
+
+
+@pytest.mark.parametrize("comm", COMMS)
+def test_a_window_in_one_block_stays_below_the_cap(comm, monkeypatch):
     result, expansions, _asked = _solve(monkeypatch, comm, 10_000, one_block=True, cap=180)
-    assert expansions[-1][0] <= 180 and expansions[-1][1] is None
-    assert not result.solver.truncation_report["memory_bound"]
+    assert expansions[-1][0] <= 180 and expansions[-1][1] is None and expansions[-1][2] <= 180
+    report = result.solver.truncation_report
+    assert report["union_cut"] and report["cap_bound"] and not report["memory_bound"]
+    # Memory has room for less to begin with: the cap is what stops it all the same.
+    result, expansions, _asked = _solve(monkeypatch, comm, 150, one_block=True, cap=180)
+    assert expansions[-1][0] <= 150 < expansions[-1][2] <= 180
+    report = result.solver.truncation_report
+    assert report["cap_hit"] and not report["memory_bound"] and report["threshold"] == 180
 
 
 def test_the_seed_stays_and_the_solves_stay_sparse(monkeypatch):
     """However little memory there is."""
     _result, expansions, _asked = _solve(monkeypatch, None, 0, one_block=True)
-    assert expansions[-1][1] == 120 and expansions[-1][0] == 120
+    assert expansions[-1][0] == 120
 
 
-@pytest.mark.parametrize("by_memory", [False, True])
-def test_the_reports_say_whether_memory_or_the_cap_has_cut_the_union(by_memory):
+def test_a_cut_union_is_reported():
     """Also when the expansion that followed had nothing to report."""
     solver = SimpleNamespace(convergence_report=None, truncation_report=None)
-    sector_solver._record_union_cut(solver, {"classes": 3}, 200, 190, by_memory)
+    sector_solver._record_union_cut(solver, {"classes": 3}, 200, 190)
     report = solver.truncation_report
-    assert report["cap_bound"] and report["memory_bound"] == by_memory
+    assert report["cap_bound"] and not report["memory_bound"]
     assert report["threshold"] == 200 and report["retained"] == 190
-
-
-def test_the_reported_cap_is_the_one_that_cut_the_union(monkeypatch):
-    reported = []
-    monkeypatch.setattr(sector_solver, "_record_union_cut", lambda *args: reported.append((args[2], args[4])))
-    _solve(monkeypatch, None, 200, one_block=True)
-    _solve(monkeypatch, None, 200, one_block=True, cap=180)
-    assert reported == [(200, True), (180, False)]

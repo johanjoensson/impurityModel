@@ -117,6 +117,10 @@ def test_the_latest_price_counts_unless_the_basis_has_become_much_smaller():
     assert prices.dearest() == 300
     prices.note("solve", 999, 999 * 9000)
     assert prices.dearest() == 300
+    # Nor in small steps: every class of a sector may be a little smaller than the one before.
+    prices.note("solve", 1000, 1000 * 400)
+    prices.note("solve", 334, 334 * 9000)
+    assert prices.dearest() == 400
 
 
 class _Cycle:

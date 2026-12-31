@@ -36,7 +36,7 @@ class StepPrices:
     without the states it starts from. The vectors and the states are priced by what they are: their number may multiply
     from one cycle to the next, and nothing else follows it.
 
-    The latest measurement counts, unless an earlier one was on a basis more than three times as large: on a small basis
+    The latest measurement counts, unless there was ever one on a basis more than three times as large: on a small basis
     what does not grow with it counts as well. The expansions of one sector share an object, so that one knows more than
     its own first cycle.
 
@@ -45,11 +45,14 @@ class StepPrices:
 
     def __init__(self):
         self._seen = {}
+        self._largest = {}  # the largest basis every step was measured on, whether that still counts or not
 
     def note(self, step, n_dets, taken):
         """On ``n_dets`` determinants ``step`` has taken ``taken`` bytes of each rank."""
-        if n_dets > 0 and (step not in self._seen or 3 * n_dets >= self._seen[step][0]):
+        largest = self._largest.get(step, 0)
+        if n_dets > 0 and 3 * n_dets >= largest:
             self._seen[step] = (n_dets, max(0.0, taken) / n_dets)
+            self._largest[step] = max(n_dets, largest)
 
     def solve(self, n_dets):
         """Bytes per rank a solve on ``n_dets`` determinants is expected to take beside its vectors; 0 if unknown."""
