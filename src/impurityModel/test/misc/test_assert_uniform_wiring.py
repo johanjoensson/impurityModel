@@ -15,17 +15,19 @@ from impurityModel.ed import (
     gs_problem,
     gs_stage,
     rixs,
+    sector_search,
     selfenergy,
     spectroscopy,
     susceptibility,
 )
+from impurityModel.test.support import sectors
 
 # (function, the comm expression its collectives run on)
 ENTRIES = [
-    (gs_ensemble.solve_charge_sector_ensemble, "comm"),
+    (gs_ensemble.solve_charge_sector_ensemble, "model.comm"),
     (gs_stage.solve_ground_state_stage, "problem.comm"),
-    (groundstate.find_ground_state_sector, "comm"),
-    (groundstate.solve_sector, "comm"),
+    (sector_search.find_ground_state_sector, "model.comm"),
+    (groundstate.solve_sector, "model.comm"),
     (selfenergy.calc_selfenergy, "comm"),
     (gs_problem.solve_valence_ground_state, "comm"),
     (selfenergy.selfenergy_from_ground_state, "comm"),
@@ -76,7 +78,7 @@ def test_a_bare_sector_solve_raises_on_every_rank_when_a_knob_differs(monkeypatc
         monkeypatch.setenv("GS_CERTIFY_MAX_SEED", "1")
     h_op, imp, bath, N0, _n_orb, _n_val, _params = gs_oracle.pinned_model(1, 3, False)
     with pytest.raises(config.NonUniformKnobError, match="GS_CERTIFY_MAX_SEED"):
-        groundstate.solve_sector(
+        sectors.solve_sector(
             h_op, imp, bath, dict(N0), tau=0.05, chain_restrict=False, dense_cutoff=1000, manifold=Lowest(),
             slaterWeightMin=1e-12, comm=comm, verbose=False,
         )  # fmt: skip

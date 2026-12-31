@@ -14,11 +14,11 @@ from mpi4py import MPI
 from impurityModel.ed import cipsi_budget, node_memory, sector_solver
 from impurityModel.ed.cipsi_budget import StepPrices, window_cap
 from impurityModel.ed.eigensolvers import Lowest, Within
-from impurityModel.ed.groundstate import solve_sector
 from impurityModel.ed.memory_estimate import gs_krylov_bytes
 from impurityModel.ed.node_memory import MemoryLimit, Room
 from impurityModel.test.support.comms import COMMS
 from impurityModel.test.support.cubic_d_shell import cubic_d_shell
+from impurityModel.test.support.sectors import solve_sector
 
 UNION = 240  # the seed's 120 determinants and the partner rows of the 8-fold level
 

@@ -11,8 +11,11 @@ import numpy as np
 import pytest
 from mpi4py import MPI
 
-from impurityModel.ed.groundstate import SectorEnergy, SectorRecord, find_ground_state_sector, sector_diagnostics
+from impurityModel.ed import sector_search
+from impurityModel.ed.groundstate import SectorEnergy
+from impurityModel.ed.sector_search import SectorRecord, sector_diagnostics
 from impurityModel.test.support.comms import COMMS
+from impurityModel.test.support.sectors import find_ground_state_sector, solve_every_sector
 
 IMPURITY = {0: [[0, 1, 2, 3]]}
 BATHS: tuple = ({0: [[]]}, {0: [[]]})
@@ -64,12 +67,13 @@ def test_no_neighbour_means_no_margin_and_an_unsolved_winner_is_tolerated():
     assert sector_diagnostics([], 2).margin is None
 
 
-def _walk(energies, residuals, comm=None, use_hf_seed=False, nominal=2, verbose=0):
+def _walk(energies, residuals, comm=None, every=True, nominal=2, verbose=0):
     def sector_energy(trial):
         total = sum(trial.values())
         return SectorEnergy(energies[total], None, residuals.get(total, 0.0), True, False)
 
-    return find_ground_state_sector(
+    search = solve_every_sector if every else find_ground_state_sector
+    return search(
         None,
         IMPURITY,
         BATHS,
@@ -79,7 +83,6 @@ def _walk(energies, residuals, comm=None, use_hf_seed=False, nominal=2, verbose=
         comm=comm,
         verbose=verbose,
         truncation_threshold=np.inf,
-        use_hf_seed=use_hf_seed,
         sector_energy=sector_energy,
     )
 
@@ -110,14 +113,10 @@ def test_a_separated_winner_is_quiet_at_the_default_verbosity(comm, capsys):
     assert "WARNING" not in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("use_hf_seed", [False, True])
-def test_both_branches_solve_the_neighbours_of_the_winner(use_hf_seed, monkeypatch):
-    if use_hf_seed:
-        import impurityModel.ed.groundstate as gs
-
-        monkeypatch.setattr(gs, "hartree_fock_seed_occupation", lambda *a, **k: ({0: 3}, True))
+def test_the_walk_solves_the_neighbours_of_the_winner(monkeypatch):
+    monkeypatch.setattr(sector_search, "hartree_fock_seed_occupation", lambda *a, **k: ({0: 3}, True))
     energies = {0: 5.0, 1: 0.0, 2: -2.0, 3: -1.0, 4: 3.0}
-    search = _walk(energies, {}, use_hf_seed=use_hf_seed, nominal=3 if use_hf_seed else 2)
+    search = _walk(energies, {}, every=False, nominal=3)
     assert sum(search.occupation.values()) == 2
     assert {1, 2, 3} <= {rec.total for rec in search.solved}
     assert search.diagnostics.neighbour_totals == (1, 3)
@@ -144,7 +143,7 @@ def _undecided():
 
 @pytest.mark.parametrize("always, verbose, printed", [(True, 0, True), (False, 0, False), (False, 1, True)])
 def test_report_margin_warns_at_every_verbosity_only_for_the_production_walk(always, verbose, printed, capsys):
-    from impurityModel.ed.groundstate import _report_margin
+    from impurityModel.ed.sector_search import _report_margin
 
     diagnostics, winner = _undecided()
     _report_margin(diagnostics, winner, verbose, always=always)
@@ -153,7 +152,7 @@ def test_report_margin_warns_at_every_verbosity_only_for_the_production_walk(alw
 
 def test_neighbour_gaps_are_in_units_of_tau():
     """P9: the gap to N +- 1 in tau, only for solved neighbours, empty without a positive tau."""
-    from impurityModel.ed.groundstate import NEIGHBOUR_GAP_WARN, neighbour_gaps
+    from impurityModel.ed.sector_search import NEIGHBOUR_GAP_WARN, neighbour_gaps
 
     solved = [_rec(4, -1.0), _rec(3, -0.99), _rec(5, -0.5), _rec(6, 0.0)]
     gaps = neighbour_gaps(solved, 4, 0.005)

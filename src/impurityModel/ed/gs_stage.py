@@ -20,7 +20,7 @@ from impurityModel.ed.basis_restrictions import (
 )
 from impurityModel.ed.block_structure import BlockStructure
 from impurityModel.ed.cap_policy import CapPolicy
-from impurityModel.ed.groundstate import GS_DE2_MIN, GS_E_PT2_TOL
+from impurityModel.ed.groundstate import GS_DE2_MIN, GS_E_PT2_TOL, SectorModel
 from impurityModel.ed.gs_ensemble import solve_charge_sector_ensemble
 from impurityModel.ed.gs_report import (
     finalize_members,
@@ -57,8 +57,8 @@ class GroundStateSpec:
     ----------
     tau : float
         Temperature (thermal window width).
-    chain_restrict, dense_cutoff, use_hf_seed, e_pt2_tol, de2_min :
-        As in :func:`~impurityModel.ed.groundstate.solve_sector`.
+    chain_restrict, dense_cutoff, e_pt2_tol, de2_min :
+        As in :class:`~impurityModel.ed.groundstate.SectorModel`.
     truncation_threshold : int, float, CapPolicy or None
         The determinant cap, or the caller-resolved policy.
     cost_budget, restriction_slater_weight_min :
@@ -68,7 +68,6 @@ class GroundStateSpec:
     tau: float
     chain_restrict: bool = False
     dense_cutoff: int = config.GS_DENSE_CUTOFF
-    use_hf_seed: bool = True
     e_pt2_tol: float = GS_E_PT2_TOL
     de2_min: float = GS_DE2_MIN
     truncation_threshold: object = None
@@ -76,27 +75,21 @@ class GroundStateSpec:
     restriction_slater_weight_min: Optional[float] = None
     mixed_valence: object = None
 
-    def solve_kwargs(self, *names):
-        """The keywords of a ground-state solve this spec decides (only ``names`` when given).
-
-        A narrower entry (``find_ground_state_sector``, ``solve_sector``) takes a subset; naming it keeps
-        the value in one place without handing a keyword to a function that does not have it.
-        """
-        kwargs = {
-            "tau": self.tau,
-            "chain_restrict": self.chain_restrict,
-            "dense_cutoff": self.dense_cutoff,
-            "use_hf_seed": self.use_hf_seed,
-            "e_pt2_tol": self.e_pt2_tol,
-            "de2_min": self.de2_min,
-            "truncation_threshold": self.truncation_threshold,
-        }
-        if names:
-            unknown = sorted(set(names) - set(kwargs))
-            if unknown:
-                raise KeyError(f"GroundStateSpec decides no {unknown}")
-            kwargs = {name: kwargs[name] for name in names}
-        return kwargs
+    def sector_model(self, h_op, impurity_orbitals, bath_states, **settings):
+        """The :class:`~impurityModel.ed.groundstate.SectorModel` of this specification: what every sector solve of
+        the calculation shares. ``settings`` are the fields that are not the specification's to decide."""
+        return SectorModel(
+            h_op,
+            impurity_orbitals,
+            bath_states,
+            tau=self.tau,
+            chain_restrict=self.chain_restrict,
+            dense_cutoff=self.dense_cutoff,
+            e_pt2_tol=self.e_pt2_tol,
+            de2_min=self.de2_min,
+            truncation_threshold=self.truncation_threshold,
+            **settings,
+        )
 
     def weighted_restrictions(self, bath_states, h_op, impurity_orbitals):
         """The weighted restrictions for ``h_op``.
@@ -512,19 +505,20 @@ def solve_ground_state_stage(problem: GroundStateProblem, *, verbose, report_fil
         # One definition of "the ground state of this model", shared with the double-counting criteria: it owns the
         # sector walk, its cutoff, the eigensolver choice and the width of the thermal manifold.
         solved = solve_charge_sector_ensemble(
-            problem.h,
-            layout.impurity_orbitals,
-            layout.bath_states,
+            spec.sector_model(
+                problem.h,
+                layout.impurity_orbitals,
+                layout.bath_states,
+                slater_weight_min=problem.slater_weight_min,
+                frozen_occupations=layout.frozen_occupations,
+                weighted_restrictions=restrictions,
+                spin_layout=spins,
+                comm=problem.comm,
+            ),
             layout.N0,
             mixed_valence=mixed_valence,
             visitor=measure,
-            slaterWeightMin=problem.slater_weight_min,
-            frozen_occupations=layout.frozen_occupations,
-            weighted_restrictions=restrictions,
-            spin_layout=spins,
-            comm=problem.comm,
             verbose=verbose,
-            **spec.solve_kwargs(),
         )
     except BaseException as exc:
         _report_what_exists(measure, exc, verbose)

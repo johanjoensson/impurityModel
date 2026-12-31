@@ -120,8 +120,8 @@ def test_every_driver_hands_its_solver_basis_connectivity_to_the_cap_resolver():
     from impurityModel.ed import (
         dc_occupation,
         dc_sector_context,
-        groundstate,
         gs_problem,
+        sector_search,
         selfenergy,
         susceptibility,
     )
@@ -131,7 +131,7 @@ def test_every_driver_hands_its_solver_basis_connectivity_to_the_cap_resolver():
         src = Path(module.__file__).read_text()
         assert "connectivity=solver_basis_connectivity(sb, comm)" in src, module.__name__
         assert "resolve_cap_policy(" in src, module.__name__
-    src = Path(groundstate.__file__).read_text()
+    src = Path(sector_search.__file__).read_text()
     assert "connectivity=lambda: measure_gs_connectivity(" in src and "resolve_cap_policy(" in src
     for module in (selfenergy, susceptibility):
         assert "solve_valence_ground_state(" in Path(module.__file__).read_text(), module.__name__

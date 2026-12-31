@@ -4,16 +4,21 @@ import numpy as np
 import pytest
 from mpi4py import MPI
 
-from impurityModel.ed import cipsi_solver
+from impurityModel.ed import cipsi_solver, groundstate
 from impurityModel.ed.eigensolvers import Within
-from impurityModel.ed.groundstate import _orbits_for, build_basis_and_solver
+from impurityModel.ed.groundstate import _orbits_for
 from impurityModel.ed.orbits import _bits, _keys_of
 from impurityModel.test.support.cubic_d_shell import cubic_d_shell
+from impurityModel.test.support.sectors import build_basis_and_solver
 
 # Every test here builds with comm=None: a serial computation that each rank of a -n 2/-n 3 run would repeat.
 pytestmark = pytest.mark.skipif(MPI.COMM_WORLD.size > 1, reason="comm=None: serial, covered at one rank")
 
 SWMIN_DEFAULT = float(np.sqrt(np.finfo(float).eps))
+
+
+def _of(h_op):
+    return groundstate.SectorModel(h_op, {}, ({}, {}))
 
 
 def _missing_members(solver):
@@ -57,7 +62,7 @@ def test_truncate_keeps_orbits_whole_when_members_fall_below_the_slater_weight_c
         manifold=manifold,
         dense_cutoff=500,
     )
-    solver.orbits = _orbits_for(H, basis, manifold, None)
+    solver.orbits = _orbits_for(_of(H), basis, manifold)
     assert solver.orbits is not None
     solver.expand(H, manifold, dense_cutoff=500, de2_min=0.0, e_pt2_tol=1e-8, slaterWeightMin=SWMIN_DEFAULT)
     assert seen, "the cap must bind: no truncate ran"
@@ -69,15 +74,15 @@ def test_the_seed_size_truncation_builds_its_orbits_with_the_spin_layout(monkeyp
     as the expansion's do (review GS10: they were built with spin_layout=None)."""
     from impurityModel.ed import groundstate
     from impurityModel.ed.eigensolvers import Within
-    from impurityModel.ed.groundstate import build_basis_and_solver
+    from impurityModel.test.support.sectors import build_basis_and_solver
 
     _h0, H, imp, bath = cubic_d_shell(n_bath_sets=1)
     seen = []
     real = groundstate._orbits_for
 
-    def spy(h_op, basis, manifold, layout):
-        seen.append(layout)
-        return real(h_op, basis, manifold, layout)
+    def spy(model, basis, manifold):
+        seen.append(model.spin_layout)
+        return real(model, basis, manifold)
 
     monkeypatch.setattr(groundstate, "_orbits_for", spy)
     marker = object()
@@ -104,8 +109,8 @@ def test_a_degraded_orbit_closure_is_reported_once(monkeypatch, capsys):
     monkeypatch.setattr(groundstate, "build_orbits", lambda *a, **k: _Fake())
     monkeypatch.setattr(groundstate, "_REPORTED_ORBIT_NOTES", set())
     basis = type("B", (), {"is_distributed": False})()
-    assert groundstate._orbits_for(None, basis, Within(1.0), None).notes
-    groundstate._orbits_for(None, basis, Within(1.0), None)
+    assert groundstate._orbits_for(_of(None), basis, Within(1.0)).notes
+    groundstate._orbits_for(_of(None), basis, Within(1.0))
     out = capsys.readouterr().out
     assert out.count("symmetry orbit closure is degraded") == 1
     assert "left out" in out
@@ -118,7 +123,7 @@ def test_no_orbits_means_nothing_to_report(monkeypatch):
 
     monkeypatch.setattr(groundstate, "build_orbits", lambda *a, **k: None)
     basis = type("B", (), {"is_distributed": False})()
-    assert groundstate._orbits_for(None, basis, Within(1.0), None) is None
+    assert groundstate._orbits_for(_of(None), basis, Within(1.0)) is None
 
 
 def test_retain_fills_the_room_with_zero_importance_orbits_whole():
@@ -142,7 +147,7 @@ def test_retain_fills_the_room_with_zero_importance_orbits_whole():
         manifold=manifold,
         dense_cutoff=500,
     )
-    orbits = _orbits_for(H, basis, manifold, None)
+    orbits = _orbits_for(_of(H), basis, manifold)
     assert orbits is not None
     solver.orbits = orbits
     solver.expand(H, manifold, dense_cutoff=500, de2_min=0.0, e_pt2_tol=1e-8, slaterWeightMin=SWMIN_DEFAULT)

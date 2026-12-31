@@ -410,7 +410,7 @@ def test_a_stopped_run_continues_where_it_was(calculation, tmp_path, monkeypatch
     The second run does none of it again, and leaves no folder behind."""
     from mpi4py import MPI
 
-    from impurityModel.ed import greens_function, groundstate, susceptibility
+    from impurityModel.ed import greens_function, susceptibility
 
     comm = MPI.COMM_WORLD
     tmp_path = comm.bcast(tmp_path, root=0)
@@ -446,7 +446,7 @@ def test_a_stopped_run_continues_where_it_was(calculation, tmp_path, monkeypatch
     assert kept == {"ground_state", "states"} | ({"double_counting", "unit"} if calculation == "selfenergy" else set())
     comm.Barrier()
 
-    monkeypatch.setattr(groundstate, "find_ground_state_sector", stopped)
+    monkeypatch.setattr("impurityModel.ed.sector_search.find_ground_state_sector", stopped)
     monkeypatch.setattr("impurityModel.ed.gs_ensemble.find_ground_state_sector", stopped)
     assert cli.main(["run", str(path)]) == 0
     comm.Barrier()

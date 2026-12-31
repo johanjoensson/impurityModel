@@ -299,8 +299,8 @@ def test_a_budget_smaller_than_the_best_orbit_admits_nothing_and_a_tie_group_is_
 
 def _capped_cubic_d7(monkeypatch, cap, closure, comm=None):
     from impurityModel.ed.eigensolvers import Within
-    from impurityModel.ed.groundstate import solve_sector
     from impurityModel.test.support.cubic_d_shell import cubic_d_shell
+    from impurityModel.test.support.sectors import solve_sector
 
     if not closure:
         monkeypatch.setattr("impurityModel.ed.groundstate.build_orbits", lambda *args, **kwargs: None)
@@ -389,8 +389,8 @@ def test_an_unconverged_window_missing_copies_is_not_reported_as_a_split(monkeyp
     accuracy it quoted)."""
     from impurityModel.ed import cipsi_solver
     from impurityModel.ed.eigensolvers import Within
-    from impurityModel.ed.groundstate import solve_sector
     from impurityModel.test.support.cubic_d_shell import cubic_d_shell
+    from impurityModel.test.support.sectors import solve_sector
 
     real = cipsi_solver.solve_window
     monkeypatch.setattr(cipsi_solver, "solve_window", lambda *a, **k: real(*a, **{**k, "max_restarts": 0}))

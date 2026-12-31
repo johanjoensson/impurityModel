@@ -387,7 +387,7 @@ class Basis:
         self.n_bytes = self.orbitals.n_bytes
         self.type = SlaterDeterminant
         #: Everything that works in the basis applies operators inside this window. Replace it as a whole to change
-        #: it. A thermal ground-state solve (``groundstate.solve_member``) adds the bath-excitation bounds it
+        #: it. A thermal ground-state solve (``gs_ensemble.solve_member``) adds the bath-excitation bounds it
         #: observed, and the excited bases widen it.
         self.window = OccupationWindow() if window is None else window
         self.truncation_threshold = np.inf if truncation_threshold is None else truncation_threshold

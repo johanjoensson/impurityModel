@@ -13,7 +13,7 @@ import itertools
 
 import numpy as np
 
-from impurityModel.ed import atomic_physics, groundstate
+from impurityModel.ed import atomic_physics, groundstate, gs_ensemble
 from impurityModel.ed.average import energy_cut
 from impurityModel.ed.interaction_models import kanamori_u4
 from impurityModel.ed.lie_algebra import tensors_to_operator
@@ -145,11 +145,11 @@ def check_model(h_op, imp, bath, N0, n_orb, *, comm=None, tau=0.05, spectra=None
         e_pt2_tol=ORACLE_E_PT2_TOL,
     )
     kw.update(options)
-    groundstate.solve_sector = recording
+    groundstate.solve_sector = gs_ensemble.solve_sector = recording
     try:
         gs = solve_ground_state(h_op, imp, bath, dict(N0), **kw)
     finally:
-        groundstate.solve_sector = real_solve
+        groundstate.solve_sector = gs_ensemble.solve_sector = real_solve
     es = np.sort(np.real(np.asarray(gs.es)))
     counts = _gather_counts(gs.basis, comm)
     if len(counts) != 1:

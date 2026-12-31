@@ -60,7 +60,7 @@ def fixed_peak_dc(
     found by the shared secant/bisection search :func:`_solve_dc_shift`.
 
     At every trial ``mu`` the *center* sector ``N`` is not the input ``model.impurity_orbitals``
-    occupation: it is found by :func:`groundstate.find_ground_state_sector`, the identical
+    occupation: it is found by :func:`sector_search.find_ground_state_sector`, the identical
     HF-seed-then-walk search the ground-state stage uses.
     A peak measured relative to a different center than the one calc_selfenergy later finds would
     not approximate the requested peak position, it would misplace it -- the same reasoning that

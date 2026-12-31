@@ -138,7 +138,7 @@ engines can skip to section 3.
 The ground-state basis is grown by **Configuration Interaction using a Perturbative Selection
 made Iteratively** (CIPSI) [5,6]. Starting from a small reference (seeded by a cheap
 memory-bounded unrestricted Hartree–Fock calculation that also fixes the initial occupation
-sector, `hartree_fock.hartree_fock_seed_occupation`), the loop alternates:
+sector, `sector_search.hartree_fock_seed_occupation`), the loop alternates:
 
 1. **Diagonalize** $H$ in the current variational space $\mathcal{V}$, giving
    $|\Psi\rangle = \sum_{D \in \mathcal{V}} a_D |D\rangle$ and energy $E$.

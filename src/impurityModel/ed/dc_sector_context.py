@@ -22,7 +22,7 @@ per call; the dumps now live behind ``DC_DIAGNOSTICS`` (:func:`_dump_dc_matrices
 answer the one question the record's per-orbital level cannot: whether the matrix is uniform.
 
 At every trial shift all three find the ground-state sector with the search the self-energy's ground state uses,
-:func:`groundstate.find_ground_state_sector` (a Hartree-Fock seed, then a walk over the sectors), not a search
+:func:`sector_search.find_ground_state_sector` (a Hartree-Fock seed, then a walk over the sectors), not a search
 pinned at the input occupation. A ``dc`` measured on another sector than the one ``calc_selfenergy`` later finds
 puts the calculation that follows into the wrong charge state, which is worse than no search at all. So the search
 gets the inputs of the self-energy's ground state:
@@ -34,7 +34,7 @@ gets the inputs of the self-energy's ground state:
   is a proper local Hamiltonian and needs no freezing (review J1);
 * the determinant cap of a whole ground state: the sector solves run one after another, so they do not share it.
 
-Like :func:`selfenergy.calc_selfenergy` and :func:`groundstate.find_ground_state_sector`, both
+Like :func:`selfenergy.calc_selfenergy` and :func:`sector_search.find_ground_state_sector`, both
 derive their determinant budget from available per-rank memory
 (:func:`impurityModel.ed.cap_policy.resolve_cap_policy`) when
 ``BasisOptions.truncation_threshold`` is left at ``None``, and honor
@@ -153,22 +153,33 @@ def _active_shift(model, sb, n_imp):
     return shift_input, shift_solver, list(sb.active_impurity_indices)
 
 
-def _ctx_spec(ctx):
-    # `mixed_valence` is passed explicitly to `solve_charge_sector_ensemble`, never through this spec.
-    """What decides which state a DC context's solves find, as a :class:`~impurityModel.ed.gs_stage.GroundStateSpec`.
+def _ctx_model(ctx, h_op, mu):
+    """The :class:`~impurityModel.ed.groundstate.SectorModel` of a DC context at the shift ``mu`` (``h_op`` is shifted).
 
     Built at each solve (like :func:`_ctx_cap_policy`, which it carries) because :func:`_calibrate_cap` moves
-    ``ctx.truncation_threshold``. The weighted restrictions are the context's built list, passed beside it.
+    ``ctx.truncation_threshold``. Every sector of a search is solved to the same accuracy, that of the final ground
+    state: the energies are *differenced*, where the truncation error does not cancel, and the difference is
+    amplified by ``1 / |chi|`` on its way into ``dc`` (a factor of 9 on the workload this was measured on).
     """
-    from impurityModel.ed.gs_stage import GroundStateSpec
+    from impurityModel.ed.groundstate import SectorModel
 
-    return GroundStateSpec(
+    return SectorModel(
+        h_op,
+        ctx.impurity_orbitals,
+        ctx.bath_states,
+        comm=ctx.comm,
+        frozen_occupations=ctx.seed_window,
+        weighted_restrictions=ctx.weighted_restrictions,
+        spin_layout=ctx.spin_layout,
         tau=ctx.tau,
         chain_restrict=ctx.chain_restrict,
         dense_cutoff=ctx.dense_cutoff,
-        e_pt2_tol=ctx.e_pt2_tol,
+        slater_weight_min=ctx.slater_weight_min,
         de2_min=ctx.de2_min,
+        e_pt2_tol=ctx.e_pt2_tol,
         truncation_threshold=_ctx_cap_policy(ctx),
+        plan_store=ctx.plan_store,
+        shift=mu,
     )
 
 
@@ -561,25 +572,15 @@ class _SectorContext:
         ``N +- 1``. Its trials are :meth:`sector_solve`, so they are cached with, and are the same
         solves as, the criterion's own ``N +- 1``.
         """
-        from impurityModel.ed.groundstate import find_ground_state_sector
+        from impurityModel.ed.sector_search import find_ground_state_sector
 
         search = find_ground_state_sector(
-            h_op,
-            self.impurity_orbitals,
-            self.bath_states,
+            _ctx_model(self, h_op, mu),
             self.N0,
-            slaterWeightMin=self.slater_weight_min,
-            comm=self.comm,
             verbose=self.verbose,
-            weighted_restrictions=self.weighted_restrictions,
-            **_ctx_spec(self).solve_kwargs(
-                "chain_restrict", "dense_cutoff", "truncation_threshold", "de2_min", "e_pt2_tol", "use_hf_seed"
-            ),
             # The walk's trials are this search's own cached sector solves: the N +- 1 solves at this
             # shift are the same solves, at the same accuracy, and are never repeated.
             sector_energy=lambda trial: self._walk_energy(h_op, mu, trial),
-            spin_layout=self.spin_layout,
-            frozen_occupations=self.seed_window,
         )
         # Read from the search that chose it. NOT from a determinant: the returned basis is the
         # eigenvector support of an expansion whose impurity occupation window was widened
@@ -640,29 +641,7 @@ class _SectorContext:
             self.sector_at[(mu, n_trial)] = None
             return None
         es, psis, sector_basis, sector_solver = solve_sector(
-            h_op,
-            self.impurity_orbitals,
-            self.bath_states,
-            occ_trial,
-            manifold=Lowest(),
-            comm=self.comm,
-            verbose=self.verbose,
-            slaterWeightMin=self.slater_weight_min,
-            weighted_restrictions=self.weighted_restrictions,
-            # The accuracy the answer is quoted at: this energy is about to be *differenced*
-            # against another sector's, and the residual truncation error does not cancel in a
-            # difference. It is then amplified by 1 / |chi| on its way into `dc` -- a factor of 9 on
-            # the workload this was measured on.
-            # Resolved once in `_prepare_sector_context` (RSPt line > basis.de2_min > GS_DE2_MIN,
-            # RSPt line > basis.e_pt2_tol > GS_E_PT2_TOL), so every sector of a search shares one convergence
-            # criterion and the record can report it.
-            plan_store=self.plan_store,
-            shift=mu,
-            **_ctx_spec(self).solve_kwargs(
-                "tau", "chain_restrict", "dense_cutoff", "truncation_threshold", "de2_min", "e_pt2_tol"
-            ),
-            spin_layout=self.spin_layout,
-            frozen_occupations=self.seed_window,
+            _ctx_model(self, h_op, mu), occ_trial, Lowest(), verbose=self.verbose
         )
         # Broadcast the verdict *before* branching on it, not the answer afterwards. `es` and
         # `psis` come back rank-local from `solve_sector` (its docstring says so), and the next

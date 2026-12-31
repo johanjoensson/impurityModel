@@ -17,12 +17,12 @@ from mpi4py import MPI
 
 from impurityModel.ed import atomic_physics
 from impurityModel.ed.eigensolvers import Lowest, Within
-from impurityModel.ed.groundstate import build_basis_and_solver, solve_sector
 from impurityModel.ed.interaction_models import kanamori_u4
 from impurityModel.ed.lie_algebra import tensors_to_operator
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant, applyOp
 from impurityModel.ed.seed_sectors import _partition, class_weight, seed_class_plan
 from impurityModel.test.support.comms import COMMS
+from impurityModel.test.support.sectors import build_basis_and_solver, solve_sector
 
 N_IMP = 4  # two spatial orbitals, down-then-up: 0, 1 down; 2, 3 up
 N_ORB = 2 * N_IMP  # one valence bath site per impurity spin-orbital

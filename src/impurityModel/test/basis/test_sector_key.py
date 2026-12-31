@@ -16,10 +16,12 @@ key with a valid one).
 import numpy as np
 import pytest
 
+from impurityModel.ed import sector_search
 from impurityModel.ed.basis_generation import SpinOrbitals, generate_initial_basis
 from impurityModel.ed.eigensolvers import Lowest
-from impurityModel.ed.groundstate import sector_key, solve_sector
+from impurityModel.ed.groundstate import sector_key
 from impurityModel.ed.lie_algebra import tensors_to_operator
+from impurityModel.test.support.sectors import solve_sector
 
 # Two impurity groups of two spin-orbitals each, split in energy so the groups are
 # distinguishable, plus one valence and one conduction bath orbital per group.
@@ -140,10 +142,10 @@ def test_the_key_is_all_integers():
     assert all(isinstance(group, int) and isinstance(occ, int) for group, occ in pinned)
 
 
-def _walk(nominal, frozen=None, use_hf_seed=False):
+def _walk(nominal, frozen=None):
     """One full occupation walk, with its cost accounting."""
     from impurityModel.ed import solver_trace
-    from impurityModel.ed.groundstate import find_ground_state_sector
+    from impurityModel.test.support.sectors import find_ground_state_sector
 
     h_op, impurity_orbitals, bath_states = _model()
     with solver_trace.tracing() as trace:
@@ -159,19 +161,17 @@ def _walk(nominal, frozen=None, use_hf_seed=False):
             truncation_threshold=np.inf,
             slaterWeightMin=1e-12,
             frozen_occupations=frozen,
-            use_hf_seed=use_hf_seed,
         )
     return search, trace
 
 
-def test_the_walk_reuses_a_solve_across_splits_of_one_total():
+def test_the_walk_reuses_a_solve_across_splits_of_one_total(monkeypatch):
     """The dedupe, measured rather than asserted.
 
-    The legacy 3^k scan visits every combination move from the seed, so on a 2-group impurity
-    it reaches the same total by several routes -- (+1,-1) and (-1,+1) both land on the seed's
-    own total. Those are one solve now, and the cache-hit counter the Phase-2 instrumentation
-    added is what says so.
+    On a 2-group impurity the walk reaches each neighbouring total by two routes, one electron in either
+    group. Those are one solve, and the cache-hit counter says so.
     """
+    monkeypatch.setattr(sector_search, "hartree_fock_seed_occupation", lambda *a, **k: ({0: 1, 1: 1}, True))
     _basis, trace = _walk({0: 1, 1: 1})
     assert trace.count("sector_solve") > 0
     assert trace.count("sector_cache_hit") > 0
@@ -190,12 +190,10 @@ def test_the_walk_reuses_a_solve_across_splits_of_one_total():
 def test_the_walk_finds_the_true_minimum_despite_out_of_bounds_probes():
     """The one way merging trials could return a wrong answer, checked against a brute force.
 
-    The per-group bounds test rejects {0: 0, 1: 3} (group 1 holds 2 spin-orbitals) while
-    {0: 1, 1: 2} is the same, perfectly valid, total-3 sector -- and they share a cache key. The
-    legacy scan generates the out-of-bounds one *unguarded*, so caching that rejection
-    would hand `inf` to whichever of the two the walk asked for second, and the walk would
-    silently skip a sector. Comparing against every reachable total solved directly is what
-    catches that: a poisoned cache shows up as the walk settling above the true minimum.
+    ``{0: 0, 1: 3}`` does not fit group 1 (2 spin-orbitals), yet it names the same, perfectly valid, total-3 sector
+    as ``{0: 1, 1: 2}``, and they share a cache key. A rejection stored under it would hand ``inf`` to whichever of
+    the two the walk asked for second, and the walk would silently skip a sector: it would settle above the lowest
+    of every reachable total solved directly.
     """
     reachable = {}
     for total in range(2 * GROUP_SIZE + 1):
@@ -230,7 +228,7 @@ def test_the_seeded_walk_only_solves_neighbours_of_its_best_sector():
     for total in range(2 * GROUP_SIZE + 1):
         reachable[total] = _solve({0: min(total, GROUP_SIZE), 1: total - min(total, GROUP_SIZE)})[0]
 
-    search, trace = _walk({0: 1, 1: 1}, use_hf_seed=True)
+    search, trace = _walk({0: 1, 1: 1})
     solved = [sum(dict(event["n0"]).values()) for event in trace.of_kind("sector_solve")]
     assert len(solved) >= 2, solved
     for i, total in enumerate(solved[1:], start=1):

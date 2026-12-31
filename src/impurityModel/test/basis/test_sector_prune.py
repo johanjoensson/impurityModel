@@ -6,8 +6,8 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from impurityModel.ed import groundstate, sector_certify
-from impurityModel.ed.groundstate import SectorRecord, find_ground_state_sector, sector_key
+from impurityModel.ed import sector_certify, sector_search
+from impurityModel.ed.groundstate import sector_key
 from impurityModel.ed.sector_certify import (
     CertificationJob,
     CertificationPlan,
@@ -16,8 +16,10 @@ from impurityModel.ed.sector_certify import (
     sector_lower_bound,
 )
 from impurityModel.ed.sector_ensemble import plan_ensemble
+from impurityModel.ed.sector_search import SectorRecord
 from impurityModel.test.basis.test_walk_returns_its_winner import _model
 from impurityModel.test.support.comms import COMMS
+from impurityModel.test.support.sectors import find_ground_state_sector
 
 
 def _capped(job, energy, tail):
@@ -87,14 +89,14 @@ def _walk(comm, prune_window, monkeypatch=None):
 @pytest.mark.parametrize("comm", COMMS)
 def test_the_walk_prunes_the_far_sectors_and_keeps_its_winner(comm, monkeypatch):
     seen = {}
-    real = groundstate.calc_energy
+    real = sector_search.calc_energy
 
-    def recording(h_op, impurity_orbitals, bath_states, N0, *args, **kwargs):
-        out = real(h_op, impurity_orbitals, bath_states, N0, *args, **kwargs)
+    def recording(model, N0, **kwargs):
+        out = real(model, N0, **kwargs)
         seen[sector_key(N0)] = (kwargs.get("prune_above"), out)
         return out
 
-    monkeypatch.setattr(groundstate, "calc_energy", recording)
+    monkeypatch.setattr(sector_search, "calc_energy", recording)
     full = _walk(comm, None)
     assert all(prune is None and not out.pruned for prune, out in seen.values())
     seen.clear()

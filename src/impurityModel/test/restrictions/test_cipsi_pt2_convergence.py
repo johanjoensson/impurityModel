@@ -175,7 +175,7 @@ def _solve_ground_state():
         tau=0.001,
         slaterWeightMin=0,
         dense_cutoff=1000,
-        use_hf_seed=False,
+        every_sector=True,
     )
 
 
@@ -220,8 +220,8 @@ def test_calc_selfenergy_hands_the_basis_tolerance_to_the_ground_state(e_pt2_tol
 
     seen = {}
 
-    def capture(*args, **kwargs):
-        seen.update(kwargs)
+    def capture(model, *args, **kwargs):
+        seen.update(e_pt2_tol=model.e_pt2_tol, de2_min=model.de2_min)
         raise _Captured
 
     monkeypatch.setattr(gs_stage, "solve_charge_sector_ensemble", capture)

@@ -10,6 +10,7 @@ import pytest
 
 from impurityModel.ed import sector_solver, solver_trace
 from impurityModel.ed.sector_solver import GsHandoff, WindowCertificate
+from impurityModel.test.support import sectors
 from impurityModel.test.support.comms import COMMS
 from impurityModel.test.support.ground_state import solve_ground_state
 from impurityModel.test.symmetry.test_sector_certify import BATH_STATES, IMPURITY_ORBITALS, _hamiltonian
@@ -19,7 +20,7 @@ def _ground_state(comm):
     """A sector of several symmetry classes, certified in the walk and solved for a window that holds two."""
     return solve_ground_state(
         _hamiltonian(), IMPURITY_ORBITALS, BATH_STATES, {0: 2}, tau=1e-3, slaterWeightMin=0, comm=comm,
-        verbose=0, de2_min=0, e_pt2_tol=1e-12, use_hf_seed=False,
+        verbose=0, de2_min=0, e_pt2_tol=1e-12, every_sector=True,
     )  # fmt: skip
 
 
@@ -120,7 +121,6 @@ def test_the_window_solve_skips_the_class_expansions_with_a_certificate(monkeypa
 @pytest.mark.parametrize("comm", COMMS)
 def test_every_mixed_valence_member_takes_the_walks_certificate(comm, monkeypatch):
     """Each member of a charge-sector ensemble is solved from the certificate the walk filed for its sector."""
-    from impurityModel.ed import gs_ensemble
     from impurityModel.test.support.gs_oracle import pinned_model
 
     h_op, imp, bath, N0, *_ = pinned_model(20261016, 10)  # three members: N_imp = 0, 1, 2
@@ -131,7 +131,7 @@ def test_every_mixed_valence_member_takes_the_walks_certificate(comm, monkeypatc
 
     def run():
         with solver_trace.tracing() as trace:
-            result = gs_ensemble.solve_charge_sector_ensemble(
+            result = sectors.solve_charge_sector_ensemble(
                 h_op, imp, bath, N0, mixed_valence=True, visitor=Keep(), slaterWeightMin=1e-12,
                 truncation_threshold=np.inf, verbose=False, comm=comm, tau=0.15,
             )  # fmt: skip

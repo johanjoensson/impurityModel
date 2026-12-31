@@ -15,13 +15,13 @@ import pytest
 from impurityModel.ed import atomic_physics
 from impurityModel.ed import label_symmetries as ls
 from impurityModel.ed.eigensolvers import Lowest, Within
-from impurityModel.ed.groundstate import build_basis_and_solver, solve_sector
 from impurityModel.ed.interaction_models import kanamori_u4
 from impurityModel.ed.lie_algebra import tensors_to_operator
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant, applyOp
 from impurityModel.ed.sector_certify import certification_plan, certify_sector, describe_plan
 from impurityModel.ed.spin_pairs import bath_spin_pairs, impurity_spin_pairs
 from impurityModel.test.support.comms import COMMS
+from impurityModel.test.support.sectors import build_basis_and_solver, solve_sector
 from impurityModel.test.symmetry.test_seed_sectors import BATH_STATES, IMPURITY_ORBITALS, N_IMP, N_ORB
 
 N_ELECTRONS = 7  # d3 with the bath full: odd, so the two orbital parities differ

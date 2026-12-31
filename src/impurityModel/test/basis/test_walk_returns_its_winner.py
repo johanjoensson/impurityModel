@@ -7,9 +7,10 @@ solved afresh for the thermal manifold by ``solve_member``.
 
 import numpy as np
 
-from impurityModel.ed import groundstate
-from impurityModel.ed.groundstate import find_ground_state_sector, sector_key
+from impurityModel.ed import sector_search
+from impurityModel.ed.groundstate import sector_key
 from impurityModel.ed.lie_algebra import tensors_to_operator
+from impurityModel.test.support.sectors import find_ground_state_sector
 
 N_ORB = 12
 
@@ -35,13 +36,13 @@ def _model():
 
 def test_no_sector_is_solved_twice_and_the_walk_returns_only_its_verdict(monkeypatch):
     solved = []
-    real = groundstate.calc_energy
+    real = sector_search.calc_energy
 
-    def recording(h_op, impurity_orbitals, bath_states, N0, *args, **kwargs):
+    def recording(model, N0, **kwargs):
         solved.append(sector_key(N0))
-        return real(h_op, impurity_orbitals, bath_states, N0, *args, **kwargs)
+        return real(model, N0, **kwargs)
 
-    monkeypatch.setattr(groundstate, "calc_energy", recording)
+    monkeypatch.setattr(sector_search, "calc_energy", recording)
     h_op, impurity_orbitals, bath_states = _model()
     search = find_ground_state_sector(
         h_op,

@@ -16,14 +16,14 @@ ground state would need. Multiplied by the measured stored elements per determin
 Hamiltonian; every Green's-function column pays it again on its excited states.
 """
 
+import dataclasses
 import time
 from dataclasses import dataclass, field
 
 import numpy as np
 
-from impurityModel.ed import config
 from impurityModel.ed.eigensolvers import Lowest
-from impurityModel.ed.groundstate import GS_DE2_MIN, GS_E_PT2_TOL, solve_sector
+from impurityModel.ed.groundstate import GS_DE2_MIN, GS_E_PT2_TOL, SectorModel, solve_sector
 from impurityModel.ed.gs_connectivity import measure_gs_connectivity
 from impurityModel.ed.node_memory import quiet_memory_warnings
 from impurityModel.ed.solver_basis import solver_basis_for
@@ -103,27 +103,26 @@ def probe_basis_cost(model, basis, *, comm=None, det_budget=PROBE_DET_BUDGET, ve
         sb.h, sb.impurity_orbitals, sb.bath_states, sb.nominal_occ, comm, frozen_occupations=sb.seed_window
     )
     e_pt2_tol = GS_E_PT2_TOL if basis.e_pt2_tol is None else basis.e_pt2_tol
-    de2_min = GS_DE2_MIN if basis.de2_min is None else basis.de2_min
+    sector_model = SectorModel(
+        sb.h,
+        sb.impurity_orbitals,
+        sb.bath_states,
+        comm=comm,
+        frozen_occupations=sb.seed_window,
+        spin_layout=sb.spin_layout,
+        chain_restrict=basis.chain_restrict,
+        slater_weight_min=basis.slater_weight_min,
+        de2_min=GS_DE2_MIN if basis.de2_min is None else basis.de2_min,
+        e_pt2_tol=e_pt2_tol,
+    )
     points = []
     for cap in (max(det_budget // 4, 1), int(det_budget)):
         with quiet_memory_warnings():  # the caps bind on purpose
             solved = solve_sector(
-                sb.h,
-                sb.impurity_orbitals,
-                sb.bath_states,
+                dataclasses.replace(sector_model, truncation_threshold=cap),
                 sb.nominal_occ,
-                tau=0.0,
-                chain_restrict=basis.chain_restrict,
-                dense_cutoff=config.GS_DENSE_CUTOFF,
-                manifold=Lowest(),
-                comm=comm,
+                Lowest(),
                 verbose=verbosity > 1,
-                truncation_threshold=cap,
-                slaterWeightMin=basis.slater_weight_min,
-                frozen_occupations=sb.seed_window,
-                de2_min=de2_min,
-                e_pt2_tol=e_pt2_tol,
-                spin_layout=sb.spin_layout,
             )
         report = solved.solver.convergence_report or {}
         residual = report.get("residual_pt2")

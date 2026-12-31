@@ -159,7 +159,7 @@ def test_derived_excitation_bounds_leave_a_metal_self_energy_alone(tmp_path, mon
     must exclude part of the space (``max_total < n_valence + n_conduction``), or the comparison is vacuous.
     """
     import impurityModel.ed.greens_function as gf_module
-    import impurityModel.ed.groundstate as gs_module
+    import impurityModel.ed.gs_ensemble as gs_module
 
     toml = write_metal(
         tmp_path,

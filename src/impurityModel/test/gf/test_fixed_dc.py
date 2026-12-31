@@ -1058,10 +1058,10 @@ def test_the_walk_and_the_sector_solves_never_solve_a_sector_twice_at_one_shift(
     seen, held = [], []
     real_solve_sector = gs_module.solve_sector
 
-    def counted(h_op, impurity_orbitals, bath_states, N0, *args, **kwargs):
-        held.append(h_op)  # keep it alive, so no later shift's operator can reuse its id
-        seen.append((id(h_op), sum(N0.values())))
-        return real_solve_sector(h_op, impurity_orbitals, bath_states, N0, *args, **kwargs)
+    def counted(model, N0, *args, **kwargs):
+        held.append(model.h_op)  # keep it alive, so no later shift's operator can reuse its id
+        seen.append((id(model.h_op), sum(N0.values())))
+        return real_solve_sector(model, N0, *args, **kwargs)
 
     monkeypatch.setattr(gs_module, "solve_sector", counted)
     kwargs, _ = common_kwargs(v=0.01, tau=1e-3)
@@ -1086,9 +1086,9 @@ def test_the_gap_criterion_refuses_at_the_guess_when_both_edges_are_bath(monkeyp
     solves = []
     real_solve_sector = gs_module.solve_sector
 
-    def counted(h_op, impurity_orbitals, bath_states, N0, *args, **kwargs):
+    def counted(model, N0, *args, **kwargs):
         solves.append(sum(N0.values()))
-        return real_solve_sector(h_op, impurity_orbitals, bath_states, N0, *args, **kwargs)
+        return real_solve_sector(model, N0, *args, **kwargs)
 
     monkeypatch.setattr(gs_module, "solve_sector", counted)
     kwargs, _ = charge_transfer_kwargs(v=0.05, eps_val=-0.1)
@@ -1360,7 +1360,7 @@ def test_calc_energy_returns_a_bitwise_identical_energy_on_every_rank():
     not, which is how the gap tolerance became rank-local. Enforcing it at the source is what
     stops the next caller inheriting the same trap.
     """
-    from impurityModel.ed.groundstate import calc_energy
+    from impurityModel.test.support.sectors import calc_energy
 
     comm = MPI.COMM_WORLD
     if comm.size < 2:
@@ -1446,7 +1446,7 @@ def _capture_prepared_bases(monkeypatch):
     """Monkeypatch the basis-building entry point to record every ``Basis`` built.
 
     Both ``fixed_peak_dc`` and ``fixed_occupation_dc`` now determine their sector(s) through
-    ``groundstate.find_ground_state_sector``/``calc_energy`` (imported function-locally at call
+    ``sector_search.find_ground_state_sector``/``calc_energy`` (imported function-locally at call
     time, so patching the module attribute here is picked up), which builds each trial's basis
     through ``groundstate.build_basis_and_solver``. Since the walk visits multiple trial
     occupations, one call now captures *every* trial basis, not one per sector -- callers that
@@ -1793,7 +1793,7 @@ def test_dc_search_applies_weighted_restrictions(monkeypatch):
     through ``solve_member``, which attaches the ground-state-derived excitation bounds -- there is no
     user-chosen excitation budget in front of them. (The bases ``_capture_prepared_bases`` sees are the ones
     handed TO the solve, so the bounds can only be observed where they are computed.)"""
-    import impurityModel.ed.groundstate as gs_module
+    import impurityModel.ed.gs_ensemble as gs_module
 
     attached = []
     observe = gs_module.get_effective_excitation_bounds
@@ -2053,7 +2053,7 @@ def _bath_total(group, valence_baths, conduction_baths):
         ("fixed-gap", lambda kw: fixed_gap_dc(offset=0.0, allow_charge_state_change=True, **kw)),
     ],
 )
-def test_dc_criteria_freeze_nothing_and_pass_no_tau(monkeypatch, criterion, call):
+def test_dc_criteria_freeze_nothing(monkeypatch, criterion, call):
     """R1: the call-counter proof, not an outcome proof (the shim lesson).
 
     Nothing reaches the walk frozen, even with a bath-less group in the model (review J1/P1a): the
@@ -2064,21 +2064,20 @@ def test_dc_criteria_freeze_nothing_and_pass_no_tau(monkeypatch, criterion, call
     ``find_ground_state_sector``" from "they didn't, and it happened not to matter" -- both
     criteria' docstrings claimed parity with ``calc_gs`` before this was true (see the module
     warning), and the toy parity test passed the whole time. Spy on
-    ``groundstate.find_ground_state_sector`` itself (re-imported fresh inside each criterion at
-    call time, so patching the ``groundstate`` module's attribute is what the ``from ... import``
-    picks up) and inspect every call's kwargs directly.
+    ``sector_search.find_ground_state_sector`` itself (re-imported fresh inside each criterion at
+    call time, so patching the ``sector_search`` module's attribute is what the ``from ... import``
+    picks up) and inspect every call's model directly.
     """
-    import impurityModel.ed.groundstate as groundstate_module
-    from impurityModel.ed import gs_ensemble
+    from impurityModel.ed import gs_ensemble, sector_search
 
-    real_find_ground_state_sector = groundstate_module.find_ground_state_sector
+    real_find_ground_state_sector = sector_search.find_ground_state_sector
     calls = []
 
-    def spy(*args, **kwargs):
-        calls.append((args, kwargs))
-        return real_find_ground_state_sector(*args, **kwargs)
+    def spy(model, *args, **kwargs):
+        calls.append(model)
+        return real_find_ground_state_sector(model, *args, **kwargs)
 
-    monkeypatch.setattr(groundstate_module, "find_ground_state_sector", spy)
+    monkeypatch.setattr(sector_search, "find_ground_state_sector", spy)
     # the occupation criterion reaches it through the ensemble, which imported the name
     monkeypatch.setattr(gs_ensemble, "find_ground_state_sector", spy)
 
@@ -2093,21 +2092,13 @@ def test_dc_criteria_freeze_nothing_and_pass_no_tau(monkeypatch, criterion, call
         pass
 
     assert calls, f"{criterion}: find_ground_state_sector was never called"
-    for args, call_kwargs in calls:
-        impurity_orbitals_arg = args[1]
-        valence_baths, conduction_baths = args[2]
-        bath_less = {i for i in impurity_orbitals_arg if _bath_total(i, valence_baths, conduction_baths) == 0}
+    for model in calls:
+        valence_baths, conduction_baths = model.bath_states
+        bath_less = {i for i in model.impurity_orbitals if _bath_total(i, valence_baths, conduction_baths) == 0}
         # The fixture's core group must actually be bath-less, or this test proves nothing.
         assert bath_less, f"{criterion}: fixture has no bath-less group"
-        assert not call_kwargs.get("frozen_occupations"), (criterion, call_kwargs.get("frozen_occupations"))
-        # The walk owns its conventions (it runs at sqrt(slaterWeightMin) itself), so every caller
-        # hands it the full cutoff and no tau: a walk run four orders of magnitude tighter is a
-        # different search and can settle on a different sector.
-        assert "tau" not in call_kwargs, (criterion, call_kwargs)
-        assert call_kwargs["slaterWeightMin"] == pytest.approx(kwargs["basis"].slater_weight_min), (
-            criterion,
-            call_kwargs["slaterWeightMin"],
-        )
+        assert not model.frozen, (criterion, model.frozen_occupations)
+        assert model.slater_weight_min == pytest.approx(kwargs["basis"].slater_weight_min), criterion
 
 
 def test_fixed_peak_dc_targets_the_nominal_charge_state_by_default():
@@ -2181,7 +2172,7 @@ def test_a_sector_solve_with_a_bath_less_group_is_the_unfrozen_sector():
     held it at 2 and took it from the ``-0.4`` doublet instead, 0.1 higher. calc_selfenergy freezes
     nothing, so a frozen DC was measured on a state the self-energy never solves.
     """
-    from impurityModel.ed.groundstate import calc_energy
+    from impurityModel.test.support.sectors import calc_energy
 
     kwargs, _ = _frozen_core_kwargs()
     h_imp = np.diag([-0.3, -0.3, 0.4, 0.4, -0.4, -0.4]).astype(complex)
@@ -2659,7 +2650,7 @@ def test_dc_sector_solve_reads_the_resolved_threshold_not_a_constant():
     from impurityModel.ed import dc_occupation, dc_sector_context
 
     src = "".join(inspect.getsource(m) for m in (dc_sector_context, dc_peak, dc_gap, dc_occupation))
-    assert "_ctx_spec(self)" in src and "de2_min=ctx.de2_min," in inspect.getsource(dc_sector_context._ctx_spec)
+    assert "_ctx_model(self, h_op, mu)" in src
     assert "de2_min=GS_DE2_MIN," not in src, "the unconditional constant must be gone"
 
 
@@ -2707,8 +2698,8 @@ def test_the_energy_difference_criteria_carry_e_pt2_tol_to_their_sector_solves(c
         kwargs["model"], basis, kwargs["solver"], comm=kwargs["comm"], memory_label="test", e_pt2_tol=1e-5
     )
     assert ctx.e_pt2_tol == 1e-5
-    assert "_ctx_spec(self)" in inspect.getsource(dc_sector_context._SectorContext.sector_solve)
-    assert "e_pt2_tol=ctx.e_pt2_tol," in inspect.getsource(dc_sector_context._ctx_spec)
+    assert dc_sector_context._ctx_model(ctx, None, 0.0).e_pt2_tol == 1e-5
+    assert "_ctx_model(self, h_op, mu)" in inspect.getsource(dc_sector_context._SectorContext.sector_solve)
 
 
 def test_the_occupation_criterion_takes_the_solver_tolerance_and_no_override():
@@ -2731,9 +2722,9 @@ def test_the_occupation_criterion_takes_the_solver_tolerance_and_no_override():
     assert ctx.e_pt2_tol == 1e-6
     assert ctx.de2_min == 1e-9
     src = inspect.getsource(dc_occupation._evaluate_occupation_and_energy_at_mu)
-    assert "_ctx_spec(ctx)" in src
-    spec_src = inspect.getsource(dc_sector_context._ctx_spec)
-    assert "e_pt2_tol=ctx.e_pt2_tol," in spec_src and "de2_min=ctx.de2_min," in spec_src
+    assert "_ctx_model(ctx, h_op, mu)" in src
+    model = dc_sector_context._ctx_model(ctx, None, 0.0)
+    assert (model.e_pt2_tol, model.de2_min) == (1e-6, 1e-9)
 
 
 def test_dc_criteria_accept_de2_min_and_carry_it_to_the_context():

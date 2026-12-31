@@ -1,3 +1,4 @@
+import dataclasses
 import inspect
 
 import numpy as np
@@ -5,15 +6,15 @@ import pytest
 from mpi4py import MPI
 
 import impurityModel.ed.product_state_representation as psr
-from impurityModel.ed import groundstate, gs_ensemble, gs_stage
+from impurityModel.ed import groundstate, gs_ensemble, gs_stage, sector_search
 from impurityModel.ed.block_structure import BlockStructure
 from impurityModel.ed.cipsi_solver import CIPSISolver
 from impurityModel.ed.density_matrices import build_density_matrices
 from impurityModel.ed.eigensolvers import Lowest
-from impurityModel.ed.groundstate import calc_energy, find_ground_state_sector, solve_sector
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState
 from impurityModel.test.support.comms import COMMS
 from impurityModel.test.support.ground_state import calc_gs
+from impurityModel.test.support.sectors import calc_energy, find_ground_state_sector, solve_every_sector, solve_sector
 
 
 def ground_state_support(basis, h_op, dense_cutoff=10):
@@ -241,7 +242,7 @@ def test_calc_energy(comm):
 
     energy, report, *_ = calc_energy(
         h_op=Hop,
-        impurity_indices={0: [[0, 1, 2, 3, 4]]},
+        impurity_orbitals={0: [[0, 1, 2, 3, 4]]},
         bath_states=({0: [[]]}, {0: [[]]}),
         N0={0: 2},
         chain_restrict=False,
@@ -261,8 +262,8 @@ def test_find_ground_state_sector(comm):
     # N=2 (filling the two negative levels) is a genuine local -- and here global -- minimum in
     # total particle number, not merely the value nearest the input N0. (An all-positive-spectrum
     # model would make the unconstrained many-body ground state the vacuum N=0 regardless of
-    # N0, which find_ground_state_sector's neighbourhood walk -- HF-seeded or the legacy dN scan
-    # alike -- correctly finds; that is not what this test means to exercise.)
+    # N0, which find_ground_state_sector's neighbourhood walk -- correctly
+    # finds; that is not what this test means to exercise.)
     eigvals = np.array([-1.0, -0.5, 0.5, 1.0, 1.5])
     hop = {((i, "c"), (i, "a")): val for i, val in enumerate(eigvals)}
     Hop = ManyBodyOperator(hop)
@@ -291,16 +292,12 @@ def test_find_ground_state_sector_walk_rescues_seed_off_by_two(monkeypatch):
     # Same model as test_find_ground_state_sector: N=2 (filling the two negative-energy
     # levels) is the true minimum. Force the HF seed to miss by 2 (N0=0, the vacuum) -- the
     # scenario the NiO bug report hit (HF pushed 3 electrons into the wrong sector) -- and assert
-    # the post-seed walk still corrects it back to the true minimum, matching what the legacy
-    # use_hf_seed=False dN scan (the oracle) finds unassisted.
+    # the post-seed walk still corrects it back to the true minimum, the lowest of all sectors.
     eigvals = np.array([-1.0, -0.5, 0.5, 1.0, 1.5])
     hop = {((i, "c"), (i, "a")): val for i, val in enumerate(eigvals)}
     Hop = ManyBodyOperator(hop)
 
-    def bad_seed(h_op, impurity_orbitals, bath_states, N0, frozen_occupations=None, comm=None, verbose=False):
-        return {0: 0}, True
-
-    monkeypatch.setattr(groundstate, "hartree_fock_seed_occupation", bad_seed)
+    monkeypatch.setattr(sector_search, "hartree_fock_seed_occupation", lambda *a, **k: ({0: 0}, True))
 
     common_kwargs = dict(
         h_op=Hop,
@@ -315,8 +312,8 @@ def test_find_ground_state_sector_walk_rescues_seed_off_by_two(monkeypatch):
         slaterWeightMin=1e-12,
     )
 
-    walked = find_ground_state_sector(use_hf_seed=True, **common_kwargs)
-    scanned = find_ground_state_sector(use_hf_seed=False, **common_kwargs)
+    walked = find_ground_state_sector(**common_kwargs)
+    scanned = solve_every_sector(**common_kwargs)
 
     for search in (walked, scanned):
         assert search.occupation == {0: 2}
@@ -422,12 +419,11 @@ class _Layout:
 def test_the_stage_hands_every_setting_to_the_ground_state_solve(monkeypatch):
     """What the specification, the layout and the problem say reaches the solve; a dropped name would silently
     fall back to the solver's default."""
-    from impurityModel.ed.gs_ensemble import solve_charge_sector_ensemble
 
     seen = {}
 
     def capture(*args, **kwargs):
-        seen.update(inspect.signature(solve_charge_sector_ensemble).bind(*args, **kwargs).arguments)
+        seen.update(inspect.signature(gs_ensemble.solve_charge_sector_ensemble).bind(*args, **kwargs).arguments)
         raise _Captured
 
     monkeypatch.setattr(gs_stage, "solve_charge_sector_ensemble", capture)
@@ -438,7 +434,6 @@ def test_the_stage_hands_every_setting_to_the_ground_state_solve(monkeypatch):
         "truncation_threshold": 1234,
         "e_pt2_tol": 1e-7,
         "de2_min": 1e-9,
-        "use_hf_seed": False,
         "mixed_valence": False,
     }
     layout = {
@@ -458,14 +453,15 @@ def test_the_stage_hands_every_setting_to_the_ground_state_solve(monkeypatch):
     with pytest.raises(_Captured):
         gs_stage.solve_ground_state_stage(problem, verbose=2)
     seen.pop("visitor")
-    assert seen == {
+    model = seen.pop("model")
+    assert seen == {"N0": layout.pop("N0"), "mixed_valence": settings.pop("mixed_valence"), "verbose": 2}
+    left_out = {"plan_store": None, "shift": 0.0, "weighted_restrictions": None, "comm": None}
+    assert {f.name: getattr(model, f.name) for f in dataclasses.fields(model)} == {
         **settings,
         **layout,
+        **left_out,
         "h_op": "the Hamiltonian",
-        "slaterWeightMin": 1e-5,
-        "weighted_restrictions": None,
-        "comm": None,
-        "verbose": 2,
+        "slater_weight_min": 1e-5,
     }
 
 
@@ -478,38 +474,24 @@ def test_every_dense_cutoff_default_has_one_owner():
     assert SolverOptions().dense_cutoff == config.DEFAULT_DENSE_CUTOFF == 500
     assert config.GS_DENSE_CUTOFF == 1000
     assert gs_stage.GroundStateSpec(tau=0.01).dense_cutoff == config.GS_DENSE_CUTOFF
-    for fn in (groundstate.find_ground_state_sector, gs_ensemble.solve_charge_sector_ensemble):
-        assert inspect.signature(fn).parameters["dense_cutoff"].default == config.GS_DENSE_CUTOFF
+    assert groundstate.SectorModel(None, {}, ({}, {})).dense_cutoff == config.GS_DENSE_CUTOFF
     text = inspect.getsource(__import__("impurityModel.inputformat.schema", fromlist=["x"]))
     assert f'Key("dense_cutoff", Kind.COUNT, {config.DEFAULT_DENSE_CUTOFF},' in text
 
 
-def test_the_spec_keywords_a_dc_call_site_hands_on_are_exactly_the_ones_its_callee_accepts():
-    """Each ``_ctx_spec(...).solve_kwargs(<names>)`` call in the ``dc_*`` criteria names an explicit subset (the callee
-    has no ``**kwargs``). Dropping a name silently reverts that keyword to the callee's default, so the subset
-    is pinned to what the callee declares among the keywords the spec decides."""
-    import ast
+def test_a_double_counting_search_solves_with_the_settings_of_its_context():
+    """A setting dropped on the way would silently be the default: every field of the model comes from the context."""
+    from types import SimpleNamespace
 
-    from impurityModel.ed import dc_gap, dc_occupation, dc_peak, dc_sector_context, groundstate
-    from impurityModel.ed.gs_stage import GroundStateSpec
+    from impurityModel.ed.dc_sector_context import _ctx_model
 
-    decided = set(GroundStateSpec(tau=0.01).solve_kwargs())
-    tree = ast.parse("".join(inspect.getsource(m) for m in (dc_sector_context, dc_peak, dc_gap, dc_occupation)))
-    seen = {}
-    for call in ast.walk(tree):
-        if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name)):
-            continue
-        callee = getattr(groundstate, call.func.id, None)
-        if call.func.id not in ("find_ground_state_sector", "solve_sector") or callee is None:
-            continue
-        for kw in call.keywords:
-            if (
-                kw.arg is None
-                and isinstance(kw.value, ast.Call)
-                and isinstance(kw.value.func, ast.Attribute)
-                and kw.value.func.attr == "solve_kwargs"
-            ):
-                names = {a.value for a in kw.value.args}
-                seen[call.func.id] = seen.get(call.func.id, set()) | {frozenset(names)}
-                assert names == decided & set(inspect.signature(callee).parameters), (call.func.id, sorted(names))
-    assert set(seen) == {"find_ground_state_sector", "solve_sector"}, seen
+    named = {f.name: f"the context's {f.name}" for f in dataclasses.fields(groundstate.SectorModel)}
+    named.update(truncation_threshold=123, h_op="H", shift=0.25)
+    ctx = SimpleNamespace(**{k: v for k, v in named.items() if k not in ("h_op", "shift", "frozen_occupations")})
+    ctx.seed_window, ctx.cap_policy, ctx.cap_from_memory = named["frozen_occupations"], None, False
+    ctx.memory = None
+    model = _ctx_model(ctx, "H", 0.25)
+    given = {f.name: getattr(model, f.name) for f in dataclasses.fields(model)}
+    assert given.pop("truncation_threshold").gs == 123
+    named.pop("truncation_threshold")
+    assert given == named

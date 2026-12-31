@@ -14,12 +14,13 @@ from types import SimpleNamespace
 import pytest
 from mpi4py import MPI
 
-from impurityModel.ed import cap_policy, groundstate, gs_ensemble, node_memory
+from impurityModel.ed import cap_policy, gs_ensemble, node_memory, sector_search
 from impurityModel.ed import memory_estimate as me
 from impurityModel.ed.cipsi_budget import MemoryGuard, StepPrices
 from impurityModel.ed.cipsi_solver import CIPSISolver
 from impurityModel.ed.eigensolvers import Within
 from impurityModel.ed.node_memory import MemoryLimit, settle_memory_limit
+from impurityModel.test.support import sectors
 from impurityModel.test.support.comms import COMMS
 from impurityModel.test.support.cubic_d_shell import cubic_d_shell
 
@@ -134,7 +135,7 @@ def test_the_expansions_of_a_sector_share_one_limit_and_one_record_of_their_pric
     policy, _ = cap_policy.resolve_cap_policy(cap, 20, comm, log="never")
     for _ in range(2):
         records.append([])
-        groundstate.solve_sector(
+        sectors.solve_sector(
             h_op, impurity, baths, {0: 8}, tau=0, chain_restrict=False, dense_cutoff=1000, manifold=Within(1e-3),
             comm=comm, verbose=False, truncation_threshold=policy,
         )  # fmt: skip
@@ -157,7 +158,7 @@ def test_a_sector_solve_given_a_plain_number_settles_a_limit_of_its_own(cap, enf
 
     monkeypatch.setattr(CIPSISolver, "expand", spy)
     _h, h_op, impurity, baths = cubic_d_shell(n_bath_sets=1)
-    groundstate.solve_sector(
+    sectors.solve_sector(
         h_op, impurity, baths, {0: 9}, tau=0, chain_restrict=False, dense_cutoff=1000, manifold=Within(1e-3),
         comm=MPI.COMM_WORLD, verbose=False, truncation_threshold=cap,
     )  # fmt: skip
@@ -176,18 +177,18 @@ def test_the_production_solve_starts_from_the_resolved_cap_policy(monkeypatch):
     """The walk keeps no basis, so there is no lowered cap to inherit: the thermal solve is handed the
     resolved policy the walk announced, and builds its own basis (and its own guard) from it."""
     policy = cap_policy.CapPolicy(gs=50_000, gf=50_000, from_memory=True)
-    winner = groundstate.SectorRecord({0: 1}, -1.0, 0.0, True, False, None)
-    search = groundstate.SectorSearch({0: 1}, -1.0, None, policy, solved=(winner,))
+    winner = sector_search.SectorRecord({0: 1}, -1.0, 0.0, True, False, None)
+    search = sector_search.SectorSearch({0: 1}, -1.0, None, policy, solved=(winner,))
     monkeypatch.setattr(gs_ensemble, "find_ground_state_sector", lambda *a, **k: search)
     seen = {}
 
-    def fake_solve_sector(*args, **kwargs):
-        seen.update(kwargs)
+    def fake_solve_sector(model, N0, manifold, **kwargs):
+        seen.update(truncation_threshold=model.truncation_threshold, manifold=manifold)
         raise _StopAtRefine
 
-    monkeypatch.setattr(groundstate, "solve_sector", fake_solve_sector)
+    monkeypatch.setattr(gs_ensemble, "solve_sector", fake_solve_sector)
     with pytest.raises(_StopAtRefine):
-        gs_ensemble.solve_charge_sector_ensemble(
+        sectors.solve_charge_sector_ensemble(
             None,
             {0: [[0, 1]]},
             ({0: [[2, 3]]}, {0: [[]]}),
@@ -198,7 +199,7 @@ def test_the_production_solve_starts_from_the_resolved_cap_policy(monkeypatch):
             slaterWeightMin=0,
         )
     assert seen["truncation_threshold"] is policy
-    assert seen["manifold"] == groundstate.Within.thermal(0.01)
+    assert seen["manifold"] == Within.thermal(0.01)
 
 
 def test_a_walk_that_memory_held_is_not_reported_memory_bound_after_the_refinement():

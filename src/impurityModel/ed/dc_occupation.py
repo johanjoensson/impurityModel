@@ -30,7 +30,7 @@ from impurityModel.ed.dc_sector_context import (
     _active_shift,
     _calibrate_cap,
     _check_active_shells,
-    _ctx_spec,
+    _ctx_model,
     _dump_dc_matrices,
     _mu_tol_effective,
     _reject_if_memory_bound,
@@ -66,7 +66,7 @@ class _OccupationContext:
     tau: float
     chain_restrict: bool
     dense_cutoff: int
-    slaterWeightMin: float
+    slater_weight_min: float
     truncation_threshold: int
     #: As :class:`_SectorContext`: only a cap that defaulted may be recalibrated against the
     #: search's tolerance, and the memory-derived value is kept as the parity reference.
@@ -152,7 +152,6 @@ def _prepare_occupation_context(model, basis, solver, *, comm, verbosity=0, cap_
     mixed_valence, _mv_note = resolve_mixed_valence(basis.mixed_valence, driver_default="on")
     tau = basis.tau
     chain_restrict = basis.chain_restrict
-    slaterWeightMin = basis.slater_weight_min
     dense_cutoff = solver.dense_cutoff
     verbose = verbosity > 0
 
@@ -220,7 +219,7 @@ def _prepare_occupation_context(model, basis, solver, *, comm, verbosity=0, cap_
         tau=tau,
         chain_restrict=chain_restrict,
         dense_cutoff=dense_cutoff,
-        slaterWeightMin=slaterWeightMin,
+        slater_weight_min=basis.slater_weight_min,
         truncation_threshold=truncation_threshold,
         memory_cap=memory_cap,
         cap_from_memory=cap_from_memory,
@@ -234,7 +233,7 @@ def _prepare_occupation_context(model, basis, solver, *, comm, verbosity=0, cap_
             cost_budget=basis.cost_budget,
             h_op=h_op_i,
             impurity_orbitals=impurity_orbitals,
-            slater_weight_min=slaterWeightMin,
+            slater_weight_min=basis.slater_weight_min,
         ),
         impurity_indices=impurity_indices,
         shift_input=shift_input,
@@ -271,7 +270,7 @@ class _OccupationVisitor:
 
 def _evaluate_occupation_and_energy_at_mu(ctx, mu, verbose):
     """Evaluate the true, re-expanding occupation observable at one ``mu``: the identical
-    HF-seed-then-walk :func:`groundstate.find_ground_state_sector` search, refinement, and thermal
+    HF-seed-then-walk :func:`sector_search.find_ground_state_sector` search, refinement, and thermal
     average :func:`fixed_occupation_dc` performs per trial shift -- not a cheaper approximation.
     Returns ``(n, E0, sector)``: the achieved thermal impurity occupation, the lowest eigenvalue
     found, and the *walk's* winning sector total (``sum(mb_basis.ground_state_occupation.values())``
@@ -290,23 +289,13 @@ def _evaluate_occupation_and_energy_at_mu(ctx, mu, verbose):
     # bracket's evaluation order.
     with solver_trace.timed("expand", stage="dc_refine"):
         result = solve_charge_sector_ensemble(
-            h_op,
-            ctx.impurity_orbitals,
-            ctx.bath_states,
+            _ctx_model(ctx, h_op, mu),
             ctx.N0,
             # A trial point whose ensemble is refused is a flagged point (a re-ranked one is only printed),
             # not a failed search. The refusal reason is replicated, so every rank flags the point alike.
             mixed_valence=ctx.mixed_valence,
             visitor=_OccupationVisitor(ctx),
-            slaterWeightMin=ctx.slaterWeightMin,
-            comm=ctx.comm,
             verbose=verbose,
-            weighted_restrictions=ctx.weighted_restrictions,
-            **_ctx_spec(ctx).solve_kwargs(),
-            plan_store=ctx.plan_store,
-            shift=mu,
-            spin_layout=ctx.spin_layout,
-            frozen_occupations=ctx.seed_window,
             announce_refusal=False,
             warn_neighbours=False,
         )
@@ -402,7 +391,7 @@ def fixed_occupation_dc(
     ``model.impurity_orbitals``/``model.bath_states``: at every trial ``mu`` the search derives the solver-basis layout
     :func:`calc_selfenergy` uses (:func:`solver_basis.prepare_solver_basis`: the impurity/bath grouping and the bath
     valence/conduction split, from ``model.bath_states`` or, when that is ``None``, the filled-bath occupation rule) and
-    finds the ground-state sector with :func:`groundstate.find_ground_state_sector`, the search the ground-state stage
+    finds the ground-state sector with :func:`sector_search.find_ground_state_sector`, the search the ground-state stage
     uses, not a cheaper approximation of it. A ``dc`` measured on another sector than the one ``calc_selfenergy`` later
     finds would put the calculation that follows into the wrong charge state, so this search pays for a walk per trial
     shift instead of keeping one Hartree-Fock seed. It follows wherever the walk leads, also across a change of the

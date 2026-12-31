@@ -25,7 +25,7 @@ A `Basis` holds three separate things: the determinants, the orbital layout (`ba
 
 - `basis_generation.generate_initial_basis(...)` — every arrangement of the nominal number of
   electrons on the impurity, with full valence and empty conduction baths. No MPI.
-- **Hartree–Fock seeding** — `groundstate.find_ground_state_sector(use_hf_seed=True)` picks the
+- **Hartree–Fock seeding** — `sector_search.find_ground_state_sector` picks the
   nominal occupation `N0` via a cheap memory-bounded UHF (`hartree_fock.py`) before enumeration.
   It chooses `N0`; it does **not** search — and it must never accept an occupation it could not
   converge (an unconverged `d10` seed leaks electrons and collapses the basis; see below).
@@ -78,9 +78,10 @@ in NiO). The exception is a genuinely frozen shell, which *does* stay pinned.
 Several distinct bugs all present the same way — the basis collapses to a closed shell and the
 spectrum goes to zero (`max|XAS| == 0`). They are worth recognizing:
 
-1. **Unconverged HF seed** — `use_hf_seed=True` accepting a non-converged `3d10` occupation
+1. **Unconverged HF seed** — accepting a non-converged `3d10` occupation
    leaks two electrons and lands ~8.7 eV above the true `d8`, giving a one-determinant basis and
-   `XAS == 0`. Workaround: `use_hf_seed=False`, or reject unconverged seeds.
+   `XAS == 0`. Fixed: an unconverged seed is rejected, and the
+   search starts at the nominal occupation.
 2. **Total-only window draining the core** — without a frozen-shell generation pin, a
    total-only occupation window lets `2p → 3d` drain (a `2p4d10` configuration wins by 22.7 eV
    but is H-disconnected). Fix: pin the core with `generate_initial_basis(frozen_occupations)`.

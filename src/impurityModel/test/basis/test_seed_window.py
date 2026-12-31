@@ -171,31 +171,30 @@ def test_hf_that_refills_the_deep_shell_is_reported(tmp_path, capsys):
     assert "Hartree-Fock fills the bath-less shell(s)" in capsys.readouterr().out
 
 
-def test_hard_frozen_is_empty_for_a_window_and_the_set_itself_otherwise():
-    from impurityModel.ed.groundstate import _hard_frozen
+@pytest.mark.parametrize("given, frozen", [(SeedWindow({0, 3}), set()), ({0, 3}, {0, 3}), (None, set())])
+def test_a_seed_window_freezes_nothing(given, frozen):
+    from impurityModel.ed.groundstate import SectorModel
 
-    assert _hard_frozen(SeedWindow({0, 3})) == set()
-    assert _hard_frozen({0, 3}) == {0, 3}
-    assert _hard_frozen(None) == set()
+    assert SectorModel(None, {}, ({}, {}), frozen_occupations=given).frozen == frozen
 
 
 @pytest.mark.parametrize("as_window", [True, False])
 def test_hartree_fock_is_pinned_by_a_plain_freeze_and_not_by_a_window(tmp_path, monkeypatch, as_window):
     import numpy as np
 
-    from impurityModel.ed import groundstate
+    from impurityModel.ed import sector_search
 
     sb = _deep_p_plus_d_sb()
     groups = set(sb.seed_window)
     frozen = sb.seed_window if as_window else set(groups)
     seen = []
-    real = groundstate.hartree_fock_seed_occupation
+    real = sector_search.hartree_fock_seed_occupation
 
-    def spy(*args, **kwargs):
-        seen.append(set(kwargs["frozen_occupations"]))
-        return real(*args, **kwargs)
+    def spy(model, *args, **kwargs):
+        seen.append(model.frozen)
+        return real(model, *args, **kwargs)
 
-    monkeypatch.setattr(groundstate, "hartree_fock_seed_occupation", spy)
+    monkeypatch.setattr(sector_search, "hartree_fock_seed_occupation", spy)
     basis_information = {
         "impurity_orbitals": sb.impurity_orbitals,
         "bath_states": sb.bath_states,

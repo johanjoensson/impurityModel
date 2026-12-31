@@ -46,9 +46,9 @@ from mpi4py import MPI
 from impurityModel.ed.dc_sector_context import _prepare_sector_context
 from impurityModel.ed.density_matrices import build_density_matrices
 from impurityModel.ed.eigensolvers import Within
-from impurityModel.ed.groundstate import solve_sector
 from impurityModel.ed.operator_algebra import ManyBodyOperator
 from impurityModel.ed.solver_basis import _per_group_occupation
+from impurityModel.test.support.sectors import solve_sector
 
 #: Most eigenpairs kept per sector. A thermal manifold is not a spectrum:
 #: the lowest states of an ``N +- 1`` sector can all be bath excitations, and the whole question

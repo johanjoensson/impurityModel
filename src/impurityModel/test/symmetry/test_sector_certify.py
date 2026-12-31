@@ -11,10 +11,11 @@ from mpi4py import MPI
 
 from impurityModel.ed.cipsi_solver import CIPSISolver
 from impurityModel.ed.eigensolvers import Lowest
-from impurityModel.ed.groundstate import build_basis_and_solver
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, OccupationWindow
 from impurityModel.ed.sector_certify import certification_plan, certify_sector
+from impurityModel.test.support import sectors
 from impurityModel.test.support.comms import COMMS
+from impurityModel.test.support.sectors import build_basis_and_solver
 from impurityModel.test.symmetry.test_seed_sectors import (
     BATH_STATES,
     IMPURITY_ORBITALS,
@@ -93,7 +94,7 @@ def test_the_verdicts_are_identical_on_every_rank():
 
 
 def _solve_sector(h_op, comm, manifold):
-    from impurityModel.ed.groundstate import solve_sector
+    from impurityModel.test.support.sectors import solve_sector
 
     result = solve_sector(
         h_op,
@@ -215,8 +216,8 @@ def test_the_store_keeps_the_classes_that_can_still_win_and_widens_with_the_shif
 
 @pytest.mark.parametrize("comm", COMMS)
 def test_a_second_shift_through_the_store_expands_fewer_classes_and_finds_the_same_energy(comm, monkeypatch):
-    from impurityModel.ed.groundstate import solve_sector
     from impurityModel.ed.sector_solver import SectorPlanStore
+    from impurityModel.test.support.sectors import solve_sector
 
     expansions = {"n": 0}
     real = CIPSISolver.expand
@@ -265,8 +266,8 @@ def test_the_store_is_reused_only_at_its_own_accuracy(comm, monkeypatch):
     """A record says which classes can win *at the accuracy and seed it was certified with*. At a
     different ``e_pt2_tol`` the sector is certified in full again. The seed is always of one impurity
     occupation (the old mixed-valence widening is gone), so the record is reused unconditionally."""
-    from impurityModel.ed.groundstate import solve_sector
     from impurityModel.ed.sector_solver import SectorPlanStore
+    from impurityModel.test.support.sectors import solve_sector
 
     expansions = {"n": 0}
     real = CIPSISolver.expand
@@ -308,8 +309,8 @@ def test_the_store_is_reused_only_at_its_own_accuracy(comm, monkeypatch):
 def test_a_sector_too_large_to_certify_is_counted_as_uncertified(comm, monkeypatch):
     """A seed above ``GS_CERTIFY_MAX_SEED`` is solved by one expansion; the store says so, so the
     result record can, and a sector that is certified is counted as such."""
-    from impurityModel.ed.groundstate import solve_sector
     from impurityModel.ed.sector_solver import SectorPlanStore
+    from impurityModel.test.support.sectors import solve_sector
 
     def solve(store):
         solve_sector(
@@ -398,9 +399,9 @@ def test_a_spin_and_orbitally_degenerate_thermal_level_comes_back_whole(monkeypa
 
     from impurityModel.ed.basis_transcription import build_dense_matrix
     from impurityModel.ed.eigensolvers import Within
-    from impurityModel.ed.groundstate import solve_sector
     from impurityModel.ed.manybody_basis import Basis
     from impurityModel.test.support.cubic_d_shell import cubic_d_shell
+    from impurityModel.test.support.sectors import solve_sector
 
     n_imp_el, n_orb = 7, 20
     _h, h_op, imp, baths = cubic_d_shell(n_bath_sets=1)
@@ -439,8 +440,8 @@ def test_a_thermal_manifold_short_of_its_level_is_reported(monkeypatch, capsys):
     two hard labels at the winning energy, times the ``2S + 1 = 4`` of its ``<S^2>``, bound it at 8."""
     from impurityModel.ed import sector_solver
     from impurityModel.ed.eigensolvers import Within
-    from impurityModel.ed.groundstate import solve_sector
     from impurityModel.test.support.cubic_d_shell import cubic_d_shell
+    from impurityModel.test.support.sectors import solve_sector
 
     seen = {}
     real = sector_solver.manifold_deficit
@@ -548,7 +549,7 @@ def test_a_tangent_violation_replaces_the_stored_record_and_is_a_full_certificat
     store = SectorPlanStore()
 
     def solve(shift):
-        return groundstate.solve_sector(
+        return sectors.solve_sector(
             _hamiltonian(),
             IMPURITY_ORBITALS,
             BATH_STATES,
@@ -646,7 +647,7 @@ def test_the_ground_state_certifies_its_winning_sector_once(monkeypatch):
         calls["n"] = 0
         gs = solve_ground_state(
             _hamiltonian(), IMPURITY_ORBITALS, BATH_STATES, {0: 2}, tau=1e-3, slaterWeightMin=0, comm=None,
-            verbose=0, de2_min=0, e_pt2_tol=1e-12, use_hf_seed=False,
+            verbose=0, de2_min=0, e_pt2_tol=1e-12, every_sector=True,
         )  # fmt: skip
         return np.sort(np.real(gs.es)), calls["n"]
 
@@ -792,8 +793,8 @@ def _union_size_at_the_window_solve(monkeypatch, cap, capsys=None):
     """``(sizes of the basis the thermal window's expansion starts on, the solve's result)`` on cubic d7."""
     from impurityModel.ed import sector_solver
     from impurityModel.ed.eigensolvers import Within
-    from impurityModel.ed.groundstate import solve_sector
     from impurityModel.test.support.cubic_d_shell import cubic_d_shell
+    from impurityModel.test.support.sectors import solve_sector
 
     sizes = []
     real = sector_solver.CIPSISolver
@@ -919,7 +920,7 @@ def test_a_closed_shell_seed_is_widened_so_the_other_symmetry_class_is_expanded(
         return plans[-1]
 
     monkeypatch.setattr(groundstate, "certification_plan", spy)
-    result = groundstate.solve_sector(
+    result = sectors.solve_sector(
         h_op,
         imp,
         bath,
@@ -942,13 +943,13 @@ def test_a_closed_shell_seed_is_widened_so_the_other_symmetry_class_is_expanded(
 def test_a_closed_shell_seed_whose_widening_is_too_big_is_counted_as_uncertified(comm, monkeypatch):
     """Review S1, large seeds: when the single excitations do not fit under GS_CERTIFY_MAX_SEED the seed
     stays as it is, and the sector is reported uncertified instead of recorded as certified."""
-    from impurityModel.ed import groundstate, sector_solver
+    from impurityModel.ed import sector_solver
     from impurityModel.test.support import gs_oracle
 
     monkeypatch.setenv("GS_CERTIFY_MAX_SEED", "5")
     h_op, imp, bath, _N0, _n_orb, _n_val, _ = gs_oracle.pinned_model(11, 77)
     store = sector_solver.SectorPlanStore()
-    groundstate.solve_sector(
+    sectors.solve_sector(
         h_op,
         imp,
         bath,
@@ -1021,8 +1022,8 @@ def test_a_window_of_certified_classes_is_solved_once(monkeypatch, cap, widths):
     copies there are, so the start block has one column more and no fallback looks for others."""
     from impurityModel.ed import eigensolvers
     from impurityModel.ed.eigensolvers import Within
-    from impurityModel.ed.groundstate import solve_sector
     from impurityModel.test.support.cubic_d_shell import cubic_d_shell
+    from impurityModel.test.support.sectors import solve_sector
 
     solves, real = [], eigensolvers.trlm
 
@@ -1144,7 +1145,7 @@ def test_solve_sector_counts_the_plan_stores_active_orbitals(comm, monkeypatch):
     monkeypatch.setattr(groundstate, "solve_certified", spy)
     store = SectorPlanStore(active_orbitals=[0, 1])
     for mu in (0.0, 0.01):
-        groundstate.solve_sector(
+        sectors.solve_sector(
             _hamiltonian(mu=mu), IMPURITY_ORBITALS, BATH_STATES, {0: 2},
             tau=0, chain_restrict=False, dense_cutoff=1000, manifold=Lowest(), comm=comm, verbose=False,
             slaterWeightMin=0, de2_min=0, e_pt2_tol=1e-12, plan_store=store, shift=mu,
@@ -1213,8 +1214,8 @@ def test_a_cubic_d6_level_split_across_labels_stays_whole_under_a_cap_below_the_
     starts from the determinants of the seed that are its own."""
     from impurityModel.ed import sector_solver
     from impurityModel.ed.eigensolvers import Within
-    from impurityModel.ed.groundstate import solve_sector
     from impurityModel.test.support.cubic_d_shell import cubic_d_shell
+    from impurityModel.test.support.sectors import solve_sector
 
     seeds, union = [], sector_solver.add_classes
     monkeypatch.setattr(
@@ -1255,8 +1256,8 @@ def _window_of_a_cubic_shell(monkeypatch, n, cap, window, **model):
     """``(energies, window of every expansion)`` of a sector solved block by block, against its solve without a cap."""
     from impurityModel.ed import sector_solver
     from impurityModel.ed.eigensolvers import Within
-    from impurityModel.ed.groundstate import solve_sector
     from impurityModel.test.support.cubic_d_shell import cubic_d_shell
+    from impurityModel.test.support.sectors import solve_sector
 
     widths = []
 
@@ -1314,8 +1315,8 @@ def test_a_spin_orbit_window_is_split_by_parity_blocks_when_the_union_exceeds_th
     """With spin-orbit coupling the labels carry no 2 S_z: a block's node must not either (a node keyed on the
     determinant's S_z found no label of the window, review S2 H1)."""
     from impurityModel.ed.eigensolvers import Within
-    from impurityModel.ed.groundstate import solve_sector
     from impurityModel.test.support.cubic_d_shell import cubic_d_shell
+    from impurityModel.test.support.sectors import solve_sector
 
     _h, h_op, imp, baths = cubic_d_shell(n_bath_sets=1, real_cubic=True, soc=0.15)
     result = solve_sector(
@@ -1359,8 +1360,8 @@ def test_the_per_label_window_does_not_depend_on_the_rank_count(monkeypatch):
 
     (A rank owning no determinant is not forced here: the d6 fixture spreads over three ranks.)"""
     from impurityModel.ed.eigensolvers import Within
-    from impurityModel.ed.groundstate import solve_sector
     from impurityModel.test.support.cubic_d_shell import cubic_d_shell
+    from impurityModel.test.support.sectors import solve_sector
 
     _h, h_op, imp, baths = cubic_d_shell(n_bath_sets=1, real_cubic=True)
 

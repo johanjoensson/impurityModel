@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 from mpi4py import MPI
 
-from impurityModel.ed import groundstate
+from impurityModel.ed import groundstate, sector_search
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator
 from impurityModel.ed.sector_ensemble import resolve_mixed_valence
 from impurityModel.test.support.comms import COMMS
@@ -60,7 +60,12 @@ def test_the_low_level_entries_no_longer_take_the_switch():
 
     from impurityModel.ed.solver_basis import prepare_solver_basis
 
-    for fn in (groundstate.find_ground_state_sector, groundstate.solve_sector, prepare_solver_basis):
+    for fn in (
+        sector_search.find_ground_state_sector,
+        groundstate.solve_sector,
+        groundstate.SectorModel,
+        prepare_solver_basis,
+    ):
         assert "mixed_valence" not in inspect.signature(fn).parameters, fn.__name__
 
 
@@ -109,7 +114,7 @@ def test_a_neighbour_inside_the_thermal_window_is_warned_about(capsys):
     gs = solve_ground_state(_model(), IMPURITY, BATHS, {0: 1}, tau=1.0, **kw)
     out = capsys.readouterr().out
     gaps = gs.solver.convergence_report["sector_diagnostics"]["neighbour_gaps_tau"]
-    assert gaps and min(gaps.values()) < groundstate.NEIGHBOUR_GAP_WARN
+    assert gaps and min(gaps.values()) < sector_search.NEIGHBOUR_GAP_WARN
     assert "lies within the thermal window" in out  # comm=None: each rank is its own solve
     capsys.readouterr()
     solve_ground_state(_model(), IMPURITY, BATHS, {0: 1}, tau=1e-3, **kw)

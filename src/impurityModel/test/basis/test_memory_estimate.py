@@ -9,13 +9,13 @@ from mpi4py import MPI
 
 from impurityModel.ed import cap_policy, config, node_memory
 from impurityModel.ed import memory_estimate as me
-from impurityModel.ed.groundstate import find_ground_state_sector
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator
 from impurityModel.ed.memory_estimate import GsConnectivity
 from impurityModel.ed.node_memory import MemoryLimit
 from impurityModel.ed.packed_keys import PackedKeys
 from impurityModel.test.support.memory import PretendProcess, resident_peak
+from impurityModel.test.support.sectors import find_ground_state_sector
 
 
 def _random_keys(n_spin_orbitals, n_dets):
@@ -297,15 +297,15 @@ def test_every_driver_sizes_the_auto_cap_through_the_one_ground_state_function()
     """
     from pathlib import Path
 
-    from impurityModel.ed import groundstate, gs_problem, selfenergy, susceptibility
+    from impurityModel.ed import groundstate, gs_problem, sector_search, selfenergy, susceptibility
 
-    for module in (gs_problem, groundstate):
+    for module in (gs_problem, sector_search):
         src = Path(module.__file__).read_text()
         assert "resolve_cap_policy(" in src, module.__name__
     for module in (selfenergy, susceptibility):
         src = Path(module.__file__).read_text()
         assert "solve_valence_ground_state(" in src, f"{module.__name__} bypasses the ground-state stage"
-    for module in (selfenergy, susceptibility, groundstate, gs_problem):
+    for module in (selfenergy, susceptibility, groundstate, sector_search, gs_problem):
         src = Path(module.__file__).read_text()
         assert "suggest_truncation_threshold(" not in src, f"{module.__name__} sizes a cap on its own"
 

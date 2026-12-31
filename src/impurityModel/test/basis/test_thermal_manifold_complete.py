@@ -25,6 +25,7 @@ from impurityModel.ed.average import energy_cut
 from impurityModel.ed.basis_transcription import build_dense_matrix
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator
+from impurityModel.test.support import sectors
 from impurityModel.test.support.comms import COMMS
 from impurityModel.test.support.ground_state import solve_ground_state
 from impurityModel.test.support.testtol import ORACLE_E_PT2_TOL
@@ -95,7 +96,7 @@ def test_the_walk_asks_for_the_lowest_state_only(comm, monkeypatch):
         raise AssertionError("the occupation walk ran a window solve")
 
     monkeypatch.setattr(cipsi_solver, "solve_window", forbidden)
-    search = groundstate.find_ground_state_sector(
+    search = sectors.find_ground_state_sector(
         _model(),
         IMPURITY,
         BATHS,
@@ -116,9 +117,9 @@ def test_the_production_solve_does_not_continue_the_walks_basis(comm, monkeypatc
     built = []
     real = groundstate.build_basis_and_solver
 
-    def recording(*args, **kwargs):
-        built.append(kwargs["manifold"])
-        return real(*args, **kwargs)
+    def recording(model, N0, manifold, **kwargs):
+        built.append(manifold)
+        return real(model, N0, manifold, **kwargs)
 
     monkeypatch.setattr(groundstate, "build_basis_and_solver", recording)
     gs = _ground_state(_model(), comm, 1)

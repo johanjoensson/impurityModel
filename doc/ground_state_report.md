@@ -122,7 +122,7 @@ Ground state: impurity occupation 8, E_GS = -293.3141
 ```
 
 The impurity occupation sector is chosen either from a cheap unrestricted Hartree–Fock
-seed (`groundstate.hartree_fock_seed_occupation`) or, when the seed is rejected, from an
+seed (`sector_search.hartree_fock_seed_occupation`) or, when the seed is rejected, from an
 explicit scan over occupations, and either way is refined by a walk over neighbouring
 sectors. Each row of the table is one sector actually solved variationally, for its lowest
 energy alone (the walk claims nothing about a sector's degeneracy); the lowest

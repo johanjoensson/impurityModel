@@ -1,36 +1,30 @@
-from itertools import product
-from typing import NamedTuple
+"""One charge sector of an impurity model, solved: its energy, or every state of its thermal window."""
+
+from dataclasses import dataclass
+from functools import cached_property
+from typing import Any, NamedTuple
 
 import numpy as np
 
 from impurityModel.ed import cap_policy, config, solver_trace
-from impurityModel.ed.basis_generation import SeedWindow, SpinOrbitals
+from impurityModel.ed.basis_generation import SeedWindow
 from impurityModel.ed.basis_restrictions import (
     build_excited_restrictions,
-    excitation_bound_restrictions,
-    get_effective_excitation_bounds,
 )
-from impurityModel.ed.cap_policy import CapPolicy, cap_value, resolve_cap_policy
+from impurityModel.ed.cap_policy import CapPolicy, cap_value
 from impurityModel.ed.cipsi_budget import StepPrices
 from impurityModel.ed.cipsi_solver import DEFAULT_E_PT2_TOL, CIPSISolver
-from impurityModel.ed.eigensolvers import Lowest, Within
-from impurityModel.ed.gs_connectivity import measure_gs_connectivity
-from impurityModel.ed.hartree_fock import hartree_fock_occupation
+from impurityModel.ed.eigensolvers import Lowest
 from impurityModel.ed.lie_algebra import tensors_to_operator
 from impurityModel.ed.manybody_basis import Basis
-from impurityModel.ed.ManyBodyUtils import OccupationWindow, SlaterDeterminant
+from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, OccupationWindow, SlaterDeterminant
 from impurityModel.ed.mpi_root import on_root
 from impurityModel.ed.orbits import build_orbits
 from impurityModel.ed.sector_certify import WINDOW_OVERTAKE_WARN, certification_plan, describe_plan, window_overtake
 from impurityModel.ed.sector_solver import solve_certified
 from impurityModel.ed.seed_sectors import _images as seed_images
 from impurityModel.ed.seed_sectors import gather_seed
-from impurityModel.ed.symmetries import PARITY_TERM_TOL
 from impurityModel.ed.truncation_flags import cap_ever_hit, is_cap_bound
-from impurityModel.ed.utils import (
-    V_DETAIL,
-    V_SUMMARY,
-)
 
 #: Residual Epstein-Nesbet PT2 energy a *converged* solve is expanded to: the production ground
 #: state, and every sector energy a double-counting criterion differences.
@@ -50,27 +44,14 @@ GS_E_PT2_TOL = DEFAULT_E_PT2_TOL
 GS_DE2_MIN = 0.0
 
 
-def _hard_frozen(frozen_occupations):
-    """The groups a freeze really pins: none for a :class:`~basis_generation.SeedWindow`.
-
-    A seed window holds its groups out of the walk (they stay in the sector key, the bounds check and the
-    move list) but is not a statement about the physics: Hartree-Fock finds their filling by energy, the
-    report does not call them frozen, and the leak warning does not apply.
-    """
-    return set() if isinstance(frozen_occupations, SeedWindow) else (frozen_occupations or set())
-
-
 def sector_key(trial_N0, frozen_occupations=None):
     """The sector a trial impurity occupation actually selects.
 
     :func:`basis_generation.generate_initial_basis` pins each *frozen* group at its own value
     and, when two or more groups are left unfrozen, lets every one of them range over its whole
-    ``[0, group_size]``, filtering only the **total** impurity charge to
-    ``[total_nominal +/- total_slack]``. So two trial occupations that differ only in how the
-    same total is split across unfrozen groups generate a **bit-identical determinant set** and
-    are one sector solve, not several -- and since ``nominal_impurity_occ`` reaches the ``Basis``
-    only through that generator (it is not stored on the basis, and the ``delta_*`` arguments use
-    ``dict.fromkeys``, i.e. the keys alone), the whole solve is a function of this key.
+    ``[0, group_size]``, fixing only the **total** impurity charge. So two trial occupations that
+    differ only in how the same total is split across unfrozen groups generate a **bit-identical
+    determinant set** and are one sector solve, not several: the solve is a function of this key.
 
     With one or zero unfrozen groups the frozen values plus the total determine the remaining group
     uniquely, so the key stays injective and merges nothing.
@@ -85,46 +66,138 @@ def sector_key(trial_N0, frozen_occupations=None):
     return total, pinned
 
 
-def build_basis_and_solver(
-    h_op,
-    impurity_indices,
-    bath_states,
-    N0,
-    *,
-    tau,
-    chain_restrict,
-    truncation_threshold,
-    comm,
-    verbose,
-    frozen_occupations,
-    weighted_restrictions,
-    slaterWeightMin,
-    manifold,
-    dense_cutoff=config.GS_DENSE_CUTOFF,
-    spin_layout=None,
-):
+@dataclass(frozen=True, eq=False)
+class SectorModel:
+    """The model whose charge sectors are solved and the accuracy they are solved to.
+
+    Everything here is the same for all sector solves of one calculation: the search over the sectors, the energies
+    a double-counting criterion compares and the thermal ground state. What differs between two solves (the
+    occupation, the states wanted) is an argument of the solve.
+
+    Attributes
+    ----------
+    h_op : ManyBodyOperator
+        The Hamiltonian.
+    impurity_orbitals, bath_states : dict, tuple of dict
+        The impurity orbitals and the ``(valence, conduction)`` baths by orbital group.
+    comm : MPI.Comm or None
+        The communicator every collective of a solve runs on; ``None``: serial.
+    frozen_occupations : set or SeedWindow, optional
+        Groups held out of every charge move: frozen shells keep their nominal occupation in the seed, those of a
+        :class:`~impurityModel.ed.basis_generation.SeedWindow` stay within its width together.
+    weighted_restrictions : list, optional
+        Weighted occupation bounds of every basis (:class:`~impurityModel.ed.ManyBodyUtils.OccupationWindow`).
+    spin_layout : SpinLayout, optional
+        Which orbitals are spin partners; ``None``: read off ``h_op``.
+    tau : float
+        The temperature. It is stored on the bases, where the Green's-function stage reads it. It does not decide
+        how many states a solve returns: the ``manifold`` argument does.
+    chain_restrict : bool
+        Whether excited bases are restricted along the bath chains.
+    dense_cutoff : int
+        Bases up to this size are diagonalized densely.
+    slater_weight_min : float
+        Amplitudes below this are dropped from the eigenstates.
+    de2_min, e_pt2_tol : float, float or None
+        Convergence of an expansion: an optional floor on a determinant's own second-order energy, and the residual
+        second-order energy it converges to. The search over the sectors runs at the same accuracy as the final
+        solve, since the order of the sectors is its answer.
+    truncation_threshold : int, float, CapPolicy or None
+        The cap on the number of determinants. ``None``: derived from the memory, ``np.inf``: none.
+    plan_store : SectorPlanStore, optional
+        For a search over a shift ``H - shift * N_imp`` (``h_op`` is shifted already): a sector is certified once,
+        and at other shifts only the classes that can still be lowest are expanded.
+    shift : float
+        That shift.
+    """
+
+    h_op: ManyBodyOperator
+    impurity_orbitals: dict
+    bath_states: tuple
+    comm: Any = None
+    frozen_occupations: Any = None
+    weighted_restrictions: Any = None
+    spin_layout: Any = None
+    tau: float = 0.0
+    chain_restrict: bool = False
+    dense_cutoff: int = config.GS_DENSE_CUTOFF
+    slater_weight_min: float = 1e-12
+    de2_min: Any = GS_DE2_MIN
+    e_pt2_tol: Any = GS_E_PT2_TOL
+    truncation_threshold: Any = None
+    plan_store: Any = None
+    shift: float = 0.0
+
+    @property
+    def on_root(self) -> bool:
+        """Whether this rank prints."""
+        return self.comm is None or self.comm.rank == 0
+
+    @property
+    def frozen(self) -> set:
+        """The groups a freeze really pins: none for a :class:`~impurityModel.ed.basis_generation.SeedWindow`.
+
+        A seed window holds its groups out of the search (they stay in the sector key and in the bounds check) but
+        says nothing about the physics: Hartree-Fock finds their filling by energy, the report does not call them
+        frozen, and the leak warning does not apply.
+        """
+        return set() if isinstance(self.frozen_occupations, SeedWindow) else set(self.frozen_occupations or ())
+
+    @cached_property
+    def group_sizes(self) -> dict:
+        """The number of orbitals of each impurity group."""
+        return {i: sum(len(block) for block in blocks) for i, blocks in self.impurity_orbitals.items()}
+
+    def key(self, occupation):
+        """The sector that ``occupation`` selects (:func:`sector_key`)."""
+        return sector_key(occupation, self.frozen_occupations)
+
+    def attainable_total(self, total, occupation) -> bool:
+        """Whether ``total`` impurity electrons are possible when the groups held out of the charge moves keep what
+        they have in ``occupation``."""
+        held = [i for i in occupation if i in (self.frozen_occupations or ())]
+        room = sum(n for i, n in self.group_sizes.items() if i not in held)
+        least = sum(occupation[i] for i in held)
+        return max(least, 0) <= total <= min(least + room, sum(self.group_sizes.values()))
+
+    def attainable(self, occupation) -> bool:
+        """Whether a basis with this impurity occupation exists.
+
+        The groups share their electrons freely, so only the total is bounded, by the whole impurity: ``{0: 1, 1:
+        7}`` and ``{0: 4, 1: 4}`` are the same sector of groups of 4 and 6 orbitals. Only a group that is held out
+        of the charge moves has to fit by itself."""
+        held = self.frozen_occupations or ()
+        return 0 <= sum(occupation.values()) <= sum(self.group_sizes.values()) and all(
+            0 <= n <= self.group_sizes[i] for i, n in occupation.items() if i in held
+        )
+
+
+def build_basis_and_solver(model, N0, manifold, *, verbose=False):
+    """The seed basis of the occupation ``N0``, with the window its expansion keeps to, and a solver on it.
+
+    A seed above the cap is cut to it, by whole symmetry orbits when a thermal ``manifold`` is wanted. Collective."""
     basis = Basis.from_occupation(
-        impurity_indices,
-        bath_states,
+        model.impurity_orbitals,
+        model.bath_states,
         N0,
-        frozen_occupations=frozen_occupations,
-        tau=tau,
-        chain_restrict=chain_restrict,
-        truncation_threshold=cap_value(truncation_threshold),
+        frozen_occupations=model.frozen_occupations,
+        tau=model.tau,
+        chain_restrict=model.chain_restrict,
+        truncation_threshold=cap_value(model.truncation_threshold),
         verbose=verbose,
-        comm=comm,
-        window=OccupationWindow(None, weighted_restrictions),
+        comm=model.comm,
+        window=OccupationWindow(None, model.weighted_restrictions),
     )
     solver = CIPSISolver(basis)
     if basis.size > basis.truncation_threshold:
-        # Cutting the seed itself: by whole orbits too. The restrictions are not set yet, so no member is filtered.
-        solver.orbits = _orbits_for(h_op, basis, manifold, spin_layout)
-    solver.truncate_initial(h_op, manifold, dense_cutoff=dense_cutoff)
+        # The restrictions are not set yet, so no member of an orbit is filtered.
+        solver.orbits = _orbits_for(model, basis, manifold)
+    solver.truncate_initial(model.h_op, manifold, dense_cutoff=model.dense_cutoff)
     solver.orbits = None
 
     basis.window = OccupationWindow(
-        build_excited_restrictions(basis, h_op, psis=None, es=None, slater_weight_min=slaterWeightMin),
-        weighted_restrictions,
+        build_excited_restrictions(basis, model.h_op, psis=None, es=None, slater_weight_min=model.slater_weight_min),
+        model.weighted_restrictions,
     )
     return basis, solver
 
@@ -144,7 +217,7 @@ class SectorSolve(NamedTuple):
     solver: CIPSISolver
 
 
-def _orbits_for(h_op, basis, manifold, spin_layout):
+def _orbits_for(model, basis, manifold):
     """The symmetry orbits a ``Within`` (thermal) solve selects and truncates by, or ``None``. Collective.
 
     They are the closure of the detected symmetries of ``H`` and, with total spin conserved, every spin arrangement of
@@ -154,7 +227,7 @@ def _orbits_for(h_op, basis, manifold, spin_layout):
     """
     if isinstance(manifold, Lowest):
         return None
-    orbits = build_orbits(h_op, basis, spin_layout=spin_layout)
+    orbits = build_orbits(model.h_op, basis, spin_layout=model.spin_layout)
     if orbits is not None:
         _report_orbit_notes(orbits, basis)
     return orbits
@@ -223,283 +296,70 @@ def widen_by_single_excitations(basis, *, max_seed):
     return basis.clone(initial_basis=[SlaterDeterminant(det) for det in seed + shell]), False
 
 
-def solve_sector(
-    h_op,
-    impurity_indices,
-    bath_states,
-    N0,
-    *,
-    tau,
-    chain_restrict,
-    dense_cutoff,
-    manifold,
-    comm=None,
-    verbose=True,
-    truncation_threshold=None,
-    slaterWeightMin=1e-12,
-    weighted_restrictions=None,
-    frozen_occupations=None,
-    de2_min=GS_DE2_MIN,
-    e_pt2_tol=GS_E_PT2_TOL,
-    plan_store=None,
-    shift=0.0,
-    spin_layout=None,
-    prune_above=None,
-    handoff=None,
-):
+def solve_sector(model, N0, manifold, *, verbose=True, prune_above=None, handoff=None):
     """One charge sector, solved for the requested ``manifold``: :class:`SectorSolve`.
 
-    The one body behind the occupation walk, the double-counting sector energies and the
-    production ground state: build the basis, expand it for ``manifold``, read the manifold off the
-    last eigensolve.
+    The one body behind the search over the sectors, the double-counting sector energies and the production ground
+    state: build the basis, expand it for ``manifold``, read the manifold off the last eigensolve. Collective.
 
     Parameters
     ----------
+    model : SectorModel
+    N0 : dict
+        The impurity occupation of the sector, by orbital group.
     manifold : Lowest or Within
         What the sector is solved *for*, and so what its expansion refines the basis for.
         :class:`~impurityModel.ed.eigensolvers.Lowest`: the ground level's energy and one
         eigenvector, no claim about the level's degeneracy -- what an energy comparison between
         sectors needs. :class:`~impurityModel.ed.eigensolvers.Within`: every state inside the
         window, certified complete -- what a thermal average needs (``Within.thermal(tau)``).
-    tau : float
-        Stored on the returned basis (the Green's-function stage reads ``basis.tau``). It does not
-        choose the manifold; ``manifold`` does.
-    de2_min, e_pt2_tol : float, float or None
-        Convergence of the expansion: an optional per-determinant admission floor, and the residual
-        PT2 energy the expansion converges to. The defaults are the production ground state's
-        (:data:`GS_DE2_MIN`, :data:`GS_E_PT2_TOL`), which the occupation walk runs at too: the
-        order of the sectors is its answer.
-    plan_store, shift : SectorPlanStore or None, float
-        A search over a shift ``H - shift * N_imp`` (``h_op`` is already shifted) passes its store:
-        a sector is then certified once, and at other shifts only the classes that can still be
-        lowest are expanded (:class:`~impurityModel.ed.sector_solver.SectorPlanStore`). A record is
-        reused only at the seed size, accuracy and cap it was made with.
     prune_above : float or None
         For a certified ``Lowest`` solve: the energy above which the sector no longer matters (the walk's lowest
         so far plus its thermal window, replicated). A sector whose every class bound lies above it stops after
-        pass 1, its solver's ``convergence_report`` says ``pruned``, and it is not recorded in ``plan_store``:
+        pass 1, its solver's ``convergence_report`` says ``pruned``, and it is not recorded in ``model.plan_store``:
         its verdicts are pass-1 bounds, not a certification another shift may skip classes on.
     handoff : GsHandoff or None
         One ground-state call's certificates (:class:`~impurityModel.ed.sector_solver.GsHandoff`). A certified
         ``Lowest`` solve certifies for ``handoff.window`` and files its certificate there; a certified ``Within``
         solve of the same sector, shift and operator takes it and skips the class expansions.
     """
-    config.assert_uniform(comm)  # public entry (review H-GS3)
+    config.assert_uniform(model.comm)  # public entry (review H-GS3)
     # One call is one *sector solve* -- the unit the occupation walk and the double-counting search
     # are both counted in. The nested timers say which of build / expand / diagonalize the cost
     # sits in; all are no-ops outside a solver_trace.tracing() block.
     with solver_trace.timed("sector_solve", n0=tuple(sorted(N0.items()))) as sector_fields:
         with solver_trace.timed("build"):
-            basis, solver = build_basis_and_solver(
-                h_op,
-                impurity_indices,
-                bath_states,
-                N0,
-                tau=tau,
-                chain_restrict=chain_restrict,
-                truncation_threshold=truncation_threshold,
-                comm=comm,
-                verbose=verbose,
-                frozen_occupations=frozen_occupations,
-                weighted_restrictions=weighted_restrictions,
-                slaterWeightMin=slaterWeightMin,
-                manifold=manifold,
-                dense_cutoff=dense_cutoff,
-                spin_layout=spin_layout,
-            )
-
+            basis, solver = build_basis_and_solver(model, N0, manifold, verbose=verbose)
         if len(basis) == 0:
             sector_fields["n_dets"] = 0
             return SectorSolve(np.array([np.inf]), [], basis, solver)
         expand_kwargs = dict(
-            dense_cutoff=dense_cutoff,
-            de2_min=de2_min,
-            e_pt2_tol=e_pt2_tol,
-            slaterWeightMin=slaterWeightMin,
+            dense_cutoff=model.dense_cutoff,
+            de2_min=model.de2_min,
+            e_pt2_tol=model.e_pt2_tol,
+            slaterWeightMin=model.slater_weight_min,
             # What the basis may take of the node's memory. It can hold the basis below a cap that was derived
             # from memory; a cap the user has set is final, and too much memory in use only warns.
-            memory=CapPolicy.coerce(truncation_threshold).watch(comm),
+            memory=CapPolicy.coerce(model.truncation_threshold).watch(model.comm),
             step_prices=StepPrices(),
         )
         if cap_policy.SECTOR_CERTIFY:
-            store = plan_store
-            max_seed = config.GS_CERTIFY_MAX_SEED.get()
-
-            def acquire(seed_basis):
-                # A record holds for the seed and the accuracy it was certified at, so both are in its
-                # key (every component replicated). The seed is a function of the key (the sector and, with a
-                # seed window, the window's fixed groups) and the plan is the same at every shift, which is
-                # shell-diagonal. The shift's slope is not constant on the seed; the store measures it per
-                # class over its active orbitals.
-                key = (
-                    sector_key(N0, frozen_occupations),
-                    len(seed_basis),
-                    float(de2_min or 0.0),
-                    float(e_pt2_tol or 0.0),
-                    float(slaterWeightMin),
-                    seed_basis.truncation_threshold,
-                    int(dense_cutoff),
-                )
-                plan = store.plan(key) if store is not None else None
-                recorded = plan is not None
-                jobs_only = store.jobs_at(key, shift, window=window) if recorded else None
-                if plan is None:
-                    with solver_trace.timed("certify_plan"):
-                        plan = certification_plan(h_op, seed_basis, max_seed=max_seed, spin_layout=spin_layout)
-                    if plan is None:
-                        # `len(basis)` is replicated, so is this branch. Said, because the single
-                        # expansion that follows can stop in an excited symmetry class.
-                        solver_trace.note("certify_skipped", n0=key[0], n_seed=len(seed_basis))
-                        if store is not None:
-                            store.uncertified.add(key)
-                        if verbose and (comm is None or comm.rank == 0):
-                            print(
-                                f"  sector {key[0]}: seed of {len(seed_basis):,} determinants is above "
-                                f"GS_CERTIFY_MAX_SEED = {max_seed:,}; solved by one expansion, not certified",
-                                flush=True,
-                            )
-                return key, plan, jobs_only, recorded
-
-            window = 0.0 if isinstance(manifold, Lowest) else float(manifold.max_energy)
-            store_key, certification, only, recorded = acquire(basis)
-            skipped = False
-            if certification is not None and len(certification.jobs) <= 1 and not recorded:
-                # One class on the seed does not make one class in the sector: a closed-shell seed (d0,
-                # d10, a single determinant) spans one symmetry class of H, and the ground state can
-                # sit in another one that H|seed> never reaches (review S1: the expansion closed on an
-                # H-invariant span that held 2e-30 of the exact ground state). So the seed is widened,
-                # once, by its single excitations, and the plan is made again on it: the added
-                # determinants span the other classes, and each is expanded.
-                wide, skipped = widen_by_single_excitations(basis, max_seed=max_seed)
-                if skipped:
-                    # The trapped-class risk stays: say so, as for a seed too large to plan.
-                    if store is not None:
-                        store.uncertified.add(store_key)
-                    if verbose and (comm is None or comm.rank == 0):
-                        print(
-                            f"  sector {store_key[0]}: the seed's single excitations exceed "
-                            f"GS_CERTIFY_MAX_SEED = {max_seed:,}; solved by one expansion, not certified",
-                            flush=True,
-                        )
-                if wide is not None:
-                    basis, solver = wide, CIPSISolver(wide)
-                    store_key, certification, only, recorded = acquire(basis)
-            if certification is not None and len(certification.jobs) <= 1 and store is not None and not skipped:
-                # Still one class, on the widened seed where there was a shell to widen by: certified
-                # as it stands. No verdicts, so no shift ever skips its expansion.
-                store.record(store_key, certification, shift, ())
-            if certification is not None and len(certification.jobs) > 1:
-                replace_record = False
-                if verbose and (comm is None or comm.rank == 0):
-                    print(f"  sector {store_key[0]}: {describe_plan(certification)}", flush=True)
-                orbits = _orbits_for(h_op, basis, manifold, spin_layout)
-                # The handoff (B2): the walk certifies for the thermal window and files the certificate; the thermal
-                # solve of the same sector, shift and operator takes it instead of certifying again. `take` is
-                # collective and reached on every rank (`handoff` and `manifold` are replicated).
-                lowest = isinstance(manifold, Lowest)
-                certificate = None
-                if handoff is not None and not lowest:
-                    certificate = handoff.take(store_key, shift, h_op, window, comm)
-                    if certificate is not None:
-                        only = None
-                        solver_trace.note("certificate_reused", n0=store_key[0])
-                walk_window = handoff.window if handoff is not None and lowest and only is None else None
-                held = None
-                with solver_trace.timed("certify"):
-                    out = solve_certified(
-                        h_op,
-                        basis,
-                        certification,
-                        manifold,
-                        orbits=orbits,
-                        expand_kwargs=expand_kwargs,
-                        dense_cutoff=dense_cutoff,
-                        slater_weight_min=slaterWeightMin,
-                        verbose=verbose,
-                        only=only,
-                        occupation_orbitals=None if store is None else store.active_orbitals,
-                        prune_above=prune_above,
-                        certify_window=walk_window,
-                        certificate=certificate,
-                    )
-                    if walk_window is not None:
-                        *out, held = out
-                    es, psis, sector_basis, sector_solver, verdicts = out
-                    if only is not None and store.violated(store_key, shift, verdicts):
-                        # Some class came out above its certified tangent: the classes this shift
-                        # skipped cannot be trusted either. Certify the sector afresh.
-                        solver_trace.note("certify_tangent_violation", n0=store_key[0])
-                        store.recertified.add(store_key)
-                        walk_window = handoff.window if handoff is not None and lowest else None
-                        out = solve_certified(
-                            h_op,
-                            basis,
-                            certification,
-                            manifold,
-                            orbits=orbits,
-                            expand_kwargs=expand_kwargs,
-                            dense_cutoff=dense_cutoff,
-                            slater_weight_min=slaterWeightMin,
-                            verbose=verbose,
-                            occupation_orbitals=store.active_orbitals,
-                            prune_above=prune_above,
-                            certify_window=walk_window,
-                        )
-                        if walk_window is not None:
-                            *out, held = out
-                        es, psis, sector_basis, sector_solver, verdicts = out
-                        # The fresh certification replaces the stale record and is a full one.
-                        only = None
-                        replace_record = True
-                pruned = bool((sector_solver.convergence_report or {}).get("pruned"))
-                if held is not None and not pruned:
-                    handoff.put(store_key, shift, h_op, held)
-                if store is not None and not pruned:
-                    store.record(store_key, certification, shift, verdicts, replace=replace_record)
-                if only is None and not pruned:
-                    # A full certification: say whether the seed window had room to spare.
-                    overtake = window_overtake(certification, verdicts)
-                    if overtake is not None and store is not None:
-                        store.overtake = overtake if store.overtake is None else max(store.overtake, overtake)
-                    if overtake is not None and overtake > WINDOW_OVERTAKE_WARN and (comm is None or comm.rank == 0):
-                        print(
-                            f"WARNING: sector {store_key[0]}: a symmetry class overtook a lower-lying one by "
-                            f"{overtake:.2f} of the seed window: a class outside the window could win the same "
-                            "way. Raise GS_CERTIFY_WINDOW_FACTOR to check.",
-                            flush=True,
-                        )
-                # A class may have lost because the cap or the memory guard held it high: say so on the solve
-                # callers read, so a cap-decided comparison is not taken for a converged one. The union's own
-                # report (a cut, say) must not hide that: its memory_bound is the classes' too.
-                capped = [v for v in verdicts if cap_ever_hit(v.truncation_report)]
-                if capped and sector_solver.truncation_report is None:
-                    sector_solver.truncation_report = dict(
-                        capped[0].truncation_report,
-                        cap_bound=any(v.cap_bound for v in capped),
-                        losing_class=repr(capped[0].job),
-                        memory_bound=any(v.memory_bound for v in capped),
-                    )
-                elif capped:
-                    sector_solver.truncation_report = dict(
-                        sector_solver.truncation_report,
-                        cap_bound=is_cap_bound(sector_solver.truncation_report) or any(v.cap_bound for v in capped),
-                        losing_class=repr(capped[0].job),
-                        memory_bound=bool(sector_solver.truncation_report.get("memory_bound"))
-                        or any(v.memory_bound for v in capped),
-                    )
-                sector_fields["certified_classes"] = len(verdicts)
-                sector_fields["n_dets"] = len(sector_basis)
-                return SectorSolve(es, psis, sector_basis, sector_solver)
-        solver.orbits = _orbits_for(h_op, basis, manifold, spin_layout)
+            certified = _CertifiedSolve(model, N0, manifold, basis, verbose, prune_above, handoff)
+            if certified.n_classes > 1:
+                solved, sector_fields["certified_classes"] = certified.solve(expand_kwargs)
+                sector_fields["n_dets"] = len(solved.basis)
+                return solved
+            if certified.basis is not basis:  # widened, and still one class
+                basis, solver = certified.basis, CIPSISolver(certified.basis)
+        solver.orbits = _orbits_for(model, basis, manifold)
         with solver_trace.timed("expand"):
-            solver.expand(h_op, manifold, **expand_kwargs)
-
+            solver.expand(model.h_op, manifold, **expand_kwargs)
         with solver_trace.timed("eigensolve"):
             es, psis = solver.get_eigenvectors(
-                h_op,
+                model.h_op,
                 manifold,
-                dense_cutoff=dense_cutoff,
-                slaterWeightMin=slaterWeightMin,
+                dense_cutoff=model.dense_cutoff,
+                slaterWeightMin=model.slater_weight_min,
                 psi_refs=solver.psi_refs,
                 # `expand` ended on a certified solve of this very determinant set whenever it did not
                 # truncate afterwards; the generation check inside decides, and a wider request than
@@ -508,6 +368,178 @@ def solve_sector(
             )
         sector_fields["n_dets"] = len(basis)
         return SectorSolve(es, psis, basis, solver)
+
+
+class _CertifiedSolve:
+    """One sector solved symmetry class by symmetry class, so that it cannot stop in an excited one.
+
+    Making the object plans the classes on the seed basis (collective): ``plan`` is ``None`` for a seed too large to
+    plan, and ``basis`` the seed, widened when it spanned a single class. With more than one class (``n_classes``)
+    :meth:`solve` expands them; with one, the plain expansion of the caller is certified as it stands."""
+
+    def __init__(self, model, N0, manifold, basis, verbose, prune_above, handoff):
+        self.model, self.N0, self.manifold = model, N0, manifold
+        self.verbose, self.prune_above, self.handoff = verbose, prune_above, handoff
+        self.store = model.plan_store
+        self.lowest = isinstance(manifold, Lowest)
+        self.window = 0.0 if self.lowest else float(manifold.max_energy)
+        #: The jobs to expand at this shift when the store holds an earlier certification; ``None``: all.
+        self.only = None
+        self.basis = basis
+        self._make_plan()
+        skipped = False
+        if self.n_classes == 1 and not self.recorded:
+            # One class on the seed does not make one class in the sector: a closed-shell seed (d0,
+            # d10, a single determinant) spans one symmetry class of H, and the ground state can
+            # sit in another one that H|seed> never reaches (review S1: the expansion closed on an
+            # H-invariant span that held 2e-30 of the exact ground state). So the seed is widened,
+            # once, by its single excitations, and the plan is made again on it: the added
+            # determinants span the other classes, and each is expanded.
+            wide, skipped = widen_by_single_excitations(basis, max_seed=config.GS_CERTIFY_MAX_SEED.get())
+            if skipped:  # The trapped-class risk stays: say so, as for a seed too large to plan.
+                self._not_certified("the seed's single excitations exceed")
+            if wide is not None:
+                self.basis = wide
+                self._make_plan()
+        if self.n_classes == 1 and self.store is not None and not skipped:
+            # Still one class, on the widened seed where there was a shell to widen by: certified
+            # as it stands. No verdicts, so no shift ever skips its expansion.
+            self.store.record(self.key, self.plan, model.shift, ())
+
+    @property
+    def n_classes(self):
+        """How many classes the plan has (a plan always covers one); 0 without a plan."""
+        return 0 if self.plan is None else max(len(self.plan.jobs), 1)
+
+    def _make_plan(self):
+        """The class plan of the seed: the store's, or a new one."""
+        model, seed = self.model, self.basis
+        # A record holds for the seed and the accuracy it was certified at, so both are in its
+        # key (every component replicated). The seed is a function of the key (the sector and, with a
+        # seed window, the window's fixed groups) and the plan is the same at every shift, which is
+        # shell-diagonal. The shift's slope is not constant on the seed; the store measures it per
+        # class over its active orbitals.
+        self.key = (
+            model.key(self.N0),
+            len(seed),
+            float(model.de2_min or 0.0),
+            float(model.e_pt2_tol or 0.0),
+            float(model.slater_weight_min),
+            seed.truncation_threshold,
+            int(model.dense_cutoff),
+        )
+        self.plan = self.store.plan(self.key) if self.store is not None else None
+        self.recorded = self.plan is not None
+        self.only = self.store.jobs_at(self.key, model.shift, window=self.window) if self.recorded else None
+        if self.plan is None:
+            max_seed = config.GS_CERTIFY_MAX_SEED.get()
+            with solver_trace.timed("certify_plan"):
+                self.plan = certification_plan(model.h_op, seed, max_seed=max_seed, spin_layout=model.spin_layout)
+            if self.plan is None:
+                # `len(seed)` is replicated, so is this branch. Said, because the single
+                # expansion that follows can stop in an excited symmetry class.
+                solver_trace.note("certify_skipped", n0=self.key[0], n_seed=len(seed))
+                self._not_certified(f"seed of {len(seed):,} determinants is above")
+
+    def _not_certified(self, why):
+        if self.store is not None:
+            self.store.uncertified.add(self.key)
+        if self.verbose and self.model.on_root:
+            print(
+                f"  sector {self.key[0]}: {why} GS_CERTIFY_MAX_SEED = {config.GS_CERTIFY_MAX_SEED.get():,}; "
+                "solved by one expansion, not certified",
+                flush=True,
+            )
+
+    def solve(self, expand_kwargs):
+        """``(SectorSolve, number of classes with a verdict)``: every class that may matter expanded, then the
+        manifold. Collective."""
+        model, store = self.model, self.store
+        if self.verbose and model.on_root:
+            print(f"  sector {self.key[0]}: {describe_plan(self.plan)}", flush=True)
+        orbits = _orbits_for(model, self.basis, self.manifold)
+        # The walk certifies for the thermal window and files the certificate; the thermal solve of the same sector,
+        # shift and operator takes it instead of certifying again. `take` is collective and reached on every rank
+        # (`handoff` and `manifold` are replicated).
+        certificate = None
+        if self.handoff is not None and not self.lowest:
+            certificate = self.handoff.take(self.key, model.shift, model.h_op, self.window, model.comm)
+            if certificate is not None:
+                self.only = None
+                solver_trace.note("certificate_reused", n0=self.key[0])
+        replace_record = False
+        with solver_trace.timed("certify"):
+            solved, verdicts, held = self._run(orbits, expand_kwargs, certificate)
+            if self.only is not None and store.violated(self.key, model.shift, verdicts):
+                # Some class came out above its certified tangent: the classes this shift
+                # skipped cannot be trusted either. Certify the sector afresh, as a full record.
+                solver_trace.note("certify_tangent_violation", n0=self.key[0])
+                store.recertified.add(self.key)
+                self.only, replace_record = None, True
+                solved, verdicts, held = self._run(orbits, expand_kwargs)
+        if not (solved.solver.convergence_report or {}).get("pruned"):
+            if held is not None:
+                self.handoff.put(self.key, model.shift, model.h_op, held)
+            if store is not None:
+                store.record(self.key, self.plan, model.shift, verdicts, replace=replace_record)
+            if self.only is None:
+                self._warn_overtake(verdicts)
+        _report_capped_classes(solved.solver, verdicts)
+        return solved, len(verdicts)
+
+    def _run(self, orbits, expand_kwargs, certificate=None):
+        """``(SectorSolve, verdicts, certificate for the handoff or None)`` of one certified solve."""
+        model = self.model
+        certify_window = self.handoff.window if self.handoff is not None and self.lowest and self.only is None else None
+        es, psis, basis, solver, verdicts, *held = solve_certified(
+            model.h_op,
+            self.basis,
+            self.plan,
+            self.manifold,
+            orbits=orbits,
+            expand_kwargs=expand_kwargs,
+            dense_cutoff=model.dense_cutoff,
+            slater_weight_min=model.slater_weight_min,
+            verbose=self.verbose,
+            only=self.only,
+            occupation_orbitals=None if self.store is None else self.store.active_orbitals,
+            prune_above=self.prune_above,
+            certify_window=certify_window,
+            certificate=certificate,
+        )
+        return SectorSolve(es, psis, basis, solver), verdicts, held[0] if held else None
+
+    def _warn_overtake(self, verdicts):
+        """After a full certification: whether the seed window had room to spare."""
+        overtake, store = window_overtake(self.plan, verdicts), self.store
+        if overtake is None:
+            return
+        if store is not None:
+            store.overtake = overtake if store.overtake is None else max(store.overtake, overtake)
+        if overtake > WINDOW_OVERTAKE_WARN and self.model.on_root:
+            print(
+                f"WARNING: sector {self.key[0]}: a symmetry class overtook a lower-lying one by "
+                f"{overtake:.2f} of the seed window: a class outside the window could win the same "
+                "way. Raise GS_CERTIFY_WINDOW_FACTOR to check.",
+                flush=True,
+            )
+
+
+def _report_capped_classes(solver, verdicts):
+    """Say on ``solver.truncation_report`` when the cap or the memory limit held a class high.
+
+    That class may have lost because of it, and a comparison the cap decided must not be taken for a converged one.
+    The report the final solve has itself (a cut of the thermal union, say) must not hide that either."""
+    capped = [v for v in verdicts if cap_ever_hit(v.truncation_report)]
+    if not capped:
+        return
+    own = solver.truncation_report
+    solver.truncation_report = dict(
+        capped[0].truncation_report if own is None else own,
+        cap_bound=(own is not None and is_cap_bound(own)) or any(v.cap_bound for v in capped),
+        losing_class=repr(capped[0].job),
+        memory_bound=(own is not None and bool(own.get("memory_bound"))) or any(v.memory_bound for v in capped),
+    )
 
 
 class SectorEnergy(NamedTuple):
@@ -533,1006 +565,33 @@ class SectorEnergy(NamedTuple):
     pruned: bool = False
 
 
-def calc_energy(
-    h_op,
-    impurity_indices,
-    bath_states,
-    N0,
-    *,
-    chain_restrict,
-    dense_cutoff,
-    comm=None,
-    verbose=True,
-    truncation_threshold=None,
-    slaterWeightMin=1e-12,
-    weighted_restrictions=None,
-    frozen_occupations=None,
-    de2_min=GS_DE2_MIN,
-    e_pt2_tol=GS_E_PT2_TOL,
-    plan_store=None,
-    shift=0.0,
-    spin_layout=None,
-    prune_above=None,
-    handoff=None,
-):
-    """The ground-state energy of one charge sector: a :class:`SectorEnergy`.
+def calc_energy(model, N0, *, verbose=True, prune_above=None, handoff=None):
+    """The ground-state energy of one charge sector: a :class:`SectorEnergy`. Collective.
 
     :func:`solve_sector` for :class:`~impurityModel.ed.eigensolvers.Lowest`, reduced to its energy:
     one converged eigenpair, nothing about the level's degeneracy, and no basis or solver retained --
     the occupation walk holds numbers and nothing else. ``truncation_report`` is the expansion's
     (``None`` when the cap never bound), so a caller can tell a cap-limited energy from a converged
-    one; ``residual_pt2`` and ``certified`` say how far from converged it is. Parameters are those of
-    :func:`solve_sector`; ``N0`` is the nominal impurity occupation.
+    one; ``residual_pt2`` and ``certified`` say how far from converged it is.
 
-    ``e0`` is **broadcast**, not merely returned. A Lanczos eigenvalue is replicated across ranks
+    The energy is **broadcast**, not merely returned. A Lanczos eigenvalue is replicated across ranks
     only to roundoff, and every caller compares it against something: the occupation walk against
     the running best, and the double-counting criteria against a tolerance *derived from it*, which
     gates every branch deciding whether the next collective solve happens. Enforcing it here stops
     the next caller inheriting the trap. One float against a whole CIPSI expansion.
     """
-    es, _psis, _basis, solver = solve_sector(
-        h_op,
-        impurity_indices,
-        bath_states,
-        N0,
-        tau=0,
-        chain_restrict=chain_restrict,
-        dense_cutoff=dense_cutoff,
-        manifold=Lowest(),
-        comm=comm,
-        verbose=verbose,
-        truncation_threshold=truncation_threshold,
-        slaterWeightMin=slaterWeightMin,
-        weighted_restrictions=weighted_restrictions,
-        frozen_occupations=frozen_occupations,
-        de2_min=de2_min,
-        e_pt2_tol=e_pt2_tol,
-        plan_store=plan_store,
-        shift=shift,
-        spin_layout=spin_layout,
-        prune_above=prune_above,
-        handoff=handoff,
-    )
-    convergence = getattr(solver, "convergence_report", None) or {}
+    solved = solve_sector(model, N0, Lowest(), verbose=verbose, prune_above=prune_above, handoff=handoff)
+    truncation = solved.solver.truncation_report
+    convergence = getattr(solved.solver, "convergence_report", None) or {}
     residual = convergence.get("residual_pt2")
     certified = convergence.get("converged")
     detail = (
-        float(np.min(es)),
+        float(np.min(solved.es)),
         None if residual is None else float(residual),
         None if certified is None else bool(certified),
         bool(convergence.get("pruned")),
     )
     # One broadcast carries all four: the residual and the verdict are replicated by construction (allreduced
     # selection statistics), but the energy is replicated only to roundoff, and they are read together.
-    e0, residual, certified, pruned = detail if comm is None else comm.bcast(detail, root=0)
-    return SectorEnergy(
-        e0, solver.truncation_report, residual, certified, is_cap_bound(solver.truncation_report), pruned
-    )
-
-
-def hartree_fock_seed_occupation(
-    h_op, impurity_orbitals, bath_states, N0, frozen_occupations=None, comm=None, verbose=False
-):
-    """Nominal impurity occupation ``N0`` from a cheap unrestricted Hartree-Fock solve.
-
-    This is the default seed for :func:`find_ground_state_sector`. Instead of running an
-    accurate solve for every candidate impurity occupation (the legacy ``O(3^k)`` ``dN``
-    scan) — or a rough many-body CIPSI over a *broadened* occupation window, which for long
-    bath chains can build a massive basis and exhaust memory — it solves the problem at
-    mean-field level (:func:`impurityModel.ed.hartree_fock.hartree_fock_occupation`). The
-    unrestricted-HF single determinant variationally minimises the mean-field energy, so
-    **its impurity occupation is "the occupation corresponding to the lowest energy" at
-    mean-field level**, obtained from a handful of small ``(n_orb x n_orb)`` dense
-    diagonalisations. It is quick and hard-bounded in memory regardless of chain length. HF
-    runs on rank 0 and its result is broadcast, so every rank starts from the identical ``N0``
-    (bit-identity of a replicated computation is not relied on).
-
-    The mean-field seed can miss the true integer sector by ``±1`` in strongly-correlated,
-    near-degenerate cases (by 2-3 on some random models); the +-1 descent of
-    :func:`find_ground_state_sector` absorbs such a miss when ``E(N)`` is convex.
-
-    Parameters
-    ----------
-    h_op, impurity_orbitals, bath_states, N0
-        As for :func:`calc_energy` / :func:`find_ground_state_sector`. ``N0`` sets the total
-        (conserved) particle number: ``sum_i N0[i]`` impurity electrons plus the nominally
-        full valence baths.
-    comm : MPI.Comm or None
-        The seed is broadcast from rank 0, where the verbose line is printed.
-    verbose : bool, default False
-
-    Returns
-    -------
-    winning_N0 : dict
-        Nominal impurity occupation per orbital set (rounded HF occupation).
-    converged : bool
-        Whether the HF iteration converged. A non-converged seed is **not** an occupation: it
-        is whatever the last iterate happened to be, and callers must not use it (see
-        :func:`find_ground_state_sector`, which then walks +-1 from the nominal ``N0``). Measured on the
-        NiO L-edge workload, a non-converged seed returned ``{1: 4, 2: 10}`` -- a 3d10 impurity
-        paid for by emptying the 2p core -- which, once the frozen core is restored, closes the
-        shell, collapses the basis to a single determinant and zeroes every core-level spectrum.
-    """
-    winning_N0, energy, converged = hartree_fock_occupation(
-        h_op, impurity_orbitals, bath_states, N0, frozen_occupations=frozen_occupations
-    )
-    if verbose and (comm is None or comm.rank == 0):
-        status = "converged" if converged else "NOT converged"
-        per_group = ", ".join(f"group {i} = {winning_N0[i]}" for i in sorted(winning_N0))
-        print(f"HF seed: impurity occupation {sum(winning_N0.values())} ({per_group}), E_HF = {energy:.3f}, {status}")
-    if comm is not None:
-        winning_N0 = comm.bcast(winning_N0, root=0)
-        converged = comm.bcast(converged, root=0)
-
-    return winning_N0, converged
-
-
-class SectorRecord(NamedTuple):
-    """One charge sector the walk solved: ``(trial_N0, energy, residual_pt2, certified, cap_bound,
-    truncation_report)``.
-
-    ``trial_N0`` is the occupation the sector was first reached by (only its total is determined, see
-    :func:`sector_key`); the rest is that sector's :class:`SectorEnergy`.
-    """
-
-    trial_N0: dict
-    energy: float
-    residual_pt2: float | None
-    certified: bool | None
-    cap_bound: bool
-    truncation_report: dict | None
-    #: Stopped after pass 1, out of the walk's window (:class:`SectorEnergy`): ``energy`` is an upper bound.
-    pruned: bool = False
-
-    @property
-    def total(self):
-        """The whole-impurity occupation of the sector."""
-        return sum(self.trial_N0.values())
-
-
-class SectorDiagnostics(NamedTuple):
-    """How firmly the walk's winner beats the sectors next to it (review P11). Recorded, never acted on.
-
-    ``margin`` is the smallest, over the solved neighbours ``N +- 1``, of ``(E_nbr - E_win) / (err_win +
-    err_nbr)``, the gap in units of the two energies' error bars (``residual_pt2``): ``inf`` where both are exact,
-    negative where a neighbour is *lower*. Below 1 the order of the two is not established by the solves.
-    ``second_difference`` is ``E(N+1) - 2 E(N) + E(N-1)`` (``None`` unless both neighbours were solved); a negative
-    one means ``E(N)`` is not convex there, and the +-1 descent has no guarantee. ``unknown_error`` is set when a
-    sector involved reported no residual, so ``margin`` took its error as 0.
-    """
-
-    winner_total: int
-    neighbour_totals: tuple
-    margin: float | None
-    second_difference: float | None
-    unknown_error: bool
-
-    @property
-    def undecided(self):
-        """The neighbour is not separated from the winner beyond the truncation error."""
-        return self.margin is not None and self.margin < 1.0
-
-
-def sector_diagnostics(solved, winner_total):
-    """The :class:`SectorDiagnostics` of the winner among the ``solved`` :class:`SectorRecord`s (pure).
-
-    Only sectors of total ``winner_total +- 1`` are neighbours. Where none was solved, ``margin`` is ``None``.
-    """
-    by_total = {rec.total: rec for rec in solved}
-    winner = by_total.get(winner_total)
-    if winner is None:
-        return SectorDiagnostics(winner_total, (), None, None, False)
-    margins, totals, unknown = [], [], winner.residual_pt2 is None
-    for total in (winner_total - 1, winner_total + 1):
-        rec = by_total.get(total)
-        if rec is None or not np.isfinite(rec.energy):
-            continue
-        totals.append(total)
-        unknown = unknown or rec.residual_pt2 is None
-        error = (winner.residual_pt2 or 0.0) + (rec.residual_pt2 or 0.0)
-        gap = rec.energy - winner.energy
-        margins.append(np.inf if error <= 0.0 and gap >= 0.0 else (gap / error if error > 0.0 else -np.inf))
-    second = None
-    below, above = by_total.get(winner_total - 1), by_total.get(winner_total + 1)
-    if below is not None and above is not None and np.isfinite(below.energy) and np.isfinite(above.energy):
-        second = float(above.energy - 2.0 * winner.energy + below.energy)
-    return SectorDiagnostics(winner_total, tuple(totals), min(margins) if margins else None, second, bool(unknown))
-
-
-class SectorSearch(NamedTuple):
-    """The result of the charge-sector walk.
-
-    ``occupation`` is the winning nominal impurity occupation (per orbital set; only its total is
-    determined, see :func:`sector_key`), ``energy`` its ground-state energy, ``truncation_report``
-    the winning expansion's report (``None`` if the cap never bound it), ``cap_policy`` the resolved
-    cap the walk ran under. ``solved`` is every sector the walk solved, as :class:`SectorRecord`s in solve order
-    (replicated: every walk decision comes from broadcast energies), and ``diagnostics`` how firmly the winner beats
-    its ``N +- 1`` neighbours (:class:`SectorDiagnostics`). The walk's bases and solvers are discarded.
-    """
-
-    occupation: dict
-    energy: float
-    truncation_report: dict | None
-    cap_policy: CapPolicy
-    solved: tuple = ()
-    diagnostics: SectorDiagnostics | None = None
-
-
-def _report_margin(diagnostics, winner, verbose, always=True):
-    """Print how firmly the winner beats its neighbours: one ``V_SUMMARY`` line, and at every verbosity when the
-    order is not established (``margin < 1``) - unless `always` is False (a double-counting search, which walks once per
-    trial shift and sits at a crossover by construction), when that too waits for `V_SUMMARY`. Rank 0 only; nothing
-    collective depends on it."""
-    if diagnostics.margin is None:
-        return
-    nbrs = "/".join(str(t) for t in diagnostics.neighbour_totals)
-    error = "" if diagnostics.unknown_error else f", winner residual PT2 {winner.residual_pt2:.2e}"
-    curv = "" if diagnostics.second_difference is None else f", second difference {diagnostics.second_difference:.4f}"
-    if diagnostics.undecided and (always or verbose >= V_SUMMARY):
-        lower = diagnostics.margin < 0
-        print(
-            f"WARNING: sector N_imp = {diagnostics.winner_total} is "
-            + (
-                "not the lowest solved: a neighbour is lower"
-                if lower
-                else "not separated from its neighbour beyond the truncation error"
-            )
-            + f" (margin {diagnostics.margin:.2f} over N_imp = {nbrs}{error}{curv}). The comparison is not "
-            "established by the solves; raising the cap or tightening e_pt2_tol would decide it.",
-            flush=True,
-        )
-    elif verbose >= V_SUMMARY and not diagnostics.undecided:
-        print(f"  margin to N_imp = {nbrs}: {diagnostics.margin:.3g}{error}{curv}", flush=True)
-
-
-def neighbour_gaps(solved, winner_total, tau):
-    """``{N: (E_N - E_win) / tau}`` for the solved sectors ``N = winner_total +- 1`` (pure; review P9).
-
-    The Boltzmann weight a fixed-N thermal state silently drops is ``exp(-gap)`` of the neighbour's lowest level,
-    so a gap below :data:`NEIGHBOUR_GAP_WARN` is thermal weight the ground state does not hold. Empty without a
-    positive ``tau`` or a solved winner.
-    """
-    by_total = {rec.total: rec for rec in solved}
-    winner = by_total.get(winner_total)
-    if winner is None or not tau > 0.0:
-        return {}
-    return {
-        total: float((by_total[total].energy - winner.energy) / tau)
-        for total in (winner_total - 1, winner_total + 1)
-        if total in by_total and np.isfinite(by_total[total].energy)
-    }
-
-
-#: ``ln(1e4)``: a neighbour sector whose lowest level carries a Boltzmann weight above 1e-4 of the winner's.
-NEIGHBOUR_GAP_WARN = float(np.log(1e4))
-
-
-def canonical_split(occupation, sizes, frozen_occupations=None):
-    """The per-group split of an occupation total, clipped to ``[0, size]``: a new dict.
-
-    The walk decides the *total* (:func:`sector_key`); how it is split over the unfrozen groups does not
-    change the determinant set, so a walk can end on a split such as ``{0: -1, 1: 1}`` or one
-    with a group over-full. This moves such a group to the nearest bound, in key order, and puts the
-    surplus or deficit on the other unfrozen groups that have room (also in key order). The total and the
-    frozen groups are untouched, and an already valid split is returned unchanged.
-    """
-    frozen = set(frozen_occupations or ())
-    out = dict(occupation)
-    free = [i for i in sorted(out) if i not in frozen]
-    surplus = 0
-    for i in free:
-        clipped = min(max(out[i], 0), sizes[i])
-        surplus += out[i] - clipped
-        out[i] = clipped
-    for i in free:
-        if surplus == 0:
-            break
-        step = min(surplus, sizes[i] - out[i]) if surplus > 0 else max(surplus, -out[i])
-        out[i] += step
-        surplus -= step
-    return out
-
-
-def find_ground_state_sector(
-    h_op,
-    impurity_orbitals,
-    bath_states,
-    N0,
-    frozen_occupations=None,
-    *,
-    chain_restrict=False,
-    dense_cutoff=config.GS_DENSE_CUTOFF,
-    comm=None,
-    truncation_threshold=None,
-    verbose=0,
-    slaterWeightMin=1e-12,
-    use_hf_seed=True,
-    weighted_restrictions=None,
-    de2_min=GS_DE2_MIN,
-    e_pt2_tol=GS_E_PT2_TOL,
-    sector_energy=None,
-    plan_store=None,
-    shift=0.0,
-    spin_layout=None,
-    more_totals=None,
-    prune_window=None,
-    handoff=None,
-):
-    """
-    Find the charge sector with the lowest energy, compare N0 - 1, N0 and N0 + 1: :class:`SectorSearch`.
-
-    Every trial sector is solved for its lowest energy alone (:func:`calc_energy`, a
-    :class:`~impurityModel.ed.eigensolvers.Lowest` solve), certified, at the caller's own accuracy
-    (``slaterWeightMin``, ``de2_min``, ``e_pt2_tol``). The walk used to run looser
-    (``sqrt(slaterWeightMin)`` and a per-determinant ``de2`` floor) because it "only orders sectors";
-    but the order *is* the answer, and a looser expansion stalls in the wrong symmetry class: on the
-    NiO 10-bath archive the d6 class that holds the ground state stopped 0.17 high at the walk's
-    accuracy, which reorders the sectors. The thermal ground state is then solved from scratch at the
-    winner (:func:`solve_member`).
-
-    The cost is real on large sectors: on the SrMnO3 cubic archive the loose walk's sector solves
-    stopped with a residual PT2 energy of 1.3e-3 to 6.1e-2 (3,464 to 144,555 determinants), so
-    converging them is more expansion than the walk used to do. A search that visits a sector at
-    many shifts should not pay it at every one.
-
-    ``sector_energy``, if given, replaces :func:`calc_energy`: ``trial_N0 -> SectorEnergy`` (energy,
-    truncation report, residual PT2, certified verdict, cap flag), broadcast. The double-counting search passes its
-    own cached sector solve,
-    so the walk and the search's ``N +- 1`` solves at one shift are the same solves.
-
-    use_hf_seed (default True): seed the nominal occupation with a cheap, memory-bounded
-    unrestricted Hartree-Fock solve (the mean-field lowest-energy determinant), instead of
-    the O(3^k) accurate scan over every dN combination, then descend on ``E(N)`` by +-1 steps.
-    A rejected seed (HF not converged, or a leak through the frozen shells) starts the same
-    descent from the nominal ``N0`` instead, and says so at every verbosity (review P8). Set
-    False for the legacy scan.
-
-    verbose : int or bool
-        Verbosity level (see ``impurityModel.ed.utils.V_SUMMARY``/``V_DETAIL``); the
-        occupation-search table (one row per distinct charge sector solved) and its result
-        line print at ``V_SUMMARY``, the per-trial basis-generation windows at ``V_DETAIL``.
-        A plain ``bool`` degrades gracefully: ``True`` behaves like ``V_SUMMARY`` (int
-        subclass of bool in Python), ``False`` like the terse default.
-
-    prune_window (default None): an energy window (the thermal window, ``energy_cut(tau)``). A trial sector is
-    then solved only until it is clear it lies above the lowest energy found so far plus this window
-    (:func:`solve_sector`'s ``prune_above``): pass 1 of its certification ranks every class, and when the lowest
-    bound of any of them is above that line pass 2 is skipped. Such a sector can neither win nor enter the window,
-    and its record says ``pruned``. ``None`` solves every trial sector in full (the double-counting search, which
-    compares sector energies at many shifts, and ``GS_SECTOR_PRUNE=off``).
-
-    handoff (default None): a :class:`~impurityModel.ed.sector_solver.GsHandoff`. Every certified trial sector is
-    then certified for ``handoff.window`` and its certificate filed there; when the walk ends, only the sectors
-    whose optimistic energy lies inside that window of the lowest keep theirs, for the thermal solves to take.
-
-    truncation_threshold (default None): global cap on the number of Slater determinants in
-    the basis; when the basis would grow past it, only the currently most important
-    determinants are kept. ``None`` derives the cap from the available per-rank memory
-    (:func:`impurityModel.ed.cap_policy.resolve_cap_policy`; collective on
-    ``comm``), ``np.inf`` disables capping.
-    """
-    config.assert_uniform(comm)  # public entry (review H-GS3)
-    # Resolve here only a cap no driver has resolved yet: a bare number or None (a library
-    # user's). A CapPolicy arrives already resolved and announced --
-    # re-resolving it would reprint the cap line and restart the warning counts on every trial of
-    # a double-counting search.
-    if not isinstance(truncation_threshold, CapPolicy) or truncation_threshold.gs is None:
-        truncation_threshold, _ = resolve_cap_policy(
-            truncation_threshold,
-            SpinOrbitals(impurity_orbitals, bath_states).total,
-            comm=comm,
-            verbose=verbose,
-            label="ground-state basis",
-            log="derived",
-            connectivity=lambda: measure_gs_connectivity(
-                h_op, impurity_orbitals, bath_states, N0, comm, frozen_occupations=frozen_occupations
-            ),
-        )
-    (
-        _num_val_baths,
-        _num_cond_baths,
-    ) = bath_states
-    if frozen_occupations is None:
-        frozen_occupations = set()
-    winning_impurity_occ = N0.copy()
-
-    # Per sector (`sector_key`): the energy and the truncation report of its (memory-capped)
-    # expansion, so a capped ground-state determination is auditable even when the final basis fits
-    # under the cap. Bare floats and dicts -- no Basis is retained -- and `best_cached_key` tracks the
-    # lowest energy seen, for the sanity check below: the winning occupation the walk settles on must
-    # match it, or every trial was out of bounds.
-    energy_cache = {}
-    best_cached_key = None
-
-    # Whole-impurity capacity: the groups redistribute charge freely at fixed total, so this --
-    # not any per-group size -- is the bound a trial total has to satisfy to be attainable.
-    max_total_impurity_occupation, _, _ = sector_bounds(impurity_orbitals, frozen_occupations)
-
-    def get_energy(trial_N0):
-        """
-        Helper function to calculate, cache, and return the energy for a trial N0.
-
-        Parameters
-        ----------
-        trial_N0 : dict
-            The trial nominal occupations for each orbital set.
-
-        Returns
-        -------
-        energy : float
-            The ground state energy.
-        """
-
-        nonlocal best_cached_key
-
-        # Bound on the TOTAL impurity occupation, checked BEFORE the cache lookup because the
-        # cache key *is* the total (see sector_key). An unattainable total must never be
-        # answerable from the cache: generate_initial_basis builds the window
-        # [total_nominal - total_slack, total_nominal + total_slack] and clamps each group to
-        # [0, group_size], so with a non-zero charge window a request for 7 electrons in 6 orbitals
-        # silently yields a basis at an attainable total and a perfectly finite energy filed
-        # under the impossible one.
-        total_occ = sum(trial_N0.values())
-        if total_occ < 0 or total_occ > max_total_impurity_occupation:
-            return np.inf
-        # Per-GROUP bounds, deliberately NOT cached (recomputing costs one loop over the groups).
-        # The key is the total, and generate_initial_basis filters only the total (the groups
-        # redistribute freely at fixed whole-impurity charge), so on group sizes (4, 6) the
-        # trials {0: 1, 1: 7} and {0: 4, 1: 4} are the same, reachable, total-8 sector and must
-        # return the same energy. Only a *frozen* group is genuinely pinned to its own
-        # occupation, so only those bounds can reject a trial.
-        for orbital_idx, occ in trial_N0.items():
-            if orbital_idx not in frozen_occupations:
-                continue
-            max_occ = sum(len(block) for block in impurity_orbitals[orbital_idx])
-            if occ < 0 or occ > max_occ:
-                return np.inf
-        # Keyed on the sector, not on the split: distinct per-group splits at the same total
-        # generate a bit-identical basis and are one solve (see sector_key). This is where the
-        # walk's redundancy is -- the diagonal 3^k probe alone visits many splits of the same
-        # total -- and a hit here skips the whole solve, not just the basis build.
-        key = sector_key(trial_N0, frozen_occupations)
-        if key in energy_cache:
-            solver_trace.note("sector_cache_hit", n0=key)
-            return energy_cache[key].energy
-
-        if sector_energy is not None:
-            solved_sector = sector_energy(trial_N0)
-        else:
-            # Replicated: every cached energy was broadcast.
-            floor = min((r.energy for r in energy_cache.values()), default=np.inf)
-            prune_above = None if prune_window is None or not np.isfinite(floor) else floor + float(prune_window)
-            solved_sector = calc_energy(
-                h_op,
-                impurity_orbitals,
-                bath_states,
-                trial_N0,
-                chain_restrict=chain_restrict,
-                dense_cutoff=dense_cutoff,
-                comm=comm,
-                # CIPSI-round / basis-generation chatter is -vv (V_DETAIL) territory, not -v: the
-                # walk's own per-trial summary at V_SUMMARY is already printed above by the caller.
-                verbose=verbose >= V_DETAIL,
-                truncation_threshold=truncation_threshold,
-                slaterWeightMin=slaterWeightMin,
-                weighted_restrictions=weighted_restrictions,
-                frozen_occupations=frozen_occupations,
-                de2_min=de2_min,
-                e_pt2_tol=e_pt2_tol,
-                plan_store=plan_store,
-                shift=shift,
-                spin_layout=spin_layout,
-                prune_above=prune_above,
-                handoff=handoff,
-            )
-        e_trial = solved_sector.energy
-        energy_cache[key] = SectorRecord(
-            dict(trial_N0),
-            e_trial,
-            solved_sector.residual_pt2,
-            solved_sector.certified,
-            solved_sector.cap_bound,
-            solved_sector.truncation_report,
-            bool(getattr(solved_sector, "pruned", False)),
-        )
-        if best_cached_key is None or e_trial < energy_cache[best_cached_key].energy:
-            best_cached_key = key
-        return e_trial
-
-    keys = list(N0.keys())
-    # One report for every branch of the walk (HF seed, the axis walk and the legacy dN scan), so
-    # the search reads as a single table however it was reached.
-    frozen_keys = sorted(i for i in keys if i in _hard_frozen(frozen_occupations))
-    reported_sectors: set = set()
-
-    def report_trial(trial, energy, note=""):
-        """Print one row of the occupation-search table, once per distinct sector.
-
-        The row is keyed by the *total* impurity occupation (plus the frozen groups, which are
-        genuinely pinned) rather than by the per-group split, because that is what the solve is
-        a function of -- see :func:`sector_key`. The old per-group rows invited reading the
-        split as orbital polarization, which it is not: with two or more unfrozen groups every
-        split of one total builds the identical determinant set, so the printed split was
-        merely whichever the walk happened to reach first, and an out-of-bounds *group* value
-        (a group occupation of -1) still showed a perfectly finite energy. The per-group
-        filling is a measurement only in the impurity density matrix, further downstream.
-
-        Deduplicating on the sector also removes the repeats: the axis walk revisits the same
-        total once per unfrozen group, and every repeat was an energy-cache hit that
-        printed another identical line.
-        """
-        if not (verbose >= V_SUMMARY and (comm is None or comm.rank == 0)):
-            return
-        key = sector_key(trial, frozen_occupations)
-        if key in reported_sectors:
-            return
-        if not reported_sectors:
-            header = f"  {'N_imp':>5}" + "".join(f"  {f'grp {i}':>7}" for i in frozen_keys) + f"  {'E':>14}"
-            print("Impurity occupation search:")
-            print(header)
-        reported_sectors.add(key)
-        record = energy_cache.get(key)
-        if record is not None and record.pruned:
-            bound = record.energy - (record.residual_pt2 or 0.0)
-            note = (note + "  " if note else "") + f"pruned: lowest bound {bound:.6f}, not solved past ranking"
-        row = f"  {sum(trial.values()):>5d}" + "".join(f"  {trial[i]:>7d}" for i in frozen_keys)
-        row += f"  {energy:>14.6f}" if np.isfinite(energy) else f"  {'out of range':>14}"
-        print(f"{row}  {note}".rstrip(), flush=True)
-
-    def _hf_seed():
-        """The HF seed occupation, or ``None`` when it cannot be trusted.
-
-        The frozen shells are passed *into* HF, which solves at their fixed occupation
-        (:func:`hartree_fock.hartree_fock_density_matrix`), so on a core-level workload the seed
-        is now converged and usable and neither guard below fires. The guards remain because they
-        are the difference between a wrong answer and a loud one:
-
-        **(1) HF did not converge** -- the returned occupation is then merely the last iterate,
-        not a minimiser. **(2) Re-freezing the frozen shells changes the impurity electron
-        count** -- a seed that did not respect the freeze paid for the charge it moved somewhere
-        else; restoring the frozen shells keeps its answer for the *unfrozen* ones while undoing
-        that compensation, so the total silently drifts.
-
-        Both fired on the NiO L-edge workload before the constraint existed, and either alone was
-        fatal: unconstrained HF returned ``{2p: 4, 3d: 10}`` (sum 14 = the correct impurity count,
-        a 3d10 paid for out of the core), and re-freezing the core to 6 left ``{2p: 6, 3d: 10}``
-        = 16 -- two electrons from nowhere. That closes the shell (a filled system has exactly one
-        determinant), so the basis collapsed and every core-level spectrum came out identically
-        zero, while PES still looked healthy. Measured against the true d8 ground state, which
-        lies inside the scan's own candidate space, the accepted state was 8.7 eV too high.
-        """
-        seed_N0, converged = hartree_fock_seed_occupation(
-            h_op,
-            impurity_orbitals,
-            bath_states,
-            N0,
-            frozen_occupations=_hard_frozen(frozen_occupations),
-            comm=comm,
-            verbose=verbose,
-        )
-        refrozen = {i: N0[i] if i in _hard_frozen(frozen_occupations) else seed_N0[i] for i in N0}
-        if isinstance(frozen_occupations, SeedWindow) and (comm is None or comm.rank == 0):
-            # The window is centred on HF's filling of its groups, not on the nominal: nothing else can
-            # correct it, so say when HF put it elsewhere (a large DC shift can push the d levels below a
-            # shallow bath-less shell). Rank 0 only; nothing collective depends on it.
-            hf_window = sum(seed_N0[i] for i in frozen_occupations)
-            nominal_window = sum(N0[i] for i in frozen_occupations)
-            if hf_window != nominal_window:
-                print(
-                    f"WARNING: Hartree-Fock fills the bath-less shell(s) {sorted(frozen_occupations)} with "
-                    f"{hf_window} electrons, not the nominal {nominal_window}: the ground-state seed window is "
-                    "centred on the HF count. Check the nominal occupation and the double counting.",
-                    flush=True,
-                )
-        leaked = sum(refrozen.values()) != sum(seed_N0.values())
-        if converged and not leaked:
-            return refrozen
-        # At every verbosity (V_RESULT): a rejected seed changes where the walk starts, and the user
-        # should see that (review P8). Rank 0 only, and nothing collective depends on it.
-        if comm is None or comm.rank == 0:
-            why = (
-                "HF did not converge"
-                if not converged
-                else (
-                    f"re-freezing {sorted(_hard_frozen(frozen_occupations))} changed the impurity count "
-                    f"{sum(seed_N0.values())} -> {sum(refrozen.values())}"
-                )
-            )
-            print(
-                f"HF seed rejected ({why}); walking +-1 from the nominal occupation {sum(N0.values())} instead.",
-                flush=True,
-            )
-        return None
-
-    if use_hf_seed:
-        # A cheap unrestricted Hartree-Fock solve locates the GS impurity occupation
-        # (the mean-field lowest-energy determinant), replacing the O(3^k) dN scan; then a
-        # single accurate solve at that occupation refines it. HF is quick and memory-bounded
-        # (no broad-window CIPSI expansion), which matters for long bath chains.
-        #
-        # A rejected seed starts the same +-1 descent from the nominal N0 (review P8). It used to fall
-        # back to the 3^k scan, whose cost grows with the number of groups and which every wrong-sector
-        # failure of the review's oracle went through (P7). `hf_seed` is replicated (decided on rank 0
-        # and broadcast in hartree_fock_seed_occupation), so every rank starts at the same sector.
-        hf_seed = _hf_seed()
-        winning_impurity_occ = dict(N0) if hf_seed is None else hf_seed
-        e_gs = get_energy(winning_impurity_occ)
-        report_trial(winning_impurity_occ, e_gs, note="nominal (HF seed rejected)" if hf_seed is None else "HF seed")
-
-        # No diagonal (multi-group) probe: a sector is its total impurity occupation plus the frozen
-        # groups (see sector_key), and frozen groups never move, so every combination move lands on
-        # a total. An inter-group charge transfer at fixed total -- what the 3^k probe from the seed
-        # was for -- is the seed's own sector, and the totals N0 +- 1 are the axis walk's first
-        # step. What the probe added was solving N0 +- 2 (+- k on k groups) on 2-4-group impurities
-        # only: on the 5-bath NiO linked-chain run (two unfrozen groups, eg and t2g) that was the
-        # d6 sector at every DMFT iteration, the most expensive solve of the walk and 0.10 above
-        # the winner. The walk is a descent on E(N) from the HF seed, for any number of groups.
-
-        while True:
-            best_neighbor = None
-            best_e = e_gs
-
-            for i in keys:
-                if i in frozen_occupations:
-                    continue
-                for delta in (-1, 1):
-                    trial = winning_impurity_occ.copy()
-                    trial[i] += delta
-                    max_occ = sum(len(block) for block in impurity_orbitals[i])
-                    if 0 <= trial[i] <= max_occ:
-                        e_trial = get_energy(trial)
-                        report_trial(trial, e_trial)
-                        if e_trial < best_e:
-                            best_e = e_trial
-                            best_neighbor = trial
-
-            if best_neighbor is None or best_e >= e_gs:
-                break
-
-            winning_impurity_occ = best_neighbor
-            e_gs = best_e
-    else:
-        dN_trials = [
-            {keys[i]: dN[i] if keys[i] not in frozen_occupations else 0 for i in range(len(keys))}
-            for dN in product([0, -1, 1], repeat=len(keys))
-        ]
-        e_gs = np.inf
-        dN_gs = dict.fromkeys(N0.keys(), 0)
-        for dN in dN_trials:
-            trial_N0 = {i: N0[i] + dN[i] for i in N0}
-            e_trial = get_energy(trial_N0)
-            report_trial(trial_N0, e_trial)
-            if e_trial < e_gs:
-                e_gs = e_trial
-                dN_gs = dN
-                winning_impurity_occ = trial_N0
-        for i in N0:
-            # No per-group bound here: `dN_gs` is 0 for a frozen group, and `get_energy` rejects a total
-            # outside [0, max] (and a frozen value out of range), so a step that leaves the lattice
-            # is not accepted. Guarding every group at `> 0` made occupation 0 unreachable and let
-            # any group at 0 block the extension of all the others (review P7).
-            while dN_gs[i] != 0:
-                trial_N0 = {j: n + dN_gs[i] if i == j else n for j, n in winning_impurity_occ.items()}
-                e_trial = get_energy(trial_N0)
-                report_trial(trial_N0, e_trial)
-                if e_trial >= e_gs:
-                    break
-                winning_impurity_occ[i] += dN_gs[i]
-                e_gs = e_trial
-
-    winning_impurity_occ = canonical_split(
-        winning_impurity_occ,
-        {i: sum(len(block) for block in impurity_orbitals[i]) for i in winning_impurity_occ},
-        frozen_occupations,
-    )
-    if (
-        sector_key(winning_impurity_occ, frozen_occupations) != best_cached_key
-        and verbose >= V_SUMMARY
-        and (comm is None or comm.rank == 0)
-    ):
-        print(
-            "WARNING: the winning occupation does not match the cache's best entry "
-            f"({winning_impurity_occ} vs key {best_cached_key}); this can happen if every trial "
-            "occupation was out of bounds.",
-            flush=True,
-        )
-    if verbose >= V_SUMMARY and (comm is None or comm.rank == 0):
-        # The *total* is what this search determined. The per-group split is a basis-generation
-        # parameter, not a measurement: with two or more unfrozen groups the generator lets each
-        # range over its whole [0, group_size] and filters only the total (see sector_key), so
-        # every split of the winning total generates the identical determinant set and the one
-        # printed here is simply whichever the walk reached first. Printing it as a per-group
-        # table invited reading it as orbital polarization, which it is not -- the actual per-group
-        # filling is the impurity density matrix of the ground-state report.
-        total = sum(winning_impurity_occ.values())
-        frozen_note = (
-            "  (frozen: " + ", ".join(f"group {i} = {winning_impurity_occ[i]}" for i in frozen_keys) + ")"
-            if frozen_keys
-            else ""
-        )
-        print(f"Ground state: impurity occupation {total}{frozen_note}, E_GS = {e_gs:.4f}")
-        print("  per-group filling is not determined here -- see the impurity density matrix below")
-        print("=" * 80)
-    winning_key = sector_key(winning_impurity_occ, frozen_occupations)
-    if winning_key not in energy_cache:
-        # The walk settled on a sector it never solved (every trial out of bounds, or a collapsed
-        # search): solve the winner.
-        get_energy(winning_impurity_occ)
-    winner = energy_cache[winning_key]
-    e_gs, report = winner.energy, winner.truncation_report
-    solved = tuple(energy_cache.values())
-    if more_totals is not None:
-        # Solve further totals the caller (the charge-sector ensemble) asks for. `more_totals` must be a pure
-        # function of the replicated `solved`, so every rank asks for the same totals and the collective
-        # `get_energy` solves stay matched. A total already tried (or unattainable: `get_energy` stores nothing
-        # for it) is never asked for twice, so the loop ends.
-        tried = {r.total for r in solved}
-        # The same move set as the +-1 walk: a SeedWindow group is held out of it too, and a total is spread
-        # over the unfrozen groups with their capacities (a bare `+= dN` could leave a group negative).
-        movable = [i for i in keys if i not in (frozen_occupations or ())]
-        sizes = {i: sum(len(block) for block in impurity_orbitals[i]) for i in keys}
-        while movable:
-            wanted = [t for t in more_totals(solved) if t not in tried]
-            if not wanted:
-                break
-            for t in wanted:
-                tried.add(t)
-                trial = dict(winning_impurity_occ)
-                trial[movable[0]] += t - sum(trial.values())
-                get_energy(canonical_split(trial, sizes, frozen_occupations))
-            solved = tuple(energy_cache.values())
-    if handoff is not None:
-        # Only a sector that can be a member keeps its certificate (the records and the window are replicated).
-        e_low = min(r.energy for r in solved)
-        handoff.keep_only(
-            {k for k, r in energy_cache.items() if r.energy - (r.residual_pt2 or 0.0) - e_low < handoff.window}
-        )
-    # Decided on rank 0 and broadcast: every input is replicated, but the verdict steers a print, and two ranks
-    # disagreeing on it would be a bug that only shows as a missing line.
-    diagnostics = sector_diagnostics(solved, winner.total)
-    if comm is not None:
-        diagnostics = comm.bcast(diagnostics, root=0)
-    if comm is None or comm.rank == 0:
-        _report_margin(diagnostics, winner, verbose, always=sector_energy is None)
-    return SectorSearch(
-        dict(winning_impurity_occ), e_gs, report, CapPolicy.coerce(truncation_threshold), solved, diagnostics
-    )
-
-
-class GroundState(NamedTuple):
-    """The thermal ground state: ``basis``, ``solver`` (``truncation_report``, ``convergence_report``,
-    ``psi_refs``), the energies ``es`` and eigenstates ``psis`` within the thermal window,
-    the winning ``occupation`` and ``walk_report`` (the sector walk's truncation report at the winner)."""
-
-    basis: Basis
-    solver: CIPSISolver
-    es: np.ndarray
-    psis: object
-    occupation: dict
-    walk_report: dict | None
-
-
-def frozen_shell_leak(h_op, impurity_orbitals, frozen_occupations):
-    """``(largest, total)`` ``|coefficient|`` of the terms of ``h_op`` that change a frozen shell's electron count.
-
-    A freeze pins only the **seed** (:func:`basis_generation.generate_initial_basis` and :func:`sector_key`); the
-    restrictions bound the total impurity charge, not a shell's. So a frozen shell is held exactly only when ``H``
-    conserves its electron count, as the spectra Hamiltonian does for the X-ray core by construction (review P1b:
-    ``slater_condon_Uop`` builds F_cc, F_cv and G_cv only). A term whose creators and annihilators on the frozen
-    orbitals differ in number is ``[H, N_core]``; each is reported by its coefficient. Pure: ``h_op`` is replicated.
-    """
-    frozen = {orb for i in frozen_occupations or () for block in impurity_orbitals[i] for orb in block}
-    largest = total = 0.0
-    if not frozen:
-        return largest, total
-    for term, coeff in h_op.items():
-        moved = sum(1 if action == "c" else -1 for orb, action in term if orb in frozen)
-        if moved:
-            largest = max(largest, abs(coeff))
-            total += abs(coeff)
-    return largest, total
-
-
-def _warn_frozen_leak(h_op, impurity_orbitals, frozen_occupations, comm):
-    """Say once, on rank 0, when ``H`` does not conserve a frozen shell (the freeze then pins only the seed)."""
-    if _hard_frozen(frozen_occupations) and (comm is None or comm.rank == 0):
-        # A freeze is only ever the user's (review O5), and it is exact only where H conserves the shell. Where it
-        # does not (RSPt h_dft with a one-body core-valence element, say), say so once, at every verbosity. Rank 0
-        # alone: a print, nothing collective depends on it.
-        largest, total = frozen_shell_leak(h_op, impurity_orbitals, frozen_occupations)
-        scale = max((abs(c) for c in h_op.values()), default=0.0)
-        if largest > PARITY_TERM_TOL * scale:
-            print(
-                f"WARNING: H does not conserve the electron count of the frozen shell(s) {sorted(frozen_occupations)}: "
-                f"terms moving charge in or out of them reach {largest:.2e} (sum {total:.2e}). The freeze pins only "
-                "the seed, so the solve can leak charge out of the shell. Freeze only a shell H conserves (the X-ray "
-                "core of a spectra Hamiltonian), or leave it unfrozen.",
-                flush=True,
-            )
-
-
-def _announce_uncertified(plan_store, key, comm):
-    """One rank-0 WARNING, at every verbosity, when the thermal ground state's sector was never certified.
-
-    A seed above ``GS_CERTIFY_MAX_SEED`` is solved by a single expansion, which can close in an excited symmetry
-    class. The sector walk says so only under ``verbose``. For the sector the calculation then rests on, it is
-    said always, once per sector and store. The store's sets are replicated, so the condition is too; nothing
-    collective depends on it.
-    """
-    if plan_store is None or key in plan_store.announced_uncertified:
-        return
-    if not any(isinstance(k, tuple) and k[0] == key for k in plan_store.uncertified):
-        return
-    plan_store.announced_uncertified.add(key)
-    if comm is None or comm.rank == 0:
-        print(
-            f"WARNING: the ground-state sector {key} was solved by a single expansion, not certified: its seed is "
-            "above GS_CERTIFY_MAX_SEED, so the expansion may have closed in an excited symmetry class. Raise "
-            "GS_CERTIFY_MAX_SEED to certify it.",
-            flush=True,
-        )
-
-
-def solve_member(
-    search,
-    h_op,
-    impurity_orbitals,
-    bath_states,
-    *,
-    tau,
-    chain_restrict,
-    dense_cutoff,
-    comm,
-    verbose,
-    slaterWeightMin,
-    weighted_restrictions,
-    frozen_occupations,
-    de2_min,
-    e_pt2_tol,
-    plan_store,
-    shift,
-    spin_layout,
-    warn_neighbours,
-    handoff=None,
-):
-    """The thermal manifold of the sector ``search.occupation``: one member of a charge-sector ensemble.
-
-    The sector is solved afresh from its seed basis for :meth:`Within.thermal`: every state within
-    ``energy_cut(tau)`` of the lowest, certified complete (or reported not to be). The walk's own basis is not
-    continued: it was refined for the lowest level alone, so any other low-lying state is at seed quality in it.
-    For a member other than the walk's winner, ``search`` carries that member's ``occupation`` and
-    ``truncation_report``. ``handoff`` holds the walk's window certificates
-    (:class:`~impurityModel.ed.sector_solver.GsHandoff`): the member's is taken, not redone.
-    """
-    es, psis, basis, solver = solve_sector(
-        h_op,
-        impurity_orbitals,
-        bath_states,
-        search.occupation,
-        tau=tau,
-        chain_restrict=chain_restrict,
-        dense_cutoff=dense_cutoff,
-        manifold=Within.thermal(tau),
-        comm=comm,
-        verbose=verbose >= V_DETAIL,
-        # The resolved policy, not what the caller passed: the walk announced it once.
-        truncation_threshold=search.cap_policy,
-        slaterWeightMin=slaterWeightMin,
-        weighted_restrictions=weighted_restrictions,
-        frozen_occupations=frozen_occupations,
-        de2_min=de2_min,
-        e_pt2_tol=e_pt2_tol,
-        plan_store=plan_store,
-        shift=shift,
-        spin_layout=spin_layout,
-        handoff=handoff,
-    )
-    # The sector this search settled on. It cannot be recovered from the basis: the CIPSI expansion
-    # widened the impurity occupation window (build_excited_restrictions is called with
-    # imp_change=None, i.e. unconstrained), so its determinants span several impurity occupations --
-    # measured {1, 2, 3} on a split-block toy whose winning sector is 2.
-    basis.ground_state_occupation = dict(search.occupation)
-    _announce_uncertified(plan_store, sector_key(search.occupation, frozen_occupations), comm)
-    # The resolved cap policy, read-only and immutable, for the Green's-function stage to size its
-    # unit bases from (gf_units.gf_cap). Deliberately not `basis.truncation_threshold`: the memory
-    # guard may lower that one for the ground state, and a GF unit must not inherit it.
-    basis.cap_policy = search.cap_policy
-    # The bath-excitation bounds this ground state needed (valence holes, conduction electrons, total): an
-    # output of the solve, so the excited bases (Green's function, spectra, RIXS, susceptibility) run under them
-    # through the one inheritance step, `widen(floor(basis.weighted_restrictions))` (+1 on each). Collective
-    # (one Allreduce) and unconditional on every rank. (The occupation search of `dc_occupation` also passes
-    # through here, so it pays one basis scan per trial on a basis it then discards.)
-    bounds = get_effective_excitation_bounds(basis, cap_bound=is_cap_bound(solver.truncation_report))
-    basis.excitation_bounds = bounds
-    if bounds is not None:
-        basis.window = basis.window.with_weighted(
-            [*(basis.weighted_restrictions or []), *excitation_bound_restrictions(bath_states, bounds)]
-        )
-
-    # The residual in `solver.convergence_report` covers the reference states `expand` carried: the
-    # states the last selection round scored, not `solver.psi_refs` -- a capped expansion returns the
-    # block of an eigensolve that ran after that round and may be wider.
-    n_references = int((solver.last_selection or {}).get("n_references", 0))
-    widened = len(es) > n_references
-    if basis.is_distributed:
-        widened = basis.comm.bcast(widened, root=0)
-    report = getattr(solver, "convergence_report", None)
-    if widened and report is not None and report.get("converged"):
-        report["converged"] = False
-        report["limited_by"] = "manifold_widened"
-        if comm is None or comm.rank == 0:
-            print(
-                f"WARNING: the thermal manifold ({len(es)} states) is wider than the {n_references} "
-                "reference states the CIPSI expansion converged; the residual PT2 energy does not "
-                "cover the rest.",
-                flush=True,
-            )
-    if report is not None and search.diagnostics is not None:
-        # How firmly the winning sector beat its N +- 1 neighbours (MV 3): in the convergence record, so the
-        # ground-state JSON and the self-energy's info carry it next to the WARNING. Replicated (broadcast above).
-        d = search.diagnostics
-        report["sector_diagnostics"] = {
-            "winner_total": d.winner_total,
-            "neighbour_totals": list(d.neighbour_totals),
-            # null where the comparison is exact (inf) or a neighbour is lower at zero error (-inf): strict JSON.
-            "margin": d.margin if d.margin is not None and np.isfinite(d.margin) else None,
-            "second_difference": d.second_difference,
-            "undecided": bool(d.undecided),
-        }
-        gaps = neighbour_gaps(search.solved, d.winner_total, tau)
-        report["sector_diagnostics"]["neighbour_gaps_tau"] = {str(n): g for n, g in gaps.items()}
-        if warn_neighbours:
-            _warn_near_neighbours(search, tau, comm)
-    return GroundState(basis, solver, es, psis, search.occupation, search.truncation_report)
-
-
-_SINGLE_SECTOR_WHY = (
-    "this run keeps a single charge sector (mixed_valence = off / RSPt no_mv / --mixed_valence off, "
-    "or the neighbour was not admitted to the ensemble)"
-)
-
-
-def _warn_near_neighbours(search, tau, comm, kept_totals=None, why=None):
-    """Warn (rank 0) when a neighbour of the walk's winner lies inside the thermal window but is not kept.
-
-    ``kept_totals`` are the sectors the ground state holds: the winner alone by default, or the members an
-    ensemble kept when it was cut after a member's thermal solve failed (review 7c). The gaps come from the
-    walk's records, which are replicated, so this needs no state and no collective. ``why`` names the reason the
-    sector is out (a refused member's reason); by default the run keeps one sector because mixed valence is off.
-    """
-    d = search.diagnostics
-    if d is None:
-        return
-    kept = {d.winner_total} if kept_totals is None else set(kept_totals)
-    gaps = neighbour_gaps(search.solved, d.winner_total, tau)
-    near = {n: g for n, g in gaps.items() if g < NEIGHBOUR_GAP_WARN and n not in kept}
-    if not near or not (comm is None or comm.rank == 0):
-        return
-    where = ", ".join(
-        f"N_imp = {n}: {abs(g):.2f} tau {'above' if g >= 0 else 'BELOW'}" for n, g in sorted(near.items())
-    )
-    held = f"N_imp = {d.winner_total}" if len(kept) == 1 else f"N_imp = {sorted(kept)}"
-    print(
-        f"WARNING: the thermal state is taken at {held}, but a neighbouring sector lies "
-        f"within the thermal window ({where} N_imp = {d.winner_total}, tau = {tau:.4g}); its Boltzmann "
-        f"weight (> 1e-4) is not in the ground state: {why or _SINGLE_SECTOR_WHY}.",
-        flush=True,
-    )
-
-
-def sector_bounds(impurity_orbitals, frozen_occupations):
-    """The total-N bounds of a model: ``(max_total, free_capacity, pinned_of)``.
-
-    ``max_total`` is the whole-impurity capacity (the groups redistribute charge freely at fixed total, so this,
-    not any per-group size, bounds an attainable total). ``free_capacity`` is the capacity of the groups that are
-    not frozen. ``pinned_of(occupation)`` is the electron count the frozen groups hold in ``occupation``; a total
-    ``t`` is attainable when ``0 <= t <= max_total`` and ``pinned <= t <= pinned + free_capacity``.
-    """
-    frozen = frozen_occupations or ()
-    max_total = sum(len(block) for blocks in impurity_orbitals.values() for block in blocks)
-    free_capacity = sum(len(block) for i, blocks in impurity_orbitals.items() if i not in frozen for block in blocks)
-
-    def pinned_of(occupation):
-        return sum(occupation[i] for i in occupation if i in frozen)
-
-    return max_total, free_capacity, pinned_of
+    e0, residual, certified, pruned = detail if model.comm is None else model.comm.bcast(detail, root=0)
+    return SectorEnergy(e0, truncation, residual, certified, is_cap_bound(truncation), pruned)

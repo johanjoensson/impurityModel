@@ -14,18 +14,13 @@ import numpy as np
 
 from impurityModel.ed import config
 from impurityModel.ed.average import energy_cut
-from impurityModel.ed.groundstate import (
-    GS_DE2_MIN,
-    GS_E_PT2_TOL,
-    _warn_frozen_leak,
-    find_ground_state_sector,
-    sector_key,
-    solve_member,
-)
+from impurityModel.ed.groundstate import GS_DE2_MIN, GS_E_PT2_TOL
+from impurityModel.ed.gs_ensemble import _warn_frozen_leak, solve_member
 from impurityModel.ed.gs_report import _evaluate, _info, _LiveSource, _present, manifold_tol, sharpen_for_report
 from impurityModel.ed.gs_stage import GroundStateProblem, GroundStateSpec, OrbitalLayout, solve_ground_state_stage
 from impurityModel.ed.ManyBodyUtils import ManyBodyState
 from impurityModel.ed.sector_solver import GsHandoff, SectorPlanStore
+from impurityModel.test.support import sectors
 
 
 @dataclass(frozen=True)
@@ -103,7 +98,7 @@ def solve_ground_state(
     verbose=False,
     truncation_threshold=None,
     weighted_restrictions=None,
-    use_hf_seed=True,
+    every_sector=False,
     de2_min=GS_DE2_MIN,
     e_pt2_tol=GS_E_PT2_TOL,
     plan_store=None,
@@ -114,59 +109,42 @@ def solve_ground_state(
     """The thermal ground state of one charge sector: the walk over the sectors, then one solve of the winner.
 
     What :func:`~impurityModel.ed.gs_ensemble.solve_charge_sector_ensemble` finds with ``mixed_valence`` off.
-    Returns a :class:`~impurityModel.ed.groundstate.GroundState`.
+    Returns a :class:`~impurityModel.ed.gs_ensemble.GroundState`. ``every_sector`` solves all of them
+    instead of walking.
     """
     config.assert_uniform(comm)
-    _warn_frozen_leak(h_op, impurity_orbitals, frozen_occupations, comm)
-    if plan_store is None:
-        plan_store = SectorPlanStore()
+    settings = dict(
+        tau=tau,
+        slaterWeightMin=slaterWeightMin,
+        frozen_occupations=frozen_occupations,
+        chain_restrict=chain_restrict,
+        dense_cutoff=dense_cutoff,
+        comm=comm,
+        truncation_threshold=truncation_threshold,
+        weighted_restrictions=weighted_restrictions,
+        de2_min=de2_min,
+        e_pt2_tol=e_pt2_tol,
+        plan_store=SectorPlanStore() if plan_store is None else plan_store,
+        shift=shift,
+        spin_layout=spin_layout,
+    )
+    model, _ = sectors.sector_model(h_op, impurity_orbitals, bath_states, **settings)
+    _warn_frozen_leak(model)
     handoff = GsHandoff(energy_cut(tau))
-    search = find_ground_state_sector(
+    search = (sectors.solve_every_sector if every_sector else sectors.find_ground_state_sector)(
         h_op,
         impurity_orbitals,
         bath_states,
         N0,
-        frozen_occupations=frozen_occupations,
-        chain_restrict=chain_restrict,
-        dense_cutoff=dense_cutoff,
-        comm=comm,
         verbose=verbose,
-        truncation_threshold=truncation_threshold,
-        slaterWeightMin=slaterWeightMin,
-        use_hf_seed=use_hf_seed,
-        weighted_restrictions=weighted_restrictions,
-        de2_min=de2_min,
-        e_pt2_tol=e_pt2_tol,
-        plan_store=plan_store,
-        shift=shift,
-        spin_layout=spin_layout,
         prune_window=energy_cut(tau) if config.GS_SECTOR_PRUNE.get() else None,
         handoff=handoff,
+        **settings,
     )
     # One sector is solved for its window here: the neighbours' certificates are not used, so they go now rather
     # than stay resident through the winner's thermal solve.
-    handoff.keep_only({sector_key(search.occupation, frozen_occupations)})
-    ground_state = solve_member(
-        search,
-        h_op,
-        impurity_orbitals,
-        bath_states,
-        tau=tau,
-        chain_restrict=chain_restrict,
-        dense_cutoff=dense_cutoff,
-        comm=comm,
-        verbose=verbose,
-        slaterWeightMin=slaterWeightMin,
-        weighted_restrictions=weighted_restrictions,
-        frozen_occupations=frozen_occupations,
-        de2_min=de2_min,
-        e_pt2_tol=e_pt2_tol,
-        plan_store=plan_store,
-        shift=shift,
-        spin_layout=spin_layout,
-        warn_neighbours=warn_neighbours,
-        handoff=handoff,
-    )
+    handoff.keep_only({model.key(search.occupation)})
+    ground_state = solve_member(model, search, verbose=verbose, warn_neighbours=warn_neighbours, handoff=handoff)
     handoff.clear()  # per call: nothing certified here outlives it
     return ground_state
 
