@@ -322,6 +322,241 @@ _SEED_HELD_BYTES_PER_ROW = 25
 _QUEUE_SEED_HEADROOM_SHARE = 0.25
 
 
+@dataclass(frozen=True)
+class _SplitPlan:
+    """How the ranks are shared out to groups before the units run. The same on every rank."""
+
+    #: Any group may take any unit, so all have the same number of ranks and every group gets every seed.
+    any_unit: bool
+    #: Most groups that all have room for a unit of ``expected_dets`` determinants; ``None``: memory is no concern.
+    max_groups: Optional[int]
+    expected_dets: int
+
+
+def _seed_row_counts(comm, unit_seeds):
+    """The number of rows of each seed on all ranks together, one array per unit (collective)."""
+    local = np.array([len(s) for seeds in unit_seeds for s in seeds], dtype=np.int64)
+    total = np.zeros_like(local)
+    comm.Allreduce(local, total, op=MPI.SUM)
+    return np.split(total, np.cumsum([len(seeds) for seeds in unit_seeds])[:-1])
+
+
+def _plan_split(basis, unit_seeds, unit_weights, hOp, cap, growth):
+    """Decide on the :class:`_SplitPlan` and print it (collective on ``basis.comm``).
+
+    ``growth`` is the memory each rank may take. More groups mean less memory for each unit. The queue balances better
+    than units dealt out in advance, but it lets any group run any unit, so each rank receives the seed rows divided by
+    the number of ranks of its group. With 68 thermal states on a ground state of 2.97M determinants that took the
+    SrMnO3 calculation down before its first unit, so past a share of the memory each seed goes to one group only.
+    """
+    comm, size = basis.comm, basis.comm.size
+    rows_of_unit = _seed_row_counts(comm, unit_seeds)
+    seed_rows = sum(int(rows.sum()) for rows in rows_of_unit)
+    longest_seed = max((int(rows.max()) for rows in rows_of_unit if rows.size), default=0)
+    largest_unit = max((int(rows.sum()) for rows in rows_of_unit), default=0)
+    expected_dets = int(cap) if np.isfinite(cap) else GROWTH_PRICE_FACTOR * largest_unit
+    width = max((len(seeds) for seeds in unit_seeds), default=1)
+    fanout = 0.0 if hOp is None else mean_fanout(basis, hOp)
+
+    def pack(any_unit):
+        """``(most groups, ranks of each group)``; the ranks are ``None`` for a single group."""
+        max_groups = None
+        if hOp is not None:
+            max_groups = _groups_with_room(
+                basis,
+                unit_weights,
+                lambda ranks: unit_need_bytes(expected_dets, ranks, fanout, width) <= growth,
+                any_unit,
+            )
+        _units, ranks = _pack_units(unit_weights, size, basis.split_threshold, max_groups, equal_widths=any_unit)
+        return max_groups, ranks
+
+    any_unit = _SCHEDULER == "queue"
+    max_groups, group_ranks = pack(any_unit)
+    in_transit, held = _SEED_TRANSIT_BYTES_PER_ROW * seed_rows / size, None
+    if any_unit and group_ranks is not None:
+        # Every group holds every seed, and the split ships them in batches, of which one at a time is in transit.
+        narrowest = int(min(group_ranks))
+        held = _SEED_HELD_BYTES_PER_ROW * seed_rows / narrowest
+        batch = min(
+            max(_SEED_BATCH_BYTES, _SEED_TRANSIT_BYTES_PER_ROW * longest_seed / narrowest),
+            _SEED_TRANSIT_BYTES_PER_ROW * seed_rows / narrowest,
+        )
+        # The collectives below depend on it, so rank 0 decides although every input is the same on all ranks.
+        any_unit = bool(comm.bcast(held + batch <= _QUEUE_SEED_HEADROOM_SHARE * growth, root=0))
+        if any_unit:
+            in_transit = batch
+        else:
+            max_groups, group_ranks = pack(False)
+            if comm.rank == 0:
+                print(
+                    f"GF scheduler: static instead of queue -- the queue sends every group of ranks all "
+                    f"{seed_rows:,} seed rows: {format_bytes(held)}/rank held plus "
+                    f"{format_bytes(batch)} in transit per batch on the smallest group of "
+                    f"{narrowest} rank(s), {format_bytes(held + batch)} in all, more than "
+                    f"{_QUEUE_SEED_HEADROOM_SHARE:g} x the {format_bytes(growth)} a rank may take.",
+                    flush=True,
+                )
+            held = None
+    # Printed every time and flushed before the split, so that a run killed inside it leaves these numbers behind.
+    if comm.rank == 0:
+        print(
+            f"GF split: {len(unit_seeds)} units on {1 if group_ranks is None else len(group_ranks)} group(s) of ranks, "
+            f"{'queue' if any_unit else 'static'}; {seed_rows:,} seed rows, "
+            f"~{format_bytes(in_transit)}/rank in transit"
+            + ("" if held is None else f", ~{format_bytes(held)}/rank held")
+            + f"; each rank may take {format_bytes(growth)} of memory.",
+            flush=True,
+        )
+    return _SplitPlan(any_unit, max_groups, expected_dets)
+
+
+@dataclass
+class _RankGroups:
+    """The groups of ranks a stage's units run on, as one rank of them sees it."""
+
+    #: The communicator of all ranks, and the basis spread over the ranks of this group only.
+    comm: MPI.Comm
+    basis: Basis
+    #: The number of this group, and for each group its first rank and how many units it runs. Under the queue the
+    #: number of units is known only when all are done.
+    mine: int
+    roots: list
+    n_units: list
+    #: The units of this group (without a queue), and the start vectors of every unit, those of other groups empty.
+    units: list
+    seeds: list
+
+    @property
+    def rank(self):
+        """This rank within its group."""
+        return 0 if self.basis.comm is None else self.basis.comm.rank
+
+    @property
+    def ranks(self):
+        """The number of ranks of each group."""
+        return [int(n) for n in np.diff([*self.roots, self.comm.size])]
+
+    def gather(self, items, is_array=False):
+        """The ``items`` of every group, in the order of the groups, on rank 0 (collective on ``comm``)."""
+        return gather_distributed_results(self.comm, self.rank, self.roots, self.n_units, items, is_array=is_array)
+
+
+def _split_ranks(basis, unit_seeds, unit_weights, plan):
+    """Make the groups and send each the determinants and the start vectors it needs (collective)."""
+    n_seeds = [len(seeds) for seeds in unit_seeds]
+    units, roots, mine, n_units, split_basis, seeds = split_basis_and_redistribute_psi(
+        basis,
+        unit_weights,
+        [s for seeds in unit_seeds for s in seeds],
+        plan.max_groups,
+        equal_widths=plan.any_unit,
+        psi_items=None if plan.any_unit else np.repeat(np.arange(len(unit_seeds)), n_seeds),
+    )
+    assert seeds is not None  # seeds passed in are a (possibly empty) list, never None
+    ends = np.cumsum([0, *n_seeds])
+    return _RankGroups(basis.comm, split_basis, mine, roots, n_units, units, [seeds[a:b] for a, b in pairwise(ends)])
+
+
+def _print_groups(groups, plan, basis, unit_weights, cap):
+    """The ``determinant cap:`` line, with the groups and whether memory allowed fewer of them (rank 0)."""
+    layout = f"{len(unit_weights)} units on {len(groups.roots)} group(s) of {groups.ranks} ranks"
+    if plan.any_unit and len(groups.roots) > 1:
+        layout += ", taken heaviest-first from a shared queue"
+    if plan.max_groups is not None:
+        _units, ranks = _pack_units(
+            unit_weights, basis.comm.size, basis.split_threshold, None, equal_widths=plan.any_unit
+        )
+        n_free = 1 if ranks is None else len(ranks)
+        if len(groups.roots) < n_free:
+            layout += (
+                f" (memory cut this from {n_free} groups, so that each has room for a unit of "
+                f"{plan.expected_dets:,} determinants)"
+            )
+    line = _describe_gf_cap(basis, cap, layout)
+    if line is not None:
+        print(line, flush=True)
+
+
+def _open_queue(groups, order):
+    """``(queue, the units this group takes from it)``: the units in the order ``order`` (collective)."""
+    # The counter's host must be the root of its group: any other rank would wait in the group's Bcast for a root that
+    # waits for its answer.
+    assert groups.comm.rank != 0 or groups.rank == 0, "the queue host (rank 0) is not the root of its group"
+    # First round without messages: group c takes position c, and the counter starts after them. Fetched, every group's
+    # first request waited for rank 0's first poke (rank 0 starts its own unit first), and which group got the heaviest
+    # units depended on the order of arrival.
+    n_first = min(len(groups.roots), len(order))
+    queue = UnitQueue(groups.comm, len(order), is_client=groups.rank == 0, start=n_first)
+    first = groups.mine if groups.mine < n_first else None
+    return queue, _units_from_queue(queue, order, groups.basis.comm, first)
+
+
+def _count_queued_units(groups, queue, n_mine):
+    """Fill in how many units each group took from the queue, and print it (collective)."""
+    counts = np.zeros(len(groups.roots), dtype=np.int64)
+    if groups.rank == 0:
+        counts[groups.mine] = n_mine
+    groups.comm.Allreduce(MPI.IN_PLACE, counts, op=MPI.SUM)
+    groups.n_units = [int(c) for c in counts]
+    # A long wait means rank 0 computed without calling queue_progress: a hook site is missing.
+    # Printed every time, so a clean run is told apart from one that never measured.
+    longest_wait = groups.comm.allreduce(queue.max_wait, op=MPI.MAX)
+    if groups.comm.rank == 0:
+        blocked = longest_wait > _QUEUE_WAIT_REPORT_SECONDS
+        print(
+            f"GF unit queue: units per group of ranks {groups.n_units}; longest wait for a unit {longest_wait:.2f} s"
+            + (" -- rank 0 ran that long without queue_progress" if blocked else ""),
+            flush=True,
+        )
+
+
+def _collect_results(groups, units, results, reduce_fn):
+    """The ``results`` of this group's ``units`` on rank 0 in the order of the units, or handed to ``reduce_fn`` there,
+    one group at a time (collective). ``results`` is emptied as its content is passed on."""
+    unit_of = groups.gather(np.array(units, dtype=np.int64), is_array=True)
+    if reduce_fn is None:
+        gathered = groups.gather(results)
+        if groups.comm.rank != 0:
+            return None
+        in_order = [None] * len(gathered)
+        for u, result in zip(unit_of, gathered):
+            in_order[int(u)] = result
+        return in_order
+    if groups.comm.rank != 0:
+        # Rank 0 skips a group without units; an empty send would be taken by a later receive.
+        if groups.rank == 0 and results:
+            groups.comm.send(results, dest=0)
+            results.clear()
+        return None
+    offset = 0
+    for count, root in zip(groups.n_units, groups.roots):
+        if count:
+            payload = results if root == 0 else groups.comm.recv(source=root)
+            for i in range(count):
+                reduce_fn(int(unit_of[offset + i]), payload[i])
+            payload.clear()
+            offset += count
+    return True
+
+
+def _run_units_serially(basis, unit_seeds, kernel, reduce_fn, cap, memory):
+    """:func:`run_units_distributed` on one rank."""
+    with _gf_settings(basis, cap, memory):  # the kernels clone `basis`
+        line = _describe_gf_cap(basis, cap, f"{len(unit_seeds)} units, serial")
+        if line is not None:
+            print(line, flush=True)
+        results = []
+        for u, seeds in enumerate(unit_seeds):
+            result = kernel(basis, u, seeds)
+            release_freed_heap()  # see release_freed_heap: the next unit starts from a clean RSS
+            if reduce_fn is not None:
+                reduce_fn(u, result)
+            else:
+                results.append(result)
+    return results if reduce_fn is None else True
+
+
 def run_units_distributed(
     basis: Basis,
     unit_seeds: list[list[ManyBodyState]],
@@ -374,261 +609,71 @@ def run_units_distributed(
         for unit ``u``, or ``True`` when ``reduce_fn`` consumed the results. ``None`` on other
         ranks. The split communicator is freed collectively before returning.
     """
-    n_units = len(unit_seeds)
+    if _SCHEDULER not in _SCHEDULERS:
+        raise ValueError(f"_SCHEDULER={_SCHEDULER!r}; expected one of {_SCHEDULERS}")
     # One limit for the whole stage, settled by all ranks before they split up: a unit has the same memory whichever
     # color runs it and whenever.
     memory = settle_memory_limit(basis.comm, enforced=_memory_may_stop_a_unit(basis))
-    width = max((len(s) for s in unit_seeds), default=1)
     cap = gf_cap(basis)
     if basis.comm is None or basis.comm.size <= 1:
-        with _gf_settings(basis, cap, memory):  # the kernels clone `basis`
-            line = _describe_gf_cap(basis, cap, f"{n_units} units, serial")
-            if line is not None:
-                print(line, flush=True)
-            results = []
-            for u in range(n_units):
-                result = kernel(basis, u, unit_seeds[u])
-                release_freed_heap()  # see release_freed_heap: the next unit starts from a clean RSS
-                if reduce_fn is not None:
-                    reduce_fn(u, result)
-                else:
-                    results.append(result)
-            return True if reduce_fn is not None else results
+        return _run_units_serially(basis, unit_seeds, kernel, reduce_fn, cap, memory)
 
-    seed_offsets = np.concatenate(([0], np.cumsum([len(s) for s in unit_seeds]))).astype(int)
-    scheduler = _SCHEDULER
-    if scheduler not in _SCHEDULERS:
-        raise ValueError(f"_SCHEDULER={scheduler!r}; expected one of {_SCHEDULERS}")
-    equal_widths = scheduler == "queue"
-    # Per-psi global row counts (one fixed-length int64 Allreduce, unconditional): a unit's own say how large it may
-    # become, the total prices the held seeds, and the largest psi prices a batch -- a psi over the batch budget ships
-    # as a batch of its own.
-    local_psi_rows = np.array([len(s) for seeds in unit_seeds for s in seeds], dtype=np.int64)
-    psi_rows = np.zeros_like(local_psi_rows)
-    basis.comm.Allreduce(local_psi_rows, psi_rows, op=MPI.SUM)
-    seed_rows = int(psi_rows.sum())
-    max_psi_rows = int(psi_rows.max()) if psi_rows.size else 0
-    largest_unit = max((int(psi_rows[a:b].sum()) for a, b in pairwise(seed_offsets)), default=0)
-    expected_dets = int(cap) if np.isfinite(cap) else GROWTH_PRICE_FACTOR * largest_unit
-    fanout = 0.0
-    if hOp is not None:
-        fanout = mean_fanout(basis, hOp)
-
-    def most_colors(equal_widths):
-        """The most colors that all have room for a unit of the expected size (``None``: not known). Replicated."""
-        if hOp is None:
-            return None
-
-        def has_room(ranks):
-            return unit_need_bytes(expected_dets, ranks, fanout, width) <= memory.growth
-
-        return _groups_with_room(basis, unit_weights, has_room, equal_widths)
-
-    max_colors = most_colors(equal_widths)
-    # The queue lets any color run any unit, so the split sends every color every seed: each rank
-    # receives the seed rows divided by its color's rank count, and n_colors times what the static
-    # assignment sends. With 68 thermal states on a 2.97M-determinant ground state that took the
-    # SrMnO3 GF phase down before its first unit. Past a share of the headroom the seeds go static.
-    # Every input is replicated (Allreduced sums and maxima, the replicated packing); rank 0's
-    # verdict is broadcast all the same, as the collectives below depend on it.
-    _subgroups, procs = _pack_units(
-        unit_weights, basis.comm.size, basis.split_threshold, max_colors, equal_widths=equal_widths
-    )
-    narrowest = basis.comm.size if procs is None else int(min(procs))
-    copies = 1 if procs is None or not equal_widths else len(procs)
-    seed_transit = _SEED_TRANSIT_BYTES_PER_ROW * seed_rows * copies / basis.comm.size
-    if equal_widths and copies > 1:
-        # What the queue costs: every colour holds every seed (seed_rows / narrowest rows a rank, ~25 B each once
-        # built) and the batched split adds one batch in transit on top. The one-shot exchange used to be
-        # priced here (220 B/row of ALL of them), which declined the queue on LMO at 360 MiB against a 275 MiB
-        # limit when the held cost was 41 MiB.
-        seed_held_queue = _SEED_HELD_BYTES_PER_ROW * seed_rows / narrowest
-        seed_batch_queue = min(
-            max(_SEED_BATCH_BYTES, _SEED_TRANSIT_BYTES_PER_ROW * max_psi_rows / narrowest),
-            _SEED_TRANSIT_BYTES_PER_ROW * seed_rows / narrowest,
-        )
-        seed_cost_queue = seed_held_queue + seed_batch_queue
-        equal_widths = bool(basis.comm.bcast(seed_cost_queue <= _QUEUE_SEED_HEADROOM_SHARE * memory.growth, root=0))
-        if equal_widths:
-            seed_transit = seed_batch_queue
-        else:
-            max_colors = most_colors(False)
-            _subgroups, procs = _pack_units(unit_weights, basis.comm.size, basis.split_threshold, max_colors)
-            seed_transit = _SEED_TRANSIT_BYTES_PER_ROW * seed_rows / basis.comm.size
-            if basis.comm.rank == 0:
-                print(
-                    f"GF scheduler: static instead of queue -- the queue sends every group of ranks all "
-                    f"{seed_rows:,} seed rows: {format_bytes(seed_held_queue)}/rank held plus "
-                    f"{format_bytes(seed_batch_queue)} in transit per batch on the smallest group of "
-                    f"{narrowest} rank(s), {format_bytes(seed_cost_queue)} in all, more than "
-                    f"{_QUEUE_SEED_HEADROOM_SHARE:g} x the {format_bytes(memory.growth)} a rank may take.",
-                    flush=True,
-                )
-    # Printed every time and flushed before the split, so a run killed inside it still leaves these
-    # numbers behind (round 12 died here and left none).
-    if basis.comm.rank == 0:
-        print(
-            f"GF split: {n_units} units on {1 if procs is None else len(procs)} group(s) of ranks, "
-            f"{'queue' if equal_widths else 'static'}; {seed_rows:,} seed rows, "
-            f"~{format_bytes(seed_transit)}/rank in transit"
-            + (f", ~{format_bytes(seed_held_queue)}/rank held" if equal_widths and copies > 1 else "")
-            + f"; each rank may take {format_bytes(memory.growth)} of memory.",
-            flush=True,
-        )
-    # Under the static assignment a color runs only its own units, so each seed goes to that color only.
-    psi_items = None if equal_widths else np.repeat(np.arange(n_units), [len(s) for s in unit_seeds])
-    (
-        unit_indices,
-        unit_roots,
-        unit_color,
-        units_per_color,
-        split_basis,
-        split_seeds,
-    ) = split_basis_and_redistribute_psi(
-        basis,
-        unit_weights,
-        [s for seeds in unit_seeds for s in seeds],
-        max_colors,
-        equal_widths=equal_widths,
-        psi_items=psi_items,
-    )
-    n_colors = len(units_per_color)
-    # Replicated (n_colors comes from the verified-rank-invariant packing): one color has nothing to
-    # balance, so it keeps the static loop and needs no counter.
-    use_queue = equal_widths and n_colors > 1
-    unit_queue = None
-    # The ranks of each color, which `_pack_units` gives out by predicted cost: they differ. Replicated.
-    color_ranks = [int(d) for d in np.diff(unit_roots + [basis.comm.size])]
-    if verbose and basis.comm.rank == 0:
-        print(f"New unit roots: {unit_roots}")
-        print(f"Units per group of ranks: {'taken from a shared queue' if use_queue else units_per_color}")
-        print(f"Ranks per group: {color_ranks} (block width={width}).", flush=True)
+    comm = basis.comm
+    plan = _plan_split(basis, unit_seeds, unit_weights, hOp, cap, memory.growth)
+    groups = _split_ranks(basis, unit_seeds, unit_weights, plan)
+    # One group has nothing to balance, so it needs no counter.
+    use_queue = plan.any_unit and len(groups.roots) > 1
+    queue = None
+    if verbose and comm.rank == 0:
+        width = max((len(seeds) for seeds in unit_seeds), default=1)
+        print(f"New unit roots: {groups.roots}")
+        print(f"Units per group of ranks: {'taken from a shared queue' if use_queue else groups.n_units}")
+        print(f"Ranks per group: {groups.ranks} (block width={width}).", flush=True)
         print("=" * 80, flush=True)
 
     def release():
         """What only all ranks together can free; left to Python's garbage collector it would go rank by rank."""
-        if unit_queue is not None:
-            unit_queue.free()
-        if split_basis.comm != basis.comm:
-            split_basis.free_comm()
+        if queue is not None:
+            queue.free()
+        if groups.basis.comm != comm:
+            groups.basis.free_comm()
 
-    # `split_basis` is `basis` itself when the split comes to a single color.
-    with _gf_settings(split_basis, cap, memory), collective_finally(basis.comm, release):
-        if basis.comm.rank == 0:
-            layout = f"{n_units} units on {n_colors} group(s) of {color_ranks} ranks"
-            if use_queue:
-                layout += ", taken heaviest-first from a shared queue"
-            if max_colors is not None:
-                _unconstrained, procs = _pack_units(
-                    unit_weights, basis.comm.size, basis.split_threshold, None, equal_widths=equal_widths
-                )
-                n_free = 1 if procs is None else len(procs)
-                if n_colors < n_free:
-                    layout += (
-                        f" (memory cut this from {n_free} groups, so that each has room for a unit of "
-                        f"{expected_dets:,} determinants)"
-                    )
-            line = _describe_gf_cap(basis, cap, layout)
-            if line is not None:
-                print(line, flush=True)
-        sub_rank = split_basis.comm.rank if split_basis.comm is not None else 0
+    # The basis of the group is `basis` itself when there is a single one.
+    with _gf_settings(groups.basis, cap, memory), collective_finally(comm, release):
+        if comm.rank == 0:
+            _print_groups(groups, plan, basis, unit_weights, cap)
 
-        assert split_seeds is not None  # seeds passed in are a (possibly empty) list, never None
-        local_results = []
-        unit_times = []  # (unit, start, end, passes) seconds from t0, on every rank of the colour
-        basis.comm.Barrier()  # a common origin: perf_counter is per process
+        results = []
+        unit_times = []  # (unit, start, end, passes) seconds from t0, on every rank of the group
+        comm.Barrier()  # a common origin: perf_counter is per process
         t0 = time.perf_counter()
 
         def run_unit(u):
             started = time.perf_counter() - t0
-            local_results.append(kernel(split_basis, u, split_seeds[seed_offsets[u] : seed_offsets[u + 1]]))
+            results.append(kernel(groups.basis, u, groups.seeds[u]))
             unit_times.append((u, started, time.perf_counter() - t0, _take_unit_passes()))
             release_freed_heap()  # see release_freed_heap: the next unit starts from a clean RSS
 
+        units = groups.units
         if use_queue:
-            # Every color already holds every unit's seeds (the split routes all of them to all
-            # colors), so any color can run any unit. Rank 0 hosts the counter; its kernels call
-            # work_queue.queue_progress once per block so other colors are not held up.
-            dims = unit_sector_dimensions(unit_seeds, unit_windows, basis) if unit_windows is not None else None
-            order = queue_order(unit_weights) if dims is None else queue_order(dims, tiebreak=unit_weights)
-            # The counter's host must be a color root: as a non-root it would wait in its color's
-            # Bcast for a root that waits for its answer. basis_split assigns colors by cumulative
-            # rank count and splits with key=rank, so rank 0 is the root of color 0.
-            assert basis.comm.rank != 0 or sub_rank == 0, "the queue host (rank 0) is not its color's root"
-            # First round without messages: color c takes position c, and the counter starts after
-            # them. Fetched, every color's first request waited for rank 0's first poke (rank 0
-            # starts its own unit first), and which color got the head of the queue -- the
-            # heaviest units -- depended on arrival order.
-            n_first = min(n_colors, n_units)
-            unit_queue = UnitQueue(basis.comm, n_units, is_client=sub_rank == 0, start=n_first)
-            unit_indices = _units_from_queue(
-                unit_queue, order, split_basis.comm, unit_color if unit_color < n_first else None
-            )
-        unit_indices = _run_group_units(unit_indices, run_unit, unit_queue, split_basis.comm, basis.comm)
-        if unit_queue is not None:
-            counts = np.zeros(n_colors, dtype=np.int64)
-            if sub_rank == 0:
-                counts[unit_color] = len(unit_indices)
-            basis.comm.Allreduce(MPI.IN_PLACE, counts, op=MPI.SUM)
-            units_per_color = [int(c) for c in counts]
-            # A long wait means rank 0 computed without calling queue_progress: a hook site is missing.
-            # Printed every time, so a clean run is told apart from one that never measured.
-            longest_wait = basis.comm.allreduce(unit_queue.max_wait, op=MPI.MAX)
-            if basis.comm.rank == 0:
-                print(
-                    f"GF unit queue: units per group of ranks {units_per_color}; longest wait for a unit "
-                    f"{longest_wait:.2f} s"
-                    + (
-                        " -- rank 0 ran that long without queue_progress"
-                        if longest_wait > _QUEUE_WAIT_REPORT_SECONDS
-                        else ""
-                    ),
-                    flush=True,
-                )
-        unit_indices_per_color = gather_distributed_results(
-            basis.comm, sub_rank, unit_roots, units_per_color, np.array(unit_indices, dtype=np.int64), is_array=True
-        )
+            if unit_windows is None:
+                order = queue_order(unit_weights)
+            else:
+                order = queue_order(unit_sector_dimensions(unit_seeds, unit_windows, basis), tiebreak=unit_weights)
+            queue, units = _open_queue(groups, order)
+        units = _run_group_units(units, run_unit, queue, groups.basis.comm, comm)
+        if queue is not None:
+            _count_queued_units(groups, queue, len(units))
 
-        # Collective on every rank (a colour with no unit sends nothing); rank 0 prints the summary.
-        timing = gather_distributed_results(
-            basis.comm, sub_rank, unit_roots, units_per_color, unit_times, is_array=False
-        )
-        if basis.comm.rank == 0:
+        timing = groups.gather(unit_times)
+        if comm.rank == 0:
             if timing:
                 print(plain_unit_summary(list(timing)), flush=True)
             for line in format_unit_timing(
-                list(timing), units_per_color, verbose=bool(verbose), colour_ranks=color_ranks
+                list(timing), groups.n_units, verbose=bool(verbose), colour_ranks=groups.ranks
             ):
                 print(line, flush=True)
-
-        results = None
-        if reduce_fn is None:
-            gathered = gather_distributed_results(
-                basis.comm, sub_rank, unit_roots, units_per_color, local_results, is_array=False
-            )
-            if basis.comm.rank == 0:
-                results = [None] * n_units
-                for i, u in enumerate(unit_indices_per_color):
-                    results[int(u)] = gathered[i]
-        elif basis.comm.rank == 0:
-            # Streaming consume: receive one color's payload at a time (same color order and
-            # send/recv pairing as gather_distributed_results), reduce it, drop it.
-            offset = 0
-            for count, root in zip(units_per_color, unit_roots):
-                if count == 0:
-                    continue
-                payload = local_results if root == 0 else basis.comm.recv(source=root)
-                for i in range(count):
-                    reduce_fn(int(unit_indices_per_color[offset + i]), payload[i])
-                payload = None
-                offset += count
-            local_results = None
-            results = True
-        elif sub_rank == 0 and local_results:
-            # Root skips `count == 0` colors; an empty send would be taken by a later receive.
-            basis.comm.send(local_results, dest=0)
-            local_results = None
-    return results
+        return _collect_results(groups, units, results, reduce_fn)
 
 
 def _units_from_queue(queue, order, group, first):
