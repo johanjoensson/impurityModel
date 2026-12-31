@@ -128,7 +128,7 @@ def _tin_tout():
     return tin, tout
 
 
-def _run_rixs(op, psis, es, tin, tout, dets):
+def _run_rixs(op, psis, es, tin, tout, dets, **kw):
     return spectra.calc_map(
         op,
         tin,
@@ -145,6 +145,7 @@ def _run_rixs(op, psis, es, tin, tout, dets):
         slaterWeightMin=0.0,
         l_core=1,
         l_valence=2,
+        **kw,
     )
 
 
@@ -214,7 +215,7 @@ def _dense_rixs_pol(op, tin_comp, tout_comp, epsIn, epsOut, es, vecs, states):
     return out / Z
 
 
-def _run_rixs_tensor(op, psis, es, tin, tout, dets, epsIn, epsOut):
+def _run_rixs_tensor(op, psis, es, tin, tout, dets, epsIn, epsOut, **kw):
     C = spectra.calc_tensor_map(
         op,
         tin,
@@ -231,6 +232,7 @@ def _run_rixs_tensor(op, psis, es, tin, tout, dets, epsIn, epsOut):
         slaterWeightMin=0.0,
         l_core=1,
         l_valence=2,
+        **kw,
     )
     return polarization.contract_rixs_tensor(C, epsIn, epsOut)
 
@@ -831,19 +833,10 @@ def test_rixs_tensor_distributed_krylov_recycler_matches_dense(monkeypatch):
 
 @pytest.mark.mpi
 @pytest.mark.skipif(MPI.COMM_WORLD.size == 1, reason="needs a color of more than one rank")
-def test_rixs_tensor_r3_csr_branch_on_a_multirank_color_matches_dense(monkeypatch):
-    """R3's array ``block_Green`` on its CSR branch, on one color spanning every rank.
-
-    That branch (taken from 500 determinants up, forced here on a model far too small to reach
-    it) crashed on every color of more than one rank -- ``could not broadcast (970,9) into
-    (273,9)`` -- because it handed the kernel a global-row product (review ledger M1; the CoO
-    RIXS map at 128 ranks). One state at one incoming energy is a single unit, so the color is
-    the whole communicator; with more units each rank would get its own color and the branch
-    would run serially.
-    """
-    from impurityModel.ed import gf_solvers
-
-    monkeypatch.setattr(gf_solvers, "_GF_ARRAY_DENSE_MAX", 0)
+def test_rixs_tensor_final_states_on_a_multirank_color_match_dense(monkeypatch):
+    """The final-state resolvent on one color spanning every rank (an empty rank at -n 3), without the dense sector
+    cache. One state at one incoming energy is a single unit, so the color is the whole communicator; with more units
+    each rank would get its own color and the solve would run serially."""
     monkeypatch.setenv("GF_SECTOR_DENSE_MAX", "0")
     monkeypatch.setenv("GF_RIXS_WIN_CHUNK", "1")
     comm = MPI.COMM_WORLD

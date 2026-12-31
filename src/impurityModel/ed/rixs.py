@@ -28,6 +28,7 @@ from impurityModel.ed.basis_restrictions import (
     floor_weighted_restrictions,
     intersect_sector_window,
 )
+from impurityModel.ed.gf_convergence import _gf_eval_meshes
 from impurityModel.ed.gf_solvers import _freeze_bicgstab_support, solve_shifted_block
 from impurityModel.ed.ManyBodyUtils import ManyBodyState, applyOp
 from impurityModel.ed.mpi_root import collective_finally
@@ -460,6 +461,43 @@ class _R1SolverChain:
             )
 
 
+def _final_state_green(hOp, seeds, green_basis, w_loss, e_state, delta, slater_weight_min, pt2_tol, solver_stats):
+    """``(G, support)``: the resolvent matrix ``<s_i| (w_loss + i delta + e_state - H)^-1 |s_j>`` over the final states
+    ``seeds``, and how many determinants its recurrence ran on.
+
+    Solved by the Green's-function engine every spectrum uses, grown by the second-order rule over ``w_loss``
+    (``pt2_tol``; 0 or ``None`` admits everything). ``green_basis`` lends its communicator, restrictions and memory
+    limit; its determinants are replaced by the seeds'. Counts go to ``solver_stats``: this runs once per eigenstate,
+    incoming energy and operator, so the engine itself stays silent. **Collective** on ``green_basis.comm``.
+    """
+    # Summed over the ranks before their keys enter the basis (routing is by owner, not by membership): a row whose
+    # per-rank partials cancel is dropped, as a serial apply drops it.
+    seeds = green_basis.redistribute_psis(*seeds)
+    green_basis.clear()
+    for seed in seeds:
+        green_basis.add_states(seed.keys())
+    info, cap_info = {}, {}
+    alphas, betas, r = gf.block_Green_sparse(
+        hOp,
+        seeds,
+        green_basis,
+        delta,
+        slaterWeightMin=slater_weight_min,
+        verbose=False,
+        warn=False,
+        cap_info=cap_info,
+        eval_meshes=_gf_eval_meshes(None, w_loss, 0, delta, [e_state]),
+        info=info,
+        pt2_tol=pt2_tol,
+    )
+    solver_stats["r2_lanczos"] += 1
+    if not info["converged"]:
+        solver_stats["r2_unconverged"] += 1
+    if info["d_g"] is not None:
+        solver_stats["r2_worst_d_g"] = max(solver_stats["r2_worst_d_g"], info["d_g"])
+    return gf.calc_G(alphas, betas, r, w_loss, e_state, delta), int(cap_info["retained_size"])
+
+
 def _n_live_sector_caches(psis):
     """How many :class:`greens_function.SectorResolventCache` objects are alive at once.
 
@@ -711,11 +749,6 @@ def _rixs_map_flat(
         if stats_before is not None:
             solver_stats.clear()
             solver_stats.update(stats_before)
-        # green_basis is cleared at the top of the NEXT unit on this colour, so its size is
-        # read here, while it still holds this unit's accumulated final-state support. Both
-        # eval_out variants either grow it through add_states + the array block_Green (which
-        # cannot leave its basis) or expand it to the sector closure, so it is measured, not
-        # inferred.
         return out, (_chain_support(chain), None if final_untracked else final_support)
 
     # Accumulate each unit's contribution into the preallocated output as it arrives, so
@@ -772,6 +805,7 @@ def calc_map(
     l_core,
     l_valence,
     occ_cutoff=None,
+    gf_pt2_tol=None,
 ):
     r"""
     Return RIXS Green's function for states.
@@ -788,7 +822,7 @@ def calc_map(
       solved as one block (:func:`impurityModel.ed.BiCGSTAB.block_bicgstab`), sharing a single Krylov space /
       iteration; the block solver deflates a rank-deficient in-component right-hand side.
     * **Out-component block Green (R3):** for a fixed in-operator all out-operators are run
-      through a single block-Lanczos (:func:`gf_solvers.block_Green`); the diagonal
+      through a single block-Lanczos (:func:`gf_solvers.block_Green_sparse`); the diagonal
       ``(j, j)`` of the resulting block reproduces the per-out-operator Green's function.
 
     (A full polarization tensor with arbitrary in/out polarizations would require the rank-4
@@ -846,6 +880,9 @@ def calc_map(
         The basis container (carries the communicator).
     slaterWeightMin : float
         Restrict the number of product states by looking at ``|amplitudes|^2``.
+    gf_pt2_tol : float, optional
+        Tolerance of the second-order growth rule for the final states (``SolverOptions.gf_pt2_tol``). ``None`` or 0
+        keeps every determinant that is reached.
 
     Returns
     -------
@@ -860,40 +897,25 @@ def calc_map(
 
     def eval_out(green_basis, psi2_all, E_e):
         out = np.zeros((n_in, n_out, len(wLoss)), dtype=complex)
+        support = 0
         for i in range(n_in):
-            # R3: build the final states for every out-component and run one block-Green over
-            # them; the diagonal (out-component j vs itself) reproduces the per-operator result.
-            # Summed over the ranks before their keys enter the basis (routing is by owner, not by
-            # membership): a row whose per-rank partials cancel is dropped, as a serial apply drops it.
-            psi3_all = green_basis.redistribute_psis(*[applyOp(tout, psi2_all[i]) for tout in tOpsOut])
-            for psi3 in psi3_all:
-                green_basis.add_states(psi3.keys())
-            r2_info = {}
-            # verbose=False regardless of the caller's own verbose flag: this runs once per
-            # (eigenstate, wIn, in-component) -- hundreds of times on a real map -- and its
-            # non-convergence warning is exactly what produced 309 near-identical lines on
-            # the NiO L3 validation run. solver_stats aggregates the same information once.
-            alphas, betas, r = gf.block_Green(
+            # R3: the final states of every out-component in one block; the diagonal (out-component j vs itself)
+            # is the per-operator result.
+            g_tensor, size = _final_state_green(
                 hOp,
-                psi3_all,
+                [applyOp(tout, psi2_all[i]) for tout in tOpsOut],
                 green_basis,
+                wLoss,
+                E_e,
                 delta2,
-                False,
-                slaterWeightMin=slaterWeightMin,
-                verbose=False,
-                info=r2_info,
+                slaterWeightMin,
+                gf_pt2_tol,
+                solver_stats,
             )
-            solver_stats["r2_lanczos"] += 1
-            if not r2_info.get("converged", True):
-                solver_stats["r2_unconverged"] += 1
-            if r2_info.get("d_g") is not None:
-                solver_stats["r2_worst_d_g"] = max(solver_stats["r2_worst_d_g"], r2_info["d_g"])
-            g_tensor = gf.calc_G(alphas, betas, r, wLoss, E_e, delta2)
+            support = max(support, size)
             for j in range(n_out):
                 out[i, j, :] = g_tensor[:, j, j]
-        # add_states above plus the array `block_Green` (which expands its basis and cannot
-        # leave it) make green_basis this solve's real support.
-        return out, int(green_basis.size)
+        return out, support
 
     basis_acc = _new_basis_acc()
     gs = _rixs_map_flat(
@@ -942,6 +964,7 @@ def calc_tensor_map(
     l_core,
     l_valence,
     occ_cutoff=None,
+    gf_pt2_tol=None,
 ):
     r"""Full rank-4 Kramers-Heisenberg tensor over Cartesian in/out transition components.
 
@@ -961,7 +984,7 @@ def calc_tensor_map(
     :math:`C_{\alpha\alpha'\beta\beta'} = \langle s_{\alpha\beta} | R_2 | s_{\alpha'\beta'}
     \rangle` with the seeds :math:`s_{\alpha\beta} = T^\text{out}_\beta \psi^{(2)}_\alpha`, the
     tensor is exactly the resolvent matrix over the flattened seed block -- one block-Lanczos
-    (:func:`gf_solvers.block_Green`) yields every polarization cross term at once.
+    (:func:`gf_solvers.block_Green_sparse`) yields every polarization cross term at once.
 
     This function computes and returns ``C`` itself (not a polarization contraction), so any
     number of in/out polarization pairs -- including ones chosen after the fact, e.g. for
@@ -1023,30 +1046,9 @@ def calc_tensor_map(
             green_basis, hOp, seeds, wLoss + 1j * delta2 + E_e, slaterWeightMin=slaterWeightMin, verbose=verbose
         )
         if g_flat is None:  # distributed or over the dense-size bound: per-seed block-Lanczos
-            # Summed before their keys enter the basis (see calc_map's eval_out).
-            seeds = green_basis.redistribute_psis(*seeds)
-            for s in seeds:
-                green_basis.add_states(s.keys())
-            r2_info = {}
-            # verbose=False regardless of the caller's own verbose flag -- see the matching
-            # comment in calc_map's eval_out: solver_stats aggregates this instead.
-            alphas, betas, r = gf.block_Green(
-                hOp,
-                seeds,
-                green_basis,
-                delta2,
-                False,
-                slaterWeightMin=slaterWeightMin,
-                verbose=False,
-                info=r2_info,
+            g_flat, final_support = _final_state_green(
+                hOp, seeds, green_basis, wLoss, E_e, delta2, slaterWeightMin, gf_pt2_tol, solver_stats
             )
-            solver_stats["r2_lanczos"] += 1
-            if not r2_info.get("converged", True):
-                solver_stats["r2_unconverged"] += 1
-            if r2_info.get("d_g") is not None:
-                solver_stats["r2_worst_d_g"] = max(solver_stats["r2_worst_d_g"], r2_info["d_g"])
-            g_flat = gf.calc_G(alphas, betas, r, wLoss, E_e, delta2)
-            final_support = int(green_basis.size)
         else:
             solver_stats["r2_cache"] += 1
             # Served from the cached sector, which `try_eval` does not regrow green_basis to:

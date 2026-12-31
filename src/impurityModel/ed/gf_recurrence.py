@@ -832,6 +832,7 @@ def block_Green_discovered(
     info=None,
     pt2_tol=None,
     refine=None,
+    warn=True,
 ):
     """One block of the Green's function from the recurrence on a discovered-key matrix.
 
@@ -843,7 +844,8 @@ def block_Green_discovered(
     ``refine`` (a :class:`~impurityModel.ed.gf_refinement.RefineSpec` with ``rounds > 0``)
     swaps the least important retained determinants of a unit the cap froze for the most important discovered ones
     (the record lands in ``cap_info["refine"]``). The determinant cap is ``basis.truncation_threshold`` and the memory
-    the unit keeps to is ``basis.memory_limit``.
+    the unit keeps to is ``basis.memory_limit``. ``warn=False`` leaves an unconverged recurrence to ``info`` instead of
+    printing it, for a caller with thousands of solves that sums them up itself (RIXS).
     """
     pt2_tol = 0.0 if pt2_tol is None else float(pt2_tol)
     comm = basis.comm
@@ -1166,7 +1168,7 @@ def block_Green_discovered(
             passes["growth_rule"] = f"second-order rule (gf_pt2_tol {pt2_tol:g}{few})"
         cap_info["k_over_p"] = k_over_p
     n_blocks = len(alphas)
-    if not converged_flag[0] and rank == 0:
+    if warn and not converged_flag[0] and rank == 0:
         why = (
             "its divergence guard truncated a corrupted tail"
             if status == "diverged"

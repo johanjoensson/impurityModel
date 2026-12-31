@@ -516,6 +516,7 @@ def block_Green_sparse(
     info=None,
     pt2_tol=None,
     refine=None,
+    warn=True,
 ):
     """
     Calculate one block of the Greens function: the block-Lanczos recurrence on the determinants the seeds
@@ -561,6 +562,7 @@ def block_Green_sparse(
         info=info,
         pt2_tol=pt2_tol,
         refine=refine,
+        warn=warn,
     )
 
 

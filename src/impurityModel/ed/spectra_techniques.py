@@ -594,6 +594,7 @@ def rixs_spectrum(target: SpectraTarget, options: RIXSOptions):
             l_core=l_core,
             l_valence=l_valence,
             occ_cutoff=target.occ_cutoff,
+            gf_pt2_tol=target.gf_pt2_tol,
         )
         if root:
             print("RIXS projectors = {}".format(options.projectors.keys()))
@@ -626,6 +627,7 @@ def rixs_spectrum(target: SpectraTarget, options: RIXSOptions):
             l_valence=l_valence,
             occ_cutoff=target.occ_cutoff,
             adaptive_wIn_tol=options.adaptive_tol,
+            gf_pt2_tol=target.gf_pt2_tol,
         )
         if root:
             print(f"shape(C) = {np.shape(C)}")
