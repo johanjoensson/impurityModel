@@ -322,11 +322,10 @@ _GS_COUPLED_NUM_WANTED_RATIO = 2
 #: requested beyond the states found) and ``_MIN_RANDOM_COLUMNS`` (generic columns in the start block).
 _WINDOW_EIGENSTATE_PAD = 10
 _WINDOW_RANDOM_COLUMNS = 4
-#: Blocks a window solve holds besides the Krylov space itself (:func:`gs_krylov_bytes`), measured from the resident
-#: set of solves with blocks of 17 and 30: 7 during the first sweep (the residual, the last two blocks, the product
-#: and the factorization's copies), and at a restart 4 for each retained block (the new block and its
-#: orthonormalization) and 2 more.
-_KRYLOV_SWEEP_WORK_BLOCKS = 7
+#: Blocks a window solve holds besides the Krylov space itself (:func:`gs_krylov_bytes`): the residual, the last two
+#: blocks, the product and the factorization's copies. Measured from the resident set of solves with blocks of 4 to 17,
+#: in the first sweep as after a restart: 5 to 7.
+_KRYLOV_WORK_BLOCKS = 7
 
 
 def gs_krylov_blocks(n_dets, block_width, num_wanted):
@@ -348,15 +347,14 @@ def gs_krylov_bytes(n_dets, n_local, block_width, num_wanted=None):
     """Bytes a rank with ``n_local`` of ``n_dets`` determinants needs for the vectors of a ground-state solve.
 
     The Krylov space of :func:`gs_krylov_blocks` blocks, which is held once, the blocks the solve works with
-    (:data:`_KRYLOV_SWEEP_WORK_BLOCKS`), and the projected matrix with its eigenvectors, which every rank has whole.
+    (:data:`_KRYLOV_WORK_BLOCKS`), and the projected matrix with its eigenvectors, which every rank has whole.
     ``num_wanted`` is the initial retention the solve is asked for; ``None`` assumes ``2 * block_width``, the
     relationship that holds while it tracks the block width 1:1 (``GS_MAX_BLOCK_WIDTH`` unset).
     """
     p = max(1, block_width)
     nw = _GS_COUPLED_NUM_WANTED_RATIO * p if num_wanted is None else num_wanted
-    retained = ceil(max(1, nw) / p)
     blocks = gs_krylov_blocks(n_dets, p, nw)
-    vectors = n_local * p * (blocks + max(_KRYLOV_SWEEP_WORK_BLOCKS, 4 * retained + 2))
+    vectors = n_local * p * (blocks + _KRYLOV_WORK_BLOCKS)
     return _COMPLEX_BYTES * (vectors + 2 * (p * blocks) ** 2)
 
 

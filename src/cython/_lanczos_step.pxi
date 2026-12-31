@@ -204,6 +204,11 @@ def lanczos_step(
     return q_next, alpha_i, beta_i, beta_norm, active_k, False
 
 
+#: Rows that :meth:`DenseKrylovStore.rotate` works on at a time: enough for BLAS to run at full speed, few enough for the
+#: cache.
+_ROTATED_AT_ONCE = 1024
+
+
 cdef class DenseKrylovStore:
     """The Krylov basis of an array (``ndarray``-block) run: ``(rows, columns)`` complex numbers in one C-ordered buffer.
 
@@ -213,7 +218,8 @@ cdef class DenseKrylovStore:
     has the same bits as one with a copy, and no copy is made.
 
     ``append_block`` / ``reort`` / ``__len__`` are what :class:`SparseKrylovDense` has too, so one driver loop serves
-    both. A restarted solve (:func:`impurityModel.ed.trlm.trlm`) fills one store again and again with :meth:`reset`.
+    both. A restarted solve (:func:`impurityModel.ed.trlm.trlm`) goes on in the same store: it replaces the columns by
+    the combinations it keeps (:meth:`rotate`) and appends to them.
     """
     cdef np.ndarray _buf
     cdef Py_ssize_t _cols
@@ -231,14 +237,36 @@ cdef class DenseKrylovStore:
         """A store of the columns of ``Q``, which is never written to: the first append copies them."""
         return DenseKrylovStore(Q.shape[0], Q)
 
-    def reset(self, Py_ssize_t rows, Py_ssize_t capacity):
-        """Empty the store and see to it that ``capacity`` columns fit. The buffer is kept when it is large enough, so
-        :attr:`columns` taken earlier is overwritten; otherwise it is freed before the new one is allocated, which
-        only works if the caller has let go of such views."""
-        self._cols = 0
-        if self._buf.shape[0] != rows or self._buf.shape[1] < capacity:
-            self._buf = None
-            self._buf = np.empty((rows, capacity), dtype=complex, order='C')
+    def rotate(self, S):
+        """Replace the first ``len(S)`` columns ``Q`` by ``Q S``, in place; the columns after them are dropped.
+
+        Some rows at a time (:data:`_ROTATED_AT_ONCE`), so no second array of the size of the result is needed. ``S``
+        has no more columns than rows. A view taken earlier (:attr:`columns`) is overwritten."""
+        cdef Py_ssize_t k = S.shape[0]
+        cdef Py_ssize_t n_new = S.shape[1]
+        cdef Py_ssize_t rows = self._buf.shape[0]
+        cdef Py_ssize_t lo, hi
+        if not n_new <= k <= self._cols:
+            raise ValueError(f"{self._cols} columns cannot be replaced by combinations {S.shape}")
+        S = np.ascontiguousarray(S, dtype=complex)
+        part = np.empty((min(rows, _ROTATED_AT_ONCE), n_new), dtype=complex)
+        for lo in range(0, rows, _ROTATED_AT_ONCE):
+            hi = min(rows, lo + _ROTATED_AT_ONCE)
+            np.matmul(self._buf[lo:hi, :k], S, out=part[:hi - lo])
+            self._buf[lo:hi, :n_new] = part[:hi - lo]
+        self._cols = n_new
+
+    def reserve(self, Py_ssize_t capacity):
+        """See to it that ``capacity`` columns fit, the stored ones included. The buffer is kept when it is large
+        enough. Otherwise it is freed before the new one is allocated, with only the stored columns kept aside, which
+        works if the caller has let go of the views it has taken."""
+        if self._buf.shape[1] >= capacity:
+            return
+        rows = self._buf.shape[0]
+        kept = self._buf[:, : self._cols].copy()
+        self._buf = None
+        self._buf = np.empty((rows, capacity), dtype=complex, order='C')
+        self._buf[:, : self._cols] = kept
 
     def __len__(self):
         return self._cols

@@ -438,7 +438,7 @@ def trlm(
 
     # --- Initial sweep ---------------------------------------------------
     # The Krylov space is what a solve needs most memory for. One buffer holds it: allocated here for the m blocks of
-    # the sweep and its residual, filled by the sweep, and filled again by every restart.
+    # the sweep and its residual, filled by the sweep, and rotated in place by every restart, which then goes on in it.
     store = DenseKrylovStore(psi0.shape[0], capacity=(m + 1) * p)
     alphas, betas, Q_basis, widths, _status = block_lanczos(
         psi0=psi0,
@@ -519,8 +519,7 @@ def trlm(
             break
 
         if window is not None:
-            # The window holds more states than are being retained: retain more. T_full and the
-            # store are reallocated every restart, so growing costs nothing already built.
+            # The window holds more states than are being retained: retain more.
             want = n_in + 1 + p
             if want > nkeep:
                 new_blocks = int(np.ceil(want / p))
@@ -532,36 +531,28 @@ def trlm(
                 monitor = StagnationMonitor()
 
         keep = np.argsort(theta)[:nkeep]
+        k_ret = len(keep)  # less than nkeep when the whole subspace is
         Y_k = S[:, keep]
-        Y_last = Y_k[D - p_last : D, :]
-        # The retained block X = Q Y inherits Q's orthonormality; normalizing it only removes the
-        # O(eps) drift. It cannot lose rank (Q is orthonormal, Y has orthonormal columns).
-        Q_ret, _ = block_normalize(block_combine(Q_basis[:, 0:D], Y_k, 0.0), mpi, comm, 0.0)
-        k_ret = block_cols(Q_ret)
-        if k_ret != len(keep):
-            raise RuntimeError(f"TRLM: retained Ritz block lost rank ({k_ret} of {len(keep)}) at restart {restart}.")
-        T_lead = np.asarray(np.diag(theta[keep]), dtype=complex)
-        cross = beta_res @ Y_last  # (p_resid, k_ret)
-        # The carried-over residual block q_m is already the whole residual: (I - P) H Q_ret =
-        # q_m beta_res Y_last has rank <= p_resid.
+        cross = beta_res @ Y_k[D - p_last : D, :]  # (p_resid, k_ret)
+        # The carried-over residual block q_m is already the whole residual: (I - P) H Q Y_k = q_m cross has
+        # rank <= p_resid.
 
         dim = k_ret + (m - k_blocks) * p_resid
         _trace_note(
             "trlm_restart", restart=int(restart), k_ret=int(k_ret), p_resid=int(p_resid), dim=int(dim), n_in=n_in
         )
         T_full = np.zeros((dim, dim), dtype=complex)
-        T_full[:k_ret, :k_ret] = T_lead
-
-        # The old basis is dead (Q_ret is a fresh array) and a view of the store's buffer, which reset
-        # overwrites: drop it first so a growing reallocation does not hold two buffers.
-        Q_basis = None
-        store.reset(Q_ret.shape[0], dim)
-        store.append_block(Q_ret)
-        store.append_block(q_m)
-        Q_ret = None
-        Q_basis = store.columns
+        T_full[:k_ret, :k_ret] = np.diag(theta[keep])
         T_full[k_ret : k_ret + p_resid, :k_ret] = cross
         T_full[:k_ret, k_ret : k_ret + p_resid] = np.conj(cross.T)
+
+        # The retained block Q Y_k is as orthonormal as Q: Y_k has orthonormal columns, so a restart adds rounding and
+        # nothing grows. It takes the place of Q in the store, whose old views have to go first.
+        Q_basis = None
+        store.rotate(Y_k)
+        store.reserve(dim)
+        store.append_block(q_m)
+        Q_basis = store.columns
 
         cur_widths = [k_ret, p_resid]
         off = k_ret
