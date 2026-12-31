@@ -15,11 +15,9 @@ from impurityModel.ed.cipsi_solver import (
 )
 from impurityModel.ed.density_matrices import occupations as state_occupations
 from impurityModel.ed.eigensolvers import Lowest, Within
-from impurityModel.ed.ManyBodyUtils import ManyBodyState, SlaterDeterminant
+from impurityModel.ed.ManyBodyUtils import SlaterDeterminant
 from impurityModel.ed.mpi_root import from_root
-from impurityModel.ed.orbits import _bits, _keys_of
-from impurityModel.ed.packed_keys import PackedKeys
-from impurityModel.ed.sector_truncation import _aligned_weights
+from impurityModel.ed.orbits import _bits, _keys_of, _pair_closed
 from impurityModel.ed.spin_pairs import _spin_symmetric, bath_spin_pairs, impurity_spin_pairs
 from impurityModel.ed.spin_pairs import spin_layout as resolve_spin_layout
 from impurityModel.ed.symmetries import (
@@ -29,6 +27,7 @@ from impurityModel.ed.symmetries import (
     parity_labels,
     sz_weighted_restriction,
 )
+from impurityModel.ed.thermal_union import KeptClass, state_weights
 from impurityModel.ed.truncation_flags import is_cap_bound
 
 #: A class expansion whose state has left its seed span (seed weight below
@@ -264,7 +263,13 @@ def certification_plan(h_op, basis, *, max_seed=1000, spin_layout=None):
         # The labels need one 2 S_z sign per orbital, not a pairing: a spin-polarised bath whose dn and up
         # chains differ in length is labelled although it cannot be paired (SpinLayout.two_sz).
         sz_ok = layout.labelled and conserves_sz(h_op, layout.sz_weights, PARITY_TERM_TOL)
-        su2 = sz_ok and layout.su2 and layout.paired and _spin_symmetric(h_op, layout.pairs)
+        su2 = (
+            sz_ok
+            and layout.su2
+            and layout.paired
+            and _spin_symmetric(h_op, layout.pairs)
+            and _pair_closed(layout.pairs, basis)  # a restriction on one orbital of a spin pair is not S^2-invariant
+        )
         # Only pairs that make H conserve S_z may label; at grade "none" the index pairs remain as the
         # spatial-orbital candidates of the label symmetries, which is_symmetry then verifies.
         pairs = list(layout.pairs) if sz_ok else index_imp + index_bath
@@ -472,7 +477,7 @@ def _expand_job(
     in the shift): the shift's own, the active shells'. ``None`` is the whole impurity.
     """
     class_basis = basis.clone(
-        initial_basis=_job_keys(plan, job, basis) if keys is None else list(keys.keys()),
+        initial_basis=_job_keys(plan, job, basis) if keys is None else keys,
         weighted_restrictions=_label_window(
             basis, plan.sz_weights if plan.sz_weights is not None else plan.pairs, job.two_sz
         ),
@@ -629,8 +634,8 @@ def certify_sector(
     lowest energy found (plus ``within``): the classes that can win, or lie in the thermal window.
     Only their keys are held between the passes, and only the best solve so far is kept alive.
 
-    ``within`` (an energy window) also returns, as a sixth element, the determinant keys of every
-    class inside the window above the winner -- the winner's first (``None`` for a pruned sector).
+    ``within`` (an energy window) also returns, as a sixth element, a :class:`~impurityModel.ed.thermal_union.KeptClass`
+    for every class inside the window above the winner and for each of its images (``None`` for a pruned sector).
     ``only`` (job indices) restricts the expansions to those jobs (:meth:`SectorPlanStore.jobs_at`).
 
     ``ranking_cap`` (:func:`effective_ranking_cap`) ends a pass-1 expansion when its basis reaches that size,
@@ -655,8 +660,8 @@ def certify_sector(
     verdict_of = {}
     finished = {}  # hard label -> energies its classes reached
     keys = {}
-    #: class -> float32 weights aligned with ``list(keys[class].keys())`` (the class's own lowest state), kept
-    #: only for a window solve: what the thermal union's cut ranks the class's determinants by.
+    #: class -> the weight of its lowest state on each of ``keys[class]``, kept only for a window solve: what the
+    #: thermal union's cut ranks its orbits by.
     weights = {}
     reach = 0.0 if within is None else float(within)
 
@@ -684,9 +689,9 @@ def certify_sector(
         timings.setdefault(k, []).append(time.perf_counter() - t_class)
         finished.setdefault((job.two_sz, job.parity), []).append(verdict.energy)
         if verdict.ranked or within is not None:
-            keys[k] = class_basis._keys.copy()
+            keys[k] = class_basis.packed_keys()
             if within is not None:
-                weights[k] = _aligned_weights(keys[k], psis)
+                weights[k] = state_weights(class_basis, psis)
         # Drop the keys of every class that can no longer reach the lowest energy (plus the window):
         # the lowest energy only falls, so a class dropped here stays out. A class stopped at the ranking cap
         # is decided once, between the passes (:func:`_ranking_contenders`): a class tied with a contender is
@@ -790,48 +795,17 @@ def certify_sector(
         keys.clear()
         weights.clear()
     elif within is not None:
-        floor = e_min()
-        inside = _classes_in_window(verdict_of, keys, floor, within)
-        winner = best[1]
-        # The mirror labels' rows of the window's states are the images of their sources' rows: without
-        # them the window solve would hold the representative's half of a degenerate level only. Each
-        # image follows its source, where the mirror's own (degenerate) class would have sorted, so the
-        # union's cap drops the same classes with and without the symmetry.
-        n_orb = basis.num_spin_orbitals
-        order = _thermal_union_order(winner, inside, mirrored)
-        kept = [
-            keys[source] if mirror is None else _image_keys(keys[source], plan.images[mirror], n_orb, basis.n_bytes)
-            for source, mirror in order
-        ]
-        win_v = verdict_of[winner]
-        position = {source: i for i, (source, mirror) in enumerate(order) if mirror is None}
-
-        def image_of_source(sp):
-            return lambda share: _image_keys(share, sp, n_orb, basis.n_bytes)
-
-        kept = KeptClasses(
-            kept,
-            [
-                abs(verdict_of[source].energy - win_v.energy)
-                <= _energy_error(verdict_of[source]) + _energy_error(win_v)
-                for source, _mirror in order
-            ],
-            # In the window by the class's *own* error bar, not through the margin that the largest residual
-            # of any class inflates: these are never dropped, only cut to a common share.
-            [True for _ in order],
-            [
-                None if mirror is None else (position[source], image_of_source(plan.images[mirror]))
-                for source, mirror in order
-            ],
-            [
-                (
-                    plan.jobs[mirror if mirror is not None else source].two_sz,
-                    plan.jobs[mirror if mirror is not None else source].parity,
-                )
-                for source, mirror in order
-            ],
-            [weights.get(source) if mirror is None else None for source, mirror in order],
-        )
+        inside = _classes_in_window(verdict_of, keys, e_min(), within)
+        n_orb, n_bytes = basis.num_spin_orbitals, basis.n_bytes
+        kept = []
+        for source in dict.fromkeys([best[1], *inside]):
+            job = plan.jobs[source]
+            kept.append(KeptClass((job.two_sz, job.parity), source, keys[source], weights[source]))
+            # The states of a mirror label are the images of its source's: without them the window solve would hold
+            # the source's half of a degenerate level only.
+            for k in (k for k, of in mirrored.items() if of == source):
+                image = _keys_of(plan.images[k].map_bits(_bits(keys[source], n_orb)), n_bytes)
+                kept.append(KeptClass((plan.jobs[k].two_sz, plan.jobs[k].parity), source, image, weights[source]))
         keys.clear()
         weights.clear()
     _energy, _k, es, psis, class_basis, solver = best
@@ -915,57 +889,6 @@ def _state_bound(verdict, verdicts):
         and 0.0 <= verdict.energy - v.energy < LEAK_ENERGY_TOL
     ]
     return max(own, min(hosts, default=own))
-
-
-class KeptClasses(list):
-    """The key sets of the classes inside the thermal window, in the order the union adds them.
-
-    ``at_winning_level[i]`` is whether class ``i`` lies at the winning energy (within both error bars):
-    the classes whose states the window's lowest level is made of, which a binding cap must truncate
-    rather than drop.
-    """
-
-    def __init__(self, classes=(), at_winning_level=(), in_window=(), derived=(), labels=(), importance=()):
-        super().__init__(classes)
-        #: ``None`` or float32 weights aligned with ``list(self[i].keys())``: the class's own lowest state's
-        #: ``|amplitude|^2`` per determinant (a mirror has none: it is the image of its source's share).
-        self.importance = list(importance) or [None] * len(self)
-        #: The hard label ``(2 S_z, parity)`` the rows of class ``i`` live in (a mirror's is its own, not its
-        #: source's): what the per-label window solve groups by. ``None`` when not recorded.
-        self.labels = list(labels) or [None] * len(self)
-        self.at_winning_level = list(at_winning_level)
-        #: Whether class ``i`` is inside the window by its own error bar (a class admitted only through the
-        #: window's inflated margin is not).
-        self.in_window = list(in_window) or [True] * len(self)
-        #: ``None`` for a class expanded itself; for a mirror, ``(position of its source, share -> image)``: a
-        #: mirror is the image of whatever share of its source is kept, never cut on its own.
-        self.derived = list(derived) or [None] * len(self)
-
-
-def _thermal_union_order(winner, inside, mirrored):
-    """``(source job, mirror job or None)`` in the order the thermal union adds them.
-
-    The winner first, then the other in-window classes by energy (``inside`` is sorted), each followed
-    at once by the images of its mirrors -- where those degenerate classes would have sorted had they
-    been expanded -- so a binding cap drops the same classes with the symmetry as without it.
-    """
-    order = []
-    for source in [winner] + [k for k in inside if k != winner]:
-        order.append((source, None))
-        order.extend((source, k) for k, s in mirrored.items() if s == source)
-    return order
-
-
-def _image_keys(keys, sp, n_orb, n_bytes):
-    """This rank's share of the determinants the signed permutation ``sp`` maps ``keys`` onto.
-
-    A width-0 block, like ``Basis._keys``, of determinants at the basis's canonical width ``n_bytes``. Rank-local,
-    as :func:`_spin_partner_rows` is: ``add_states`` routes the images to their owners afterwards.
-    """
-    words = (n_bytes + 7) // 8
-    dets = PackedKeys(keys.packed_keys(words).reshape(-1, words))
-    images = _keys_of(sp.map_bits(_bits(dets, n_orb)), n_bytes)
-    return ManyBodyState.from_packed_keys(images.flat, words)[0]
 
 
 def sector_lower_bound(verdicts):

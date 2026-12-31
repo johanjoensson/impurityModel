@@ -202,19 +202,8 @@ def test_the_thermal_manifold_keeps_the_mirrored_labels_states(comm, monkeypatch
     np.testing.assert_allclose(got, exact[:multiplicity], atol=1e-8)
 
 
-def test_a_mirror_image_follows_its_source_in_the_thermal_union():
-    """The union adds the kept classes in order and stops at the cap, so an image must sit where the
-    mirror's own degenerate class would have sorted -- right behind its source -- or a binding cap
-    would drop the degenerate partner before a higher class."""
-    from impurityModel.ed.sector_certify import _thermal_union_order
-
-    # Winner 2 (mirrored by 7), then in-window classes 0 and 3 by energy; 3 is mirrored by 6.
-    order = _thermal_union_order(winner=2, inside=[2, 0, 3], mirrored={6: 3, 7: 2})
-    assert order == [(2, None), (2, 7), (0, None), (3, None), (3, 6)]
-
-
 def test_the_thermal_union_carries_the_winners_image():
-    from impurityModel.ed.sector_certify import _image_keys
+    from impurityModel.ed.orbits import _bits, _keys_of
 
     h_op = _hamiltonian()
     basis = _seed(h_op, None)
@@ -222,10 +211,11 @@ def test_the_thermal_union_carries_the_winners_image():
     *_rest, kept = certify_sector(
         h_op, basis, plan, expand_kwargs=EXPAND, dense_cutoff=1000, slater_weight_min=0, within=1e-6
     )
-    images = [
-        set(_image_keys(kept[0], plan.images[k], basis.num_spin_orbitals, basis.n_bytes).keys()) for k in plan.images
-    ]
-    assert len(kept) == 2 and set(kept[1].keys()) in images and set(kept[1].keys()) != set(kept[0].keys())
+    winner, image = kept
+    bits = _bits(winner.keys, basis.num_spin_orbitals)
+    images = [set(_keys_of(sp.map_bits(bits), basis.n_bytes)) for sp in plan.images.values()]
+    assert set(image.keys) in images and set(image.keys) != set(winner.keys)
+    assert image.source == winner.source and image.label != winner.label
 
 
 def test_a_spin_polarized_bath_certifies_by_s_z_and_still_mirrors(monkeypatch):

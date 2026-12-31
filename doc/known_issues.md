@@ -106,12 +106,13 @@ level whose members live in different blocks is then degenerate to each solve's 
 common cut. Limits:
 
 - The merged basis holds the window's **states only** and may exceed the cap; nothing expands it.
-- **Inside one block** the cut is still a common-share cut (importance from the winner's amplitudes where they
-  describe the class, else hash). It is symmetric only as far as the detected orbit group maps the block onto
-  itself; a level split inside one block by an undetected symmetry (a Kramers pair in one label, e.g. alpha-Ce)
+- **Inside one block** every class is cut to the same share of its symmetry orbits, by their weight in the class's
+  lowest state (`thermal_union.add_classes`). That is symmetric only as far as the detected orbit group maps the block
+  onto itself; a level split inside one block by an undetected symmetry (a Kramers pair in one label, e.g. alpha-Ce)
   can still lose a member. d6 real-cubic: 15 of 15 down to cap 400, spread 4e-7 at caps 500/400 (1e-11 at 600+).
-- Which blocks form, and whether the cut triggers at all, can differ between rank counts at the threshold (the
-  union size is exact, the cut tie-breaks are not rank-invariant at 1e-16).
+- The blocks after the one of the lowest class are solved only as far as the window reaches above their own lowest
+  state, by the energies and error bars of their classes (and again in full where a state lies lower than those said).
+- An orbit more or less can go in on another number of ranks: the weights are sums, rounded differently.
 - Per-block caps are not yet reduced under a memory limit to keep symmetric blocks equal.
 
 ## The ground state can take more memory than its guard allows

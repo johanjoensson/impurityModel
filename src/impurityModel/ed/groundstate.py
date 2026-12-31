@@ -152,18 +152,15 @@ class SectorSolve(NamedTuple):
     solver: CIPSISolver
 
 
-#: A ``Within`` (thermal) ground-state solve selects and truncates whole symmetry orbits of determinants
-#: (:mod:`impurityModel.ed.orbits`): the closure of the detected symmetries of H and, with total spin
-#: conserved, every spin arrangement of a pair-occupation pattern at |2Sz| up to the seed's. The thermal
-#: states then keep every symmetry of H under a binding cap, at the cost of some energy; per-determinant
-#: selection splits a degenerate multiplet there. False selects and truncates determinant by determinant.
-#: Tests patch it.
-_ORBIT_CLOSURE = True
-
-
 def _orbits_for(h_op, basis, manifold, spin_layout):
-    """The symmetry orbits a ``Within`` solve selects and truncates by (collective), or ``None``."""
-    if isinstance(manifold, Lowest) or not _ORBIT_CLOSURE:
+    """The symmetry orbits a ``Within`` (thermal) solve selects and truncates by, or ``None``. Collective.
+
+    They are the closure of the detected symmetries of ``H`` and, with total spin conserved, every spin arrangement of
+    a pair-occupation pattern at ``|2 S_z|`` up to the seed's (:mod:`impurityModel.ed.orbits`). The thermal states then
+    keep every symmetry of ``H`` under a binding cap, at the cost of some energy; picking determinants one by one
+    splits a degenerate multiplet there. ``None`` for a ``Lowest`` solve, and when ``H`` has no symmetry.
+    """
+    if isinstance(manifold, Lowest):
         return None
     orbits = build_orbits(h_op, basis, spin_layout=spin_layout)
     if orbits is not None:

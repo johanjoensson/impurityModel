@@ -78,6 +78,22 @@ def test_a_member_violating_a_restriction_is_not_generated():
     assert len(bits) and np.all(bits[:, [0, 1]].sum(axis=1) <= 1)
 
 
+def test_without_spin_pairs_the_members_are_the_images_that_satisfy_the_restrictions():
+    """With spin-orbit coupling there are no spin partners: a pattern is the determinant, an orbit its images."""
+    group = _group_closure([(1, 2, 0, 3, 4, 5)], 6)  # orbitals 0, 1 and 2 go round
+
+    def members(pattern, restrictions=None):
+        orbits = Orbits(6, 1, group, None, 0, restrictions=restrictions)
+        rep, n_images = orbits.canonical(np.array([pattern], dtype=np.uint8))
+        bits = orbits.members(rep)
+        assert restrictions or len(bits) == orbits.size(rep, n_images)[0]
+        return sorted(tuple(int(b) for b in row) for row in bits)
+
+    assert members([1, 1, 0, 1, 0, 0]) == [(0, 1, 1, 1, 0, 0), (1, 0, 1, 1, 0, 0), (1, 1, 0, 1, 0, 0)]
+    assert members([1, 1, 1, 0, 0, 1]) == [(1, 1, 1, 0, 0, 1)]
+    assert members([1, 1, 0, 1, 0, 0], {frozenset({0}): (0, 0)}) == [(0, 1, 1, 1, 0, 0)]
+
+
 def test_a_restriction_splitting_a_spin_pair_is_not_pair_closed():
     pairs = np.array(PAIRS)
     assert _pair_closed(
@@ -286,8 +302,8 @@ def _capped_cubic_d7(monkeypatch, cap, closure, comm=None):
     from impurityModel.ed.groundstate import solve_sector
     from impurityModel.test.support.cubic_d_shell import cubic_d_shell
 
-    monkeypatch.setattr("impurityModel.ed.groundstate._ORBIT_CLOSURE", bool(closure))
     if not closure:
+        monkeypatch.setattr("impurityModel.ed.groundstate.build_orbits", lambda *args, **kwargs: None)
         # The control is the old behaviour: a level is grouped at roundoff only, so per-determinant scoring bites.
         # (S2b groups a certified manifold at its certification error bar, which alone rescues the level.)
         from impurityModel.ed import cipsi_solver
@@ -378,7 +394,6 @@ def test_an_unconverged_window_missing_copies_is_not_reported_as_a_split(monkeyp
 
     real = cipsi_solver.solve_window
     monkeypatch.setattr(cipsi_solver, "solve_window", lambda *a, **k: real(*a, **{**k, "max_restarts": 0}))
-    monkeypatch.setattr("impurityModel.ed.groundstate._ORBIT_CLOSURE", True)
     comm = MPI.COMM_WORLD if MPI.COMM_WORLD.size > 1 else None
     _h, h_op, imp, baths = cubic_d_shell(n_bath_sets=1)
     result = solve_sector(

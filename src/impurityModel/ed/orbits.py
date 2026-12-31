@@ -222,13 +222,12 @@ class Orbits:
 
     def members(self, rep_rows):
         """The members of the orbits with patterns ``rep_rows``, filtered by the restrictions: ``(m, n_orb)`` bits."""
+        if self.pairs is None:
+            bits = np.unique(rep_rows[:, self.group].reshape(-1, self.n_cols), axis=0).astype(np.uint8)
+            return bits[self._satisfies(bits)]
         out = []
         for rep in rep_rows:
-            images = np.unique(rep[self.group], axis=0)  # distinct image patterns
-            for image in images:
-                if self.pairs is None:
-                    out.append(image[None, :].astype(np.uint8))
-                    continue
+            for image in np.unique(rep[self.group], axis=0):  # distinct image patterns
                 singles = np.flatnonzero(image == 1)
                 doubles = np.flatnonzero(image == 2)
                 choices = self._spin_choices(len(singles))
@@ -354,6 +353,12 @@ class Orbits:
         asked = index.take(np.arange(len(index)))
         answer = is_kept(asked) if comm is None else routed_index_lookup(asked, words, is_kept, comm)
         return np.asarray(answer, dtype=bool)[orbit_of]
+
+
+def no_symmetry(basis):
+    """The :class:`Orbits` of a problem without symmetries: every determinant is one of its own."""
+    n_bits = 8 * basis.n_bytes
+    return Orbits(n_bits, basis.n_bytes, np.arange(n_bits)[None, :], None, 0)
 
 
 def _allreduce(comm, value):

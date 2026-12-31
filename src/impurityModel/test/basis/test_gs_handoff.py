@@ -60,18 +60,9 @@ def test_nothing_outlives_the_call(comm, monkeypatch):
     assert made and all(len(h) == 0 for h in made)
 
 
-class _Kept(list):
-    pass
-
-
-class _NoRows:
-    def keys(self):
-        return []
-
-
 def test_a_certificate_is_handed_only_to_the_same_operator_shift_and_window():
     h, other = object(), object()
-    cert = WindowCertificate(psis=None, verdicts=[], kept=_Kept(), window=0.5)
+    cert = WindowCertificate(verdicts=[], kept=[], window=0.5)
     for shift, op, window, expected in (
         (0.0, h, 0.5, cert),
         (0.1, h, 0.5, None),  # another double-counting shift
@@ -86,7 +77,7 @@ def test_a_certificate_is_handed_only_to_the_same_operator_shift_and_window():
 def test_only_the_sectors_inside_the_window_keep_their_certificates():
     handoff = GsHandoff(0.5)
     for total in (1, 2, 3):
-        handoff.put((total, 99), 0.0, None, WindowCertificate(None, [], _Kept(), 0.5))
+        handoff.put((total, 99), 0.0, None, WindowCertificate([], [], 0.5))
     handoff.keep_only({2})
     assert len(handoff) == 1 and handoff.take((2, 99), 0.0, None, 0.5, None) is not None
 
@@ -101,7 +92,7 @@ def test_the_window_solve_skips_the_class_expansions_with_a_certificate(monkeypa
     def stop_here(*a, **k):
         raise stop
 
-    monkeypatch.setattr(sector_solver, "_thermal_union", stop_here)
+    monkeypatch.setattr(sector_solver, "add_classes", stop_here)
 
     class _Basis:
         comm = None
@@ -112,9 +103,9 @@ def test_the_window_solve_skips_the_class_expansions_with_a_certificate(monkeypa
         def clone(self, **_):
             return self
 
-    plan = type("P", (), {"labels": {b"\x00": (0, (0,))}})()
+    plan = type("P", (), {"labels": {b"\x00": (0, (0,))}, "su2": False})()
     verdict = type("V", (), {"stopped_early": False, "energy": -1.0, "residual_pt2": 0.0})()
-    cert = WindowCertificate(psis=_NoRows(), verdicts=[verdict], kept=_Kept(), window=1.0)
+    cert = WindowCertificate(verdicts=[verdict], kept=[], window=1.0)
     from impurityModel.ed.eigensolvers import Within
 
     with pytest.raises(RuntimeError, match="past the class expansions"):

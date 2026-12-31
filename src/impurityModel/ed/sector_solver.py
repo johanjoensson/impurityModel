@@ -32,6 +32,7 @@ the cost near a single expansion's is that a class whose state has left its seed
 re-converged on an energy another class already found stops early (:data:`LEAK_ENERGY_TOL`).
 """
 
+import copy
 from dataclasses import dataclass
 
 import numpy as np
@@ -45,8 +46,8 @@ from impurityModel.ed.cipsi_solver import (
     _energy_cut_indices,
 )
 from impurityModel.ed.degeneracy import degenerate_groups
-from impurityModel.ed.eigensolvers import Lowest, cold_vector
-from impurityModel.ed.ManyBodyUtils import ManyBodyState, applyOp
+from impurityModel.ed.eigensolvers import Lowest, Within
+from impurityModel.ed.ManyBodyUtils import ManyBodyState
 from impurityModel.ed.memory_estimate import emit_memory_warning, measured_phase
 from impurityModel.ed.observables import (
     casimir_operator,
@@ -54,78 +55,23 @@ from impurityModel.ed.observables import (
     make_spin_operators,
     manifold_observable_values,
 )
+from impurityModel.ed.orbits import _bits
+from impurityModel.ed.packed_keys import PackedKeys
 from impurityModel.ed.sector_certify import (
     CertificationPlan,
-    KeptClasses,
-    _bits,
     _energy_error,
     _label_window,
+    _state_bound,
     certify_sector,
     effective_ranking_cap,
-)
-from impurityModel.ed.sector_truncation import (
-    _add_orbits_within_cap,
-    _add_units_within_cap,
-    _class_importance,
-    _importance,
-    _orbit_reps,
 )
 from impurityModel.ed.symmetries import (
     conserved_parities,
     parity_labels,
     two_sz_weights,
 )
+from impurityModel.ed.thermal_union import add_classes
 from impurityModel.ed.truncation_flags import is_cap_bound
-
-
-def _spin_partner_rows(keys, pairs, max_two_sz, n_orb):
-    """This rank's share of each partner row of the states on ``keys``: ``rows[k - 1]`` holds ``S_+^k`` and ``S_-^k``.
-
-    A class expansion holds one ``S_z`` row of each multiplet it found (its hard label's, the
-    smallest ``|S_z|``); the other rows of every multiplet inside the thermal window must be in the
-    window solve's basis at the same quality, or they sit at seed quality outside the window and
-    the manifold comes back short (measured: 5 of 8 states of a spin-and-orbitally degenerate
-    level). The ladders are applied to a state with generic amplitudes on ``keys`` -- every
-    determinant of the class -- so no image cancels. Each rank steps its own rows; by linearity the
-    union over the ranks covers every partner, so this needs no communication -- ``add_states``
-    routes the keys afterwards.
-
-    Stepped only as far as ``|2 S_z| <= max_two_sz``, the largest seed ``2 S_z``, which bounds the
-    ``2 S`` of every multiplet the window holds. The ladders were once stepped ``2 max_two_sz``
-    times each way: on the NiO linked-chain d8 sector (``max_two_sz = 2``) a quarter of the union
-    was then rows at ``2 S_z = +-4, +-6``, which no state of the window has, and the union is the
-    ground state's memory peak. The rows are by distance from the class's own ``S_z`` so that a
-    binding cap keeps the nearest, ``+-`` together.
-    """
-    dets = keys.keys()
-    if not len(dets):
-        return []
-    s_plus, s_minus, _s_z = make_spin_operators(pairs)
-    sign = np.zeros(n_orb, dtype=np.int64)
-    for dn, up in pairs:
-        sign[up], sign[dn] = 1, -1
-    # Every determinant of a class carries its label's 2 S_z (a mirror image too: its own label's).
-    two_sz = int(_bits([next(iter(dets))], n_orb).astype(np.int64)[0] @ sign)
-    hashes = np.fromiter((det.get_hash() for det in dets), dtype=np.uint64, count=len(dets))
-    # The eigensolvers' hash-seeded generic vector: deterministic, and no two images cancel.
-    state = ManyBodyState(dict(zip(dets, cold_vector(hashes)[:, 0])))
-    ups, downs = [], []
-    for ladder, steps, found in (
-        (s_plus, (max_two_sz - two_sz) // 2, ups),
-        (s_minus, (max_two_sz + two_sz) // 2, downs),
-    ):
-        ladder.set_restrictions(None)
-        ladder.set_weighted_restrictions(None)
-        image = state
-        for _ in range(max(0, int(steps))):
-            image = applyOp(ladder, image, cutoff=0)
-            if not len(image):
-                break
-            found.append(list(image.keys()))
-    return [
-        (ups[k] if k < len(ups) else []) + (downs[k] if k < len(downs) else [])
-        for k in range(max(len(ups), len(downs)))
-    ]
 
 
 def manifold_deficit(plan, verdicts, es, psis, basis):
@@ -420,279 +366,168 @@ def expected_window(verdicts, within, multiplicity, labels=None):
     return multiplicity * sum(n for _v, n in inside), min(multiplicity * widest, _MOST_COPIES)
 
 
-def _thermal_union(merged, plan, kept, importance, orbits, cap, max_two_sz, n_orb, verbose):
-    """Grow ``merged`` (the seed) by the classes of ``kept`` within ``cap``: ``(merged, union_cut, cut)``. Collective.
-
-    The classes at the winning level go in together and are cut together; every later class goes in whole or stops
-    the union. ``union_cut`` is the report dict, ``cut`` the list of messages (empty when everything fit).
-    """
-    cut = []
-
-    def rows_of(dets):
-        return _spin_partner_rows(dets, plan.pairs, max_two_sz, n_orb) if plan.su2 else []
-
-    # The classes at the winning energy make the level the window exists to hold: they go in
-    # together and are cut together. Every later class goes in whole or stops the union.
-    level = [i for i, own in enumerate(kept.in_window) if own or kept.at_winning_level[i]]
-    local = {i: n for n, i in enumerate(level)}
-    if orbits is not None:
-        # Whole symmetry orbits instead of classes plus ladder rows: the seed is closed first, so the union
-        # (and any cut of it) is made of whole orbits. A mirror is the same orbits as its source.
-        seed_reps = _orbit_reps(orbits, merged, merged._keys, None)
-        merged, _ = _add_orbits_within_cap(merged, [seed_reps], orbits, None, truncate=False)
-        level_sources = [i for i in level if kept.derived[i] is None]
-        units = [
-            _orbit_reps(
-                orbits, merged, kept[i], _class_importance(kept, i, importance if n == 0 else None, merged.comm)
-            )
-            for n, i in enumerate(level_sources)
-        ]
-        # A mirror is the same orbits only if its symmetry is in the group (a generator that did not map
-        # spin pairs onto pairs, or a group over the cap, leaves it out): its orbits not already there join.
-        held = {bytes(r) for reps, _s in units for r in reps}
-        for i in (j for j in level if kept.derived[j] is not None):
-            reps, scores = _orbit_reps(orbits, merged, kept[i], None)
-            fresh = np.array([bytes(r) not in held for r in reps], dtype=bool)
-            units.append((reps[fresh], scores[fresh]))
-        merged, whole = _add_orbits_within_cap(merged, units, orbits, cap, truncate=True)
-    else:
-        merged, whole = _add_units_within_cap(
-            merged,
-            [kept[i] for n, i in enumerate(level)],
-            rows_of,
-            cap,
-            truncate=True,
-            importance=[
-                _class_importance(kept, i, importance if n == 0 else None, merged.comm) for n, i in enumerate(level)
-            ],
-            derived=[
-                None if kept.derived[i] is None else (local[kept.derived[i][0]], kept.derived[i][1]) for i in level
-            ],
-        )
-    later = [i for i in range(len(kept)) if i not in local]
-    union_cut = {
-        "level_cut": not whole,
-        "level_classes": len(level),
-        "later_left_out": 0,
-        "later_classes": len(later),
-    }
-    if not whole:
-        cut.append(f"the {len(level)} class(es) inside the window were cut to a common share")
-        union_cut["later_left_out"] = len(later)
-        if later:
-            cut.append(f"{len(later)} class(es) admitted by the margin alone not added: the window did not fit")
-    else:
-        # A source goes in with its mirrors or not at all: an asymmetric union breaks SYM.
-        sources = [i for i in later if kept.derived[i] is None]
-        for pos, i in enumerate(sources):
-            family = [i] + [j for j in later if kept.derived[j] is not None and kept.derived[j][0] == i]
-            if orbits is not None:
-                merged, whole = _add_orbits_within_cap(
-                    merged, [_orbit_reps(orbits, merged, kept[i], None)], orbits, cap, truncate=False
-                )
-            else:
-                merged, whole = _add_units_within_cap(merged, [kept[j] for j in family], rows_of, cap, truncate=False)
-            if not whole:
-                left = sum(
-                    1 + sum(1 for j in later if kept.derived[j] and kept.derived[j][0] == k) for k in sources[pos:]
-                )
-                union_cut["later_left_out"] = left
-                cut.append(f"{left} later class(es) left out")
-                break
-    if cut and (merged.comm is None or merged.comm.rank == 0) and verbose:
-        print(
-            f"  thermal window: held at the cap ({merged.size:,} of {int(cap):,} determinants): " + "; ".join(cut),
-            flush=True,
-        )
-    return merged, union_cut, cut
-
-
 #: The most copies of a level that a first window solve is prepared for: its start block is one wider.
 _MOST_COPIES = 31
 
 
 def _label_blocks(plan, kept, basis, orbits, parities, n_orb):
-    """``(node_of, blocks)``: the blocks the per-label window solve runs in. Collective.
+    """``(nodes_of, block_of)``: the blocks of hard labels the window can be solved in one by one. Collective.
 
-    A node is ``(2 S_z or None, parity)`` (``2 S_z`` is part of the node only when the labels carry
-    one). The orbit group may map a node's determinants onto another node's (a spin flip changes both labels),
-    and a block must hold
-    whole orbits, so the nodes one orbit touches share a block. ``node_of(bits)`` is the node of every row;
-    ``blocks`` maps each in-window node to the frozenset of nodes of its block.
+    A node is ``(2 S_z or None, parity)`` (``2 S_z`` is part of it only when the labels carry one). The orbit group may
+    map the determinants of a node onto those of another (a spin flip changes both labels), and a block must hold whole
+    orbits, so the nodes one orbit touches share a block. ``nodes_of(bits)`` is the node of every row; ``block_of``
+    maps the hard label of each of ``kept`` to the frozenset of the nodes of its block.
     """
     sign = np.zeros(n_orb, dtype=np.int64)
     for o, w in _plan_sz_weights(plan).items():
         sign[o] = w
+    # Not with spin-orbit coupling, where S_z is not conserved: the node of a determinant must be comparable with a
+    # label's.
+    has_sz = any(c.label[0] is not None for c in kept)
 
-    def node_of(bits):
+    def nodes_of(bits):
         par = parity_labels(bits, parities) if parities else np.zeros((len(bits), 0), dtype=np.int64)
         sz = np.asarray(bits, dtype=np.int64) @ sign if has_sz else np.zeros(len(bits), dtype=np.int64)
         return [(int(z) if has_sz else None, tuple(int(c) for c in row)) for z, row in zip(sz, par)]
 
-    # 2 S_z is part of the node exactly when the labels carry one (not with total spin, and not with spin-orbit
-    # coupling, where S_z is not conserved): the node of a determinant must be comparable with a label's.
-    has_sz = any(lab[0] is not None for lab in kept.labels)
-    nodes = {(lab[0] if has_sz else None, lab[1]) for lab, w in zip(kept.labels, kept.in_window) if w}
+    def node(label):
+        return (label[0] if has_sz else None, label[1])
+
     joined = []
-    if orbits is not None and not orbits.trivial:
-        probe = []
-        for i, w in enumerate(kept.in_window):
-            if w:
-                probe.extend(list(kept[i].keys())[:64])
-        probe.extend(basis.local_basis[:64])
-        if probe:
-            patterns = np.unique(orbits.pattern(_bits(probe, n_orb)), axis=0)
-            saved, orbits.det_filter = orbits.det_filter, None
-            try:
-                for pattern in patterns:
-                    members = orbits.members(pattern[None, :])
-                    if len(members):
-                        joined.append(sorted(set(node_of(members)), key=repr))
-            finally:
-                orbits.det_filter = saved
+    if orbits is not None:
+        probe = PackedKeys(np.concatenate([keys.words[:64] for keys in (*(c.keys for c in kept), basis.packed_keys())]))
+        for pattern in np.unique(orbits.pattern(_bits(probe, n_orb)), axis=0):
+            members = orbits.members(pattern[None, :])
+            if len(members):
+                joined.append(sorted(set(nodes_of(members)), key=repr))
     if basis.comm is not None:
         joined = [group for part in basis.comm.allgather(joined) for group in part]
-    block = {node: frozenset([node]) for node in nodes}
+    block = {n: frozenset([n]) for n in {node(c.label) for c in kept}}
     for group in joined:
-        merged = set(group)
-        for node in group:
-            merged |= block.get(node, frozenset([node]))
-        merged = frozenset(merged)
-        for node in merged:
-            block[node] = merged
-        for node in nodes:
-            if block[node] & merged:
-                block[node] = merged
-    return node_of, {node: block[node] for node in nodes}
-
-
-def _block_key(block):
-    """Sort key of a block of nodes that does not depend on set iteration order (replicated across ranks)."""
-    return sorted(repr(node) for node in block)
+        merged = frozenset(group).union(*(block.get(n, ()) for n in group))
+        block.update(dict.fromkeys(merged, merged))
+    return nodes_of, {c.label: block[node(c.label)] for c in kept}
 
 
 def _solve_window_per_label(
     h_op,
     basis,
     plan,
+    verdicts,
     kept,
-    importance,
     orbits,
     cap,
     manifold,
-    node_of,
+    nodes_of,
     block_of,
     *,
     expand_kwargs,
     dense_cutoff,
     slater_weight_min,
-    max_two_sz,
+    multiplicity,
     n_orb,
     verbose,
-    expect,
-    group_tol=None,
+    group_tol,
 ):
-    """The thermal window solved one hard label at a time: ``(merged, solver, es, psis, info)``. Collective.
+    """The thermal window solved one block of hard labels at a time: ``(merged, solver, es, psis, info)``. Collective.
 
     Used when the in-window union of every label does not fit the cap. Labels are exact symmetries, so a label's
     window problem is unitarily equivalent to its symmetry partner's whether or not the code detected the
     symmetry: solving each label to convergence under the full cap makes a level whose members live in different
     labels degenerate to the solves' accuracy, where one common cut of the union split it (FeO: 5 of 15 states).
 
-    One label's solver and basis are alive at a time. ``merged`` holds the window's states only (it is the union of
-    the label bases' keys, enough to hold and measure them, not to expand); it may exceed ``cap``. The states are
-    those within ``manifold.max_energy`` of the lowest over all labels. ``info`` carries ``labels``,
-    ``certified`` and the per-label ``sizes``. ``expect(labels)`` is :func:`expected_window` of some labels.
-    """
-    import copy
+    The blocks that hold the lowest level come first. After the first, each is solved only as far above its own lowest
+    state as the window reaches there, by the energies of its classes and their error bars; where its lowest state turns
+    out lower than that, it is solved again for the whole window. ``kept`` is consumed.
 
+    One block's solver and basis are alive at a time. ``merged`` holds the window's states (it is the union of
+    the bases they were found in, enough to hold and measure them, not to expand); it may exceed ``cap``. The states
+    are those within ``manifold.max_energy`` of the lowest over all blocks. ``info`` carries ``labels`` (the number of
+    blocks), ``certified`` and the ``sizes`` of their bases.
+    """
     comm = basis.comm
     window = float(manifold.max_energy)
-    has_sz = any(lab[0] is not None for lab in kept.labels)
+    classes = {}
+    for c in kept:
+        classes.setdefault(block_of[c.label], []).append(c)
+    kept.clear()
 
-    def node(label):
-        return (label[0] if has_sz else None, label[1])
+    def of_block(block):
+        labels = {c.label for c in classes[block]}
+        return labels, [v for v in verdicts if _label(v) in labels]
 
-    groups = sorted({block_of[node(lab)] for lab, w in zip(kept.labels, kept.in_window) if w}, key=_block_key)
-    energies, states, key_sets, reports, converged, certified, sizes, references = [], [], [], [], [], [], [], []
-    for lab in groups:
-        idx = [i for i, other in enumerate(kept.labels) if node(other) in lab]
-        pos = {i: n for n, i in enumerate(idx)}
-        sub = KeptClasses(
-            [kept[i] for i in idx],
-            [kept.at_winning_level[i] for i in idx],
-            [kept.in_window[i] for i in idx],
-            [
-                (
-                    None
-                    if kept.derived[i] is None or kept.derived[i][0] not in pos
-                    else (pos[kept.derived[i][0]], kept.derived[i][1])
-                )
-                for i in idx
-            ],
-            [kept.labels[i] for i in idx],
-            [kept.importance[i] for i in idx],
+    def solve(union, block_orbits, labels, reach):
+        solver = CIPSISolver(union)
+        solver.orbits = block_orbits
+        solver.group_tol = group_tol
+        solver.expect_window(*expected_window(verdicts, window, multiplicity, labels))
+        solver.expand(h_op, Within(reach), **expand_kwargs)
+        es, psis = solver.get_eigenvectors(
+            h_op,
+            Within(reach),
+            dense_cutoff=dense_cutoff,
+            slaterWeightMin=slater_weight_min,
+            psi_refs=solver.psi_refs,
+            reuse_last=True,
         )
+        es = np.real(np.asarray(es, dtype=complex))
+        return solver, es if comm is None else comm.bcast(es, root=0), psis
+
+    lowest_in = {block: min(v.energy for v in of_block(block)[1]) for block in classes}
+    ground = min(lowest_in.values()) + group_tol  # which of the blocks of one level comes first is not up to rounding
+    order = sorted(classes, key=lambda block: (lowest_in[block] > ground, sorted(map(repr, block))))
+    found, key_sets, sizes, reports, converged, certified, references = [], [], [], [], [], [], []
+    for block in order:
+        labels, mine = of_block(block)
         restrictions = list(basis.weighted_restrictions or [])
-        two_szs = {n[0] for n in lab}
+        two_szs = {n[0] for n in block}
         if len(two_szs) == 1 and None not in two_szs:
             restrictions = _label_window(basis, _plan_sz_weights(plan), next(iter(two_szs)))
         own = basis.packed_keys()
-        seed = basis.clone(
-            initial_basis=own.take([nd in lab for nd in node_of(_bits(own, n_orb))]),
+        union = basis.clone(
+            initial_basis=own.take([n in block for n in nodes_of(_bits(own, n_orb))]),
             weighted_restrictions=restrictions,
         )
-        orbits_l = None
+        block_orbits = None
         if orbits is not None:
-            orbits_l = copy.copy(orbits)
-            orbits_l.weighted_restrictions = list(restrictions)
-            orbits_l.det_filter = lambda bits, lab=lab: np.array([nd in lab for nd in node_of(bits)], dtype=bool)
-        union_l, _cut_dict, _cut = _thermal_union(seed, plan, sub, importance, orbits_l, cap, max_two_sz, n_orb, False)
-        solver_l = CIPSISolver(union_l)
-        solver_l.orbits = orbits_l
-        solver_l.group_tol = group_tol
-        solver_l.expect_window(*expect({kept.labels[i] for i in idx}))
-        solver_l.expand(h_op, manifold, **expand_kwargs)
-        es_l, psis_l = solver_l.get_eigenvectors(
-            h_op,
-            manifold,
-            dense_cutoff=dense_cutoff,
-            slaterWeightMin=slater_weight_min,
-            psi_refs=solver_l.psi_refs,
-            reuse_last=True,
-        )
-        es_l = np.real(np.asarray(es_l, dtype=complex))
-        if comm is not None:
-            es_l = comm.bcast(es_l, root=0)
-        eig = getattr(solver_l, "eig", None)
-        certified.append(union_l.size < dense_cutoff or eig is None or bool(eig.certified))
-        conv = solver_l.convergence_report or {}
-        converged.append(conv.get("converged") is not False)
-        reports.append(solver_l.truncation_report)
-        sizes.append(int(union_l.size))
-        references.append(int((solver_l.last_selection or {}).get("n_references", 0)))
-        energies.append(es_l)
-        states.extend(psis_l.to_states())
-        key_sets.append(union_l.packed_keys())
+            block_orbits = copy.copy(orbits)
+            block_orbits.weighted_restrictions = list(restrictions)
+            block_orbits.det_filter = lambda bits, block=block: np.array([n in block for n in nodes_of(bits)], bool)
+        add_classes(union, classes.pop(block), block_orbits, cap)
+        lowest = min((es[0] for es, _psis in found), default=np.inf)
+        reach = window
+        if found:
+            reach = min(window, max(group_tol, lowest + window - min(_state_bound(v, verdicts) for v in mine)))
+        solver, es, psis = solve(union, block_orbits, labels, reach)
+        if reach < min(lowest - es[0], 0.0) + window:
+            solver, es, psis = solve(union, block_orbits, labels, window)
+        eig = getattr(solver, "eig", None)
+        certified.append(union.size < dense_cutoff or eig is None or bool(eig.certified))
+        converged.append((solver.convergence_report or {}).get("converged") is not False)
+        reports.append(solver.truncation_report)
+        references.append(int((solver.last_selection or {}).get("n_references", 0)))
+        found.append((es, psis))
+        key_sets.append(union.packed_keys())
+        sizes.append(int(union.size))
         if verbose and (comm is None or comm.rank == 0):
-            print(f"  thermal window, block {lab}: {union_l.size:,} determinants, {len(es_l)} state(s)", flush=True)
-        del solver_l, union_l, psis_l, seed, sub
-    es_all = np.concatenate(energies) if energies else np.zeros(0)
-    order = np.argsort(es_all, kind="stable")
-    keep = _energy_cut_indices(es_all, window, max(_degeneracy_tol(es_all, slater_weight_min), group_tol or 0.0))
+            print(f"  thermal window, block {block}: {union.size:,} determinants, {len(es)} state(s)", flush=True)
+        del solver, union, psis
+    es_all = np.concatenate([es for es, _psis in found])
+    where = [(b, i) for b, (es, _psis) in enumerate(found) for i in range(len(es))]
+    keep = _energy_cut_indices(es_all, window, max(_degeneracy_tol(es_all, slater_weight_min), group_tol))
     keep = sorted(keep, key=lambda j: (es_all[j], j))
     merged = basis.clone()
-    for keys in key_sets:
-        merged.add_states(keys)
-    del order, key_sets
-    psis = merged.redistribute_block(ManyBodyState.from_states([states[j] for j in keep]))
+    for b in sorted({where[j][0] for j in keep}):
+        merged.add_states(key_sets[b])
+    states = [found[b][1].select([i]).to_states()[0] for b, i in (where[j] for j in keep)]
+    psis = merged.redistribute_block(ManyBodyState.from_states(states))
     psis.prune_rows(0.0)
     es = es_all[keep]
     solver = CIPSISolver(merged)
     solver.orbits = orbits
     solver.psi_refs = psis
     # The references the blocks' last selection rounds scored, together: the merged window is not wider than them.
-    solver.last_selection = {"n_references": int(sum(references))}
+    solver.last_selection = {"n_references": sum(references)}
     hit = [r for r in reports if r is not None]
     solver.truncation_report = (
         dict(
@@ -704,22 +539,21 @@ def _solve_window_per_label(
         if hit
         else None
     )
+    # The window the states were cut from: its width and the lowest level *outside* it (None when every solved
+    # level was kept), so a reader can tell "nothing else within the window" from "the window was full".
+    above = np.delete(es_all, keep)
     solver.convergence_report = {
         "converged": all(converged),
         "residual_pt2": max([float((r or {}).get("residual_pt2", 0.0)) for r in reports] + [0.0]),
-    }
-    # The window the states were cut from: its width and the lowest level *outside* it (None when every solved
-    # level was kept), so a reader can tell "nothing else within the window" from "the window was full".
-    kept = set(keep)
-    above = [float(es_all[j]) for j in range(len(es_all)) if j not in kept]
-    solver.convergence_report["window"] = {
-        "width": float(window),
-        "n_states": len(keep),
-        "next_level_above": (min(above) - float(es_all[keep[0]])) if above and keep else None,
+        "window": {
+            "width": window,
+            "n_states": len(keep),
+            "next_level_above": float(above.min() - es[0]) if len(above) else None,
+        },
     }
     if not all(converged):
         solver.convergence_report["limited_by"] = "cap" if any(is_cap_bound(r) for r in hit) else "de2_min"
-    info = {"labels": len(groups), "certified": all(certified), "sizes": sizes}
+    info = {"labels": len(order), "certified": all(certified), "sizes": sizes}
     return merged, solver, es, psis, info
 
 
@@ -742,15 +576,12 @@ def solve_certified(
 ):
     """A certified sector solve for ``manifold``: ``(es, psis, basis, solver, verdicts)``.
 
-    ``Lowest`` is :func:`certify_sector`'s winner. ``Within`` needs every state of the window, and
-    a class expansion holds one ``S_z`` row of one hard label only, so the window is solved on the
-    union of the seed and, for every class whose energy lies within the window (plus the largest
-    residual PT2, the expansions' error bar), its determinants and their spin partners
-    (:func:`_spin_partner_rows`). Classes are added winner first, then by energy, each only if the
-    union stays within the basis's cap: the window solve costs more per determinant than a class
-    expansion, so the cap has to bound it too. A class at the winning energy that does not fit is cut
-    to the room left (its nearest partner rows first), any other stops the union. The union is then
-    expanded for the window. Collective.
+    ``Lowest`` is :func:`certify_sector`'s winner. ``Within`` needs every state of the window, and a class expansion
+    holds the lowest state of one ``S_z`` row of one hard label only, so the window is solved on the union of the seed
+    and the symmetry orbits of every class inside the window (:func:`~impurityModel.ed.thermal_union.add_classes`),
+    expanded for the window. The window solve costs more per determinant than a class expansion, so the basis's cap
+    bounds the union too: where it does not fit, the window is solved block by block
+    (:func:`_solve_window_per_label`), or, with one block, every class is cut to the same share. Collective.
 
     ``prune_above`` is :func:`certify_sector`'s, for ``Lowest`` only (a ``Within`` solve is never pruned).
 
@@ -783,14 +614,14 @@ def solve_certified(
         if certify_window is None:
             return result
         es, psis, winner_basis, solver, verdicts, kept = result
-        held = None if kept is None else WindowCertificate(psis, verdicts, kept, float(certify_window))
+        held = None if kept is None else WindowCertificate(verdicts, kept, float(certify_window))
         return es, psis, winner_basis, solver, verdicts, held
     if certificate is not None:
         # The walk certified this sector for this very window (:class:`GsHandoff`): its classes are not run again.
-        psis, verdicts, kept = certificate.psis, certificate.verdicts, certificate.kept
+        verdicts, kept = certificate.verdicts, certificate.kept
     else:
         with measured_phase("class expansions", comm, verbose=verbose_memory) as phase:
-            es, psis, winner_basis, _solver, verdicts, kept = certify_sector(
+            _es, _psis, winner_basis, _solver, verdicts, kept = certify_sector(
                 h_op,
                 basis,
                 plan,
@@ -804,40 +635,29 @@ def solve_certified(
                 ranking_cap=ranking_cap,
             )
             phase.dets = winner_basis.size
-        del es, _solver, winner_basis
-    # The largest seed 2 S_z bounds 2 S_max: the partners' rows stop there.
-    max_two_sz = max(abs(label[0] or 0) for label in plan.labels.values())
+        del _es, _psis, winner_basis, _solver
     n_orb = basis.num_spin_orbitals
     cap = basis.truncation_threshold
     # The certification's own error bar: a level split by more than roundoff but less than this is one level.
     group_tol = _energy_error(
         min((v for v in verdicts if not v.stopped_early), key=lambda v: v.energy, default=verdicts[0])
     )
+    # The most members a spin multiplet can have: the largest 2 S_z of the seed bounds 2 S.
+    multiplicity = max(abs(label[0] or 0) for label in plan.labels.values()) + 1 if plan.su2 else 1
     with measured_phase("thermal window", comm, verbose=verbose_memory) as phase:
-        importance = _importance(psis)
-        merged, union_cut, cut = _thermal_union(
-            basis.clone(),
-            plan,
-            kept,
-            importance,
-            orbits,
-            cap,
-            max_two_sz,
-            n_orb,
-            verbose,
-        )
-        per_label = None
+        merged = basis.clone()
+        whole = add_classes(merged, kept, orbits, cap)
+        union_cut = None if whole else {"classes": len(kept)}
         blocks = None
-        multiplicity = max_two_sz + 1 if plan.su2 else 1
-
-        def expect(labels=None):
-            return expected_window(verdicts, float(manifold.max_energy), multiplicity, labels)
-
-        if cut and len({lab for lab, w in zip(kept.labels, kept.in_window) if w}) > 1:
+        if not whole:
+            if verbose_memory:
+                print(
+                    f"  thermal window: held at the cap ({merged.size:,} of {int(cap):,} determinants): the "
+                    f"{len(kept)} class(es) inside the window were cut to a common share",
+                    flush=True,
+                )
             blocks = _label_blocks(plan, kept, basis, orbits, conserved_parities(h_op), n_orb)
-            if len(set(blocks[1].values())) < 2:
-                blocks = None
-        if blocks is not None:
+        if blocks is not None and len(set(blocks[1].values())) > 1:
             # The in-window union does not fit and holds several hard labels: solve the window label by label
             # (review S2). Labels are exact symmetries, so each is its own problem under the full cap, and a
             # level whose members live in different labels is degenerate to each solve's convergence.
@@ -846,8 +666,8 @@ def solve_certified(
                 h_op,
                 basis,
                 plan,
+                verdicts,
                 kept,
-                importance,
                 orbits,
                 cap,
                 manifold,
@@ -855,14 +675,12 @@ def solve_certified(
                 expand_kwargs=expand_kwargs,
                 dense_cutoff=dense_cutoff,
                 slater_weight_min=slater_weight_min,
-                max_two_sz=max_two_sz,
+                multiplicity=multiplicity,
                 n_orb=n_orb,
                 verbose=verbose,
-                expect=expect,
                 group_tol=group_tol,
             )
-            union_cut = dict(union_cut, per_label=per_label["labels"])
-            comm_root = basis.comm is None or basis.comm.rank == 0
+            union_cut["per_label"] = per_label["labels"]
             emit_memory_warning(
                 f"WARNING thermal window: the in-window union of the sector's symmetry classes does not fit the "
                 f"determinant cap of {int(cap):,}, so the window was solved separately in "
@@ -872,17 +690,16 @@ def solve_certified(
                 "convergence. Raise truncation_threshold above the union size (TOML [many_body_basis] "
                 "truncation_threshold, RSPt `truncation_threshold N`, CLI --truncation_threshold N) to solve it "
                 "in one basis.",
-                root=comm_root,
+                root=comm is None or comm.rank == 0,
                 kind="union-split",
             )
-        kept.clear()
-        del importance
-        if per_label is None:
-            del psis
+            certified = per_label["certified"]
+        else:
+            kept.clear()
             solver = CIPSISolver(merged)
             solver.orbits = orbits
             solver.group_tol = group_tol
-            solver.expect_window(*expect())
+            solver.expect_window(*expected_window(verdicts, float(manifold.max_energy), multiplicity))
             solver.expand(h_op, manifold, **expand_kwargs)
             es, psis = solver.get_eigenvectors(
                 h_op,
@@ -892,15 +709,13 @@ def solve_certified(
                 psi_refs=solver.psi_refs,
                 reuse_last=True,
             )
+            eig = getattr(solver, "eig", None)
+            certified = merged.size < dense_cutoff or eig is None or bool(eig.certified)
         phase.dets = merged.size
     found, expected = manifold_deficit(plan, verdicts, es, psis, merged)
     solver.manifold_check = {"found": found, "expected": expected}
     es_bcast = es if basis.comm is None else basis.comm.bcast(es, root=0)
     roundoff = roundoff_tol(es_bcast, dense=merged.size < dense_cutoff, slater_weight_min=slater_weight_min)
-    eig = getattr(solver, "eig", None)
-    certified = merged.size < dense_cutoff or eig is None or bool(eig.certified)
-    if per_label is not None:
-        certified = per_label["certified"]
     split = multiplet_split(plan, verdicts, es, psis, merged, roundoff, certified=certified)
     solver.manifold_check["multiplet_split"] = split
     solver.manifold_check["certified"] = bool(certified)
@@ -909,8 +724,7 @@ def solve_certified(
         cause = (
             "the selection or a truncation broke it (a bug: orbit closure is on)"
             if orbits is not None
-            else "the selection or a truncation broke it (orbit-closed selection is off here: "
-            "groundstate._ORBIT_CLOSURE is False, or no symmetry orbits were built)"
+            else "the selection or a truncation broke it (no symmetry orbits were built here)"
         )
         print(
             f"ERROR: the thermal manifold splits the {spins} multiplet(s) of its lowest level by "
@@ -924,7 +738,7 @@ def solve_certified(
     solver.manifold_check.update(
         window_found=in_window, window_expected=in_window_expected, window_complete=in_window >= in_window_expected
     )
-    _record_union_cut(solver, union_cut if cut else None, cap, merged.size)
+    _record_union_cut(solver, union_cut, cap, merged.size)
     if found < expected and (basis.comm is None or basis.comm.rank == 0):
         print(
             f"WARNING: the thermal manifold holds {found} states of its lowest level, but certification "
@@ -946,14 +760,12 @@ def solve_certified(
 class WindowCertificate:
     """A sector's class certification for a thermal window, as :func:`solve_certified`'s ``Within`` solve uses it.
 
-    ``psis`` is the winning class's lowest state (this rank's rows), ``verdicts`` every class's verdict, ``kept`` the
-    :class:`~impurityModel.ed.sector_certify.KeptClasses` inside ``window``. Consumed once: the window solve clears
-    ``kept``.
+    ``verdicts`` is every class's verdict, ``kept`` the :class:`~impurityModel.ed.thermal_union.KeptClass` of each
+    inside ``window``. Consumed once: the window solve clears ``kept``.
     """
 
-    psis: object
     verdicts: list
-    kept: object
+    kept: list
     window: float
 
 
