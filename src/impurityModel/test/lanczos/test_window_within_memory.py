@@ -253,12 +253,30 @@ def test_a_round_leaves_room_for_the_smallest_solve_of_the_window(monkeypatch):
     assert asked
 
 
-def test_only_the_solves_of_an_expansion_are_limited(monkeypatch):
-    """What is left after it knows nothing of the limit; and the lowest state alone needs few vectors."""
-    solver, solves, _es, _psis = _expand(None, monkeypatch, 2**40)
+@pytest.mark.parametrize("comm", COMMS)
+def test_a_window_solve_after_the_expansion_is_limited_as_well(comm, monkeypatch):
+    """The levels of a class are solved for on a basis that was grown for its lowest state. A 1 GiB run of SrMnO3 was
+    killed there. The basis stays as it is: the states there is room for are returned, not certified."""
+    solver, solves, _es, _psis = _expand(comm, monkeypatch, 2**40)
     assert all(limit > 0 for _n, limit, _eig in solves)
-    solver.eig = None
     _h, h_op, _impurity, _baths = cubic_d_shell(n_bath_sets=1)
-    solver.get_eigenvectors(h_op, Within(0.02), dense_cutoff=100)
-    assert solves[-1][1] is None
+    n, n_local = solver.basis.size, solver.basis.size // (1 if comm is None else comm.size)
+
+    def again():
+        solver.eig = None
+        es, psis = solver.get_eigenvectors(h_op, Within(0.02), dense_cutoff=100)
+        assert len(es) == psis.width and solver.basis.size == n
+        return solves[-1][1], solves[-1][2]
+
+    limit, free = again()
+    assert limit > 0 and free.certified
+    room = krylov_bytes(n_local, 5 * P, solver.n_random)
+    monkeypatch.setattr(solver, "_memory", MemoryLimit(FLOOR + room))
+    limit, eig = again()
+    assert 0 <= limit <= 5 * P and eig.status == "ceiling" and not eig.certified
+    assert eig.krylov_columns < free.krylov_columns
+    monkeypatch.setattr(solver, "_memory", MemoryLimit(FLOOR + room, enforced=False))
+    assert again()[0] is None
+    monkeypatch.setattr(solver, "_memory", None)
+    assert again()[0] is None
     solver.get_eigenvectors(h_op, Lowest(), dense_cutoff=100)

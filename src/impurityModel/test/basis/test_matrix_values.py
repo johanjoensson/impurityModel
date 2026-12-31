@@ -175,3 +175,83 @@ def test_an_element_takes_six_bytes():
     assert elements == 6 * (matrix.nnz - np.count_nonzero(matrix.diagonal())) > 0
     held, matrix._segments = matrix.nbytes, []
     assert held - matrix.nbytes == elements + 8 * (matrix.n_p_local + 1)
+
+
+@pytest.mark.parametrize("comm", COMMS)
+@pytest.mark.parametrize("many_values", ["never", "after", "before"])
+@pytest.mark.parametrize("wide_rows", [False, True], ids=["int32", "int64"])
+@pytest.mark.parametrize("frontier", [False, True], ids=["PHP", "frontier"])
+def test_a_small_matrix_on_top(comm, many_values, wide_rows, frontier, monkeypatch):
+    """The sum is another matrix: this one, whose columns it shares in part, stays what it was."""
+    op, admitted = _operator(), _admitted(150)
+    matrix = DistributedSparseMatrix(op, 1, comm, keep_frontier=frontier)
+    if wide_rows:
+        bits, matrix._slot_bits = matrix._slot_bits, 0
+    mine = _owned(admitted, comm)
+    others = np.arange(MOST_SHORT_NUMBERS) + 0.123
+    if many_values == "before":
+        _split(matrix._table, np.zeros(len(others)), others)
+    if frontier:
+        for part in (mine[:20], mine[20:60], mine[60:]):
+            matrix.grow(part)
+    else:
+        matrix.admit_keys(mine)
+        matrix.build_columns()
+    if wide_rows:  # the entries to add are stored as int32
+        matrix._slot_bits = bits
+    before = matrix.toarray()
+    if comm is not None:
+        comm.Allreduce(MPI.IN_PLACE, before)
+    n = len(before)
+    rng = np.random.default_rng(6)
+    rows = rng.permutation(n)[:12]
+    block = rng.standard_normal((12, 24)).view(complex)
+    block = block + block.conj().T
+    if many_values == "before":  # its number is short, those of the stored columns are long
+        block[:] = others[5]
+    block[3, :] = block[:, 3] = 0
+    want = before.copy()
+    want[np.ix_(rows, rows)] += block
+    if many_values == "after":
+        _split(matrix._table, np.zeros(len(others)), others)
+
+    x = np.random.default_rng(7).standard_normal((n, 6)).view(complex)
+    first = matrix.row_offset("P")
+    here = slice(first, first + matrix.n_p_local)
+
+    def check(m, dense):
+        for reads in "01":
+            monkeypatch.setenv("MATVEC_DIRECT_READS", reads)
+            assert m.exchange_plan(3).reads == (reads == "1")
+            np.testing.assert_allclose(m.apply(x[here]), (dense @ x)[here], atol=1e-11)
+        np.testing.assert_allclose(m.diagonal(), np.diag(dense)[here], atol=1e-13)
+        np.testing.assert_allclose(m.to_scipy().toarray(), dense[:, here], atol=1e-13)
+
+    monkeypatch.setenv("MATVEC_DIRECT_READS", "1")
+    matrix.apply(x[here])  # orders the entries of its columns
+    known = len(matrix._table)
+    total = matrix.plus(rows, block)
+    check(total, want)
+    check(matrix, before)
+    check(total, want)
+    assert len(matrix._table) == known
+    if frontier:  # not with the operator, which knows nothing of the block
+        kept = matrix.p_to_k_slot()
+        np.testing.assert_allclose(total.matvec(x[here], "all")[kept], (want @ x)[here], atol=1e-11)
+    if many_values != "never" and comm is None:
+        assert {numbers.dtype for *_, numbers in total._segments} >= {np.dtype(np.uint32)}
+    shared = [i for i, segment in enumerate(matrix._segments) if total._segments[i] is segment]
+    assert comm is not None or len(shared) < len(matrix._segments)
+
+
+@pytest.mark.parametrize("comm", COMMS)
+def test_a_small_matrix_shares_the_columns_it_does_not_change(comm):
+    """Making it takes no more than the columns it changes: through scipy it was 80 bytes for each element."""
+    matrix = DistributedSparseMatrix(_operator(), 1, comm)
+    mine = _owned(_admitted(150), comm)
+    for part in (mine[:10], mine[10:]):
+        matrix.grow(part)
+    rows = np.array([0, 3])  # rank 0's first segment
+    total = matrix.plus(rows, np.full((2, 2), 0.7))
+    changed = [total._segments[i] is not segment for i, segment in enumerate(matrix._segments)]
+    assert changed == ([True, False] if matrix.rank == 0 else [False] * len(changed))

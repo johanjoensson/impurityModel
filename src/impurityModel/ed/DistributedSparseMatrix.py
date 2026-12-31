@@ -45,6 +45,8 @@ matching epochs.
 ``comm`` is ``None`` (or of size 1) for a matrix on one rank.
 """
 
+import copy
+
 import numpy as np
 import scipy.sparse as sps
 from mpi4py import MPI
@@ -624,6 +626,60 @@ class DistributedSparseMatrix:
         # Copies either way: what split_off returns are views of arrays with room for more.
         numbers = numbers.astype(np.uint16 if numbers.max(initial=0) < MOST_SHORT_NUMBERS else np.uint32)
         self._segments.append((col_begin, indptr, self._compact(packed), numbers))
+
+    def plus(self, rows, block):
+        """This matrix plus a small one: ``block[i, j]`` is added to the element in the row and the column of the
+        determinants ``rows[i]`` and ``rows[j]`` of ``P``, which are numbered over all ranks.
+
+        The result is for products only. It shares what it can with this matrix, stored columns without an added element
+        among it, so it has to be done with before this matrix changes. **Collective**, with the same arguments on every
+        rank."""
+        self.store_columns()
+        rows, block = np.asarray(rows, dtype=np.int64), np.asarray(block, dtype=complex)
+        first, n = self.col_offset, self.n_p_local
+        mine = np.flatnonzero((rows >= first) & (rows < first + n))
+        mine = mine[np.argsort(rows[mine])]
+        own = (np.int64(self.rank) << 32) | self._p_kslot
+        packed = np.full(len(rows), -1, dtype=np.int64)
+        packed[mine] = own[rows[mine] - first]
+        if self.comm is not None:
+            self.comm.Allreduce(MPI.IN_PLACE, packed, op=MPI.MAX)
+        column, row = np.nonzero(block[:, mine].T)
+        indptr = np.zeros(n + 1, dtype=np.int64)
+        indptr[1 + rows[mine] - first] = np.bincount(column, minlength=len(mine))
+        out = copy.copy(self)
+        out._keyless = True
+        out._table = self._table.copy()
+        added = out._table.split_off(np.cumsum(indptr), packed[row], block[row, mine[column]], own)
+        out._diag = self._diag + added[3]
+        out._segments = [out._with_added(segment, *added[:3]) for segment in self._segments]
+        out._segment_owner_cache = dict(self._segment_owner_cache)
+        out._buffers = Buffers()
+        out._new_epoch()
+        return out
+
+    def _with_added(self, segment, indptr, packed, numbers):
+        """``segment`` with the entries of ``(indptr, packed, numbers)``, which describe all columns, behind its own."""
+        c0, own_ptr, own_packed, own_numbers = segment
+        n = len(own_ptr) - 1
+        entries = slice(indptr[c0], indptr[c0 + n])
+        if entries.start == entries.stop:
+            return segment
+        indptr = indptr[c0 : c0 + n + 1] - entries.start
+        packed, numbers = self._compact(packed[entries]), numbers[entries]
+        wide = np.int64 in (packed.dtype, own_packed.dtype)
+        number = np.uint16 if own_numbers.dtype == np.uint16 and numbers.max() < MOST_SHORT_NUMBERS else np.uint32
+        both = own_ptr + indptr
+        out_packed = np.empty(both[n], dtype=np.int64 if wide else np.int32)
+        out_numbers = np.empty(both[n], dtype=number)
+        for ptr, entry, value, begin in (
+            (own_ptr, own_packed, own_numbers, both[:n]),
+            (indptr, packed, numbers, both[:n] + np.diff(own_ptr)),
+        ):
+            place_columns(
+                ptr, self._as_width(entry, wide), value.astype(number, copy=False), begin, out_packed, out_numbers
+            )
+        return c0, both, out_packed, out_numbers
 
     def _compact(self, packed):
         """``packed`` (int64 ``owner << 32 | slot``) as int32 ``owner << slot_bits | slot`` when every slot fits."""

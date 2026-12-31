@@ -35,6 +35,7 @@ from impurityModel.ed.memory_estimate import (
     format_bytes,
     gs_krylov_bytes,
     krylov_bytes,
+    krylov_columns_within,
     memory_warnings_quiet,
 )
 from impurityModel.ed.node_memory import (
@@ -474,7 +475,7 @@ class CIPSISolver:
         #: :meth:`expand` only; see :data:`_KEPT_MATRIX_SHARE`.
         self._h_matrix = None
         self._keeps_matrix = False
-        #: What the ranks may hold during :meth:`expand`, or ``None``: nothing is measured.
+        #: What the ranks may hold during :meth:`expand` and the solves after it, or ``None``: nothing is measured.
         self._memory = None
         #: The :class:`~impurityModel.ed.cipsi_budget.MemoryGuard` of the expansion that runs.
         self._guard = None
@@ -1204,7 +1205,7 @@ class CIPSISolver:
         )
         self._h_matrix = None
         self._keeps_matrix = False
-        self._memory = self._guard = None
+        self._guard = None
 
         if self.basis.verbose and (self.basis.comm is None or self.basis.comm.rank == 0):
             print(f"After expansion, the basis contains {self.basis.size} elements.", flush=True)
@@ -1702,8 +1703,12 @@ class CIPSISolver:
         # use the previous result's scale when there is one, else the floor, and re-derive from the
         # converged energies below.
         deg_tol = _degeneracy_tol(self._last_energies, slaterWeightMin)
-        # Outside an expansion a solve is of a basis that an expansion has solved before.
-        room_for = None if self._guard is None else self._guard.columns_for_solve(self._n_local_mean, self.n_random)
+        if self._guard is not None:
+            room_for = self._guard.columns_for_solve(self._n_local_mean, self.n_random)
+        elif self._memory is not None and self._memory.enforced and self._memory.watched:
+            room_for = krylov_columns_within(self._memory.room(self._comm).left, self._n_local_mean, self.n_random)
+        else:
+            room_for = None
         _trace_note("eigensolve_block_width", p=int(self.n_random), num_wanted=int(num_wanted), max_columns=room_for)
         with _trace_timed("eigensolve", n=len(self.basis), window=float(max_energy)):
             eig = solve_window(
@@ -1720,7 +1725,7 @@ class CIPSISolver:
                 max_restarts=100,
                 verbose=_kernel_verbose(self.basis),
             )
-        if eig.status == "ceiling":
+        if eig.status == "ceiling" and self._guard is not None:  # which can make the basis smaller
             raise WindowNeedsMoreMemory(eig)
         eig.generation = self.basis.generation
         eig.manifold = Within(max_energy)

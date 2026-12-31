@@ -49,7 +49,6 @@ import scipy.sparse as sps
 from mpi4py import MPI
 
 from impurityModel.ed import config
-from impurityModel.ed.DistributedSparseMatrix import DistributedSparseMatrix
 from impurityModel.ed.ManyBodyUtils import ManyBodyState, SlaterDeterminant, applyOp
 from impurityModel.ed.mpi_root import from_root
 
@@ -357,24 +356,12 @@ class ClassPenalty:
         return np.eye(len(idx), dtype=complex) - kept @ kept.conj().T
 
     def __call__(self, basis, h_mat):
-        n = len(basis)
-        offset = getattr(basis, "offset", 0) or 0
-        n_local = len(basis.local_basis)
-        local = h_mat.to_scipy().tocsc()
         present = np.fromiter(basis.contains(self.seed), dtype=bool, count=len(self.seed))
         dets = [det for det, p in zip(self.seed, present) if p]
-        idx = np.flatnonzero(present)
-        if dets:
-            rows = np.fromiter(basis.index(dets), dtype=np.int64, count=len(dets))
-            mine = (rows >= offset) & (rows < offset + n_local)
-            block = self.lam * self._pi_on(idx)[:, mine]
-            rr, cc = np.nonzero(block)
-            pen = sps.csc_array(
-                (block[rr, cc], (rows[rr], rows[mine][cc] - offset)),
-                shape=(n, n_local),
-            )
-            local = local + pen
-        return DistributedSparseMatrix.from_scipy(local, h_mat.comm, offset)
+        if not dets:
+            return h_mat
+        rows = np.fromiter(basis.index(dets), dtype=np.int64, count=len(dets))
+        return h_mat.plus(rows, self.lam * self._pi_on(np.flatnonzero(present)))
 
 
 def class_weight(plan, cls, basis, psis):

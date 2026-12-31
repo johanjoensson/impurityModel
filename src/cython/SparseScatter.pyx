@@ -195,6 +195,12 @@ cdef class ValueTable:
     def nbytes(self):
         return self._table.bytes()
 
+    def copy(self):
+        """A table with the same values and numbers, to which others can be added."""
+        cdef ValueTable other = ValueTable()
+        other._table = self._table
+        return other
+
     def values(self):
         """A copy of the values, in the order of their numbers."""
         cdef Py_ssize_t i, n = self._table.size()
