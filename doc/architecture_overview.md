@@ -150,7 +150,8 @@ Layer 4: manybody_basis (+ basis_generation, basis_restrictions,
          basis_transcription, basis_split), solver_basis
 Layer 5: gf_primitives, gf_convergence, gf_shift_recycling, gf_units, gf_solvers,
          greens_function, spectra, spectra_techniques, rixs,
-         cg, trlm, eigensolvers, cipsi_budget, cipsi_solver, seed_sectors, thermal_union, sector_certify, sector_solver, gs_report, groundstate, gs_ensemble, gs_stage, gs_problem,
+         cg, trlm, eigensolvers, cipsi_budget, cipsi_solver, seed_sectors, thermal_union, sector_certify, sector_solver, gs_report,
+         groundstate, sector_search, gs_ensemble, gs_stage, gs_problem,
          hartree_fock, hamiltonian_io, gf_diagnostics,
          gs_statistics, dc_static, dc_sector_context, dc_peak, dc_gap, dc_occupation, sigma, model
 Layer 6: drivers: spectroscopy, selfenergy, susceptibility

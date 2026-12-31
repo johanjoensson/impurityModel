@@ -202,7 +202,6 @@ def report_ground_state(
         R,
         src,
         rot_to_spherical,
-        block_structure,
         verbose,
         stats_path,
         gs_convergence_report,

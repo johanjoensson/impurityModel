@@ -6,12 +6,13 @@ screening diagnostics, static susceptibilities, and the report that prints them.
 :mod:`impurityModel.ed.groundstate`, which only decides *which* state is the ground state.
 """
 
+import contextlib
 import copy
 import io
 import os
 import sys
 from dataclasses import asdict, dataclass, field
-from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 
@@ -69,7 +70,6 @@ from impurityModel.ed.spin_pairs import spin_layout as resolve_spin_layout
 from impurityModel.ed.utils import (
     V_DETAIL,
     V_SUMMARY,
-    Reporter,
     format_index_ranges,
     matrix_print,
     print_density_matrix_summary,
@@ -380,6 +380,7 @@ class _LiveSource:
         self.support_keep = comm_support_filter([psis], self.mov_comm)
         self.scales = [1.0]
         self.order = None
+        self.on_root = basis.comm is None or basis.comm.rank == 0
 
     def state_labels(self):
         """``(two_sz, sectors)`` per state, ``None`` where unknown."""
@@ -465,6 +466,7 @@ class _ReplaySource:
         self.basis, self.tau = self.lead.basis, tau
         self.degeneracy_tol = max(m.degeneracy_tol for m in self.members)
         self.mov_comm = self.basis.comm if self.basis.is_distributed else None
+        self.on_root = self.basis.comm is None or self.basis.comm.rank == 0
         if len(self.members) == 1:
             self.es, self.order, self.scales = first.es, None, [1.0]
         else:
@@ -617,6 +619,297 @@ def impurity_casimirs(ground_state_basis, rot_to_spherical, shell_ls=None):
     return None, None, None, None
 
 
+@dataclass(frozen=True)
+class _Casimirs:
+    """``S``, ``L``, ``J`` of the states and the thermal ``<S^2>``, ``<L^2>``, ``<J^2>``; ``None`` where not known."""
+
+    s_values: Any = None
+    l_values: Any = None
+    j_values: Any = None
+    s2_thermal: Any = None
+    l2_thermal: Any = None
+    j2_thermal: Any = None
+    #: Whether ``J`` is one number across the ground level (:func:`is_j_sharp`): only then do the term, g_J and mu_eff
+    #: mean anything. ``True`` where the values are not known: there is then nothing to gate, and nothing is printed.
+    j_sharp: bool = True
+    #: Per shell, ``{partition: {"l", "s2_thermal", "l2_thermal", "j2_thermal"}}``; empty for one shell, whose values
+    #: are the totals.
+    per_shell: dict = field(default_factory=dict)
+
+
+def _measure_casimirs(src, rot_to_spherical, shell_ls):
+    """The impurity's ``S^2``, ``L^2`` and ``J^2``. Collective.
+
+    They are two-body observables, so they need the eigenstates and not only the density matrix. The operators are
+    built in the spherical basis and rotated back. Every rank gets the same values, so a failure is raised on all
+    ranks together, and catching it here leaves them out of the report without desynchronizing the run."""
+    es, tau, keep = src.es, src.tau, src.support_keep
+    may_print = src.on_root and not src.recording
+    l_ops, s_ops, j_ops, per_shell_ops = impurity_casimirs(src.basis, rot_to_spherical, shell_ls)
+
+    def measured(name, ops):
+        op2 = casimir_operator(*ops)
+        values = src.values(name)(lambda blk: op2.apply_block(blk, 0, keep))
+        return values, thermal_observable_value(values, es, tau)
+
+    totals = {}
+    if l_ops is not None:
+        try:
+            for name, ops in (("S", s_ops), ("L", l_ops), ("J", j_ops)):
+                values, thermal = measured("casimir-" + name, ops)
+                totals[f"{name.lower()}_values"] = np.array([casimir_to_quantum_number(v) for v in values])
+                totals[f"{name.lower()}2_thermal"] = thermal
+            totals["j_sharp"] = is_j_sharp(totals["j_values"], es, degeneracy_tol=src.degeneracy_tol)
+        except Exception as exc:
+            if may_print:
+                print(f"S^2/L^2/J^2 not reported: {exc}")
+            totals = {}
+    # Per-shell values are measured whenever there is a per-shell operator, not only when the totals exist: a
+    # partial shell has no L/S/J of its own (and so no total), but its complete neighbours still do.
+    multi_shell = shell_ls is not None and len(shell_ls) > 1
+    per_shell = {}
+    if per_shell_ops and (multi_shell or len(per_shell_ops) > 1):
+        try:
+            for partition, (shell_l, *shell_ops) in per_shell_ops.items():
+                per_shell[partition] = {"l": shell_l}
+                for name, ops in zip(("l2", "s2", "j2"), shell_ops):
+                    per_shell[partition][f"{name}_thermal"] = measured(f"shell-{partition}-{name}", ops)[1]
+        except Exception as exc:
+            if may_print:
+                print(f"per-shell S^2/L^2/J^2 not reported: {exc}")
+            per_shell = {}
+    if multi_shell and may_print:
+        for a, l_a in enumerate(shell_ls):
+            if a not in (per_shell_ops or {}):
+                print(f"Shell {a} (l={l_a}): S^2/L^2/J^2 skipped (partial shell: some orbitals are not in the model)")
+    return _Casimirs(**totals, per_shell=per_shell)
+
+
+@dataclass(frozen=True)
+class _SpinCorrelation:
+    """The Kondo correlation ``<S_imp . S_bath>`` of the states and its thermal value; ``None`` where not known."""
+
+    #: Which orbitals are spin partners, ``None`` if that could not be found out.
+    layout: Any = None
+    #: The ``(impurity, bath)`` pairs of a layout that names spins; without them nothing below is measured.
+    pairs: Any = None
+    skip_reason: Any = None
+    note: Any = None
+    #: The spin partners in the bath are not certain (only ``S_z`` is conserved): the transverse part is then an
+    #: estimate, and the exact longitudinal part is measured beside it.
+    approximate: bool = False
+    #: Whether the layout has been checked against ``H``.
+    verified: bool = True
+    values: Any = None
+    thermal: Any = None
+    z_values: Any = None
+    z_thermal: Any = None
+    #: ``<Sz_imp Sz_bath>`` minus the product of the thermal averages.
+    z_connected: Any = None
+
+
+def _measure_spin_correlation(src, h_op, thermal_rho, rot_to_spherical, shell_ls, layout):
+    """``<S_imp . S_bath>``. Collective; every rank gets the same values, or the same error (see the ``skip_reason``).
+
+    The spin pairs are those of the run's spin layout. With no pairing (spin-orbit coupling) there is no value rather
+    than a wrong one."""
+    es, tau, keep, basis = src.es, src.tau, src.support_keep, src.basis
+    found = {}
+    try:
+        if layout is None:
+            layout = src.once(
+                "layout",
+                lambda: resolve_spin_layout(
+                    h_op,
+                    basis.impurity_orbitals,
+                    basis.bath_states,
+                    rot_to_spherical,
+                    basis.num_spin_orbitals,
+                    comm=src.mov_comm,
+                    shell_ls=shell_ls,
+                ),
+            )
+        found = dict(verified=layout.grade in ("su2", "collinear"), note=layout.sisb_note())
+        if not layout.labelled:
+            why = "no (dn, up) pairing of the impurity and bath makes H conserve S_z"
+            why = "; ".join([why, *layout.rejected])
+            return _SpinCorrelation(layout, approximate=not layout.su2, skip_reason=why, **found)
+        imp_pairs = list(layout.imp_pairs)
+        imp_orbs = [o for pair in imp_pairs for o in pair]
+        ops_imp = make_spin_operators(imp_pairs)
+        # S_z of the bath over every labelled orbital: with unequal dn/up chains the pairs are partial
+        # and their S_z would leave out the surplus sites.
+        ops_bath = layout.bath_spin_operators(imp_orbs)
+        product = spin_correlation_operator(ops_imp, ops_bath)
+        raw = src.values("sisb")(lambda blk: product.apply_block(blk, 0, keep))
+        measured = dict(values=np.real(raw), thermal=thermal_observable_value(raw, es, tau))
+        if not layout.su2:
+            z_product = spin_correlation_operator(ops_imp, ops_bath, z_only=True)
+            raw = src.values("sisb-z")(lambda blk: z_product.apply_block(blk, 0, keep))
+            z_thermal = np.real(thermal_observable_value(raw, es, tau))
+            sz_imp = get_Sz_from_rho_pairs(thermal_rho, imp_pairs)
+            sz_bath = layout.sz_from_rho(thermal_rho, [o for o, _ in layout.two_sz if o not in set(imp_orbs)])
+            measured.update(z_values=np.real(raw), z_thermal=z_thermal, z_connected=z_thermal - sz_imp * sz_bath)
+        pairs = (imp_pairs, list(layout.bath_pairs))
+        return _SpinCorrelation(layout, pairs, approximate=not layout.su2, **found, **measured)
+    except Exception as exc:
+        return _SpinCorrelation(layout, skip_reason=f"spin-correlation evaluation failed: {exc}", **found)
+
+
+def _measure_spin_susceptibility(src, spin):
+    """The Curie term of the longitudinal spin susceptibility of the states that are kept; ``None`` without a layout
+    in which ``S_z`` commutes with ``H``. Collective.
+
+    From the matrices of ``S_z`` on the degenerate levels, so it is the Curie law and not a variance of single states.
+    """
+    if spin.pairs is None:
+        return None
+    try:
+        sz_op = make_spin_operators(spin.pairs[0])[2]
+        diagonal, square = src.curie("sz-imp")(lambda blk: sz_op.apply_block(blk, 0, src.support_keep))
+        return spin_curie_susceptibility(src.es, src.tau, diagonal, square)
+    except Exception as exc:
+        print(f"WARNING: chi_spin_zz not evaluated ({type(exc).__name__}: {exc})", file=sys.stderr)
+        return None
+
+
+@dataclass(frozen=True)
+class _Diagnostics:
+    """Correlation strength, screening and the parts of the energy, or why they are missing."""
+
+    correlation: Any = None
+    screening: Any = None
+    energy_decomposition: Any = None
+    skip_reason: Any = None
+
+
+def _spin_pairs_by_group(imp_pairs, impurity_indices, block_structure, impurity_orbitals):
+    """The impurity's spin pairs by group of equivalent blocks, named as in the printed report; ``None`` for a single
+    group, which equals the total."""
+    equivalent_blocks = get_equivalent_blocks(block_structure)
+    labels, _ = block_group_labels(equivalent_blocks, block_structure, impurity_orbitals)
+    groups = {}
+    for blocks, label in zip(equivalent_blocks, labels):
+        # Block orbitals are positions in the sorted impurity list; map them back to spin-orbital indices.
+        orbitals = {impurity_indices[orb] for b in blocks for orb in block_structure.blocks[b]}
+        in_group = [pair for pair in imp_pairs if orbitals.issuperset(pair)]
+        if in_group:
+            groups[label] = in_group
+    return groups if len(groups) > 1 else None
+
+
+def _measure_diagnostics(src, h_op, thermal_rho, impurity_indices, spin, block_structure):
+    """The :class:`_Diagnostics` of the thermal state. Collective, with the same path on every rank."""
+    es, tau, keep, basis, blk = src.es, src.tau, src.support_keep, src.basis, src.psis
+    try:
+        h1 = src.once("h1", lambda: extract_tensors(h_op, n_orb=basis.num_spin_orbitals, two_body=False)[0])
+        energies = compute_energy_decomposition(
+            thermal_rho, h1, impurity_indices, thermal_average_scale_indep(es, es, tau)
+        )
+        if spin.pairs is None:
+            why = "no validated spin pairing (see the <S_imp.S_bath> message)"
+            return _Diagnostics(energy_decomposition=energies, skip_reason=why)
+        imp_pairs, bath_pairs = spin.pairs
+        correlation = compute_correlation_diagnostics(
+            blk,
+            es,
+            tau,
+            thermal_rho,
+            imp_pairs,
+            keep=keep,
+            values=src.values("correlation"),
+            pairing_verified=spin.verified,
+        )
+        screening = compute_screening_diagnostics(
+            blk,
+            es,
+            tau,
+            thermal_rho,
+            imp_pairs,
+            bath_pairs,
+            h1,
+            imp_groups=_spin_pairs_by_group(imp_pairs, impurity_indices, block_structure, basis.impurity_orbitals),
+            z_only=spin.approximate,
+            keep=keep,
+            values=src.values("screening"),
+        )
+        return _Diagnostics(correlation, screening, energies)
+    except Exception as exc:
+        return _Diagnostics(skip_reason=f"evaluation failed: {exc}")
+
+
+def _measure_statistics(src, thermal_rho):
+    """The occupation-weight statistics of the thermal state: a dict on rank 0, ``None`` elsewhere. Collective."""
+    basis, es, tau = src.basis, src.es, src.tau
+    partials = src.part("stats", lambda: gs_statistics_partials(basis, src.psis, es, tau))
+    if partials[0] is None:
+        return None
+    return assemble_gs_statistics(
+        partials,
+        src.scales,
+        es,
+        tau,
+        thermal_rho,
+        basis.orbitals.impurity_indices,
+        channel_indices_of(basis),
+        order=src.order,
+    )
+
+
+def _measure_entanglement(src):
+    """The impurity-bath entanglement from the impurity's reduced density matrix, or ``None``. Collective; its memory
+    guard may skip it, on every rank alike. The dense blocks of a member are reduced to small numbers at once."""
+    basis, es, tau = src.basis, src.es, src.tau
+    try:
+        partials = src.part(
+            "rdm",
+            lambda: entanglement_partials(
+                compute_impurity_rdm(basis, src.psis), es, tau, degeneracy_tol=src.degeneracy_tol
+            ),
+        )
+        return assemble_entanglement(partials, src.scales, src.order, es, tau)
+    except Exception:
+        return None
+
+
+@dataclass
+class _Evaluation:
+    """Every number the report prints (:func:`_evaluate`)."""
+
+    naming: OrbitalNaming
+    n_dets: int
+    #: The observed occupation range of each orbital set.
+    effective_restrictions: dict
+    excitation_bound_records: list
+    #: The impurity's spin-orbitals in ascending order, the order of the block structure and of the rotation to the
+    #: spherical basis. The groups of ``impurity_orbitals`` are ordered differently (eg, then t2g).
+    impurity_indices: list
+    e_avg: float
+    #: The density matrix of each state and of the thermal average, over all spin-orbitals.
+    rhos: np.ndarray
+    thermal_rho: np.ndarray
+    #: The content of the JSON file (rank 0; ``None`` elsewhere).
+    gs_stats: dict | None
+    entanglement: dict | None
+    casimirs: _Casimirs
+    spin: _SpinCorrelation
+    chi_spin_zz: dict | None
+    diagnostics: _Diagnostics
+    state_summary: Any
+    #: The :class:`~impurityModel.ed.gs_report_model.GroundStateReport`, set when it is presented.
+    report: Any = None
+
+    @property
+    def impurity_rho(self):
+        """The thermal density matrix of the impurity."""
+        return self.thermal_rho[np.ix_(self.impurity_indices, self.impurity_indices)]
+
+    @property
+    def impurity_rhos(self):
+        """The impurity density matrix of each state."""
+        return self.rhos[np.ix_(np.arange(len(self.rhos)), self.impurity_indices, self.impurity_indices)]
+
+
 def _evaluate(
     src,
     Hop,
@@ -632,367 +925,65 @@ def _evaluate(
 
     The same code runs in all three, so the sequence of requests cannot drift between a member's recording and
     the union's replay. A recording suppresses the degrade-to-warning prints (the replay repeats them once).
+    Collective; no state vector is gathered.
     """
-    ground_state_basis, psis_blk, es, tau = src.basis, src.psis, src.es, src.tau
-    comm = ground_state_basis.comm
-    rank = comm.rank if comm is not None else 0
+    basis, es, tau = src.basis, src.es, src.tau
     # One validated map of what every spin-orbital index is (replicated inputs: a violation raises on every rank).
-    naming = OrbitalNaming.build(
-        ground_state_basis.impurity_orbitals,
-        ground_state_basis.bath_states,
-        block_structure,
-        layout=spin_layout,
-        # The rotation and shell checks are input validation (done where the model is read): a mismatch there
-        # makes the Casimir observables degrade below, it must not abort the report of a finished solve.
-    )
+    # The rotation and shell checks are input validation (done where the model is read): a mismatch there leaves
+    # out the Casimir observables below, it must not abort the report of a finished solve.
+    naming = OrbitalNaming.build(basis.impurity_orbitals, basis.bath_states, block_structure, layout=spin_layout)
     block_structure = naming.block_structure
-    # The effective restrictions are printed in the ground-state-report overview below.
-    effective_restrictions = src.once("restrictions", lambda: get_effective_restrictions(ground_state_basis))
-    n_dets = len(ground_state_basis)
+    impurity_indices = sorted(basis.orbitals.impurity_indices)
+    effective_restrictions = src.once("restrictions", lambda: get_effective_restrictions(basis))
     # The bath-excitation bounds each member's solve observed (None: no bath orbitals), one per member.
-    excitation_bounds = src.part("excitation_bounds", lambda: getattr(ground_state_basis, "excitation_bounds", None))
-    excitation_bound_records = _bounds_records(src, excitation_bounds)
-    # Single-particle density matrices, built distributed (each rank applies c_orb to its
-    # local partition, redistributes, computes local inner products, then Allreduce); the
-    # full rho is returned replicated on every rank. No full-state-vector gather needed.
-    rhos = src.stack(src.part("rhos", lambda: build_density_matrices(ground_state_basis, psis_blk)))
-
-    e_avg = thermal_average_scale_indep(es, es, tau)
+    bounds = _bounds_records(src, src.part("excitation_bounds", lambda: getattr(basis, "excitation_bounds", None)))
+    rhos = src.stack(src.part("rhos", lambda: build_density_matrices(basis, src.psis)))
     thermal_rho = thermal_average_scale_indep(es, rhos, tau)
 
-    # Occupation-weight statistics of the thermal ground state, built distributed
-    # (collective call); returns the dict on rank 0 and None elsewhere.
-    partials = src.part("stats", lambda: gs_statistics_partials(ground_state_basis, psis_blk, es, tau))
-    gs_stats = None
-    if partials[0] is not None:
-        gs_stats = assemble_gs_statistics(
-            partials,
-            src.scales,
-            es,
-            tau,
-            thermal_rho,
-            ground_state_basis.orbitals.impurity_indices,
-            channel_indices_of(ground_state_basis),
-            order=src.order,
-        )
+    gs_stats = _measure_statistics(src, thermal_rho)
+    entanglement = _measure_entanglement(src)
+    casimirs = _measure_casimirs(src, rot_to_spherical, shell_ls)
+    spin = _measure_spin_correlation(src, Hop, thermal_rho, rot_to_spherical, shell_ls, spin_layout)
+    evaluation = _Evaluation(
+        naming=naming,
+        n_dets=len(basis),
+        effective_restrictions=effective_restrictions,
+        excitation_bound_records=bounds,
+        impurity_indices=impurity_indices,
+        e_avg=thermal_average_scale_indep(es, es, tau),
+        rhos=rhos,
+        thermal_rho=thermal_rho,
+        gs_stats=gs_stats,
+        entanglement=entanglement,
+        casimirs=casimirs,
+        spin=spin,
+        chi_spin_zz=_measure_spin_susceptibility(src, spin),
+        diagnostics=_measure_diagnostics(src, Hop, thermal_rho, impurity_indices, spin, block_structure),
+        state_summary=None,
+    )
     if gs_stats is not None:
-        # Record whether the ground-state basis was truncation-capped (None = not capped),
-        # so it lands in the saved statistics JSON alongside the occupation weights.
-        gs_stats["truncation"] = gs_truncation_report
+        gs_stats["truncation"] = gs_truncation_report  # None: the cap did not bind
         gs_stats["convergence"] = gs_convergence_report
-        gs_stats["excitation_bounds"] = excitation_bound_records
+        gs_stats["excitation_bounds"] = bounds
+        gs_stats["entanglement"] = entanglement
         if ensemble is not None:
             gs_stats["charge_sector_ensemble"] = ensemble
-
-    # Many-body impurity-bath entanglement from the impurity RDM (collective call; its
-    # memory guard may skip it, deterministically on every rank). Degrades to None.
     try:
-        # Per member the dense blocks are reduced to small partials at once, so none is kept while drivers run.
-        partials = src.part(
-            "rdm",
-            lambda: entanglement_partials(
-                compute_impurity_rdm(ground_state_basis, psis_blk), src.es, tau, degeneracy_tol=src.degeneracy_tol
-            ),
-        )
-        entanglement = assemble_entanglement(partials, src.scales, src.order, es, tau)
-    except Exception:
-        entanglement = None
-    if gs_stats is not None:
-        gs_stats["entanglement"] = entanglement
-    # The statistics JSON is saved after the remaining observable diagnostics below, so
-    # they can be bundled into the same file.
-
-    # Sorted (original computational) order, matching the convention of block_structure
-    # (local indices over the sorted impurity orbitals) and rot_to_spherical. The
-    # impurity_orbitals dict is grouped (e.g. eg then t2g), so iterating it would slice the
-    # density matrix into a *reordered* basis that no longer matches rot_to_spherical /
-    # block_structure — corrupting the spherical rotation and the Sz / N(Up) split.
-    impurity_indices = sorted(
-        orb
-        for impurity_orbital_blocks in ground_state_basis.impurity_orbitals.values()
-        for block in impurity_orbital_blocks
-        for orb in block
-    )
-    impurity_ix = np.ix_(impurity_indices, impurity_indices)
-    # Impurity S^2 / L^2 / J^2 and <S_imp.S_bath> are two-body observables, so they
-    # need the actual eigenstates rather than the density matrix. They are evaluated
-    # *distributed*: each rank block-applies the operator to its local partition,
-    # redistribute_block realigns it, and manifold_observable_values Allreduces the
-    # small <m|O|n> matrix (so this is a collective call with an identical result on
-    # every rank — no state-vector gather). The L/S/J operators are built in the
-    # spherical basis and rotated to the computational basis via rot_to_spherical
-    # (symmetry-plan Phase 5).
-    mov_comm = src.mov_comm
-    # Every <m|O|n> below is read on the eigenstates' own support, so each apply drops the rest of
-    # O|n> as it is generated. Built here, collectively and unconditionally, once for all of them.
-    support_keep = src.support_keep
-    s_values = l_values = j_values = None
-    s2_thermal = l2_thermal = j2_thermal = None
-    # Whether J is a sharp quantum number across the ground manifold (is_j_sharp); True
-    # (ungated) is the safe default when the Casimirs are unavailable -- there is then no
-    # signal to gate on, and the term/g_J/mu_eff rows already don't print in that case.
-    j_sharp = True
-    # Per-shell S^2/L^2/J^2 (Stage 4 consumes this for the per-shell report table):
-    # partition -> {"l", "s2_thermal", "l2_thermal", "j2_thermal"}. Only populated when
-    # there is more than one shell to distinguish -- a single shell's per-shell values
-    # would just duplicate the totals computed below.
-    shell_casimir = {}
-    l_ops, s_ops, j_ops, per_shell_ops = impurity_casimirs(ground_state_basis, rot_to_spherical, shell_ls)
-    if l_ops is not None:
-        # Evaluation is deterministic and identical on every rank (manifold_observable_values
-        # Allreduces), so a failure raises on all ranks together -> the try/except stays
-        # collective-safe and the report degrades instead of crashing the ground-state solve.
-        try:
-            casimir = {}
-            for name, ops in (("S", s_ops), ("L", l_ops), ("J", j_ops)):
-                op2 = casimir_operator(*ops)
-                vals = src.values("casimir-" + name)(lambda blk, _op=op2: _op.apply_block(blk, 0, support_keep))
-                casimir[name] = (
-                    np.array([casimir_to_quantum_number(v) for v in vals]),
-                    thermal_observable_value(vals, es, tau),
-                )
-            s_values, s2_thermal = casimir["S"]
-            l_values, l2_thermal = casimir["L"]
-            j_values, j2_thermal = casimir["J"]
-            # Without SOC, J is generically not a good quantum number: the ground
-            # manifold can be energy-degenerate while its members' J differ (see
-            # is_j_sharp's docstring). Gate the printed/persisted term/g_J/mu_eff on
-            # this rather than reporting a single J that isn't actually well-defined.
-            j_sharp = is_j_sharp(j_values, es, degeneracy_tol=src.degeneracy_tol)
-        except Exception as exc:
-            if rank == 0 and not src.recording:
-                print(f"S^2/L^2/J^2 not reported: {exc}")
-            s_values = l_values = j_values = None
-            s2_thermal = l2_thermal = j2_thermal = None
-            j_sharp = True
-            shell_casimir = {}
-    # Per-shell Casimirs run whenever there is a per-shell operator to evaluate, not only when the totals exist: a
-    # partial shell has no L/S/J of its own (and so no total), but its complete neighbours still do.
-    multi_shell = shell_ls is not None and len(shell_ls) > 1
-    if per_shell_ops and (multi_shell or len(per_shell_ops) > 1):
-        try:
-            for partition, (shell_l, shell_l_ops, shell_s_ops, shell_j_ops) in per_shell_ops.items():
-                entry = {"l": shell_l}
-                for name, ops in (("s2", shell_s_ops), ("l2", shell_l_ops), ("j2", shell_j_ops)):
-                    op2 = casimir_operator(*ops)
-                    vals = src.values(f"shell-{partition}-{name}")(
-                        lambda blk, _op=op2: _op.apply_block(blk, 0, support_keep)
-                    )
-                    entry[f"{name}_thermal"] = thermal_observable_value(vals, es, tau)
-                shell_casimir[partition] = entry
-        except Exception as exc:
-            if rank == 0 and not src.recording:
-                print(f"per-shell S^2/L^2/J^2 not reported: {exc}")
-            shell_casimir = {}
-    if multi_shell and rank == 0 and not src.recording:
-        for a, l_a in enumerate(shell_ls):
-            if a not in (per_shell_ops or {}):
-                print(f"Shell {a} (l={l_a}): S^2/L^2/J^2 skipped (partial shell: some orbitals are not in the model)")
-    # Kondo impurity-bath spin correlation <S_imp . S_bath>. The (dn, up) pairing is the run's
-    # spin layout (spin_pairs.spin_layout): impurity pairs from the rotated S_+ or the index
-    # convention, bath pairs from the index convention, equal-energy matching or chain position,
-    # whichever makes H conserve S_z. When only S_z is verified (collinear / S_z-only grade) the
-    # transverse (S_+-) parts are flagged and the exact longitudinal correlation is reported
-    # alongside; with no pairing (SOC) it is skipped rather than reported wrong.
-    sisb_values = None
-    sisb_thermal = None
-    sisb_z_values = None
-    sisb_z_thermal = None
-    sisb_z_connected = None
-    sisb_pairing_approx = False
-    pairing_verified = True
-    sisb_pairing_note = None
-    layout = spin_layout
-    sisb_skip_reason = None
-    spin_pairs = None
-    try:
-        n_orb = ground_state_basis.num_spin_orbitals
-        layout = spin_layout
-        if layout is None:
-            layout = src.once(
-                "layout",
-                lambda: resolve_spin_layout(
-                    Hop,
-                    ground_state_basis.impurity_orbitals,
-                    ground_state_basis.bath_states,
-                    rot_to_spherical,
-                    n_orb,
-                    comm=mov_comm,
-                    shell_ls=shell_ls,
-                ),
-            )
-        sisb_pairing_approx = not layout.su2
-        pairing_verified = layout.grade in ("su2", "collinear")
-        sisb_pairing_note = layout.sisb_note()
-        if layout.labelled:
-            spin_pairs = (list(layout.imp_pairs), list(layout.bath_pairs))
-        if spin_pairs is None:
-            sisb_skip_reason = "no (dn, up) pairing of the impurity and bath makes H conserve S_z" + (
-                "; " + "; ".join(layout.rejected) if layout.rejected else ""
-            )
-        else:
-            imp_pairs, bath_pairs = spin_pairs
-            imp_orbs = [o for pair in imp_pairs for o in pair]
-            ops_imp = make_spin_operators(imp_pairs)
-            # S_z of the bath over every labelled orbital: with unequal dn/up chains the pairs are partial
-            # and their S_z would leave out the surplus sites.
-            ops_bath = layout.bath_spin_operators(imp_orbs)
-            sisb_op = spin_correlation_operator(ops_imp, ops_bath)
-            sisb_raw = src.values("sisb")(lambda blk: sisb_op.apply_block(blk, 0, support_keep))
-            sisb_values = np.real(sisb_raw)
-            sisb_thermal = thermal_observable_value(sisb_raw, es, tau)
-            if sisb_pairing_approx:
-                # Longitudinal part <Sz_imp Sz_bath>: exact under the collinear check (needs only
-                # the verified spin labels), reported next to the pairing-dependent full value,
-                # plus its connected form against the thermal single-particle polarizations.
-                sisb_z_op = spin_correlation_operator(ops_imp, ops_bath, z_only=True)
-                sisb_z_raw = src.values("sisb-z")(lambda blk: sisb_z_op.apply_block(blk, 0, support_keep))
-                sisb_z_values = np.real(sisb_z_raw)
-                sisb_z_thermal = np.real(thermal_observable_value(sisb_z_raw, es, tau))
-                sz_imp = get_Sz_from_rho_pairs(thermal_rho, imp_pairs)
-                sz_bath = layout.sz_from_rho(thermal_rho, [o for o, _ in layout.two_sz if o not in set(imp_orbs)])
-                sisb_z_connected = sisb_z_thermal - sz_imp * sz_bath
-    except Exception as exc:
-        # Deterministic + identical on every rank (collective Allreduce inside), so this raises
-        # on all ranks together and stays collective-safe.
-        sisb_values = None
-        sisb_thermal = None
-        sisb_z_values = None
-        sisb_z_thermal = None
-        sisb_z_connected = None
-        sisb_pairing_approx = False
-        spin_pairs = None
-        sisb_skip_reason = f"spin-correlation evaluation failed: {exc}"
-
-    # Longitudinal spin susceptibility (Curie term of the retained manifolds): only where S_z commutes with H,
-    # i.e. a verified spin layout. Built on the manifold matrices of S_z, so it is the Curie law and not a
-    # pure-state variance. Collective and deterministic; its own degrade guard.
-    chi_spin_zz = None
-    if spin_pairs is not None:
-        try:
-            sz_op = make_spin_operators(spin_pairs[0])[2]
-            sz_diag, sz_col2 = src.curie("sz-imp")(lambda blk: sz_op.apply_block(blk, 0, support_keep))
-            chi_spin_zz = spin_curie_susceptibility(es, tau, sz_diag, sz_col2)
-        except Exception as exc:
-            print(f"WARNING: chi_spin_zz not evaluated ({type(exc).__name__}: {exc})", file=sys.stderr)
-            chi_spin_zz = None
-
-    # Correlation-strength, screening and energy-decomposition diagnostics. Collective
-    # (manifold_observable_values Allreduces inside) and deterministic on identical inputs,
-    # so every rank takes the same path — same degrade-to-warning pattern as above.
-    corr_diagnostics = None
-    screening_diagnostics = None
-    energy_decomposition = None
-    diagnostics_skip_reason = None
-    try:
-        h1 = src.once("h1", lambda: extract_tensors(Hop, n_orb=ground_state_basis.num_spin_orbitals, two_body=False)[0])
-        energy_decomposition = compute_energy_decomposition(thermal_rho, h1, impurity_indices, e_avg)
-        if spin_pairs is not None:
-            imp_pairs, bath_pairs = spin_pairs
-            corr_diagnostics = compute_correlation_diagnostics(
-                psis_blk,
-                es,
-                tau,
-                thermal_rho,
-                imp_pairs,
-                keep=support_keep,
-                values=src.values("correlation"),
-                pairing_verified=pairing_verified,
-            )
-            # Impurity channels grouped like the N(...) columns (equivalent-block groups),
-            # using the same orbital-group labels (e.g. "group 1") as the printed report, not
-            # the raw block indices (which are positions in block_structure.blocks, not
-            # orbital indices, and name nothing the rest of the run refers to).
-            # Block orbitals are positions into the sorted impurity list; map them back to global spin-orbital indices.
-            equivalent_blocks = get_equivalent_blocks(block_structure)
-            block_labels, _ = block_group_labels(
-                equivalent_blocks, block_structure, ground_state_basis.impurity_orbitals
-            )
-            imp_groups = {}
-            for blocks, label in zip(equivalent_blocks, block_labels):
-                group_orbs = {impurity_indices[orb] for b in blocks for orb in block_structure.blocks[b]}
-                in_group = [p for p in imp_pairs if p[0] in group_orbs and p[1] in group_orbs]
-                if in_group:
-                    imp_groups[label] = in_group
-            if len(imp_groups) < 2:
-                imp_groups = None  # a single channel equals the total <S_imp.S_bath>; skip
-            screening_diagnostics = compute_screening_diagnostics(
-                psis_blk,
-                es,
-                tau,
-                thermal_rho,
-                imp_pairs,
-                bath_pairs,
-                h1,
-                imp_groups=imp_groups,
-                z_only=sisb_pairing_approx,
-                keep=support_keep,
-                values=src.values("screening"),
-            )
-        else:
-            diagnostics_skip_reason = "no validated spin pairing (see the <S_imp.S_bath> message)"
-    except Exception as exc:
-        corr_diagnostics = None
-        screening_diagnostics = None
-        energy_decomposition = None
-        diagnostics_skip_reason = f"evaluation failed: {exc}"
-
-    # Bundle the observable diagnostics into the statistics dict (rank 0) and save the
-    # JSON only now, so ground_state_statistics.json carries the complete report.
-    full_impurity_ix = np.ix_(np.arange(len(rhos)), impurity_indices, impurity_indices)
-    try:
-        state_summary = compute_state_summary(
-            rhos[full_impurity_ix],
+        evaluation.state_summary = compute_state_summary(
+            evaluation.impurity_rhos,
             es,
             rot_to_spherical,
-            s_values,
-            l_values,
-            j_values,
+            casimirs.s_values,
+            casimirs.l_values,
+            casimirs.j_values,
             entanglement,
-            impurity_orbitals=ground_state_basis.impurity_orbitals,
+            impurity_orbitals=basis.impurity_orbitals,
             shell_ls=shell_ls,
         )
     except Exception as exc:
-        state_summary = None
-        if rank == 0 and not src.recording:
+        if src.on_root and not src.recording:
             print(f"per-state summary not reported: {exc}")
-    return SimpleNamespace(
-        naming=naming,
-        corr_diagnostics=corr_diagnostics,
-        diagnostics_skip_reason=diagnostics_skip_reason,
-        e_avg=e_avg,
-        effective_restrictions=effective_restrictions,
-        energy_decomposition=energy_decomposition,
-        excitation_bound_records=excitation_bound_records,
-        entanglement=entanglement,
-        full_impurity_ix=full_impurity_ix,
-        gs_stats=gs_stats,
-        impurity_indices=impurity_indices,
-        impurity_ix=impurity_ix,
-        j_sharp=j_sharp,
-        j2_thermal=j2_thermal,
-        j_values=j_values,
-        l2_thermal=l2_thermal,
-        l_values=l_values,
-        layout=layout,
-        n_dets=n_dets,
-        rhos=rhos,
-        s2_thermal=s2_thermal,
-        s_values=s_values,
-        screening_diagnostics=screening_diagnostics,
-        shell_casimir=shell_casimir,
-        sisb_pairing_approx=sisb_pairing_approx,
-        sisb_pairing_note=sisb_pairing_note,
-        sisb_skip_reason=sisb_skip_reason,
-        sisb_thermal=sisb_thermal,
-        sisb_values=sisb_values,
-        sisb_z_connected=sisb_z_connected,
-        sisb_z_thermal=sisb_z_thermal,
-        sisb_z_values=sisb_z_values,
-        state_summary=state_summary,
-        chi_spin_zz=chi_spin_zz,
-        thermal_rho=thermal_rho,
-    )
+    return evaluation
 
 
 def _assemble(R, src, magnetic, ensemble, gs_convergence_report):
@@ -1009,28 +1000,28 @@ def _assemble(R, src, magnetic, ensemble, gs_convergence_report):
             R.n_dets,
             degeneracy_tol=src.degeneracy_tol,
             naming=R.naming,
-            layout=R.layout,
+            layout=R.spin.layout,
             two_sz=two_sz,
             sectors=sectors,
-            s_values=R.s_values,
-            l_values=R.l_values,
-            j_values=R.j_values,
-            sisb_values=R.sisb_values,
-            sisb_z_values=R.sisb_z_values,
+            s_values=R.casimirs.s_values,
+            l_values=R.casimirs.l_values,
+            j_values=R.casimirs.j_values,
+            sisb_values=R.spin.values,
+            sisb_z_values=R.spin.z_values,
             manifold_entropy=None if R.entanglement is None else R.entanglement.get("manifold_entropy"),
             thermal={
                 "e_avg": R.e_avg,
-                "s2": R.s2_thermal,
-                "l2": R.l2_thermal,
-                "j2": R.j2_thermal,
-                "sisb": None if R.sisb_thermal is None else float(np.real(R.sisb_thermal)),
-                "sisb_z": R.sisb_z_thermal,
+                "s2": R.casimirs.s2_thermal,
+                "l2": R.casimirs.l2_thermal,
+                "j2": R.casimirs.j2_thermal,
+                "sisb": None if R.spin.thermal is None else float(np.real(R.spin.thermal)),
+                "sisb_z": R.spin.z_thermal,
                 "chi_spin_zz": None if R.chi_spin_zz is None else R.chi_spin_zz["chi_spin_zz"],
             },
             magnetic=magnetic,
-            correlation=R.corr_diagnostics,
-            screening=R.screening_diagnostics,
-            energy_decomposition=R.energy_decomposition,
+            correlation=R.diagnostics.correlation,
+            screening=R.diagnostics.screening,
+            energy_decomposition=R.diagnostics.energy_decomposition,
             excitation_bounds=R.excitation_bound_records,
             convergence=gs_convergence_report,
             ensemble=ensemble,
@@ -1060,11 +1051,231 @@ def _restriction_label(indices, naming):
     return ranges
 
 
+def _magnetic_summary(R, src, rot_to_spherical, shell_ls):
+    """The magnetic moments of the thermal state; ``None``, with a message, when they cannot be computed."""
+    try:
+        return compute_magnetic_summary(
+            R.impurity_rho,
+            rot_to_spherical,
+            R.casimirs.s2_thermal,
+            R.casimirs.l2_thermal,
+            R.casimirs.j2_thermal,
+            impurity_orbitals=src.basis.impurity_orbitals,
+            j_sharp=R.casimirs.j_sharp,
+            shell_ls=shell_ls,
+        )
+    except Exception as exc:
+        if src.on_root:
+            print(f"magnetic summary not reported: {exc}")
+        return None
+
+
+def _observables_record(R, magnetic):
+    """What the JSON file says about the observables."""
+    spin = R.spin
+    return {
+        "magnetic": magnetic,
+        "per_state": R.state_summary,
+        "sisb": {
+            "thermal": None if spin.thermal is None else float(np.real(spin.thermal)),
+            "z_thermal": spin.z_thermal,
+            "z_connected": spin.z_connected,
+            "pairing_approx": spin.approximate,
+            "skip_reason": spin.skip_reason,
+            "spin_layout": None if spin.layout is None else asdict(spin.layout),
+        },
+        "correlation": R.diagnostics.correlation,
+        "screening": R.diagnostics.screening,
+        "energy_decomposition": R.diagnostics.energy_decomposition,
+        "chi_spin_zz": R.chi_spin_zz,
+    }
+
+
+def _summary_lines(R, files):
+    """The compact summary (``-v``, and the start of the text file)."""
+    statistics = R.gs_stats or {}
+    rows = statistics.get("thermal_config_weights", {}).get("rows", [])
+    try:
+        return render_summary(
+            R.report,
+            diag=np.real(np.diag(R.thermal_rho)),
+            configurations=[(tuple(row["config"]), row["fraction"]) for row in rows],
+            one_body_entropy=statistics.get("one_body_entropy"),
+            unit=files.unit,
+            files=(files.text, files.json) if (files.text or files.json) else None,
+        )
+    except Exception as exc:
+        return [f"[warning] ground-state summary incomplete (GS still returned): {exc}"]
+
+
+def _print_terse_record(R, src, gs_convergence_report, ensemble):
+    """The few lines of a run that prints no summary."""
+    occupation = getattr(src.basis, "ground_state_occupation", None)
+    occupied = f"; ground-state impurity occupation: {sum(occupation.values())}" if occupation else ""
+    print(f"E0 = {np.min(src.es):.6f}   retained states = {len(src.es)}   tau = {src.tau:.4g}")
+    print(f"{R.n_dets:,} Slater determinants{occupied}")
+    for rec in R.excitation_bound_records:
+        tag = "" if rec["n_imp"] is None or len(R.excitation_bound_records) == 1 else f"N_imp = {rec['n_imp']}: "
+        print(
+            f"{tag}effective bath-excitation bounds (max over the GS basis; excited bases run at +1): "
+            f"holes <= {rec['max_holes']}, electrons <= {rec['max_electrons']}, total <= {rec['max_total']}"
+            + (" [cap-bound]" if rec["cap_bound"] else "")
+        )
+    print(convergence_summary(gs_convergence_report))
+    if ensemble is not None:
+        interval = ensemble.get("n_imp_interval")
+        print(
+            "charge-sector ensemble: "
+            + ", ".join(f"N_imp = {m['total']} (weight {m['weight']:.4f})" for m in ensemble["members"])
+            + f"; error bar on <N_imp> {ensemble['error_bar']:.3g} e"
+            + (f"; <N_imp> in [{interval[0]:.4f}, {interval[1]:.4f}]" if interval else "")
+        )
+
+
+def _print_overview(R, basis):
+    """What was solved: the impurity, the occupation ranges the basis reached and the block structure."""
+    report_banner("Ground-state report")
+    print(f"impurity spin-orbitals: {R.impurity_indices}")
+    # Range-compressed: a bath set spans ~90 spin-orbitals, and spelled out in full the
+    # index list is all one sees of a line whose point is the occupation window at its end.
+    print("Effective GS restrictions (observed electron count per orbital set):")
+    for indices, occupations in R.effective_restrictions.items():
+        print(f"  {_restriction_label(indices, R.naming)} : {occupations[0]}-{occupations[1]}")
+    if R.excitation_bound_records:
+        print("Effective bath-excitation bounds (valence holes / conduction electrons / total):")
+        for rec in R.excitation_bound_records:
+            n_imp = "" if rec["n_imp"] is None else f"N_imp = {rec['n_imp']} : "
+            print(
+                f"  {n_imp}valence holes {rec['max_holes']} -> {rec['max_holes'] + 1} | "
+                f"conduction electrons {rec['max_electrons']} -> {rec['max_electrons'] + 1} | "
+                f"total {rec['max_total']} -> {rec['max_total'] + 1}" + ("  [cap-bound]" if rec["cap_bound"] else "")
+            )
+    block_structure = R.naming.block_structure
+    print(f"Block structure: {block_structure_summary(block_structure)}")
+    print_impurity_orbital_groups(get_equivalent_blocks(block_structure), block_structure, basis.impurity_orbitals)
+
+
+def _extra_thermal_groups(R):
+    """The rows below the thermal expectation values: the parts of the energy and the spin susceptibility."""
+    groups = []
+    energies, chi = R.diagnostics.energy_decomposition, R.chi_spin_zz
+    if energies is not None:
+        rows = [
+            ("<H_1body>", energies["e_one_body"], ""),
+            ("<H_imp,1b>", energies["e_imp_1b"], ""),
+            ("<H_bath>", energies["e_bath"], ""),
+            ("<E_hyb>", energies["e_hyb"], ""),
+            ("<H_Coulomb>", energies["e_coulomb"], "(= <E> - <H_1body>)"),
+        ]
+        groups.append(("Energy decomposition", rows))
+    if chi is not None:
+        note = f"Curie term of the retained manifolds only (no Van Vleck part); tau = {chi['tau']:.4g}"
+        rows = [("chi_spin_zz", chi["chi_spin_zz"], "((<Sz^2> - <Sz>^2)/tau)"), ("note", None, note)]
+        groups.append(("Spin susceptibility", rows))
+    return groups or None
+
+
+def _print_expectation_sections(R, src, rot_to_spherical, shell_ls):
+    """The thermal expectation values, then the eigenstates one by one."""
+    casimirs, spin, block_structure = R.casimirs, R.spin, R.naming.block_structure
+    impurity_orbitals = src.basis.impurity_orbitals
+    report_rule("Thermal expectation values")
+    print_thermal_expectation_values(
+        R.impurity_rho,
+        R.e_avg,
+        rot_to_spherical,
+        block_structure,
+        s_thermal=casimirs.s2_thermal,
+        l_thermal=casimirs.l2_thermal,
+        j_thermal=casimirs.j2_thermal,
+        sisb_thermal=spin.thermal,
+        sisb_z_thermal=spin.z_thermal,
+        sisb_z_connected=spin.z_connected,
+        sisb_pairing_note=spin.note,
+        spin_pairing=None if spin.layout is None else spin.layout.pairs_source(),
+        extra_groups=_extra_thermal_groups(R),
+        impurity_orbitals=impurity_orbitals,
+        shell_casimir=casimirs.per_shell,
+        j_sharp=casimirs.j_sharp,
+        shell_ls=shell_ls,
+    )
+    report_rule("Eigenstates")
+    print_expectation_values(
+        R.impurity_rhos,
+        src.es,
+        rot_to_spherical,
+        block_structure,
+        s_values=casimirs.s_values,
+        l_values=casimirs.l_values,
+        j_values=casimirs.j_values,
+        sisb_values=spin.values,
+        sisb_z_values=spin.z_values,
+        impurity_orbitals=impurity_orbitals,
+        shell_ls=shell_ls,
+    )
+    if R.state_summary is not None:
+        print_state_summary(R.state_summary)
+        print()
+    if spin.skip_reason is not None:
+        print(f"<S_imp.S_bath> not reported: {spin.skip_reason}")
+
+
+def _print_diagnostic_sections(R):
+    if R.diagnostics.correlation is not None:
+        report_rule("Correlation strength")
+        print_correlation_diagnostics(R.diagnostics.correlation)
+    if R.diagnostics.screening is not None:
+        report_rule("Screening")
+        print_screening_diagnostics(R.diagnostics.screening)
+    if R.diagnostics.skip_reason is not None:
+        print(f"correlation/screening diagnostics not reported: {R.diagnostics.skip_reason}")
+
+
+def _print_density_matrices(thermal_rho, basis, detailed):
+    """The thermal density matrix of the impurity and of the bath, one orbital block at a time."""
+    report_rule("Density matrices")
+    print("Ground state impurity / bath density matrices:")
+    valence, conduction = basis.bath_states
+    for i, impurity_blocks in basis.impurity_orbitals.items():
+        print(f"orbital set {i}:")
+        for k, (imp_orbs, val_orbs, con_orbs) in enumerate(zip(impurity_blocks, valence[i], conduction[i])):
+            print(
+                f"Block {k}: impurity {format_index_ranges(imp_orbs)}, "
+                f"valence {format_index_ranges(val_orbs)}, conduction {format_index_ranges(con_orbs)}"
+            )
+            matrix_print(thermal_rho[np.ix_(imp_orbs, imp_orbs)], "Impurity density matrix:", n_prec=5)
+            bath_rho = thermal_rho[np.ix_(val_orbs + con_orbs, val_orbs + con_orbs)]
+            if detailed:
+                matrix_print(bath_rho, "Bath density matrix:", n_prec=5)
+            else:
+                print_density_matrix_summary(bath_rho, "Bath density matrix (summary):")
+        print("", flush=detailed)
+    print()
+
+
+def _full_report(R, src, rot_to_spherical, verbose, shell_ls):
+    """The text of the full report. Rank 0 only, and no collective is called.
+
+    The ground state is finished by now, so an error here cuts the text short, with a warning, and never the run."""
+    text = io.StringIO()
+    with contextlib.redirect_stdout(text):
+        try:
+            _print_overview(R, src.basis)
+            _print_expectation_sections(R, src, rot_to_spherical, shell_ls)
+            _print_diagnostic_sections(R)
+            if R.gs_stats is not None:
+                report_rule("Configurations & entanglement")
+                print_gs_statistics(R.gs_stats, verbose=2 if verbose >= V_DETAIL else 1)
+                _print_density_matrices(R.thermal_rho, src.basis, detailed=verbose >= V_DETAIL)
+        except Exception as exc:
+            print(f"[warning] ground-state observable report incomplete (GS still returned): {exc}")
+    return text.getvalue()
+
+
 def _present(
     R,
     src,
     rot_to_spherical,
-    block_structure,
     verbose,
     stats_path,
     gs_convergence_report,
@@ -1077,296 +1288,55 @@ def _present(
     ``partial`` (a header line) marks a report over the members that finished before a failure: it is
     printed first and the statistics JSON is not written, so a partial file is never mistaken for a result.
     """
-    ground_state_basis, es, tau = src.basis, src.es, src.tau
     files = ReportFiles.coerce(stats_path)
-    comm = ground_state_basis.comm
-    rank = comm.rank if comm is not None else 0
-    block_structure = R.naming.block_structure
-    report = Reporter(verbose, rank)
-    corr_diagnostics = R.corr_diagnostics
-    diagnostics_skip_reason = R.diagnostics_skip_reason
-    e_avg = R.e_avg
-    effective_restrictions = R.effective_restrictions
-    energy_decomposition = R.energy_decomposition
-    excitation_bound_records = R.excitation_bound_records
-    full_impurity_ix = R.full_impurity_ix
-    gs_stats = R.gs_stats
-    impurity_indices = R.impurity_indices
-    impurity_ix = R.impurity_ix
-    j_sharp = R.j_sharp
-    j2_thermal = R.j2_thermal
-    j_values = R.j_values
-    l2_thermal = R.l2_thermal
-    l_values = R.l_values
-    layout = R.layout
-    n_dets = R.n_dets
-    rhos = R.rhos
-    s2_thermal = R.s2_thermal
-    s_values = R.s_values
-    screening_diagnostics = R.screening_diagnostics
-    shell_casimir = R.shell_casimir
-    sisb_pairing_approx = R.sisb_pairing_approx
-    sisb_pairing_note = R.sisb_pairing_note
-    sisb_skip_reason = R.sisb_skip_reason
-    sisb_thermal = R.sisb_thermal
-    sisb_values = R.sisb_values
-    sisb_z_connected = R.sisb_z_connected
-    sisb_z_thermal = R.sisb_z_thermal
-    sisb_z_values = R.sisb_z_values
-    state_summary = R.state_summary
-    chi_spin_zz = R.chi_spin_zz
-    thermal_rho = R.thermal_rho
-    if partial and rank == 0:
+    on_rank0, gs_stats = src.on_root, R.gs_stats
+    if partial and on_rank0:
         print(partial, flush=True)
+    magnetic = None
     if gs_stats is not None:
-        try:
-            magnetic_summary = compute_magnetic_summary(
-                thermal_rho[impurity_ix],
-                rot_to_spherical,
-                s2_thermal,
-                l2_thermal,
-                j2_thermal,
-                impurity_orbitals=ground_state_basis.impurity_orbitals,
-                j_sharp=j_sharp,
-                shell_ls=shell_ls,
-            )
-        except Exception as exc:
-            magnetic_summary = None
-            if rank == 0:
-                print(f"magnetic summary not reported: {exc}")
-        gs_stats["observables"] = {
-            "magnetic": magnetic_summary,
-            "per_state": state_summary,
-            "sisb": {
-                "thermal": None if sisb_thermal is None else float(np.real(sisb_thermal)),
-                "z_thermal": sisb_z_thermal,
-                "z_connected": sisb_z_connected,
-                "pairing_approx": sisb_pairing_approx,
-                "skip_reason": sisb_skip_reason,
-                "spin_layout": None if layout is None else asdict(layout),
-            },
-            "correlation": corr_diagnostics,
-            "screening": screening_diagnostics,
-            "energy_decomposition": energy_decomposition,
-            "chi_spin_zz": chi_spin_zz,
-        }
-    R.report = _assemble(R, src, magnetic_summary if gs_stats is not None else None, ensemble, gs_convergence_report)
+        magnetic = _magnetic_summary(R, src, rot_to_spherical, shell_ls)
+        gs_stats["observables"] = _observables_record(R, magnetic)
+    R.report = _assemble(R, src, magnetic, ensemble, gs_convergence_report)
     if gs_stats is not None and R.report is not None:
         gs_stats["report"] = R.report.to_json()
-    summary_only = verbose == V_SUMMARY
+
     want_text = files.text is not None and not partial
-    summary_lines = []
-    if rank == 0 and (summary_only or want_text) and R.report is not None:
-        diag = np.real(np.diag(thermal_rho)) if thermal_rho is not None else None
-        stats_ = gs_stats or {}
-        configs = [
-            (tuple(r["config"]), r["fraction"]) for r in stats_.get("thermal_config_weights", {}).get("rows", [])
-        ]
-        try:
-            summary_lines = render_summary(
-                R.report,
-                diag=diag,
-                configurations=configs,
-                one_body_entropy=stats_.get("one_body_entropy"),
-                unit=files.unit,
-                files=(files.text, files.json) if (files.text or files.json) else None,
-            )
-        except Exception as exc:
-            summary_lines = [f"[warning] ground-state summary incomplete (GS still returned): {exc}"]
-    if rank == 0 and summary_only and R.report is not None:
-        # -v: the compact summary stands in for the terse record and the full report (which -vv prints).
-        for line in summary_lines:
-            print(line)
+    summary_only = verbose == V_SUMMARY and R.report is not None
+    in_full = verbose >= V_DETAIL
+    summary, full = [], ""
+    if on_rank0:
+        if R.report is not None and (summary_only or want_text):
+            summary = _summary_lines(R, files)
+        if summary_only:
+            print(*summary, sep="\n")
+        else:
+            _print_terse_record(R, src, gs_convergence_report, ensemble)
         for reason in degraded_warnings(gs_convergence_report):
+            if not summary_only:  # stdout too: RSPt redirects only stdout to the file the user reads
+                print(f"WARNING: {reason}", flush=True)
             print(f"WARNING: {reason}", file=sys.stderr, flush=True)
-    elif rank == 0:
-        # Terse run record: shown at V_RESULT and V_DETAIL+, independent of the full report below.
-        gs_occ = getattr(ground_state_basis, "ground_state_occupation", None)
-        occ_str = f"; ground-state impurity occupation: {sum(gs_occ.values())}" if gs_occ else ""
-        print(f"E0 = {np.min(es):.6f}   retained states = {len(es)}   tau = {tau:.4g}")
-        print(f"{n_dets:,} Slater determinants{occ_str}")
-        for rec in excitation_bound_records:
-            tag = "" if rec["n_imp"] is None or len(excitation_bound_records) == 1 else f"N_imp = {rec['n_imp']}: "
-            print(
-                f"{tag}effective bath-excitation bounds (max over the GS basis; excited bases run at +1): "
-                f"holes <= {rec['max_holes']}, electrons <= {rec['max_electrons']}, total <= {rec['max_total']}"
-                + (" [cap-bound]" if rec["cap_bound"] else "")
-            )
-        print(convergence_summary(gs_convergence_report))
-        if ensemble is not None:
-            print(
-                "charge-sector ensemble: "
-                + ", ".join(f"N_imp = {m['total']} (weight {m['weight']:.4f})" for m in ensemble["members"])
-                + f"; error bar on <N_imp> {ensemble['error_bar']:.3g} e"
-                + (
-                    f"; <N_imp> in [{ensemble['n_imp_interval'][0]:.4f}, {ensemble['n_imp_interval'][1]:.4f}]"
-                    if ensemble.get("n_imp_interval")
-                    else ""
-                )
-            )
-        for reason in degraded_warnings(gs_convergence_report):
-            # stdout too: RSPt redirects only stdout to the file the user reads.
-            print(f"WARNING: {reason}", flush=True)
-            print(f"WARNING: {reason}", file=sys.stderr, flush=True)
-        if not report.enabled(V_DETAIL):
+        if not summary_only and not in_full:
             note = f"; saved to {files.text or files.json}" if (files.text or files.json) else ""
             print(f"(full report: -vv{note})")
-    echo_full = report.enabled(V_DETAIL)
-    full_buffer = io.StringIO()
-    if echo_full or (rank == 0 and want_text):
-        _stdout = sys.stdout
-        sys.stdout = full_buffer
-        # The ground state is fully computed by here; formatting/printing the observable report
-        # must never crash the solve. Any failure degrades to a warning and still returns the GS.
-        # Rank-0-only (report.enabled already checks rank == 0; no collectives inside), so the
-        # guard cannot desync an MPI run.
-        try:
-            report_banner("Ground-state report")
-            print(f"impurity spin-orbitals: {impurity_indices}")
-            # Range-compressed: a bath set spans ~90 spin-orbitals, and spelled out in full the
-            # index list is all one sees of a line whose point is the occupation window at its end.
-            print("Effective GS restrictions (observed electron count per orbital set):")
-            for indices, occupations in effective_restrictions.items():
-                print(f"  {_restriction_label(indices, R.naming)} : {occupations[0]}-{occupations[1]}")
-            if excitation_bound_records:
-                print("Effective bath-excitation bounds (valence holes / conduction electrons / total):")
-                for rec in excitation_bound_records:
-                    n_imp = "" if rec["n_imp"] is None else f"N_imp = {rec['n_imp']} : "
-                    print(
-                        f"  {n_imp}valence holes {rec['max_holes']} -> {rec['max_holes'] + 1} | "
-                        f"conduction electrons {rec['max_electrons']} -> {rec['max_electrons'] + 1} | "
-                        f"total {rec['max_total']} -> {rec['max_total'] + 1}"
-                        + ("  [cap-bound]" if rec["cap_bound"] else "")
-                    )
-            print(f"Block structure: {block_structure_summary(block_structure)}")
-            print_impurity_orbital_groups(
-                get_equivalent_blocks(block_structure), block_structure, ground_state_basis.impurity_orbitals
-            )
-
-            report_rule("Thermal expectation values")
-            extra_groups = []
-            if energy_decomposition is not None:
-                extra_groups.append(
-                    (
-                        "Energy decomposition",
-                        [
-                            ("<H_1body>", energy_decomposition["e_one_body"], ""),
-                            ("<H_imp,1b>", energy_decomposition["e_imp_1b"], ""),
-                            ("<H_bath>", energy_decomposition["e_bath"], ""),
-                            ("<E_hyb>", energy_decomposition["e_hyb"], ""),
-                            ("<H_Coulomb>", energy_decomposition["e_coulomb"], "(= <E> - <H_1body>)"),
-                        ],
-                    )
-                )
-            if chi_spin_zz is not None:
-                extra_groups.append(
-                    (
-                        "Spin susceptibility",
-                        [
-                            ("chi_spin_zz", chi_spin_zz["chi_spin_zz"], "((<Sz^2> - <Sz>^2)/tau)"),
-                            (
-                                "note",
-                                None,
-                                f"Curie term of the retained manifolds only (no Van Vleck part); tau = {chi_spin_zz['tau']:.4g}",  # noqa: E501
-                            ),
-                        ],
-                    )
-                )
-            print_thermal_expectation_values(
-                thermal_rho[impurity_ix],
-                e_avg,
-                rot_to_spherical,
-                block_structure,
-                s_thermal=s2_thermal,
-                l_thermal=l2_thermal,
-                j_thermal=j2_thermal,
-                sisb_thermal=sisb_thermal,
-                sisb_z_thermal=sisb_z_thermal,
-                sisb_z_connected=sisb_z_connected,
-                sisb_pairing_note=sisb_pairing_note,
-                spin_pairing=None if layout is None else layout.pairs_source(),
-                extra_groups=extra_groups or None,
-                impurity_orbitals=ground_state_basis.impurity_orbitals,
-                shell_casimir=shell_casimir,
-                j_sharp=j_sharp,
-                shell_ls=shell_ls,
-            )
-            report_rule("Eigenstates")
-            print_expectation_values(
-                rhos[full_impurity_ix],
-                es,
-                rot_to_spherical,
-                block_structure,
-                s_values=s_values,
-                l_values=l_values,
-                j_values=j_values,
-                sisb_values=sisb_values,
-                sisb_z_values=sisb_z_values,
-                impurity_orbitals=ground_state_basis.impurity_orbitals,
-                shell_ls=shell_ls,
-            )
-            if state_summary is not None:
-                print_state_summary(state_summary)
-                print()
-            if sisb_skip_reason is not None:
-                print(f"<S_imp.S_bath> not reported: {sisb_skip_reason}")
-            if corr_diagnostics is not None:
-                report_rule("Correlation strength")
-                print_correlation_diagnostics(corr_diagnostics)
-            if screening_diagnostics is not None:
-                report_rule("Screening")
-                print_screening_diagnostics(screening_diagnostics)
-            if diagnostics_skip_reason is not None:
-                print(f"correlation/screening diagnostics not reported: {diagnostics_skip_reason}")
-            if gs_stats is not None:
-                report_rule("Configurations & entanglement")
-                print_gs_statistics(gs_stats, verbose=2 if verbose >= V_DETAIL else 1)
-                report_rule("Density matrices")
-                print("Ground state impurity / bath density matrices:")
-                valence_bath_states, conduction_bath_states = ground_state_basis.bath_states
-                for i in ground_state_basis.impurity_orbitals.keys():
-                    print(f"orbital set {i}:")
-                    impurity_orbital_blocks = ground_state_basis.impurity_orbitals[i]
-                    valence_bath_orbital_blocks = valence_bath_states[i]
-                    conduction_bath_orbital_blocks = conduction_bath_states[i]
-                    for block_i, (imp_orbs, val_orbs, con_orbs) in enumerate(
-                        zip(impurity_orbital_blocks, valence_bath_orbital_blocks, conduction_bath_orbital_blocks)
-                    ):
-                        print(
-                            f"Block {block_i}: impurity {format_index_ranges(imp_orbs)}, "
-                            f"valence {format_index_ranges(val_orbs)}, conduction {format_index_ranges(con_orbs)}"
-                        )
-                        impurity_ix = np.ix_(imp_orbs, imp_orbs)
-                        bath_ix = np.ix_(val_orbs + con_orbs, val_orbs + con_orbs)
-                        matrix_print(thermal_rho[impurity_ix], "Impurity density matrix:", n_prec=5)
-                        if verbose >= V_DETAIL:
-                            matrix_print(thermal_rho[bath_ix], "Bath density matrix:", n_prec=5)
-                        else:
-                            print_density_matrix_summary(thermal_rho[bath_ix], "Bath density matrix (summary):")
-                    print("", flush=verbose >= V_DETAIL)
-                print()
-        except Exception as exc:
-            print(f"[warning] ground-state observable report incomplete (GS still returned): {exc}")
-        finally:
-            sys.stdout = _stdout
-        if echo_full:
-            sys.stdout.write(full_buffer.getvalue())
-            sys.stdout.flush()
+        if in_full or want_text:
+            full = _full_report(R, src, rot_to_spherical, verbose, shell_ls)
+        if in_full:
+            print(full, end="", flush=True)
     if (files.text is not None or files.json is not None) and not partial:
         # Collective, so gated on replicated state only (the file names): a failed write on rank 0 (an
         # unserialisable value, a full disk, a missing directory) is raised on every rank; a rank-0-only raise
         # left the others in the next collective (the GS8 numpy-bool hang).
         def _write():
-            if rank != 0:
+            if not on_rank0:
                 return False
             if files.text is not None:
                 with open(files.text, "w") as fh:
-                    fh.write("\n".join(summary_lines) + "\n\n" + full_buffer.getvalue())
+                    fh.write("\n".join(summary) + "\n\n" + full)
             if files.json is not None and gs_stats is not None:
                 save_gs_statistics(gs_stats, files.json)
             return True
 
-        on_root(comm if ground_state_basis.is_distributed else None, _write)
+        on_root(src.basis.comm if src.basis.is_distributed else None, _write)
     return R
 
 
@@ -1377,9 +1347,9 @@ def _info(R, gs_truncation_report, gs_convergence_report):
         "truncation": gs_truncation_report,
         "convergence": gs_convergence_report,
         "excitation_bounds": R.excitation_bound_records,
-        "correlation_diagnostics": R.corr_diagnostics,
-        "screening_diagnostics": R.screening_diagnostics,
-        "energy_decomposition": R.energy_decomposition,
+        "correlation_diagnostics": R.diagnostics.correlation,
+        "screening_diagnostics": R.diagnostics.screening,
+        "energy_decomposition": R.diagnostics.energy_decomposition,
         "chi_spin_zz": R.chi_spin_zz,
         "report": getattr(R, "report", None),
     }
@@ -1468,7 +1438,6 @@ def finalize_members(
         R,
         src,
         rot_to_spherical,
-        block_structure,
         verbose,
         stats_path,
         gs_convergence_report,
