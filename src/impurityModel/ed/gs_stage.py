@@ -60,7 +60,7 @@ class GroundStateSpec:
     chain_restrict, dense_cutoff, use_hf_seed, e_pt2_tol, de2_min :
         As in :func:`~impurityModel.ed.groundstate.solve_sector`.
     truncation_threshold : int, float, CapPolicy or None
-        The determinant cap, or the caller-resolved policy (P10).
+        The determinant cap, or the caller-resolved policy.
     cost_budget, restriction_slater_weight_min :
         Inputs of :func:`~impurityModel.ed.basis_restrictions.build_weighted_restrictions`.
     """

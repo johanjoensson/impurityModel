@@ -630,7 +630,7 @@ shrink it: the occupation restrictions (§1.4), the growth rule and the determin
 |---|---|---|
 | `gf_tol`, `gf_real_tol` | convergence of the recurrence (§3.3) | relative change of $G$ on the meshes you ask for |
 | `gf_pt2_tol` | which determinants a unit keeps (§3.4) | smaller = more determinants, a more accurate $G$ |
-| `truncation_threshold` | determinant cap = the memory budget (§3.4) | `None` → auto-size from RAM; watch the `basis_cap` diagnostic and the messages about causality |
+| `truncation_threshold` | determinant cap (§3.4) | `None` → the ground state's is sized to the free memory, the Green's functions have none; watch the `basis_cap` diagnostic and the messages about causality |
 | `dN` (+ `imp/val/con_change`) | charge-fluctuation window of the excited sector (§1.4) | physical prior; measured **ineffective on metals** (FCC Ni: no reduction, 12% slower) |
 | `slater_weight_min` | amplitude cutoff on states/seeds | sets the accuracy floor $\sim$`slater_weight_min`$^2$ of the convergence test |
 | `delta` | broadening: resolution on the real axis, core-hole lifetime in spectra | smaller δ = more blocks (§3.3); the mesh must resolve it (`mesh_density`) |

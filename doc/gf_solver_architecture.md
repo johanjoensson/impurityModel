@@ -41,7 +41,7 @@ how results are put back together. `average.ThermalEnsemble` holds the Boltzmann
 `Z`.
 
 A **unit** is the atom of parallel work. `run_units_distributed` splits the basis's
-communicator into colors sized to fit the memory budget (`basis_split.py`), gives each color
+communicator into colors, as many as have the memory for a unit of the expected size (`basis_split.py`), gives each color
 its own sub-communicator and its own clone of the basis, redistributes the seed states onto
 the rebuilt basis, and calls the caller's `kernel`. The distribution is identical for a
 self-energy run, an XAS spectrum and a RIXS map; only the kernel and the assembly differ. RIXS

@@ -667,7 +667,7 @@ def emit_memory_warning(message, *, root, kind, force=False):
         return False
     first = note_memory_warning(kind)
     if root and (first or force):
-        tail = "" if force else " (Printed once per calculation.)"
+        tail = "" if force else " (More of the same is not printed.)"
         print(message + tail, flush=True)
         print(message + tail, file=sys.__stderr__ or sys.stderr, flush=True)
     return first

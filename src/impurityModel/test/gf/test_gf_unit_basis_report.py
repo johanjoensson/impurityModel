@@ -157,6 +157,14 @@ def test_a_binding_cap_is_marked_so_the_number_is_not_mistaken_for_a_demand(caps
     assert summary is not None and "lower bound" in summary
 
 
+def test_a_unit_that_the_memory_stopped_is_not_said_to_have_a_cap(capsys):
+    _report_max_unit_basis("Sizes", [("a", 7, True, "stopped at the memory limit"), ("b", 5, True)])
+    first, second, summary = capsys.readouterr().out.splitlines()[1:]
+    assert first.endswith("7 determinants -- stopped at the memory limit")
+    assert second.endswith("5 determinants -- frozen at the cap")
+    assert "lower bound" in summary
+
+
 def test_a_unit_with_no_transition_weight_reports_zero_rather_than_nothing(capsys):
     """Blocks 0 and 1 are occupied, so ``c_dagger`` annihilates the state and the addition units
     have empty seeds. They ran no recurrence, which is a measured 0 -- distinct from "not

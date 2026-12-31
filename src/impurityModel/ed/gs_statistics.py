@@ -764,7 +764,10 @@ def print_gs_statistics(stats, file=None, verbose=1):
             file=file,
         )
     elif "entanglement" in stats:
-        print("\nImpurity-bath entanglement: skipped (impurity RDM exceeds the memory guard)", file=file)
+        print(
+            "\nImpurity-bath entanglement: skipped (the impurity density matrix does not fit in the memory there is)",
+            file=file,
+        )
 
     nat = stats["natural_orbital_occupations"]
     print("\nImpurity natural-orbital occupations (thermal):", file=file)

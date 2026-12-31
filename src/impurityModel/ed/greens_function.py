@@ -331,7 +331,7 @@ def _report_max_unit_basis(heading, rows):
             detail = "not tracked (no determinant cap set)"
         else:
             noun = "determinant" if size == 1 else "determinants"
-            detail = f"{size:>{size_width},} {noun}" + (" -- frozen at the cap" if cap_hit else "")
+            detail = f"{size:>{size_width},} {noun}" + (" -- frozen at the cap" if cap_hit and not note else "")
         print(f"  {label:<{label_width}}  {detail}" + (f" -- {note}" if note else ""), flush=True)
     if tracked:
         # Qualify the headline number wherever it is not the plain answer to "how big did the
@@ -341,7 +341,7 @@ def _report_max_unit_basis(heading, rows):
         untracked = sum(1 for _, size, _, _ in rows if size is None)
         notes = []
         if any(cap_hit for _, size, cap_hit, _ in rows if size is not None):
-            notes.append("at least one unit froze at the cap, so this is a lower bound")
+            notes.append("at least one unit was stopped by a limit, so this is a lower bound")
         if untracked:
             notes.append(f"{untracked} of {len(rows)} units not tracked and not counted here")
         scope = "the tracked units" if untracked else "all units"
