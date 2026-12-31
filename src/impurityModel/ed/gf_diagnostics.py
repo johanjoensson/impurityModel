@@ -342,8 +342,8 @@ def check_lanczos_convergence(
         n_blocks: Number of Lanczos blocks actually run.
         tol: The relative-change tolerance the monitor was testing against
             (:func:`gf_convergence._gf_rel_tol`).
-        status: The recurrence's exit status, when known. ``"exhausted"`` (the Krylov space used up
-            without full reorthogonalization: |P| vectors spent, past which only ghosts follow); ``"plateau"`` (stopped
+        status: The recurrence's exit status, when known. ``"exhausted"`` (several times as many
+            Lanczos vectors as determinants, without full reorthogonalization); ``"plateau"`` (stopped
             because ``G`` stopped moving while the change per block stayed above ``tol``) is a converged verdict.
 
     Returns:
@@ -364,8 +364,8 @@ def check_lanczos_convergence(
             )
             if converged
             else (
-                f"Krylov space exhausted after {n_blocks} block(s): the recurrence has spent |P| vectors without "
-                "meeting the tolerance (past that, without full reorthogonalization, it only re-finds ghosts)"
+                f"Krylov space exhausted after {n_blocks} block(s): the recurrence has made several times as many "
+                "vectors as there are determinants without meeting the tolerance"
                 if status == "exhausted"
                 else f"not converged after {n_blocks} block(s)"
             )

@@ -187,11 +187,11 @@ options that were set, so a replay runs with today's defaults for the others.
 
 A frozen recurrence without full reorthogonalization on a support `P` used to stall above the tolerance: the block
 recurrence lost *local* orthogonality and the continued fraction carried a floor (~1e-6 of max|G| on LMO). Local
-reorthogonalization (`BlockLanczosCore.LOCAL_REORT`, 2026-12) removes it; past `|P|` vectors the recurrence still only
-re-finds ghosts, which is what this stop is for. Before the stop it ran until the divergence guard fired, at 2.5-5x
-`|P|` vectors. Both recurrence sites (`block_lanczos_discovered` and
-`gf_solvers._array_block_lanczos`) now stop with status `"exhausted"` once
-`sum(widths) >= EXHAUSTED_VECTORS_OVER_P * |P|` (`gf_convergence.krylov_exhausted`, replicated on every rank).
+reorthogonalization (`BlockLanczosCore.LOCAL_REORT`, 2026-12) removes it. Without global orthogonality some vectors are
+still copies of what the recurrence already has, so it can need more than `|P|` of them: 0.6-2.3 times `|P|` on chains
+of 252 and 792 determinants, where a stop at `|P|` left errors of up to 80 % at a broadening of 0.01. A run that has
+not converged stops with status `"exhausted"` once `sum(widths) >= EXHAUSTED_VECTORS_OVER_P * |P|`
+(`gf_convergence.krylov_exhausted`, replicated on every rank).
 The status reaches `check_lanczos_convergence` as a WARN naming the exhaustion and the last relative change;
 compare that with `gf_tol` / `gf_real_tol`.
 
@@ -210,10 +210,10 @@ holds two clusters 120 Ry apart. If no other stop can be reached, the unit runs 
 | `invariant_subspace` | any | the block deflated to nothing: the continued fraction is exact |
 | `quiet` | growth, PT2 rule | the rule admitted nothing for twice the block of its last admission (at least `PT2_QUIET_BLOCKS`) |
 | `closed` | growth, pruned, after growing | `H P` lies inside `P` (no row outside `P` on any rank): nothing can be admitted any more |
-| `stalled` | growth | nothing admitted for `EXHAUSTED_VECTORS_OVER_P * |P|` vectors (a deferred frontier that never crosses the cut) |
+| `stalled` | growth | nothing admitted for `STALLED_VECTORS_OVER_P * |P|` vectors (a deferred frontier that never crosses the cut) |
 | `frozen` | growth, pruned, after growing | the cap or the memory limit froze the support: leave for the restart, which replaces the frozen continuation |
 | `frozen_small` | growth | the support froze at most `GF_FULL_REORT_MAX` determinants: leave for the exact restart |
-| `exhausted` | frozen, reort off, also a refinement's scoring run | `|P|` vectors without another verdict: past that only ghosts follow (a scoring run sets `ShiftedGalerkin.exhausted`; the refinement record lists it per pass) |
+| `exhausted` | frozen, reort off, also a refinement's scoring run | `EXHAUSTED_VECTORS_OVER_P * |P|` vectors without another verdict (a scoring run sets `ShiftedGalerkin.exhausted`; the refinement record lists it per pass) |
 | `diverged` | any | the divergence guard truncated a corrupted tail |
 
 `closed`, `stalled`, `frozen` and `frozen_small` end the growth pass, and the driver restarts from the seeds on the final `P`.

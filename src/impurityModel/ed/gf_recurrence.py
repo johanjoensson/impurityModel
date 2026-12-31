@@ -32,6 +32,7 @@ from impurityModel.ed import BlockLanczosCore, gf_growth_score
 from impurityModel.ed.BlockLanczosCore import divergence_guard
 from impurityModel.ed.DistributedSparseMatrix import DistributedSparseMatrix
 from impurityModel.ed.gf_convergence import (
+    STALLED_VECTORS_OVER_P,
     _gf_monitor_tol,
     _make_gf_convergence_monitor,
     full_reort_fits,
@@ -487,10 +488,11 @@ def block_lanczos_discovered(
     Returns ``(alphas, betas, widths, status, q_last)``: the padded ``(m, n, n)`` coefficient arrays, the
     per-block widths, why it stopped (``"converged"``, ``"quiet"``, ``"closed"``, ``"stalled"``,
     ``"invariant_subspace"``, ``"diverged"``, ``"exhausted"`` or ``"max_iter"``; ``"exhausted"`` = a frozen reort-off
-    recurrence has used as many vectors as the support has determinants without meeting the tolerance, and past that
-    only re-finds ghosts; ``"closed"`` = a pruned support that grew closed under ``H``, and ``"stalled"`` = a growing
-    support admitted nothing for as many vectors as it has determinants, both leaving for the restart on the final
-    ``P``) and this rank's rows of the last accepted block (P-slot order of the final matrix).
+    recurrence has used :data:`~impurityModel.ed.gf_convergence.EXHAUSTED_VECTORS_OVER_P` times as many vectors as the
+    support has determinants without meeting the tolerance; ``"closed"`` = a pruned support that grew closed under
+    ``H``, and ``"stalled"`` = a growing support admitted nothing for as many vectors as it has determinants, both
+    leaving for the restart on the final ``P``) and this rank's rows of the last accepted block (P-slot order of the
+    final matrix).
     **Collective.** ``converged`` is the GF convergence monitor, called every block on every rank.
     ``shifted`` (a :class:`~impurityModel.ed.gf_shift_recycling.ShiftedGalerkin`) is stepped with every block the
     recurrence accepts (a diverged step is not folded in; an invariant subspace is, as an exact solution) and told
@@ -657,25 +659,30 @@ def block_lanczos_discovered(
             n_since_growth, size_at_growth = 0, d.global_count
         else:
             n_since_growth += n_curr
-            if shifted is None and krylov_exhausted(n_since_growth, d.global_count):
-                # A growing support that admitted nothing for |P| vectors: the recurrence has spent the space it has,
-                # and a deferred row that has not crossed the cut by now is held back by a change on its rounding
-                # floor. The growth is over; the caller restarts on the final P (or, if P never grew, this run was
-                # already on it). Replicated: the count and the support size are.
+            restarts = (stop_at_freeze is not None and stop_at_freeze()) or (
+                small_exact and full_reort_fits(d.global_count)
+            )
+            if shifted is None and krylov_exhausted(
+                n_since_growth, d.global_count, STALLED_VECTORS_OVER_P if restarts else None
+            ):
+                # A growing support that admitted nothing for |P| vectors: a deferred row that has not crossed the cut
+                # by now is held back by a change on its rounding floor. The growth is over; the caller restarts on
+                # the final P. If P never grew no restart follows, this run is the Green's function's, and it gets as
+                # many vectors as a frozen one. Replicated: the count and the support size are.
                 status = "stalled"
                 widths.append(n_curr)
                 it += 1
                 break
         # One block of lag: the block that fills the space is followed by the genuine breakdown (an invariant subspace,
         # detected at the top of the next iteration), which is the better verdict.
-        # A scoring run (``shifted``) stops here too: past |P| vectors an unreorthogonalized recurrence only re-finds
-        # ghost copies of what it has, and its Galerkin solutions, like G, are on their rounding floor. Without it a
+        # A scoring run (``shifted``) stops here too: its Galerkin solutions, like G, are on their rounding floor by
+        # then. Without it a
         # scoring run whose residual could not reach ``shifted_rtol`` ran until the block budget or the divergence
         # guard (the shifted ``exhausted`` flag reports it).
         if d.frozen and not reort and krylov_exhausted(n_vectors - n_curr, d.global_count):
-            # Frozen P, no reorthogonalization, |P| vectors spent and the monitor still not satisfied: the run is
-            # past |P| vectors it only re-finds ghosts. NOT "invariant_subspace": that would claim the continued
-            # fraction is exact, which an unreorthogonalized run cannot. ``n_vectors`` and ``d.global_count`` are
+            # Frozen P, no reorthogonalization, several times |P| vectors spent and the monitor still not satisfied.
+            # NOT "invariant_subspace": that would claim the continued fraction is exact, which an
+            # unreorthogonalized run cannot. ``n_vectors`` and ``d.global_count`` are
             # replicated, so every rank reaches the same verdict.
             status = "exhausted"
             if shifted is not None:
@@ -924,8 +931,8 @@ def block_Green_discovered(
     )
     growth_status = status
     if status == "stalled" and not _needs_restart(support, n_seed) and not full_reort_fits(support.retained_size):
-        # No restart follows: the support has not changed for |P| vectors, so the recurrence has exhausted the final
-        # P (a counted unit that grew earlier admitted its rows whole, so its run is still the Lanczos of P H P).
+        # No restart follows, and the recurrence has made as many vectors on the final P as a frozen one gets (a unit
+        # that grew earlier without a rule admitted its rows whole, so its run is still the Lanczos of P H P).
         status = "exhausted"
     if pt2_scorer is not None:
         pt2_scorer.release()  # the accumulator is GBs on a large unit: the restart and the refinement never read it
@@ -1189,7 +1196,7 @@ def block_Green_discovered(
         # After the sanitising, so it describes the continued fraction that is returned. Local arithmetic on replicated
         # coefficients, never raising: no rank can leave before the collectives above or below it.
         passes["peak_shifts"] = peak_shift_check(
-            alphas, betas, r, [z for z, _w in refine.shifts], complete=status in ("invariant_subspace", "exhausted")
+            alphas, betas, r, [z for z, _w in refine.shifts], complete=status == "invariant_subspace"
         )
     elif cap_info is not None and refine is not None and refine.note:
         passes["peak_shifts_note"] = refine.note

@@ -100,13 +100,16 @@ _GF_NEAR_FACTOR = 2.0
 _GF_MONITOR_POINTS = 64
 
 
-#: A frozen, unreorthogonalized recurrence has nothing left to find once it has produced this many
-#: Krylov vectors per determinant of ``P``: in exact arithmetic ``|P|`` vectors span the space, and
-#: beyond that the loss of global orthogonality only re-finds ghost copies of Ritz values it already has. A
-#: recurrence that could not reach the monitor's tolerance used to run until the divergence guard fired, at 2.5-5x
-#: ``|P|`` vectors (LMO 1-bath Mn8, ``|P|`` ~ 30k; measured before local reorthogonalization,
-#: ``BlockLanczosCore.LOCAL_REORT``, which removes the floor that kept those runs from converging).
-EXHAUSTED_VECTORS_OVER_P = 1.0
+#: A frozen recurrence without full reorthogonalization gives up after this many Krylov vectors per determinant of
+#: ``P``. In exact arithmetic ``|P|`` vectors span the space, but without global orthogonality some of them are second
+#: copies of Ritz vectors it already has, so the last ones arrive later: with local reorthogonalization
+#: (``BlockLanczosCore.LOCAL_REORT``) chains of 252 and 792 determinants converged within 0.6-2.3 times ``|P|`` vectors
+#: (block widths 1-9, broadening 0.1 and 0.01), to better than 1e-6, where a stop at ``|P|`` left errors of up to
+#: 80 % at the narrow broadening. A recurrence that converges never sees this limit; it bounds one that cannot.
+EXHAUSTED_VECTORS_OVER_P = 4.0
+#: The same count for a support that may still grow but admits nothing, when a restart on the final ``P`` follows: the
+#: growth has seen every direction once, and what its continued fraction still lacks the restart computes.
+STALLED_VECTORS_OVER_P = 1.0
 
 
 #: Plateau stop of a frozen, unreorthogonalized recurrence (see :func:`_make_gf_convergence_monitor`). Without
@@ -147,12 +150,13 @@ def full_reort_fits(n_dim):
     return 0 < int(n_dim) <= GF_FULL_REORT_MAX
 
 
-def krylov_exhausted(n_vectors, n_dim):
-    """Whether ``n_vectors`` Lanczos vectors exhaust a space of ``n_dim`` (replicated inputs, replicated verdict).
+def krylov_exhausted(n_vectors, n_dim, per_determinant=None):
+    """Whether ``n_vectors`` Lanczos vectors are as many as a space of ``n_dim`` is worth: ``per_determinant`` for each
+    of its determinants (:data:`EXHAUSTED_VECTORS_OVER_P`). Replicated inputs, replicated verdict.
 
     The one predicate behind the ``"exhausted"`` status at every site that runs a frozen recurrence without
     reorthogonalization (``gf_recurrence``'s and the dense one)."""
-    return n_dim > 0 and n_vectors >= EXHAUSTED_VECTORS_OVER_P * n_dim
+    return n_dim > 0 and n_vectors >= (per_determinant or EXHAUSTED_VECTORS_OVER_P) * n_dim
 
 
 def _gf_signed_axes(matsubara_mesh, omega_mesh, side_i, delta):

@@ -63,14 +63,14 @@ def _run(comm=None, **kwargs):
 
 
 def _assert_ended_by_a_rule(info):
-    """The unit stopped on its own, in about one pass over the space: no ``max_iter``, and the growth and restart
-    passes each well inside a few multiples of ``|P|`` vectors (width >= 1, so blocks <= vectors)."""
+    """The unit stopped on its own: no ``max_iter``, a growth that a restart follows within about one pass over the
+    space, and the run that gives ``G`` within the vectors it is granted (width >= 1, so blocks <= vectors)."""
     assert info["status"] != "max_iter", info["status"]
     n_p = int(info["retained_size"])
     passes = info["passes"]
-    bound = 2 * n_p + 4
-    assert passes["growth_blocks"] <= bound, (passes, n_p)
-    assert passes["restart_blocks"] <= bound, (passes, n_p)
+    granted = int(gf_convergence.EXHAUSTED_VECTORS_OVER_P * n_p) + 4
+    assert passes["growth_blocks"] <= (2 * n_p + 4 if passes["restart_blocks"] else granted), (passes, n_p)
+    assert passes["restart_blocks"] <= granted, (passes, n_p)
 
 
 @pytest.mark.parametrize("pt2_tol", [None, 1e-12])
@@ -92,6 +92,9 @@ def test_a_growth_that_admits_nothing_more_ends_without_the_monitor(pt2_tol, mon
     _g, info = _run(pt2_tol=pt2_tol)
     _assert_ended_by_a_rule(info)
     assert not info["closed"] and info["retained_size"] < 18, "premise: rows were deferred and never admitted"
+    # A restart follows, so the growth ends after one pass over the space, not after the vectors a final run is granted.
+    assert info["passes"]["growth_stop"] == "stalled" and info["passes"]["restart_blocks"] > 0, info["passes"]
+    assert info["passes"]["growth_blocks"] <= info["retained_size"] + 4, info["passes"]
 
 
 def test_a_small_closed_support_is_solved_exactly(monkeypatch):
@@ -106,7 +109,7 @@ def test_a_small_closed_support_is_solved_exactly(monkeypatch):
 
 def test_a_large_closed_support_ends_exhausted(monkeypatch):
     """Above the bound (forced here: ``GF_FULL_REORT_MAX = 0``) the frozen recurrence stays unreorthogonalized and
-    ends ``exhausted`` after ``|P|`` vectors."""
+    ends ``exhausted`` after the vectors it is granted."""
     monkeypatch.setattr(gf_convergence, "GF_FULL_REORT_MAX", 0)
     _never_converging(monkeypatch)
     _g, info = _run()
@@ -142,7 +145,7 @@ def _spy_recurrences(monkeypatch):
 @pytest.mark.parametrize("comm", [None, pytest.param(MPI.COMM_WORLD, marks=pytest.mark.mpi)], ids=["serial", "mpi"])
 def test_a_scoring_run_whose_residual_cannot_be_met_ends_exhausted(comm, monkeypatch):
     """Swap refinement of a unit the cap froze, above ``GF_FULL_REORT_MAX`` (forced), with a scoring residual no
-    recurrence can reach and a monitor that never converges: every scoring run ends ``exhausted`` after ``|P|`` vectors
+    recurrence can reach and a monitor that never converges: every scoring run ends ``exhausted``
     (it ran to the block budget, and to the divergence guard in production), and the record says so."""
     from impurityModel.test.gf import test_gf_swap_refinement as swap
 
@@ -156,6 +159,7 @@ def test_a_scoring_run_whose_residual_cannot_be_met_ends_exhausted(comm, monkeyp
     scoring = [c for c in calls if c[0]]
     assert scoring, calls
     assert all(c[2] != "max_iter" for c in calls), calls
-    assert all(c[3] <= 2 * int(info["retained_size"]) + 4 for c in calls), (calls, info["retained_size"])
+    granted = gf_convergence.EXHAUSTED_VECTORS_OVER_P * int(info["retained_size"]) + 4
+    assert all(c[3] <= granted for c in calls), (calls, info["retained_size"])
     assert all(c[2] == "exhausted" for c in scoring), calls
     assert any(info["refine"]["exhausted"]), info["refine"]
