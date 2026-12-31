@@ -314,7 +314,7 @@ def enumerate_gf_units(
 
 
 #: Bytes per seed row once the split is done and the seed is a ManyBodyState on its rank (measured with the
-#: transit figure :data:`~impurityModel.ed.basis_split._SEED_TRANSIT_BYTES_PER_ROW`, 220 B, which the batched
+#: transit figure :data:`~impurityModel.ed.basis_split._SEED_TRANSIT_BYTES_PER_ROW`, 80 B, which the batched
 #: split pays only for one batch at a time).
 _SEED_HELD_BYTES_PER_ROW = 25
 #: The share of the memory a rank may take that the queue's replicated seeds may use (held, plus one batch in

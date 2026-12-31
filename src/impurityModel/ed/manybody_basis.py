@@ -491,8 +491,13 @@ class Basis:
             )
         }
 
-    def clone_from_keys(self, keys):
-        """A clone of this basis (window, settings, communicator) holding exactly ``keys``.
+    @property
+    def key_block(self):
+        """This rank's determinants as a ``ManyBodyState`` of width 0, not a copy."""
+        return self._keys
+
+    def clone_from_keys(self, keys, comm=None):
+        """A clone of this basis (window, settings, communicator unless ``comm`` is another) holding exactly ``keys``.
 
         ``keys`` is a sorted ``ManyBodyState`` key block holding the determinants **this rank
         owns** (``routing_hash() % comm.size``), e.g. a :class:`SupportPolicy` retained mask,
@@ -500,7 +505,7 @@ class Basis:
         store with no per-determinant Python objects and no redistribution, which is what
         makes adopting a multi-million determinant set cheap. Collective on a distributed basis.
         """
-        new = self.clone(initial_basis=[])
+        new = self.clone(initial_basis=[], comm=comm)
         new._keys = keys.copy()
         new._refresh_partition()
         return new
