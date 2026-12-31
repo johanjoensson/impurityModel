@@ -6,7 +6,7 @@ pair -- the largest basis that unit's recurrence ran on. That is the number the 
 ``-vv``.
 
 The defect these tests exist to pin: the sparse block-Lanczos recurrence's support is tracked
-**only** by :class:`gf_primitives.SupportPolicy`, which ``block_Green_sparse`` installs only
+**only** by :class:`gf_primitives.SupportPolicy`, which ``block_Green`` installs only
 under a finite cap. ``_block_green_group``'s ``excited_basis`` is the clone of the *seed* support
 and the matvec never adds to it, so falling back to ``len(excited_basis)`` on the uncapped path
 reports the seed size while claiming to report the Krylov support -- measured 1 vs 15
@@ -61,7 +61,6 @@ def _run(cap):
         dN=3,
         occ_cutoff=1e-9,
         slaterWeightMin=0.0,
-        sparse=True,
     )
 
 
@@ -228,7 +227,6 @@ def test_offdiag_driver_reports_its_one_transition_block(capsys):
         occ_cutoff=1e-9,
         slaterWeightMin=0.0,
         verbose=False,
-        sparse=True,
         dN_imp={0: (3, 3)},
         dN_val={0: (0, 0)},
         dN_con={0: (0, 0)},
@@ -258,7 +256,6 @@ def _basis_cap_messages(cap):
         dN=3,
         occ_cutoff=1e-9,
         slaterWeightMin=0.0,
-        sparse=True,
     )
     return [d.message for d in report.diagnostics if d.name == "basis_cap"]
 
@@ -298,25 +295,24 @@ def test_the_excited_window_is_printed_once_per_distinct_window(capfd):
         dN=1,
         occ_cutoff=1e-9,
         slaterWeightMin=0.0,
-        sparse=True,
     )
     out = capfd.readouterr().out
     assert out.count("Excited restrictions:") == 1, out
 
 
 def test_offdiag_driver_hands_the_second_order_rule_and_its_window_to_the_growth(monkeypatch):
-    """``gf_pt2_tol`` + ``eval_omega`` reach ``block_Green_discovered`` as the rule and a real-frequency mesh."""
-    from impurityModel.ed import gf_recurrence
+    """``gf_pt2_tol`` + ``eval_omega`` reach ``block_Green`` as the rule and a real-frequency mesh."""
+    from impurityModel.ed import gf_engine
     from impurityModel.ed.greens_function import calc_Greens_function_with_offdiag
 
     seen = []
-    real = gf_recurrence.block_Green_discovered
+    real = gf_engine.block_Green
 
     def spy(*args, **kwargs):
         seen.append((kwargs.get("pt2_tol"), kwargs.get("eval_meshes")))
         return real(*args, **kwargs)
 
-    monkeypatch.setattr(gf_recurrence, "block_Green_discovered", spy)
+    monkeypatch.setattr(gf_engine, "block_Green", spy)
     omega = np.linspace(-3.0, 3.0, 13)
     for extra in ({}, {"gf_pt2_tol": 1e-3, "eval_omega": omega}):
         seen.clear()
@@ -330,7 +326,6 @@ def test_offdiag_driver_hands_the_second_order_rule_and_its_window_to_the_growth
             occ_cutoff=1e-9,
             slaterWeightMin=0.0,
             verbose=False,
-            sparse=True,
             dN_imp={0: (3, 3)},
             dN_val={0: (0, 0)},
             dN_con={0: (0, 0)},

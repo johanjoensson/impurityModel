@@ -38,7 +38,7 @@ def family_reference(oracle, removal_ops, idx, z):
     return g_add - np.transpose(g_rem, (0, 2, 1))
 
 
-def run_gf(comm, families, *, sparse=True, model=1):
+def run_gf(comm, families, *, model=1):
     oracle, (hOp, imp, baths, _n_orb, _n0, blocks) = cached_oracle(model)
     idx, es = oracle.thermal_states(N_STATES)
     basis = Basis(imp, baths, initial_basis=oracle.gs.dets, comm=comm, verbose=False)
@@ -60,7 +60,6 @@ def run_gf(comm, families, *, sparse=True, model=1):
             dN=None,
             occ_cutoff=1e-12,
             slaterWeightMin=0.0,
-            sparse=sparse,
             operator_families=families,
         )
     return oracle, idx, blocks, gs_iw, gs_w, report
@@ -110,16 +109,10 @@ def test_an_explicit_plain_family_is_bitwise_the_default(comm_kind):
     root_verdict(comm, check)
 
 
-KERNELS = [True, False]
-
-
-# The array cells also guard ledger C12: block [2, 3]'s bath column deflates inside the growing
-# basis, which the expansion probe used to miss.
-@pytest.mark.parametrize("sparse", KERNELS)
 @pytest.mark.parametrize("comm_kind", ["self", pytest.param("world", marks=pytest.mark.mpi)])
-def test_a_wider_family_resolves_its_full_greens_function(sparse, comm_kind):
+def test_a_wider_family_resolves_its_full_greens_function(comm_kind):
     comm = MPI.COMM_SELF if comm_kind == "self" else MPI.COMM_WORLD
-    oracle, idx, blocks, gs_iw, gs_w, report = run_gf(comm, _with_bath, sparse=sparse)
+    oracle, idx, blocks, gs_iw, gs_w, report = run_gf(comm, _with_bath)
 
     def check():
         for block, g_iw, g_w in zip(blocks, gs_iw, gs_w):
@@ -163,7 +156,7 @@ def _split_oracle(u):
     return LehmannOracle(hOp, imp, baths, n_orb, n0), (hOp, h0, h_int, imp, baths, n_orb, n0, blocks)
 
 
-def _run_improved(comm, u, iw, w=None, *, taken_out=1.0, sparse=True):
+def _run_improved(comm, u, iw, w=None, *, taken_out=1.0):
     """The Green's functions of the improved estimator's operators, with this fraction of the static self-energy taken
     out of ``[c, H_int]``, and what they are compared with."""
     oracle, (hOp, h0, h_int, imp, baths, _n, _n0, blocks) = _split_oracle(u)
@@ -195,7 +188,6 @@ def _run_improved(comm, u, iw, w=None, *, taken_out=1.0, sparse=True):
             dN=None,
             occ_cutoff=1e-12,
             slaterWeightMin=0.0,
-            sparse=sparse,
             operator_families=lambda block: estimator.operator_families(block, solver_basis),
         )
     families = [estimator.operator_families(block, solver_basis)[1] for block in blocks]
@@ -213,9 +205,8 @@ def _run_improved(comm, u, iw, w=None, *, taken_out=1.0, sparse=True):
 
 
 @pytest.mark.parametrize("u", [2.5, 0.0])
-@pytest.mark.parametrize("sparse", [True, False])
 @pytest.mark.parametrize("comm_kind", ["self", pytest.param("world", marks=pytest.mark.mpi)])
-def test_the_improved_estimator_family_resolves_its_full_greens_function(u, sparse, comm_kind):
+def test_the_improved_estimator_family_resolves_its_full_greens_function(u, comm_kind):
     """All four ``n x n`` blocks of the ``[c, q']`` Green's function match the oracle.
 
     Comparing only the ``c`` block would pass with ``q'`` of the wrong sign or adjoint; the cross
@@ -223,7 +214,7 @@ def test_the_improved_estimator_family_resolves_its_full_greens_function(u, spar
     the ``q'`` rows and columns must come back zero -- with an empty half on some rank at ``-n 3``.
     """
     comm = MPI.COMM_SELF if comm_kind == "self" else MPI.COMM_WORLD
-    run = _run_improved(comm, u, IW, W, sparse=sparse)
+    run = _run_improved(comm, u, IW, W)
 
     def check():
         for block, removal, g_iw, g_w in zip(run.blocks, run.families, run.gs_iw, run.gs_w):

@@ -44,7 +44,6 @@ def _green(comm, cap):
         dN=None,
         occ_cutoff=0.0,
         slaterWeightMin=0.0,
-        sparse=True,
     )
     return mat, real
 

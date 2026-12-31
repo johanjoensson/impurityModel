@@ -61,7 +61,6 @@ def test_moments_after_a_windowed_gf_equal_moments_before_it():
             dN=1,
             occ_cutoff=1e-12,
             slaterWeightMin=0.0,
-            sparse=True,
         )
     after = _moments(hOp, basis, psis)
     np.testing.assert_allclose(after[1], before[1], atol=1e-12)  # one H application: unaffected

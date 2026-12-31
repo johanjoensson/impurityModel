@@ -22,13 +22,13 @@ def test_the_growth_tolerance_reaches_the_kernel(monkeypatch):
     from impurityModel.ed import gf_engine
 
     seen = []
-    real = gf_engine.block_Green_sparse
+    real = gf_engine.block_Green
 
     def spy(*args, **kwargs):
         seen.append(kwargs.get("pt2_tol"))
         return real(*args, **kwargs)
 
-    monkeypatch.setattr(gf_engine, "block_Green_sparse", spy)
+    monkeypatch.setattr(gf_engine, "block_Green", spy)
     _run_driver(None)
     assert set(seen) == {None}
     seen.clear()
@@ -41,13 +41,13 @@ def test_the_refine_spec_reaches_the_kernel(monkeypatch):
     from impurityModel.ed.gf_refinement import RefineSpec
 
     seen = []
-    real = gf_engine.block_Green_sparse
+    real = gf_engine.block_Green
 
     def spy(*args, **kwargs):
         seen.append(kwargs.get("refine"))
         return real(*args, **kwargs)
 
-    monkeypatch.setattr(gf_engine, "block_Green_sparse", spy)
+    monkeypatch.setattr(gf_engine, "block_Green", spy)
     _run_driver(None)
     assert set(seen) == {None}
     seen.clear()

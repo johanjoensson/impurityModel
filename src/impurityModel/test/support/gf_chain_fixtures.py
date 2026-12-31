@@ -11,7 +11,7 @@ import functools
 import numpy as np
 
 from impurityModel.ed.basis_transcription import build_dense_matrix
-from impurityModel.ed.gf_solvers import block_Green_sparse
+from impurityModel.ed.gf_recurrence import block_Green
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState
 from impurityModel.test.basis.test_sparse_matrix_build import _basis, _det
 from impurityModel.test.gf.test_gf_truncation import _redistribute_as_width1
@@ -48,7 +48,7 @@ def chain_seeds():
 def run_chain(
     comm=None, op=None, reort=None, verbose=False, cap=CAP, slater_min=0.0, kernel=None, memory=None, **kernel_kw
 ):
-    """``block_Green_sparse`` on the chain from its two seeds, under the limit ``memory``: ``(alphas, betas, r,
+    """``block_Green`` on the chain from its two seeds, under the limit ``memory``: ``(alphas, betas, r,
     cap_info)``; ``kernel_kw`` (``pt2_tol``, ...) goes to the kernel."""
     basis = _basis(sorted({d for s in chain_seeds() for d in s}), comm, n_orb=N_ORB)
     basis.truncation_threshold, basis.memory_limit = cap, memory
@@ -56,7 +56,7 @@ def run_chain(
     seeds = _redistribute_as_width1(basis, full if comm is None or comm.rank == 0 else None, len(full))
     info = {}
     with oracle_gf_tolerance():
-        alphas, betas, r = (block_Green_sparse if kernel is None else kernel)(
+        alphas, betas, r = (block_Green if kernel is None else kernel)(
             chain_operator() if op is None else op,
             seeds,
             basis,

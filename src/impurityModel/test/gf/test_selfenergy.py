@@ -43,7 +43,6 @@ def _selfenergy_args(**overrides):
         truncation_threshold=100,
         slaterWeightMin=1e-12,
         dN=None,
-        sparse_green=False,
     )
     v.update(overrides)
     model = ImpurityModel(
@@ -63,7 +62,7 @@ def _selfenergy_args(**overrides):
         slater_weight_min=v["slaterWeightMin"],
         tau=v["tau"],
     )
-    solver = SolverOptions(dense_cutoff=v["dense_cutoff"], sparse_green=v["sparse_green"])
+    solver = SolverOptions(dense_cutoff=v["dense_cutoff"])
     return dict(
         model=model,
         meshes=meshes,

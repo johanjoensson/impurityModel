@@ -98,7 +98,7 @@ recurrence's own policy, below, also advertises `prunes`.)
 ## The Green's-function recurrence on the discovered-key matrix
 
 The block-Lanczos Green's function does not use the policy above for its sparse units. It
-runs `gf_recurrence.block_Green_discovered`: one recurrence step (`lanczos_step`) over a matrix `M` that holds, per
+runs `gf_recurrence.block_Green`: one recurrence step (`lanczos_step`) over a matrix `M` that holds, per
 admitted determinant `D` (the retained set `P`), the **complete** restricted image `H|D>` over every determinant any
 admitted one has reached (`K ⊇ P`). `M V` for `V` on `P` is exactly `H V`; the rows in `F = K \ P` are the step's
 frontier amplitudes on which admission decides. Admitting `D` costs one apply of `H` to `|D>`, so the apply work of a
@@ -224,7 +224,7 @@ the `K` rows outside `P`.
 
 **Small supports are solved exactly.** A frozen support of at most `GF_FULL_REORT_MAX = 1000` determinants
 (`gf_convergence.full_reort_fits`) runs its recurrence with full reorthogonalization: the restart on the discovered
-path (also a refining unit's restart and its reruns), and the whole array/dense path. It ends on a genuine
+path (also a refining unit's restart and its reruns). It ends on a genuine
 invariant subspace within `|P|` vectors, so `G` is the exact resolvent of `P H P` whatever the monitor says. Cost,
 measured at block width 4: 0.02 / 0.10 / 0.76 / 6.7 s at `|P|` = 250 / 500 / 1000 / 2000, against
 0.006 / 0.02 / 0.08 / 0.29 s unreorthogonalized. The tests of the unreorthogonalized frozen mechanics keep their small

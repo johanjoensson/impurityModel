@@ -16,7 +16,7 @@ from impurityModel.ed import gf_growth_score
 from impurityModel.ed.gf_convergence import _gf_eval_meshes
 from impurityModel.ed.gf_growth_score import PT2_FEWEST_POINTS, GrowthScorer, SeedWindow, pt2_mesh
 from impurityModel.ed.gf_primitives import SupportDecisions
-from impurityModel.ed.gf_solvers import block_Green_sparse
+from impurityModel.ed.gf_recurrence import block_Green
 from impurityModel.ed.greens_function import calc_G
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant
@@ -40,7 +40,7 @@ def _coefficients(pt2_tol, cap=np.inf, comm=None, meshes="real", memory=None, **
     seeds = _redistribute_as_width1(basis, full if comm is None or comm.rank == 0 else None, len(full))
     info = {}
     em = _gf_eval_meshes(None, OMEGA, 0, DELTA, [0.0]) if meshes == "real" else meshes
-    a, b, r = block_Green_sparse(
+    a, b, r = block_Green(
         _siam_6(),
         seeds,
         basis,
@@ -291,7 +291,7 @@ def test_a_unit_that_never_grew_is_not_cut_by_the_quiet_stop(monkeypatch):
     def run(pt2):
         basis = Basis(O._IMP, O._BATHS, initial_basis=closure, truncation_threshold=np.inf, comm=None, verbose=False)
         em = _gf_eval_meshes(None, OMEGA, 0, DELTA, [0.0])
-        a, b, r = block_Green_sparse(
+        a, b, r = block_Green(
             _siam_6(), _seeds(), basis, DELTA, verbose=False, cap_info={}, pt2_tol=pt2,
             eval_meshes=em,
         )  # fmt: skip
@@ -336,7 +336,7 @@ def test_a_step_that_is_redone_goes_on_with_the_rows_it_has_admitted(monkeypatch
     info = {}
     em = _gf_eval_meshes(None, OMEGA, 0, DELTA, [0.0])
     seed = ManyBodyState({dets[0]: 1.0}, width=1)
-    a, b, r = block_Green_sparse(
+    a, b, r = block_Green(
         ManyBodyOperator(terms), [seed], basis, DELTA, verbose=False, cap_info=info, pt2_tol=1e-3, eval_meshes=em
     )
     assert set(info["proxy"].retained_keys()) > set(dets[:2])

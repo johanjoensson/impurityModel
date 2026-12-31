@@ -53,7 +53,6 @@ _CONSUMED_ATTRS = frozenset(
         "truncation_threshold",
         "slater_min",
         "dN",
-        "sparse_green",
         "gf_tol",
         "gf_real_tol",
         "gf_pt2_tol",
@@ -325,7 +324,6 @@ def load_workload(name, cluster=None, iteration=None):
         "truncation_threshold": truncation_threshold,
         "slaterWeightMin": float(_attr(attrs, "slater_min", 0.0)),
         "dN": dN,
-        "sparse_green": bool(_attr(attrs, "sparse_green", True)),
         "gf_tol": None if gf_tol is None else float(gf_tol),
         "gf_real_tol": None if gf_real_tol is None else float(gf_real_tol),
     }
@@ -404,7 +402,6 @@ def build_options(
     basis = BasisOptions(**basis_kwargs)
     solver_kwargs = dict(
         dense_cutoff=workload["dense_cutoff"],
-        sparse_green=workload["sparse_green"],
         gf_min_weight=workload.get("gf_min_weight") if gf_min_weight is None else gf_min_weight,
         gf_tol=workload["gf_tol"] if gf_tol == "archive" else gf_tol,
         gf_real_tol=workload["gf_real_tol"] if gf_real_tol == "archive" else gf_real_tol,

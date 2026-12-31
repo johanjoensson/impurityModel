@@ -17,7 +17,7 @@ from impurityModel.ed import spectra
 from impurityModel.ed.BiCGSTAB import _make_matmat, block_bicgstab
 from impurityModel.ed.BlockLanczosCore import apply_and_redistribute, block_apply, matvec_cut_after_sum
 from impurityModel.ed.gf_primitives import SupportPolicy
-from impurityModel.ed.gf_solvers import block_Green
+from impurityModel.ed.gf_recurrence import block_Green
 from impurityModel.ed.gf_units import enumerate_gf_units
 from impurityModel.ed.greens_function import calc_G
 from impurityModel.ed.manybody_basis import Basis
@@ -303,9 +303,9 @@ def _det12(occupied):
 
 
 def _model12():
-    """12 spin-orbitals, two impurity orbitals hybridizing with ten bath orbitals: large enough that
-    block_Green's basis-expansion probe stops short of the sector at these cutoffs (the 6-orbital
-    model's probe reaches it whole and cannot discriminate)."""
+    """12 spin-orbitals, two impurity orbitals hybridizing with ten bath orbitals: large enough that a
+    recurrence stops short of the sector at these cutoffs (on the 6-orbital model it reaches it whole and cannot
+    discriminate)."""
     terms = {((o, "c"), (o, "a")): -1.0 + 0.3 * o for o in range(12)}
     for a in (0, 1):
         for b in range(2, 12):
@@ -331,14 +331,17 @@ def _block_green(comm, cutoff):
     if comm is not None:
         seeds = basis.redistribute_psis(*seeds)
     omega = np.linspace(-6.0, 6.0, 25)
-    alphas, betas, r = block_Green(_model12(), seeds, basis, 0.2, False, slaterWeightMin=cutoff, verbose=False)
-    return calc_G(alphas, betas, r, omega, 0.0, 0.2), basis.size
+    info = {}
+    alphas, betas, r = block_Green(
+        _model12(), seeds, basis, 0.2, False, slaterWeightMin=cutoff, verbose=False, cap_info=info
+    )
+    return calc_G(alphas, betas, r, omega, 0.0, 0.2), info["retained_size"]
 
 
 @pytest.mark.mpi
 @_multirank
 @pytest.mark.parametrize("cutoff", (0.2, 0.4))
-def test_the_block_green_probe_does_not_depend_on_the_rank_count(cutoff):
+def test_the_green_function_does_not_depend_on_the_rank_count(cutoff):
     g, size = _block_green(MPI.COMM_WORLD, cutoff)
     g_serial, size_serial = _block_green(None, cutoff)
     assert size == size_serial

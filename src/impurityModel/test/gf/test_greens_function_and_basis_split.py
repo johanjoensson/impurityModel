@@ -612,7 +612,6 @@ def test_calc_Greens_function_with_offdiag_serial():
         occ_cutoff=1e-6,
         slaterWeightMin=0.0,
         verbose=False,
-        sparse=False,
     )
 
     # alphas/betas are now ragged: one entry per state, each a list of variable-dim
@@ -660,7 +659,6 @@ def test_calc_Greens_function_with_offdiag_mpi():
         occ_cutoff=1e-6,
         slaterWeightMin=0.0,
         verbose=False,
-        sparse=False,
     )
 
     if comm.rank == 0:
@@ -709,7 +707,6 @@ def test_calc_Greens_function_with_offdiag_mpi_sparse():
         occ_cutoff=1e-6,
         slaterWeightMin=0.0,
         verbose=False,
-        sparse=True,
     )
 
     if comm.rank == 0:
@@ -802,48 +799,6 @@ def test_calc_map_mpi():
     basis = None
 
 
-def test_dense_greens_function_basis_expansion():
-    """The dense (non-sparse) GF path that expands the basis runs (regression for the
-    block_green_impl call that was missing its `reort` argument)."""
-
-    def _sd(occ, n=4):
-        b = bytearray((n + 7) // 8)
-        for o in occ:
-            b[o // 8] |= 1 << (7 - o % 8)
-        return SlaterDeterminant.from_bytes(bytes(b))
-
-    # Hopping that connects orbitals so the Krylov/basis expansion actually iterates.
-    hop = {}
-    for a, b in ((0, 1), (2, 3)):
-        hop[((a, "c"), (b, "a"))] = -0.5
-        hop[((b, "c"), (a, "a"))] = -0.5
-    hOp = ManyBodyOperator(hop)
-    psi = ManyBodyState({_sd([0, 3]): 1.0})
-    tOp = ManyBodyOperator({((0, "a"),): 1.0})
-    basis = Basis(
-        impurity_orbitals={0: [[0, 1, 2, 3]]},
-        bath_states=({0: [[]]}, {0: [[]]}),
-        initial_basis=[bytes(_sd([0, 3]).to_bytearray())],
-        comm=MPI.COMM_SELF,
-    )
-    alphas, _betas, _r = calc_Greens_function_with_offdiag(
-        hOp=hOp,
-        tOps=[tOp],
-        psis=[psi],
-        es=[0.0],
-        block_basis=basis,
-        delta=0.01,
-        dN=2,
-        occ_cutoff=1e-6,
-        slaterWeightMin=0.0,
-        verbose=False,
-        sparse=False,
-    )
-    # Ragged return: one entry per state, each a list of (block) 2D arrays.
-    assert len(alphas) == 1
-    assert all(a.shape == (1, 1) for a in alphas[0])
-
-
 @pytest.mark.mpi
 def test_mpi_load_balancing_gf_split_vs_unified():
     """The Green's function is numerically identical with split vs unified MPI policy
@@ -888,7 +843,6 @@ def test_mpi_load_balancing_gf_split_vs_unified():
             occ_cutoff=1e-6,
             slaterWeightMin=0.0,
             verbose=False,
-            sparse=True,
         )
 
     a_split, b_split, r_split = run(1e9)  # force maximal split
@@ -948,7 +902,6 @@ def test_get_Greens_function_split_threshold_invariant_mpi():
             dN=1,
             occ_cutoff=1e-6,
             slaterWeightMin=0.0,
-            sparse=True,
         )
         return gs_real
 

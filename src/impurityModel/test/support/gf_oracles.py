@@ -182,7 +182,6 @@ def _run_driver(reort, comm=None, extra=None):
         dN=1,
         occ_cutoff=1e-6,
         slaterWeightMin=0.0,
-        sparse=True,
         **(extra or {}),
     )
     return gs_mat, gs_real, report

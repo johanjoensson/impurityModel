@@ -13,14 +13,10 @@ configurations (restrictions, caps) are judged by their own tests, which need a 
 
 Factors
 -------
-``sparse``   ManyBodyState kernel vs CSR/dense array kernel. The sparse cells pin
-             the support freeze off (``gf_switches``): their sectors close, and the freeze would hand them to the
-             array kernel the other value of this factor already covers
 ``group``    ``gf_units._EIGENSTATE_GROUP`` 1 or 2 (stack thermal states into one recurrence)
 ``reort``    local / full
 ``mesh``     Matsubara only / real axis only / both
-``model``    ``nb1`` (small sectors: the dense <500 array branch) / ``nb2`` (792-det
-             excited sectors: the array *operator* branch)
+``model``    ``nb1`` (small sectors) / ``nb2`` (792-det excited sectors)
 ``comm``     ``self`` (serial engine path) / ``world`` (the split + redistribute path)
 """
 
@@ -37,7 +33,7 @@ from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator
 from impurityModel.ed.spectra import calc_spectra
 from impurityModel.test.support.gf_branch_oracle import cached_oracle, distribute
-from impurityModel.test.support.gf_switches import gf_switches, gf_tuning
+from impurityModel.test.support.gf_switches import gf_tuning
 
 TAU = 0.3
 N_STATES = 3
@@ -46,7 +42,6 @@ IW = 1j * np.pi * TAU * (2 * np.arange(10) + 1)
 W = np.linspace(-6.0, 6.0, 17)
 
 FACTORS: dict[str, list] = {
-    "sparse": [True, False],
     "group": [1, 2],
     "reort": [None, True],
     "mesh": ["iw", "w", "both"],
@@ -115,8 +110,7 @@ def _known_failure(cell):
     """Reason string for a cell pinned to a ledger item (``doc/reviews/gf_review.md``), else None.
 
     Each is a strict xfail so the fix that resolves it flips the cell to XPASS -> failure,
-    forcing the pin to be removed in the same commit. None are pinned today: the last one, M1
-    (the array kernel on a color with more than one rank), is routed to the sparse kernel.
+    forcing the pin to be removed in the same commit. None are pinned today.
     """
     return None
 
@@ -128,7 +122,6 @@ def _run_cell(cell):
     w = W if cell["mesh"] in ("w", "both") else None
     with (
         gf_tuning(eigenstate_group=cell["group"]),
-        gf_switches(closure_freeze=not cell.get("sparse")),
         contextlib.redirect_stdout(io.StringIO()),
     ):
         gs_iw, gs_w, report = get_Greens_function(
@@ -147,7 +140,6 @@ def _run_cell(cell):
             dN=None,
             occ_cutoff=1e-12,
             slaterWeightMin=0.0,
-            sparse=cell["sparse"],
         )
 
     def check():

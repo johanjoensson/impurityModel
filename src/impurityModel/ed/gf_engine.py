@@ -20,7 +20,7 @@ import time
 import numpy as np
 from mpi4py import MPI
 
-from impurityModel.ed.gf_solvers import block_Green, block_Green_sparse
+from impurityModel.ed.gf_recurrence import block_Green
 from impurityModel.ed.memory_estimate import format_bytes
 from impurityModel.ed.node_memory import peak_rss_bytes, reset_peak_rss
 from impurityModel.ed.solver_trace import note as _trace_note
@@ -39,7 +39,6 @@ def _block_green_group(
     reort,
     delta,
     slaterWeightMin,
-    sparse,
     verbose,
     excited_restrictions,
     excited_weighted_restrictions,
@@ -53,11 +52,10 @@ def _block_green_group(
 
     ``group_seed_states`` is the flat list of seed columns for an eigenstate group (length
     ``len(group) * n_ops`` in ``(eigenstate, operator)`` order). Builds the excited basis from
-    their union, points ``hOp`` at its restrictions, and runs the sparse or dense block-Green
-    kernel. Returns ``(alphas, betas, r, n_basis, cap_stats)``; the caller slices ``r``'s columns
-    per eigenstate (``r[:, p*n_ops:(p+1)*n_ops]``) since ``(alphas, betas)`` are shared by the
-    group. ``cap_stats`` is ``{"cap_hit", "retained_size", "cap"}`` describing whether this
-    solve froze at ``truncation_threshold`` (feeds the basis_cap diagnostic).
+    their union, points ``hOp`` at its restrictions, and runs the block Lanczos. Returns
+    ``(alphas, betas, r, cap_stats)``; the caller slices ``r``'s columns per eigenstate (``r[:, p*n_ops:(p+1)*n_ops]``)
+    since ``(alphas, betas)`` are shared by the group. ``cap_stats`` is ``{"cap_hit", "retained_size", "cap"}``
+    describing whether this solve froze at ``truncation_threshold`` (feeds the basis_cap diagnostic).
 
     ``retained_size`` is the global determinant count the recurrence ran on, which is this unit's
     maximum basis size (``None`` if there was nothing to solve).
@@ -68,7 +66,7 @@ def _block_green_group(
 
     ``conv_stats`` (optional dict) is filled with the solver's own convergence verdict --
     ``{"converged", "d_g", "n_blocks", "tol"}``, forwarded verbatim from
-    :func:`block_Green_sparse`/:func:`block_Green` (see their ``info`` parameter). ``None``
+    :func:`~impurityModel.ed.gf_recurrence.block_Green` (see its ``info`` parameter). ``None``
     (the default) skips it -- only the caller assembling the ``lanczos`` diagnostic needs it.
     This function always reads ``n_blocks`` back for its own memory report below, regardless
     of whether the caller wants the rest of ``conv_stats``.
@@ -108,81 +106,50 @@ def _block_green_group(
     # `conv_stats` stays None to the caller that didn't ask for it; this function still wants
     # `n_blocks` for its own report, so it reads back through its own dict either way.
     info = {} if conv_stats is None else conv_stats
-    # The array kernel's operator branch is single-rank only: on a color with more than one rank
-    # its LinearOperator is (N, N_local) and fails (review ledger M1). Such a color runs the
-    # distributed sparse kernel instead. Rank-invariant: every rank of the color sees the same
-    # communicator size.
-    if not sparse and split_basis.comm is not None and split_basis.comm.size > 1:
-        sparse = True
-    if sparse:
-        cap_info = {}
-        seeds = excited_basis.redistribute_psis(*group_seed_states)
-        alphas, betas, r = block_Green_sparse(
-            reort=reort,
-            hOp=hOp,
-            psi_arr=seeds,
-            basis=excited_basis,
-            delta=delta,
-            slaterWeightMin=slaterWeightMin,
-            verbose=verbose,
-            cap_info=cap_info,
-            eval_meshes=eval_meshes,
-            info=info,
-            pt2_tol=pt2_tol,
-            refine=refine,
-        )
-        if info is not None and cap_info.get("status") is not None:
-            info["status"] = cap_info["status"]
-        # `retained_size` is the support the recurrence ran on (`gf_recurrence` counts the determinants its matrix
-        # discovers whether or not a cap is set), never `len(excited_basis)`: that is the clone of the seed support
-        # and the matvec never adds to it, so it is the SEED size, not the Krylov support -- measured 1 vs 15
-        # determinants for identical physics. The dense branch below is the opposite case: the array kernel cannot
-        # leave its basis, so there `len(excited_basis)` IS the support.
-        cap_stats = {
-            "cap_hit": bool(cap_info.get("cap_hit", False)),
-            "retained_size": cap_info.get("retained_size"),
-            "cap": cap,
-            "seed_size": seed_size,
-            "memory_frozen": bool(cap_info.get("memory_frozen", False)),
-            # The support is the whole space H reaches from the seeds: final, and not limited by the cap.
-            "closed": bool(cap_info.get("closed", False)),
-            # Blocks and seconds of the first run and of the restart on the final P (gf_recurrence).
-            "passes": cap_info.get("passes"),
-            # |K| / |P| of a unit that grew by a rule (nan elsewhere): what ``matrix_need_bytes`` prices
-            # at K_OVER_P_ESTIMATE.
-            "k_over_p": cap_info.get("k_over_p", float("nan")),
-        }
-        if cap_info.get("refine") is not None:
-            cap_stats["refine"] = cap_info["refine"]
-    else:
-        alphas, betas, r = block_Green(
-            reort=reort,
-            hOp=hOp,
-            psi_arr=excited_basis.redistribute_psis(*group_seed_states),
-            basis=excited_basis,
-            delta=delta,
-            slaterWeightMin=slaterWeightMin,
-            verbose=verbose,
-            eval_meshes=eval_meshes,
-            info=info,
-        )
-        # The array path stops expanding when the basis crosses the cap (never removes) or the memory is used up.
-        memory_frozen = bool(info["memory_frozen"])
-        cap_stats = {
-            "cap_hit": memory_frozen or bool(np.isfinite(cap) and excited_basis.size > cap),
-            "retained_size": len(excited_basis),
-            "cap": cap,
-            "seed_size": seed_size,
-            "memory_frozen": memory_frozen,
-        }
+    cap_info = {}
+    seeds = excited_basis.redistribute_psis(*group_seed_states)
+    alphas, betas, r = block_Green(
+        reort=reort,
+        hOp=hOp,
+        psi_arr=seeds,
+        basis=excited_basis,
+        delta=delta,
+        slaterWeightMin=slaterWeightMin,
+        verbose=verbose,
+        cap_info=cap_info,
+        eval_meshes=eval_meshes,
+        info=info,
+        pt2_tol=pt2_tol,
+        refine=refine,
+    )
+    if info is not None and cap_info.get("status") is not None:
+        info["status"] = cap_info["status"]
+    # `retained_size` is the support the recurrence ran on (`gf_recurrence` counts the determinants its matrix
+    # discovers whether or not a cap is set), never `len(excited_basis)`: that is the clone of the seed support
+    # and the matvec never adds to it, so it is the SEED size, not the Krylov support -- measured 1 vs 15
+    # determinants for identical physics.
+    cap_stats = {
+        "cap_hit": bool(cap_info.get("cap_hit", False)),
+        "retained_size": cap_info.get("retained_size"),
+        "cap": cap,
+        "seed_size": seed_size,
+        "memory_frozen": bool(cap_info.get("memory_frozen", False)),
+        # The support is the whole space H reaches from the seeds: final, and not limited by the cap.
+        "closed": bool(cap_info.get("closed", False)),
+        # Blocks and seconds of the first run and of the restart on the final P (gf_recurrence).
+        "passes": cap_info.get("passes"),
+        # |K| / |P| of a unit that grew by a rule (nan elsewhere): what ``matrix_need_bytes`` prices
+        # at K_OVER_P_ESTIMATE.
+        "k_over_p": cap_info.get("k_over_p", float("nan")),
+    }
+    if cap_info.get("refine") is not None:
+        cap_stats["refine"] = cap_info["refine"]
     comm = split_basis.comm
     peak = peak_rss_bytes(entered)
     seconds = time.perf_counter() - t_start
     # The per-rank spread of what `excited_basis` holds (routing_hash skew shows up here; max/mean is the
-    # step's efficiency loss). On the sparse path that is the SEED support (see `retained_size` above: the
-    # matvec never adds to it), so the field is labelled `seed-local`, not `local`; on the dense path it is the
-    # whole unit basis. Unconditional collectives on the colour comm, never gated on `verbose`.
-    local_label = "seed-local" if sparse else "local"
+    # step's efficiency loss). That is the SEED support (see `retained_size` above: the matvec never adds to it), so
+    # the field is labelled `seed-local`. Unconditional collectives on the colour comm, never gated on `verbose`.
     local_count = len(excited_basis.local_basis)
     local_min = local_max = local_count
     if comm is not None:
@@ -226,7 +193,7 @@ def _block_green_group(
         print(
             f"  {label}: excited basis {retained_display} determinants "
             f"(cap={cap:,.0f}, cap_hit={cap_stats['cap_hit']}{csr}) n_blocks={n_blocks} "
-            f"{local_label}[min,max]=[{local_min:,},{local_max:,}] "
+            f"seed-local[min,max]=[{local_min:,},{local_max:,}] "
             f"largest VmHWM={format_bytes(peak)} ({peak_kind}) wall={seconds:.1f} s",
             flush=True,
         )
@@ -282,7 +249,6 @@ def lanczos_unit_kernel(
     weighted_window,
     *,
     reort,
-    sparse,
     slaterWeightMin,
     solver_verbose=False,
     print_windows=False,
@@ -310,7 +276,7 @@ def lanczos_unit_kernel(
         The excited occupation window per unit (``None`` = unrestricted).
     weighted_window
         The (widened) weighted restrictions shared by every unit.
-    reort, sparse, slaterWeightMin
+    reort, slaterWeightMin
         Passed to :func:`_block_green_group`.
     solver_verbose : bool
         Its ``verbose`` (the per-unit memory line and the solver's own prints).
@@ -328,7 +294,7 @@ def lanczos_unit_kernel(
         The global unit number of each entry of ``units`` (a subset re-solve), used for the unit's log label and
         trace note; ``None``: the position.
     pt2_tol : float, optional
-        The tolerance of the second-order growth rule (:func:`gf_solvers.block_Green_sparse`); ``None``: off.
+        The tolerance of the second-order growth rule (:func:`gf_recurrence.block_Green`); ``None``: off.
     """
 
     def kernel(split_basis, u, seeds):
@@ -344,7 +310,6 @@ def lanczos_unit_kernel(
             reort,
             unit.delta,
             slaterWeightMin,
-            sparse,
             solver_verbose,
             unit_windows[u],
             weighted_window,

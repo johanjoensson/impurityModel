@@ -819,7 +819,17 @@ def peak_shift_check(alphas, betas, r, zs, complete=False):
     return out
 
 
-def block_Green_discovered(
+def _gf_reort(reort):
+    """The ``reort`` argument as a bool (``None`` is ``False``). Nothing but a bool: a float was once documented as
+    allowed and silently matched no branch (review ledger C8)."""
+    if reort is None:
+        return False
+    if not isinstance(reort, (bool, np.bool_)):
+        raise TypeError(f"reort must be None or a bool, got {reort!r}")
+    return bool(reort)
+
+
+def block_Green(
     hOp,
     psi_arr,
     basis,
@@ -836,7 +846,7 @@ def block_Green_discovered(
 ):
     """One block of the Green's function from the recurrence on a discovered-key matrix.
 
-    The counterpart of ``gf_solvers.block_Green_sparse`` with the same arguments and return value
+    The counterpart of ``gf_recurrence.block_Green`` with the same arguments and return value
     ``(alphas, betas, r)``; ``cap_info`` additionally gets ``matrix``, the :class:`DistributedSparseMatrix` it ended on
     (never put it in ``cap_stats``). ``pt2_tol`` is the second-order growth rule
     (:mod:`~impurityModel.ed.gf_growth_score`, ``doc/plans/pt2_growth_rule.md``); with ``None`` or 0 everything that
@@ -878,7 +888,7 @@ def block_Green_discovered(
     ]  # the evaluation monitor whose verdict is reported (a restart/rerun replaces it)
     cap = getattr(basis, "truncation_threshold", np.inf)
     cap = cap if np.isfinite(cap) else 2**62
-    resolved_reort = False if reort is None else bool(reort)
+    resolved_reort = _gf_reort(reort)
     grows = room_to_grow(basis, hOp, n)
     matrix, support, q0 = start_discovered(
         hOp,

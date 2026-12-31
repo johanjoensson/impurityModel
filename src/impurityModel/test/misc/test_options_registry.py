@@ -40,11 +40,10 @@ def test_words_are_unique():
 
 def test_parse_values_flags_and_leftovers():
     basis, solver, unused = parse_option_tokens(
-        ["Slater_Min", "1d-8", "dn", "3", "no_mv", "dense_green", "gf_pt2_tol", "0"]
-        + ["truncation_threshold", "2e6", "gamma", "0.1"]
+        ["Slater_Min", "1d-8", "dn", "3", "no_mv", "gf_pt2_tol", "0"] + ["truncation_threshold", "2e6", "gamma", "0.1"]
     )
     assert basis == {"slater_weight_min": 1e-8, "dN": 3, "mixed_valence": False, "truncation_threshold": 2_000_000}
-    assert solver == {"sparse_green": False, "gf_pt2_tol": 0.0}
+    assert solver == {"gf_pt2_tol": 0.0}
     assert unused == ["gamma", "0.1"]
 
 

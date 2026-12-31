@@ -61,7 +61,7 @@ def _basis(comm, policy, split_threshold=None):
     return basis
 
 
-def _gf(comm, policy, split_threshold=None, sparse=True):
+def _gf(comm, policy, split_threshold=None):
     rank0 = comm is None or comm.rank == 0
     psi = ManyBodyState({SlaterDeterminant.from_bytes(GROUND): 1.0} if rank0 else {}, width=1)
     return get_Greens_function(
@@ -80,7 +80,6 @@ def _gf(comm, policy, split_threshold=None, sparse=True):
         dN=3,
         occ_cutoff=1e-9,
         slaterWeightMin=0.0,
-        sparse=sparse,
     )
 
 
@@ -114,22 +113,20 @@ def test_a_basis_without_a_limit_is_not_checked():
     assert proxy.memory is None and not proxy.decisions.out_of_memory()
 
 
-@pytest.mark.parametrize("sparse", [True, False])
 @pytest.mark.parametrize("cap", [CAP, np.inf])
-def test_a_gf_unit_stops_growing_when_its_memory_is_used_up(cap, sparse, monkeypatch, capfd):
+def test_a_gf_unit_stops_growing_when_its_memory_is_used_up(cap, monkeypatch, capfd):
     """The unit's support freezes at its seed, and the report attributes it to the memory, not to the cap."""
     _allow_one_byte(monkeypatch)
-    _, _, report = _gf(None, CapPolicy(gs=cap, gf=cap), sparse=sparse)
+    _, _, report = _gf(None, CapPolicy(gs=cap, gf=cap))
     messages = _basis_cap_messages(report)
     assert any("the memory was used up" in m for m in messages), messages
     out, _err = capfd.readouterr()
     assert "stopped at the memory limit" in out, out
 
 
-@pytest.mark.parametrize("sparse", [True, False])
-def test_a_user_gf_cap_is_not_frozen_by_memory_only_warned_about(sparse, monkeypatch, capfd):
+def test_a_user_gf_cap_is_not_frozen_by_memory_only_warned_about(monkeypatch, capfd):
     _allow_one_byte(monkeypatch)
-    _, _, report = _gf(None, CapPolicy(gs=CAP, gf=CAP, from_memory=False), sparse=sparse)
+    _, _, report = _gf(None, CapPolicy(gs=CAP, gf=CAP, from_memory=False))
     messages = _basis_cap_messages(report)
     assert not any("the memory was used up" in m for m in messages), messages
     _out, err = capfd.readouterr()

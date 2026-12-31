@@ -153,7 +153,6 @@ def build_selfenergy_inputs(
         truncation_threshold=truncation_threshold,
         slaterWeightMin=slaterWeightMin,
         dN=dN,
-        sparse_green=True,
     )
 
 
@@ -189,7 +188,6 @@ def as_calc_selfenergy_args(inputs):
     )
     solver = SolverOptions(
         dense_cutoff=inputs["dense_cutoff"],
-        sparse_green=inputs["sparse_green"],
     )
     return dict(
         model=model,

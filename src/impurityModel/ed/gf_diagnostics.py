@@ -326,15 +326,12 @@ def check_lanczos_convergence(
     r"""Surface the block-Lanczos Green's-function solver's *own* convergence verdict.
 
     ``converged``/``d_g``/``n_blocks`` come straight from the runtime monitor
-    (:func:`gf_convergence._make_gf_convergence_monitor`, threaded out via the ``info`` dict
-    of :func:`gf_solvers.block_Green_sparse`/:func:`gf_solvers.block_green_impl`) -- this is
-    the actual decision the solver made, tested on the caller's own evaluation mesh
-    (``eval_meshes``), not a post-hoc recompute. Neither GF kernel exposes a raisable
-    iteration cap: :func:`gf_solvers.block_Green_sparse` only stops unconverged when its
-    divergence guard truncates a corrupted tail (``status == "diverged"``), and the dense/array
-    kernel (:func:`gf_solvers.block_green_impl`) only by exhausting the entire reachable Krylov
-    dimension. So a ``WARN`` here means the recurrence itself gave up, not that some
-    configurable budget was too small.
+    (:func:`gf_convergence._make_gf_convergence_monitor`, threaded out via the ``info`` dict of
+    :func:`gf_recurrence.block_Green`) -- this is the actual decision the solver made, tested on the caller's own
+    evaluation mesh (``eval_meshes``), not a post-hoc recompute. There is no iteration cap to raise: it only stops
+    unconverged when its divergence guard truncates a corrupted tail (``status == "diverged"``) or when it has made
+    several times as many vectors as there are determinants (``"exhausted"``). So a ``WARN`` here means the recurrence
+    itself gave up, not that some configurable budget was too small.
 
     Args:
         converged: Whether the GF Lanczos reached its convergence tolerance.

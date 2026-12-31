@@ -62,15 +62,13 @@ def test_selfenergy_mesh_and_solver_flags():
     args = _parse(selfenergy.add_arguments, ["h0.pickle"])
     assert args.realaxis is True
     assert args.n_matsubara == 0
-    assert args.sparse_green is True
 
     args = _parse(
         selfenergy.add_arguments,
-        ["h0.pickle", "--no-realaxis", "--n_matsubara", "16", "--no-sparse-green"],
+        ["h0.pickle", "--no-realaxis", "--n_matsubara", "16"],
     )
     assert args.realaxis is False
     assert args.n_matsubara == 16
-    assert args.sparse_green is False
 
 
 def test_selfenergy_refuses_the_retired_kernel_flags():

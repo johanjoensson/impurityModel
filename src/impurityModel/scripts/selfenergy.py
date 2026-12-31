@@ -130,7 +130,7 @@ def add_arguments(parser):
         ),
     )
     add_verbosity_argument(parser)
-    parser.set_defaults(realaxis=True, chain_restrict=True, sparse_green=True)
+    parser.set_defaults(realaxis=True, chain_restrict=True)
 
 
 def _fermionic_matsubara(tau, n_points):
@@ -295,7 +295,7 @@ def run(args):
             tau=args.tau,
             **given_options(args, "basis"),
         )
-        solver = SolverOptions(sparse_green=args.sparse_green, **given_options(args, "solver"))
+        solver = SolverOptions(**given_options(args, "solver"))
         cluster_label = args.clustername
 
     restart = RestartFolder.beside(".", "selfenergy", cluster_label, comm)

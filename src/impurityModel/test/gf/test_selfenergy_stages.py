@@ -34,7 +34,7 @@ def _options():
         slater_weight_min=1e-10,
         tau=TAU,
     )
-    return basis, SolverOptions(dense_cutoff=500, sparse_green=True)
+    return basis, SolverOptions(dense_cutoff=500)
 
 
 def _ground_state(comm, report_dir=None):

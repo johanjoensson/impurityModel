@@ -62,12 +62,12 @@ def test_block_bicgstab_max_iter():
     assert not np.allclose(x_sol, x_exact)
 
 
-def _resolvent_system(n=60, seed=0):
+def _resolvent_system(n=60, seed=0, broadening=0.05):
     """A ``(z - H)`` block system of the shape the per-frequency Green's function solves."""
     rng = np.random.default_rng(seed)
     H = rng.normal(size=(n, n)) + 1j * rng.normal(size=(n, n))
     H = 0.5 * (H + H.conj().T)
-    A = 0.05j * np.eye(n) - H
+    A = 1j * broadening * np.eye(n) - H
     Y = rng.normal(size=(n, 3)) + 1j * rng.normal(size=(n, 3))
     return A, Y, rng
 
@@ -115,7 +115,9 @@ def test_block_bicgstab_converged_warm_start_costs_no_iterations():
 
 def test_block_bicgstab_info_cold_solve():
     """``info`` reports a converged cold solve, and its residual estimate is honest."""
-    A, Y, _rng = _resolvent_system()
+    # At the default 0.05 about half of these random systems stagnate just above the tolerance, whichever way the
+    # product rounds (production then goes on with GMRES); at 2.0 all of 60 seeds converge, within 58 iterations.
+    A, Y, _rng = _resolvent_system(broadening=2.0)
     atol = 1e-9
     info = {}
     X = block_bicgstab(A, np.zeros_like(Y), Y, basis=None, slaterWeightMin=0.0, atol=atol, max_iter=500, info=info)

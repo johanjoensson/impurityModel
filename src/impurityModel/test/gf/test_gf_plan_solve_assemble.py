@@ -40,7 +40,7 @@ def _plan(basis, psis):
 
 def _solve(plan, basis, subset=None):
     return gfm._gf_solve_units(
-        plan, basis, _hyb_hop(), MATSUBARA, OMEGA, ES, KW["delta"], None, True, KW["slaterWeightMin"], False,
+        plan, basis, _hyb_hop(), MATSUBARA, OMEGA, ES, KW["delta"], None, KW["slaterWeightMin"], False,
         subset=subset,
     )  # fmt: skip
 
@@ -60,7 +60,7 @@ def test_the_pieces_in_sequence_are_get_greens_function():
     basis, psis = _inputs()
     gm, gr, _ = gfm.get_Greens_function(
         MATSUBARA, OMEGA, psis, ES, 1.0, basis, _hyb_hop(), verbose=False, verbose_extra=False, reort=None,
-        sparse=True, **KW,
+        **KW,
     )  # fmt: skip
     plan = _plan(basis, psis)
     assert len(plan.units) == 4

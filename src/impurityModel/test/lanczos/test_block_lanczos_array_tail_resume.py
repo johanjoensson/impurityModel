@@ -1,7 +1,7 @@
 """The array kernel resumed from its last two blocks (``tail=``) continues the recurrence it was cut from.
 
 A reort-'none' recurrence keeps no Krylov basis, so the only state a continuation needs is the coefficients so
-far, their widths and the (previous, current) blocks. ``block_Green_sparse`` hands a frozen sparse recurrence to
+far, their widths and the (previous, current) blocks. ``block_Green`` hands a frozen sparse recurrence to
 the CSR this way, and a tail-only run that spent its budget continues from the tail ``return_tail`` gives back.
 The oracle is one uninterrupted run: stopping after ``k`` blocks and resuming must give the same coefficients,
 including across a step where the block narrowed (a seed column whose chain closed).

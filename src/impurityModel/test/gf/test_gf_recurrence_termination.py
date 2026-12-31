@@ -15,7 +15,7 @@ import pytest
 from mpi4py import MPI
 
 from impurityModel.ed import gf_convergence, gf_recurrence
-from impurityModel.ed.gf_solvers import block_Green_sparse
+from impurityModel.ed.gf_recurrence import block_Green
 from impurityModel.ed.greens_function import calc_G
 from impurityModel.test.gf.test_gf_truncation import (
     DELTA,
@@ -58,7 +58,7 @@ def _run(comm=None, **kwargs):
     seeds = _redistribute_as_width1(basis, seeds_full if comm is None or comm.rank == 0 else None, len(seeds_full))
     info = {}
     kwargs.setdefault("verbose", False)
-    alphas, betas, r = block_Green_sparse(_siam_6(), seeds, basis, DELTA, cap_info=info, **kwargs)
+    alphas, betas, r = block_Green(_siam_6(), seeds, basis, DELTA, cap_info=info, **kwargs)
     return calc_G(alphas, betas, r, OMEGA, 0.0, DELTA), info
 
 

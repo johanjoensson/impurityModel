@@ -52,8 +52,7 @@ def _scatter_qr_columns(comm, psi_dense, r, local_size):
 
     Rank 0 holds the full ``(N, n)`` ``Q`` and the ``(n, n)`` ``R`` after :func:`build_qr`.
     Broadcast ``R`` and the column count, then ``Scatterv`` ``Q``'s rows onto each rank's
-    local partition (``local_size`` rows). Shared by ``block_green_impl`` (sparse branch)
-    and ``block_Green_sparse``.
+    local partition (``local_size`` rows). Part of :func:`_distributed_seed_qr`.
 
     Returns
     -------
@@ -99,8 +98,8 @@ def _gather_qr_rows(comm, psi_local):
     if rank == 0:
         offsets = np.array([np.sum(recv_counts[:rr]) for rr in range(comm.size)], dtype=int)
         # `// n` only when there is a column to divide by: a width-0 seed block gives every
-        # rank a (local_size, 0) slice and a zero element count, and `block_green_impl` calls
-        # this *before* its own `shape[1] == 0` early return (gf_solvers.py), so this must stay
+        # rank a (local_size, 0) slice and a zero element count, and `block_Green` calls
+        # this *before* its own `shape[1] == 0` early return, so this must stay
         # total the way the `build_vector` path it replaced was. A (0, 0) result is what the
         # QR and scatter below both expect on that path.
         rows = int(np.sum(recv_counts)) // n if n else 0
@@ -120,8 +119,8 @@ def _distributed_seed_qr(basis, psi_arr, slaterWeightMin=0):
     """Row-distributed orthonormal seed block + its ``R`` factor.
 
     Shared preamble of every resolvent solver that needs an orthonormal seed block
-    distributed by ``basis``'s ownership (:func:`block_Green_sparse`, the sparse branch
-    of :func:`block_green_impl`, :class:`KrylovShiftedResolvent`): build the dense seed
+    distributed by ``basis``'s ownership (:func:`~impurityModel.ed.gf_recurrence.block_Green`,
+    :class:`KrylovShiftedResolvent`): build the dense seed
     matrix, QR it on rank 0 (:func:`build_qr`), then scatter ``Q``'s rows onto each rank's
     local partition (:func:`_scatter_qr_columns`) so every rank ends up with only its own
     slice. Serial (``basis.comm is None``) just runs ``build_qr`` directly.
@@ -434,7 +433,7 @@ class SupportPolicy:
     #: support (``retained_size``, ``cap_hit``), and whether it admits by importance and bans the rest.
     tracks_support = True
     #: Ask ``block_lanczos`` to stop with status ``"frozen"`` at the end of the step that
-    #: froze the support (see :func:`gf_solvers.block_Green_sparse`'s frozen-basis CSR
+    #: froze the support (see :func:`gf_recurrence.block_Green`'s frozen-basis CSR
     #: fallback). Off by default: every other user of the proxy runs on through the freeze.
     stop_on_freeze = False
     #: A :class:`KeyFilter` of the frozen retained set (built by :meth:`begin_step`), or None; the matvec

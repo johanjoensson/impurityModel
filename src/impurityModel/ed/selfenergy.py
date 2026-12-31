@@ -220,7 +220,7 @@ def calc_selfenergy(
         cap from available per-rank memory; ``np.inf`` disables capping), chain restrictions,
         spin-flip determinants, occupation cutoff, minimum Slater weight and temperature.
     solver : impurityModel.ed.model.SolverOptions
-        Green's-function convergence and truncation options, dense cutoff, the sparse-Green flag and how the
+        Green's-function convergence and truncation options, dense cutoff and how the
         self-energy is computed and checked.
     comm : MPI.Comm or None
         MPI communicator.
@@ -566,7 +566,6 @@ class _Calculation:
             dN=options.dN,
             occ_cutoff=options.occ_cutoff,
             slaterWeightMin=problem.slater_weight_min,
-            sparse=solver.sparse_green,
             gf_pt2_tol=solver.resolved_gf_pt2_tol,
             gf_refine=refine,
             gf_tol=solver.gf_tol,

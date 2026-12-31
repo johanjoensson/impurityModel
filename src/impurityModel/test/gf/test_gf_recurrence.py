@@ -9,7 +9,7 @@ import pytest
 from impurityModel.ed.basis_transcription import build_dense_matrix
 from impurityModel.ed.DistributedSparseMatrix import DistributedSparseMatrix
 from impurityModel.ed.gf_convergence import EXHAUSTED_VECTORS_OVER_P
-from impurityModel.ed.gf_solvers import block_Green_sparse
+from impurityModel.ed.gf_recurrence import block_Green
 from impurityModel.ed.greens_function import calc_G
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState
 from impurityModel.test.gf.test_gf_support_freeze import _exact_sector_g, _g
@@ -169,7 +169,7 @@ def test_a_recurrence_without_full_reorthogonalization_may_make_more_vectors_tha
     uv = u.T @ v
     exact = np.einsum("ki,wk,kj->wij", uv, 1.0 / (w[:, None] + 1j * delta - e[None, :]), uv)
     info, cap_info = {}, {}
-    alphas, betas, r = block_Green_sparse(
+    alphas, betas, r = block_Green(
         op,
         seeds,
         basis,

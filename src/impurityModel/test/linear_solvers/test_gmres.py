@@ -353,7 +353,7 @@ def test_block_gmres_mpi_matches_dense():
     # Dense reference in dist_basis's OWN global ordering (hash distribution orders
     # determinants by owner, not lexicographically -- a serial basis would permute the
     # rows). build_sparse_matrix populates only the local kets' columns per rank, so
-    # the full matrix is the SUM over ranks (the same reduction block_green_impl does).
+    # the full matrix is the SUM over ranks.
     H_part = np.ascontiguousarray(build_sparse_matrix(dist_basis, op).toarray())
     H_mat = np.zeros_like(H_part) if comm.rank == 0 else None
     comm.Reduce(H_part, H_mat, op=MPI.SUM, root=0)

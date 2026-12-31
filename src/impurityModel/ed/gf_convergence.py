@@ -274,7 +274,7 @@ def _gf_rel_tol(slaterWeightMin):
 def _make_gf_convergence_monitor(delta, slaterWeightMin, eval_meshes=None):
     r"""Relative-change convergence monitor for the block-Lanczos Green's function.
 
-    Shared by both GF kernels (``block_green_impl``, ``block_Green_sparse``). Returns
+    Returns
     ``(converged_fn, converged_flag, delta_min, last_dg)`` where ``delta_min`` is the
     convergence tolerance actually used (the single source of truth for the warning
     messages, so they never drift from this declaration): ``converged_fn(alphas, betas,

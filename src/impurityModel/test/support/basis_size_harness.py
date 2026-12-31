@@ -179,7 +179,6 @@ def run_cell(aim, mesh, method, cap=NON_BINDING, eta=0.0, comm=None):
             dN=None,
             occ_cutoff=0.0,
             slaterWeightMin=spec["slater"],
-            sparse=True,
             **spec["options"],
         )
     wall = time.perf_counter() - t0

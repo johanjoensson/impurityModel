@@ -1085,7 +1085,6 @@ _TABLE_LIST += [
                 minimum=0.0,
             ),
             Key("dense_cutoff", Kind.COUNT, 500, "Use a dense eigensolver below this matrix size.", minimum=1),
-            Key("sparse_green", Kind.BOOL, True, "Use the sparse block-Lanczos Green's-function path."),
             Key(
                 "auto_block_structure",
                 Kind.BOOL,

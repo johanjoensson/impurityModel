@@ -195,16 +195,16 @@ def test_block_green_sparse_has_no_narrow_store():
 
     Narrowing the store would cost ~7 orders of Green's-function accuracy -- quietly breaking the guarantee that
     a capped recurrence reproduces the dense ``P H P`` resolvent exactly (``test_gf_truncation``) -- and the GF
-    recurrence (``gf_recurrence``) keeps its Krylov store complex128, so ``block_Green_sparse`` does not take it.
+    recurrence (``gf_recurrence``) keeps its Krylov store complex128, so ``block_Green`` does not take it.
     """
-    from impurityModel.ed.gf_solvers import block_Green_sparse
+    from impurityModel.ed.gf_recurrence import block_Green
 
     hOp, (imp, baths) = _hamiltonian(), _imp_bath()
     psi = _seeds()
     support = sorted({d for s in psi for d in s})
     basis = Basis(imp, baths, initial_basis=support, verbose=False)
     seeds = basis.redistribute_psis(*[s.copy() for s in psi])
-    alphas, _betas, _r = block_Green_sparse(hOp, seeds, basis, DELTA, reort=True, verbose=False)
+    alphas, _betas, _r = block_Green(hOp, seeds, basis, DELTA, reort=True, verbose=False)
     assert len(alphas) > 1
     with pytest.raises(TypeError, match="krylov_dtype"):
-        block_Green_sparse(hOp, seeds, basis, DELTA, reort=True, verbose=False, krylov_dtype=np.complex64)
+        block_Green(hOp, seeds, basis, DELTA, reort=True, verbose=False, krylov_dtype=np.complex64)

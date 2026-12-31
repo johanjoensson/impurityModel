@@ -656,7 +656,7 @@ class KrylovShiftedResolvent:
         by the grown basis's ownership.
 
         Pass a dict as ``cap_info`` to receive ``{"cap_hit", "retained_size"}`` back, the same
-        contract as :func:`gf_solvers.block_Green_sparse`. ``retained_size`` is the global
+        contract as :func:`gf_recurrence.block_Green`. ``retained_size`` is the global
         determinant count the recurrence ran on, or ``None`` when it was not tracked. That
         distinction matters here for the same reason it does there: the recurrence runs on
         ``SupportPolicy`` only under a finite cap, and only the proxy counts the
@@ -686,7 +686,7 @@ class KrylovShiftedResolvent:
         rhs = basis.redistribute_psis(*rhs)
         basis.add_states(sorted({state for psi in rhs for state in psi.keys()}))
 
-        # Orthonormal seed block + projection B0 (the same preamble as block_green_impl).
+        # Orthonormal seed block + projection B0.
         psi_dense_local, r = _distributed_seed_qr(basis, rhs, slaterWeightMin)
         psi_arr = build_state(basis, psi_dense_local.T, slaterWeightMin=0)
         b0 = r
@@ -704,7 +704,7 @@ class KrylovShiftedResolvent:
             # return) reports the support reached even on the paths that decline below.
             cap_info["proxy"] = lanczos_basis
 
-        # Resume in growing budget rounds (the block_Green_sparse pattern): convergence
+        # Resume in growing budget rounds (the block_Green pattern): convergence
         # is judged between rounds on the exact shifted residuals, not by the kernel.
         alphas = betas = Q = widths = None
         Y = None

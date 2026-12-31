@@ -477,7 +477,7 @@ def _final_state_green(hOp, seeds, green_basis, w_loss, e_state, delta, slater_w
     for seed in seeds:
         green_basis.add_states(seed.keys())
     info, cap_info = {}, {}
-    alphas, betas, r = gf.block_Green_sparse(
+    alphas, betas, r = gf.block_Green(
         hOp,
         seeds,
         green_basis,
@@ -822,7 +822,7 @@ def calc_map(
       solved as one block (:func:`impurityModel.ed.BiCGSTAB.block_bicgstab`), sharing a single Krylov space /
       iteration; the block solver deflates a rank-deficient in-component right-hand side.
     * **Out-component block Green (R3):** for a fixed in-operator all out-operators are run
-      through a single block-Lanczos (:func:`gf_solvers.block_Green_sparse`); the diagonal
+      through a single block-Lanczos (:func:`gf_recurrence.block_Green`); the diagonal
       ``(j, j)`` of the resulting block reproduces the per-out-operator Green's function.
 
     (A full polarization tensor with arbitrary in/out polarizations would require the rank-4
@@ -984,7 +984,7 @@ def calc_tensor_map(
     :math:`C_{\alpha\alpha'\beta\beta'} = \langle s_{\alpha\beta} | R_2 | s_{\alpha'\beta'}
     \rangle` with the seeds :math:`s_{\alpha\beta} = T^\text{out}_\beta \psi^{(2)}_\alpha`, the
     tensor is exactly the resolvent matrix over the flattened seed block -- one block-Lanczos
-    (:func:`gf_solvers.block_Green_sparse`) yields every polarization cross term at once.
+    (:func:`gf_recurrence.block_Green`) yields every polarization cross term at once.
 
     This function computes and returns ``C`` itself (not a polarization contraction), so any
     number of in/out polarization pairs -- including ones chosen after the fact, e.g. for

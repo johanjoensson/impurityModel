@@ -12,7 +12,7 @@ from mpi4py import MPI
 from impurityModel.ed import gf_recurrence, gf_solvers, node_memory
 from impurityModel.ed.basis_transcription import build_dense_matrix
 from impurityModel.ed.gf_primitives import SupportDecisions
-from impurityModel.ed.gf_solvers import block_Green_sparse
+from impurityModel.ed.gf_recurrence import block_Green
 from impurityModel.ed.greens_function import SupportPolicy, calc_G
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant
@@ -20,7 +20,6 @@ from impurityModel.ed.memory_estimate import K_OVER_P_ESTIMATE, matrix_need_byte
 from impurityModel.ed.node_memory import MemoryLimit
 from impurityModel.test.support.comms import COMMS
 from impurityModel.test.support.gf_switches import set_gf_switches
-from impurityModel.test.support.memory import PretendProcess
 
 DELTA = 0.1
 OMEGA = np.linspace(-8.0, 8.0, 41)
@@ -104,7 +103,7 @@ def _run_capped(cap, reort=None, comm=None, memory=None, **kwargs):
     seeds = _redistribute_as_width1(basis, seeds_full if comm is None or comm.rank == 0 else None, len(seeds_full))
     info = {}
     kwargs.setdefault("verbose", False)
-    alphas, betas, r = block_Green_sparse(
+    alphas, betas, r = block_Green(
         _siam_6(),
         seeds,
         basis,
@@ -333,59 +332,6 @@ def test_capped_gf_mpi_matches_serial():
     assert info["retained_size"] == info_serial["retained_size"]
 
 
-def test_array_path_probe_respects_cap():
-    """block_Green (array kernel): the probe loop must stop within ONE H-application
-    batch of crossing truncation_threshold, not run all five probe rounds first."""
-    from impurityModel.ed.gf_solvers import block_Green
-
-    cap = 5
-    basis = _excited_basis(cap)
-    hOp = _siam_6()
-    # One full H fanout from the initial basis: the largest support any single
-    # probe batch can add before the in-loop cap check fires.
-    probe = ManyBodyState.from_states([ManyBodyState(dict.fromkeys(basis.local_basis, 1.0 + 0j))])
-    one_fanout = set(basis.local_basis) | set(hOp.apply_block(probe, 0).support_keys(0.0))
-    assert cap < len(one_fanout) < 18  # the cap must bind inside the first probe round
-
-    alphas, betas, r = block_Green(hOp, _seeds(), basis, DELTA, False, verbose=False)
-    assert basis.size > cap  # the cap was crossed (expansion did happen)
-    assert basis.size <= len(one_fanout)  # ...but by at most one apply batch
-    g = calc_G(alphas, betas, r, OMEGA, 0.0, DELTA)
-    assert np.all(np.diagonal(g.imag, axis1=1, axis2=2) <= 1e-12)
-
-
-def test_array_path_stops_growing_where_the_memory_is_used_up(monkeypatch):
-    """It asks before the basis grows. Every solve takes 1000 bytes for each determinant here: none takes more than it
-    may, and the last one is on all the determinants there were bytes for."""
-    process, solved = PretendProcess(monkeypatch), []
-    real = gf_solvers.block_green_impl
-
-    def solve(basis, *args):
-        solved.append(basis.size)
-        process.spike(1000 * basis.size)
-        return real(basis, *args)
-
-    monkeypatch.setattr(gf_solvers, "block_green_impl", solve)
-
-    def grow(may_take):
-        solved.clear()
-        basis = _excited_basis(np.inf)
-        basis.memory_limit = MemoryLimit(may_take)
-        info = {}
-        gf_solvers.block_Green(_siam_6(), _seeds(), basis, DELTA, False, verbose=False, info=info)
-        assert solved[-1] == basis.size
-        return basis.size, info["memory_frozen"]
-
-    everything, stopped = grow(1e12)
-    assert not stopped and grow(1000 * everything) == (everything, False)
-    reached = set()
-    for n in range(solved[0], everything):
-        size, stopped = grow(1000 * n + 999)
-        assert stopped and size <= n
-        reached.add(size)
-    assert len(reached) > 2, "premise: the memory ends the growth at several sizes"
-
-
 def _kernel_on_proxy(cap, stop_on_freeze, comm=None, max_iter=50):
     """Run the bare sparse kernel on a capped proxy; returns (alphas, betas, status, proxy, resume state)."""
     from impurityModel.ed.basis_transcription import build_state
@@ -544,11 +490,13 @@ def empty_node(monkeypatch):
 
 def test_the_frozen_matrix_is_compared_with_what_is_left(empty_node):
     basis, op = _excited_basis(np.inf), _siam_6()
-    assert gf_solvers._frozen_matrix_fits(basis, op), "no limit"
-    need = gf_solvers._frozen_matrix_need(len(basis.local_basis), gf_solvers.mean_fanout(basis, op), basis.size, 1, 1)
+    assert gf_solvers._frozen_matrix_fits(basis, op, 1, 4), "no limit"
+    need = gf_solvers._frozen_matrix_need(
+        len(basis.local_basis), gf_solvers.mean_fanout(basis, op), basis.size, 1, 1, 4
+    )
     for left, fits in ((need, True), (need - 1, False)):
         basis.memory_limit = MemoryLimit(left)
-        assert gf_solvers._frozen_matrix_fits(basis, op) == fits
+        assert gf_solvers._frozen_matrix_fits(basis, op, 1, 4) == fits
 
 
 def test_the_frozen_matrix_need_counts_the_exchange_buffers_on_more_than_one_rank():
@@ -556,8 +504,8 @@ def test_the_frozen_matrix_need_counts_the_exchange_buffers_on_more_than_one_ran
     every other rank's rows out and this rank's rows in from each other rank. With almost no stored
     elements they are what the need is made of; a serial run has none."""
     n_global, n_local, ranks = 4_000_000, 1_000_000, 4
-    serial = gf_solvers._frozen_matrix_need(n_local, 1e-6, n_local, 1, 1)
-    distributed = gf_solvers._frozen_matrix_need(n_local, 1e-6, n_global, ranks, 1)
+    serial = gf_solvers._frozen_matrix_need(n_local, 1e-6, n_local, 1, 1, 4)
+    distributed = gf_solvers._frozen_matrix_need(n_local, 1e-6, n_global, ranks, 1, 4)
     exchange = 16 * ((n_global - n_local) + n_local * (ranks - 1) + n_local)
     assert distributed - serial == pytest.approx(exchange, rel=1e-6)
 
@@ -570,8 +518,8 @@ def test_the_frozen_matrix_fits_on_all_ranks_or_none_including_empty_ones(empty_
     basis, op = _excited_basis(np.inf, comm=comm), _siam_6()
     fanout = gf_solvers.mean_fanout(basis, op)
     assert len(set(comm.allgather(fanout))) == 1 and fanout > 1
-    need = gf_solvers._frozen_matrix_need(len(basis.local_basis), fanout, basis.size, comm.size, 1)
+    need = gf_solvers._frozen_matrix_need(len(basis.local_basis), fanout, basis.size, comm.size, 1, 4)
     mean = sum(comm.allgather(int(need))) / comm.size
     for left, fits in ((mean + 1, True), (mean - 1, False)):
         basis.memory_limit = MemoryLimit(left, node_ranks=comm.size)
-        assert comm.allgather(gf_solvers._frozen_matrix_fits(basis, op)) == [fits] * comm.size
+        assert comm.allgather(gf_solvers._frozen_matrix_fits(basis, op, 1, 4)) == [fits] * comm.size

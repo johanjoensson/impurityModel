@@ -87,8 +87,8 @@ families of different width.
 ## Resolvent kernel
 
 Every interacting Green's function unit is one block-Lanczos recurrence, whose continued fraction serves the
-**whole frequency mesh** at once (`get_Greens_function` -> `_block_green_group` -> `block_green_impl` (array) /
-`block_Green_sparse` (state)). The per-frequency solvers BiCGSTAB and GMRES are used only for the
+**whole frequency mesh** at once (`get_Greens_function` -> `_block_green_group` ->
+`gf_recurrence.block_Green`). The final states of a RIXS map use it too. The per-frequency solvers BiCGSTAB and GMRES are used only for the
 frequency-dependent right-hand sides of RIXS (`solve_shifted_block`, below).
 
 The basis a unit runs on is chosen by pruned growth, by the second-order rule (`gf_pt2_tol`, default `1e-3`).
@@ -96,13 +96,8 @@ The basis a unit runs on is chosen by pruned growth, by the second-order rule (`
 The bath basis matters more than the solver: a chain-like geometry (e.g. the linked chain) shrinks the required
 basis by several times, but the closure of an unrestricted calculation does not change with it.
 
-Orthogonal switches on the default Lanczos path:
+What else shapes a unit:
 
-- **`sparse`** — `block_Green_sparse` operates on the `ManyBodyState` representation (the
-  matrix is never formed; the sparse hash-distributed Lanczos kernel `BlockLanczosCore.pyx`), vs
-  `block_green_impl` which forms a CSR sector (`DistributedSparseMatrix`) and runs the same
-  `lanczos_step` on `ndarray` blocks (`block_lanczos` on `ndarray` blocks). Rule of thumb: array kernel for small/dense sectors, sparse when
-  the matrix cannot be formed. See `architecture_overview.md` ("which one to use").
 - **Eigenstate grouping** (`gf_units._EIGENSTATE_GROUP`) — stack several thermal eigenstates
   into one wide block recurrence sharing a Krylov space.
 - **Truncation capping** (`truncation_threshold`) — `gf_primitives.SupportPolicy` freezes basis growth

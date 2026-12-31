@@ -49,14 +49,11 @@ from impurityModel.ed.gf_primitives import (  # noqa: F401  -- re-exported for b
     calc_G,
     calc_thermally_averaged_G,
 )
+from impurityModel.ed.gf_recurrence import block_Green  # noqa: F401  -- re-exported for rixs and the tests
 from impurityModel.ed.gf_refinement import unit_refine_spec
 from impurityModel.ed.gf_shift_recycling import (  # noqa: F401  -- re-exported for backward compat
     KrylovShiftedResolvent,
     SectorResolventCache,
-)
-from impurityModel.ed.gf_solvers import (  # noqa: F401  -- block_Green(_sparse) re-exported for rixs/tests
-    block_Green,
-    block_Green_sparse,
 )
 from impurityModel.ed.gf_units import (
     enumerate_gf_units,
@@ -545,7 +542,6 @@ def _gf_solve_units(
     es,
     delta,
     reort,
-    sparse,
     slaterWeightMin,
     verbose_extra,
     subset=None,
@@ -601,7 +597,6 @@ def _gf_solve_units(
         unit_restrictions,
         excited_weighted_restrictions,
         reort=reort,
-        sparse=sparse,
         slaterWeightMin=slaterWeightMin,
         solver_verbose=verbose_extra,
         print_windows=verbose_extra,
@@ -677,7 +672,7 @@ def _gf_assemble(plan, results, blocks, matsubara_mesh, omega_mesh, es, tau, del
         # frozen solve marks the block; retained_size is the smallest frozen size.
         cap_acc: dict[int, dict] = {}
         # Worst-case convergence verdict per block, over all its (side, eigenstate) solves --
-        # the solver's own runtime verdict (see block_Green_sparse/block_green_impl's `info`),
+        # the solver's own runtime verdict (see block_Green's `info`),
         # not a post-hoc recompute: a block reports converged only if every unit feeding it did,
         # and d_g/n_blocks take the worst (max) over those units.
         conv_acc: dict[int, dict] = {}
@@ -789,7 +784,7 @@ def _gf_assemble(plan, results, blocks, matsubara_mesh, omega_mesh, es, tau, del
                 r_add, r_rem = ([r[:, :n_c] for r in rs] for rs in (r_add, r_rem))
             diags.insert(0, _gfd.check_spectral_sum_rule(r_add, r_rem, n_c))
             lanczos_tol = min(axis_tols)
-            # The solver's own runtime verdict (block_Green_sparse/block_green_impl's
+            # The solver's own runtime verdict (block_Green's
             # `converged_fn`, tested on the caller's actual eval_meshes) -- not a recompute.
             conv_stats = conv_acc.get(block_i, {"converged": True, "d_g": 0.0, "n_blocks": 0, "tol": lanczos_tol})
             diags.append(
@@ -849,7 +844,6 @@ def get_Greens_function(
     dN: Optional[int],
     occ_cutoff: float,
     slaterWeightMin: float,
-    sparse: bool,
     operator_families=None,
     gf_tol: Optional[float] = None,
     gf_real_tol: Optional[float] = None,
@@ -912,7 +906,6 @@ def get_Greens_function(
             es,
             delta,
             reort,
-            sparse,
             slaterWeightMin,
             verbose_extra,
             subset=subset,
@@ -992,7 +985,6 @@ def calc_Greens_function_with_offdiag(
     occ_cutoff: float = 1e-6,
     slaterWeightMin: float = 0,
     verbose: bool = True,
-    sparse: bool = False,
     dN_imp=None,
     dN_val=None,
     dN_con=None,
@@ -1099,7 +1091,6 @@ def calc_Greens_function_with_offdiag(
         unit_restrictions,
         excited_weighted_restrictions,
         reort=reort,
-        sparse=sparse,
         slaterWeightMin=slaterWeightMin,
         solver_verbose=verbose,
         print_size=verbose,

@@ -319,14 +319,13 @@ def calc_spectra(
             unit_seeds[u] = [seed_transform(ei, unit.group_i, seed) for ei, seed in zip(unit.chunk, unit_seeds[u])]
     unit_weights = gf.unit_cost_weights(unit_seeds, comm)
 
-    # Spectra always run the sparse kernel without reorthogonalization.
+    # Spectra always run without reorthogonalization.
     kernel = lanczos_unit_kernel(
         units,
         hOp,
         unit_restrictions,
         weighted_restrictions,
         reort=None,
-        sparse=True,
         slaterWeightMin=slaterWeightMin,
         solver_verbose=verbose,
         print_size=verbose,
@@ -545,7 +544,6 @@ def calc_spectra_tensor(
         occ_cutoff=occ_cutoff,
         slaterWeightMin=slaterWeightMin,
         verbose=verbose,
-        sparse=True,
         dN_imp=dN_imp,
         dN_val=dN_val,
         dN_con=dN_con,

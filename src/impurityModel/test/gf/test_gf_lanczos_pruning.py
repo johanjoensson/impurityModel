@@ -14,7 +14,7 @@ from mpi4py import MPI
 
 from impurityModel.ed import gf_growth_score, gf_recurrence
 from impurityModel.ed.gf_convergence import _gf_eval_meshes
-from impurityModel.ed.gf_solvers import block_Green_sparse
+from impurityModel.ed.gf_recurrence import block_Green
 from impurityModel.ed.greens_function import calc_G
 from impurityModel.ed.ManyBodyUtils import ManyBodyState
 from impurityModel.test.gf.test_gf_truncation import _redistribute_as_width1
@@ -43,7 +43,7 @@ def _run(tau, cap=np.inf, reort=None, comm=None, slater=0.0, **kwargs):
     full = _seeds()
     seeds = _redistribute_as_width1(basis, full if comm is None or comm.rank == 0 else None, len(full))
     info = {}
-    alphas, betas, r = block_Green_sparse(
+    alphas, betas, r = block_Green(
         _siam_6(),
         seeds,
         basis,

@@ -112,9 +112,9 @@ def test_an_unconverged_solve_is_counted_and_not_printed(capsys, monkeypatch):
 @pytest.mark.parametrize("run", ("map", "tensor"))
 def test_both_maps_grow_by_the_tolerance_they_are_given(run, monkeypatch):
     monkeypatch.setenv("GF_SECTOR_DENSE_MAX", "0")
-    seen, real = [], gf.block_Green_sparse
+    seen, real = [], gf.block_Green
     monkeypatch.setattr(
-        gf, "block_Green_sparse", lambda *a, **k: seen.append((k["pt2_tol"], k["eval_meshes"])) or real(*a, **k)
+        gf, "block_Green", lambda *a, **k: seen.append((k["pt2_tol"], k["eval_meshes"])) or real(*a, **k)
     )
     op = _model()
     psis, es, dets, _states, _vecs = _thermal_states(op, 2)

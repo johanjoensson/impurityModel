@@ -528,7 +528,7 @@ matrices underneath it.
 
 ### 6.2 Practical recipe
 
-The production defaults are `sparse_green=True`, `truncation_threshold=None` (sized from the
+The production defaults are `truncation_threshold=None` (sized from the
 memory that is free on each node) and `dN=None`. The diagnostics report printed at the end of every
 run is the honest summary — read it: `gs_memory` (the ground-state basis was cut by the cap or by
 memory), `basis_cap` (a Green's-function unit was; its result is exact on the determinants it

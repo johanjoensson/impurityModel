@@ -413,7 +413,6 @@ Green's-function kernel and eigensolver settings.
 | `sigma_method` | enum | `'dyson'` | How the self-energy is computed. dyson: G0^-1 - G^-1; blocks of orbitals where that is not causal (see sigma_causality_tol) are computed again with the improved estimator. improved: the symmetric improved estimator for all blocks. Its self-energy is causal whatever determinants are left out, and less sensitive to errors, for a few times the work. Choices: `dyson`, `improved`. |
 | `sigma_causality_tol` | dimensionless | `None` | How large a positive imaginary part of the self-energy may be, relative to the largest imaginary part of the orbitals it occurs in. It is judged by the eigenvalues of the anti-Hermitian part, so a violation between orbitals counts too. A smaller one is reported as a warning and kept. With a larger one the block is computed again with the improved estimator. Absent: 1e-3. |
 | `dense_cutoff` | count | `500` | Use a dense eigensolver below this matrix size. |
-| `sparse_green` | bool | `True` | Use the sparse block-Lanczos Green's-function path. |
 | `auto_block_structure` | bool | `True` | Derive the block structure and symmetry-adapted solver basis from the hybridization-dressed impurity matrix instead of the fall-back one block per shell. A solver-basis decision (it replaces the Hamiltonian operator the solve runs on), which is why it lives here and not under a spectroscopy table. |
 
 ## `[spectroscopy]`

@@ -6,9 +6,9 @@ import pytest
 
 from impurityModel.ed import gf_shift_recycling
 from impurityModel.ed.gf_primitives import SupportDecisions
+from impurityModel.ed.gf_recurrence import block_Green
 from impurityModel.ed.gf_refinement import RefineSpec as _RefineSpec
 from impurityModel.ed.gf_shift_recycling import ShiftedGalerkin
-from impurityModel.ed.gf_solvers import block_Green_sparse
 from impurityModel.ed.greens_function import calc_G
 from impurityModel.ed.node_memory import MemoryLimit
 from impurityModel.test.gf.test_gf_truncation import _redistribute_as_width1
@@ -46,7 +46,7 @@ def _run(cap, refine=None, comm=None, pt2_tol=None, memory=None):
     full = _seeds()
     seeds = _redistribute_as_width1(basis, full if comm is None or comm.rank == 0 else None, len(full))
     info = {}
-    alphas, betas, r = block_Green_sparse(
+    alphas, betas, r = block_Green(
         _siam_6(),
         seeds,
         basis,

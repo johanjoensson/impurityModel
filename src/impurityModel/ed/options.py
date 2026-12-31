@@ -141,8 +141,6 @@ class SolverOptions:
     ----------
     dense_cutoff : int
         Use a dense eigensolver below this matrix size.
-    sparse_green : bool
-        Whether the Green's function uses the sparse block-Lanczos path.
     gf_tol : float or None
         Convergence tolerance of the block-Lanczos Green's function (relative change of ``G``
         between checks) on every evaluation axis. ``None`` (default):
@@ -193,7 +191,6 @@ class SolverOptions:
     """
 
     dense_cutoff: int = config.DEFAULT_DENSE_CUTOFF
-    sparse_green: bool = True
     sigma_method: str = "dyson"
     gf_tol: Optional[float] = None
     gf_real_tol: Optional[float] = None
@@ -511,7 +508,6 @@ def _spec(name, group, kind, label, **kw):
 OPTION_SPECS = (
     _spec("interaction_merges_blocks", "basis", "bool", "Interaction merges GF blocks"),
     _spec("dense_cutoff", "solver", "int", "Dense matrix size cutoff", token="dense_cutoff"),
-    _spec("sparse_green", "solver", "bool", "Sparse Green's function", flags={"dense_green": False}),
     _spec(
         "gf_pt2_tol",
         "solver",
@@ -618,7 +614,6 @@ _CLI = {
     ),
     "chain_restrict": ("--no-chain-restrict", "Disable chain occupation restrictions."),
     "dense_cutoff": ("--dense-cutoff", "Use a dense eigensolver below this size."),
-    "sparse_green": ("--no-sparse-green", "Disable the sparse block-Lanczos path."),
     "gf_pt2_tol": (
         "--gf-pt2-tol",
         "Growth rule of the Green's functions' bases: admit the determinants with the highest coherent second-order "

@@ -55,7 +55,6 @@ def test_atomic_u4_p_shell_shape():
 def test_option_group_defaults():
     """The option groups expose today's effective defaults."""
     solver = SolverOptions()
-    assert solver.sparse_green is True
     assert solver.dense_cutoff == 500
 
     meshes = Meshes(w=np.linspace(-1, 1, 5))

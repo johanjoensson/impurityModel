@@ -72,7 +72,6 @@ def _run(comm, mixed_valence, tau, gf_min_weight=None):
     )
     solver = SolverOptions(
         dense_cutoff=500,
-        sparse_green=True,
         gf_min_weight=gf_min_weight,
     )
     out = io.StringIO()

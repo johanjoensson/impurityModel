@@ -209,7 +209,7 @@ def test_each_rixs_stage_states_the_masks_it_needs_on_the_shared_operator(monkey
     window = [({0: 1, 1: 1, 2: 1}, (0, 3))]
     seen = []
     real_solve = rixs._R1SolverChain.solve
-    real_green = gf.block_Green_sparse
+    real_green = gf.block_Green
 
     def solve(self, tmp_basis, hOp, *args, **kwargs):
         seen.append(("R1", hOp.weighted_log[-1] if hOp.weighted_log else "never set", tmp_basis.weighted_restrictions))
@@ -220,7 +220,7 @@ def test_each_rixs_stage_states_the_masks_it_needs_on_the_shared_operator(monkey
         return real_green(hOp, seeds, basis, *args, **kwargs)
 
     monkeypatch.setattr(rixs._R1SolverChain, "solve", solve)
-    monkeypatch.setattr(gf, "block_Green_sparse", green)
+    monkeypatch.setattr(gf, "block_Green", green)
     basis = Basis(
         impurity_orbitals={2: [[0, 1]], 1: [[2]]},
         bath_states=({2: [[]], 1: [[]]}, {2: [[]], 1: [[]]}),
