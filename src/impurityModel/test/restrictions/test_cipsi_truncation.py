@@ -251,7 +251,7 @@ def test_truncate_keeps_top_k_amplitudes():
     solver = CIPSISolver(basis)
 
     psi = ManyBodyState(dict(zip(dets, amps)))
-    psis = solver.truncate([psi], target=3)
+    psis = solver.truncate([psi], target=3, return_states=True)
 
     assert basis.size == 3
     assert _all_retained(basis) == sorted(dets[-3:])
@@ -355,7 +355,7 @@ def test_truncate_top_k_mpi():
     # Amplitudes seeded on rank 0 only; redistribute puts each det on its owner rank.
     psi = ManyBodyState({det: float(i + 1) for i, det in enumerate(dets)} if comm.rank == 0 else {}, width=1)
     psis = [_redistribute_single_as_width1(basis, psi)]
-    psis = solver.truncate(psis, target=4)
+    psis = solver.truncate(psis, target=4, return_states=True)
 
     assert basis.size == 4
     assert _all_retained(basis) == sorted(dets[-4:])
@@ -430,7 +430,7 @@ def _expanded_e0(threshold, comm=None):
     )
     solver = CIPSISolver(basis)
     solver.expand(_siam_operator(), Within.thermal(solver.basis.tau), de2_min=1e-8, dense_cutoff=1000)
-    es, _ = solver.get_eigenvectors(_siam_operator(), Within(1.0), dense_cutoff=1000, psi_refs=solver.psi_refs)
+    es, _ = solver.get_eigenvectors(_siam_operator(), Within(1.0), dense_cutoff=1000)
     return float(np.min(es)), basis.size, solver.truncation_report
 
 

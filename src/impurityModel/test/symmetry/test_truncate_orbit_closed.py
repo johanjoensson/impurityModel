@@ -32,8 +32,8 @@ def test_truncate_keeps_orbits_whole_when_members_fall_below_the_slater_weight_c
     seen = []
     original = cipsi_solver.CIPSISolver.truncate
 
-    def spy(self, psis, e_ref=None, target=None, slaterWeightMin=0):
-        out = original(self, psis, e_ref, target, slaterWeightMin)
+    def spy(self, *args, **kwargs):
+        out = original(self, *args, **kwargs)
         if self.orbits is not None:
             seen.append(_missing_members(self))
         return out

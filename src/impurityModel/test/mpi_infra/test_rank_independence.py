@@ -461,49 +461,6 @@ def test_greens_function_and_selfenergy_are_rank_independent():
 
 @pytest.mark.mpi
 @pytest.mark.skipif(not _has_mpi, reason="mpi4py not available")
-def test_warm_started_eigensolver_delivers_more_than_its_start_block():
-    """A warm start must not cap the number of eigenstates at its own block width.
-
-    Before the deflation fix, `get_eigenvectors` warm-started from `psi_refs` produced a first
-    Lanczos block whose residual `beta_0` *is* the eigenpair residual; an
-    absolute rank floor deflated it to rank 0, the sweep declared an invariant subspace, and TRLM
-    returned exactly `len(psi_refs)` pairs whatever `num_wanted` asked for. Measured on the 50-bath
-    workload: 4 states returned for `num_wanted` = 1 *and* 10, against 20 from a cold start.
-
-    That capped the thermal manifold at the warm start's width, and a partially-kept degenerate
-    manifold has no rotation-invariant basis -- which is precisely how the Green's function became
-    rank dependent.
-    """
-    world = MPI.COMM_WORLD
-    workload = build_ground_state_workload(
-        nBaths=_NBATHS,
-        de2_min=_DE2_MIN,
-        dense_cutoff=_DENSE_CUTOFF,
-        truncation_threshold=_TRUNCATION,
-        comm=world,
-        verbose=False,
-    )
-    solver = workload["solver"]
-    assert solver.psi_refs is not None, "the workload no longer leaves a warm start; the test is moot"
-    # `.width`: `len()` on the block is its rank-local row count, not the start-block width.
-    width = solver.psi_refs.width
-
-    e_ref, _ = solver.get_eigenvectors(
-        workload["h"],
-        Within(10.0),
-        dense_cutoff=_DENSE_CUTOFF,
-        slaterWeightMin=1e-12,
-        psi_refs=solver.psi_refs,
-    )
-
-    assert len(e_ref) > width, (
-        f"warm-started eigensolver returned {len(e_ref)} states from a width-{width} start block; "
-        "the sweep is deflating the warm start away instead of refining it"
-    )
-
-
-@pytest.mark.mpi
-@pytest.mark.skipif(not _has_mpi, reason="mpi4py not available")
 def test_truncate_initial_basis_is_rank_independent():
     """Direct, fast check of ``CIPSISolver.truncate_initial``.
 

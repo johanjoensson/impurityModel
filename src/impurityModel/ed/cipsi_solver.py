@@ -257,6 +257,19 @@ def _raise_scores(scores, couplings, rows, e_ref, energies, groups):
         np.maximum(scores[part], new, out=scores[part])
 
 
+def _level_weights(block, levels):
+    """The largest weight that a level of ``block``'s columns has on each of its rows: ``max`` over ``levels`` of the
+    sum of ``|amplitude|^2`` over the level. A few rows at a time, since the block can be the largest array there is."""
+    amplitudes = np.asarray(block)
+    weights = np.zeros(len(amplitudes))
+    step = max(2, _SCORED_AT_ONCE // max(amplitudes.shape[1], 1))
+    for lo in range(0, len(weights), step):
+        part = np.abs(amplitudes[lo : lo + step]) ** 2
+        for level in levels:
+            np.maximum(weights[lo : lo + step], part[:, level].sum(axis=1), out=weights[lo : lo + step])
+    return weights
+
+
 class _Candidates(NamedTuple):
     """What a selection round chooses from on one rank: the determinants ``H`` reaches that the basis lacks."""
 
@@ -270,11 +283,10 @@ def _psi_ref_width(psi_refs):
 
     ``len()`` on a :class:`ManyBodyState` is its **rank-local row count**, not its width, so
     every ``len(psi_refs)`` that meant "how many reference states" has to come through here.
-    Two of them size MPI collectives (``_manifold_request`` -> ``num_wanted``, and the memory
-    look-ahead -> ``max_new`` -> ``_admit_top``'s rank-dependent branch), and a rank-local value
-    there is the deadlock class this repo has hit twice. ``.width`` is rank-invariant by
-    construction: ``build_state`` takes it from the dense array's row count, which is replicated,
-    and it survives a rank owning zero determinants.
+    One of them sizes an MPI collective (the memory look-ahead -> ``max_new`` -> ``_admit_top``'s
+    rank-dependent branch), and a rank-local value there is the deadlock class this repo has hit
+    twice. ``.width`` is rank-invariant by construction: ``build_state`` takes it from the dense
+    array's row count, which is replicated, and it survives a rank owning zero determinants.
     """
     return psi_refs.width if isinstance(psi_refs, ManyBodyState) else len(psi_refs)
 
@@ -464,10 +476,12 @@ class CIPSISolver:
         #: from: one more than the copies of the widest level seen (:meth:`expect_window` before there was a solve).
         self.eig: EigenResult | None = None
         self.n_random = _MIN_RANDOM_COLUMNS
+        #: How many states the last windows held, the latest last, two at most, and how many the first one is expected
+        #: to hold (:meth:`expect_window`): what the next solve is prepared for (:meth:`_window_request`).
+        self._window_sizes: list[int] = []
         self._expected_states = 0
-        #: How many states the window solve before the last has kept (``None``: no history), for the growth margin of
-        #: the next request (:func:`_manifold_request`). ``expand`` resets it.
-        self._prev_kept: int | None = None
+        #: Energies of the last solve, whose magnitude sets the degeneracy tolerance of the next.
+        self._last_energies = np.zeros(1)
         #: Bytes per rank that the last window solve took for its vectors; 0 after any other solve.
         self._krylov_held = 0
         # Diagnostics of the latest candidate selection / basis truncation (see
@@ -558,7 +572,7 @@ class CIPSISolver:
             _e_ref, psi_ref = self.get_eigenvectors(H, manifold, dense_cutoff=dense_cutoff, psi_refs=None)
             self.truncate(psi_ref, _e_ref)
 
-    def truncate(self, psis, e_ref=None, target=None, slaterWeightMin=0) -> ManyBodyState:
+    def truncate(self, psis, e_ref=None, target=None, slaterWeightMin=0, return_states=False):
         """Keep the globally top-``target`` determinants by eigenvector amplitude.
 
         Importance is the max ``|amplitude|^2`` over ``psis`` (each determinant counted
@@ -571,21 +585,15 @@ class CIPSISolver:
         affect the amplitude bisection, only :func:`_degeneracy_tol` -- the importance is
         summed over degenerate manifolds (see below), so how those manifolds are delimited
         has to track the eigensolver's accuracy rather than a fixed constant.
+
+        ``psis`` is left as it is. ``return_states`` asks for a copy of it on the determinants that stay
+        (``None`` otherwise): a copy of all states can take more memory than anything else here.
         """
         if target is None:
             target = self.basis.truncation_threshold
         # `psis` is normally the block `get_eigenvectors` returns; a list of width-1 states is
         # still accepted, the same way `_candidates_of` takes either.
-        #
-        # `.copy()`, NOT the caller's object: `keep_rows` and `prune_rows` below mutate IN
-        # PLACE, and `redistribute_block` returns its argument unchanged on a non-distributed
-        # basis -- so binding `blk` to the argument truncates the caller's block too. `expand`
-        # aliases exactly that (`best_psis = psi_refs`, then `psi_refs = self.truncate(psi_refs,
-        # ...)` in the same cycle), and the best-basis snapshot silently lost every row a later
-        # cycle dropped: measured -13.2657157 against -13.2657322 on the capped cubic d-shell,
-        # with a 240-determinant basis where 400 was asked for. No exception, just a worse
-        # answer. The list form was safe only because `from_states` always built a fresh block.
-        blk = psis.copy() if isinstance(psis, ManyBodyState) else ManyBodyState.from_states(list(psis))
+        blk = psis if isinstance(psis, ManyBodyState) else ManyBodyState.from_states(list(psis))
         if e_ref is not None and len(e_ref) == blk.width:
             # Broadcast rank 0's copy so every rank groups identically: on ranks whose arithmetic differs
             # in the last bit (a build per node, see setup.py) a splitting near DEGENERACY_TOL could
@@ -601,14 +609,7 @@ class CIPSISolver:
             levels = [[i] for i in range(blk.width)]
         words = self.basis.chunks_per_state
         keys = PackedKeys(blk.packed_keys(words).reshape(-1, words))
-        # A copy, not a view: np.asarray(blk) would hold a live buffer export on ``blk``
-        # (ManyBodyState.__getbuffer__ increments its export count), and the keep_rows call
-        # below refuses to run while any buffer view of the block is still alive.
-        weights = np.abs(np.array(blk)) ** 2
-        importance = np.zeros(len(keys))
-        for level in levels:
-            np.maximum(importance, weights[:, level].sum(axis=1), out=importance)
-        del weights
+        importance = _level_weights(blk, levels)
         if self.orbits is not None:
             # The orbits are cut over the whole BASIS, not over the block's support: ``build_state`` drops
             # a row whose every amplitude is <= slaterWeightMin, so a member of a kept orbit can sit in the
@@ -637,24 +638,11 @@ class CIPSISolver:
         # seed block ("Block collapsed to zero rank").
         self.basis.clear()
         self.basis.add_states(retained)
-        # Reuse the block already built for the norms above: dropping the non-retained
-        # rows in place (one linear merge over the sorted key vectors, `keep_rows`)
-        # replaces a second per-state dict-comprehension pass over every psi's own
-        # flat_map, and `redistribute_block` replaces `len(psis)` separate
-        # `redistribute_psis` transfers with one shared-support wire pass. This site
-        # operates on the clean reference manifold (not the wider H-applied candidate
-        # space `determine_new_Dj` builds), so it isn't subject to that function's
-        # MIXED fill-gate verdict (Phase 6b of the state-unification refactor; see
-        # doc/plans/manybodystate_block_unification.md).
+        if not return_states:
+            return None
+        # `keep_rows` works in place, and the best basis so far may have this very block as its states.
+        blk = blk.copy()
         blk.keep_rows(ManyBodyState.from_packed_keys(retained.flat, words)[0])
-        blk = self.basis.redistribute_block(blk)
-        # The list form this used to return went out through `to_states()`, which drops a
-        # column's exact zeros, so a row that was zero in *every* column disappeared and the
-        # caller's `from_states` union never saw it. Returning the block keeps such a row, so
-        # prune them here: same support as before, and hence a bit-identical `e0`. This is the
-        # same `prune_rows(0.0)` `_apply_block_and_redistribute` applies after its own
-        # redistribute, for the same reason (exact cross-rank cancellation on every column).
-        blk.prune_rows(0.0)
         return blk
 
     def _apply_block_and_redistribute(self, H, psi_ref, cutoff):
@@ -1059,7 +1047,10 @@ class CIPSISolver:
         # not survive into this solve (review ledger C3).
         H.set_restrictions(self.basis.restrictions)
         H.set_weighted_restrictions(self.basis.weighted_restrictions)
-        psi_refs = getattr(self, "psi_refs", None)
+        lowest = isinstance(manifold, Lowest)
+        # The next solve starts from these; a window solve starts from none, and has better use for the memory.
+        psi_refs = self.psi_refs if lowest else None
+        self.psi_refs = None
 
         if self.basis.is_distributed:
             # Whether there is a limit decides which collectives every rank runs below (`measuring`, the
@@ -1108,9 +1099,6 @@ class CIPSISolver:
         basis_cap_bound = False
         cycle = 0
         _heartbeat = Heartbeat()
-        # The kept manifold one cycle back, for the request's growth margin; `None` (no history) is not 0.
-        self._prev_kept = None
-        lowest = isinstance(manifold, Lowest)
         while True:
             # The eigensolve belongs to the cycle the guard measures; the selection round resets the high-water mark
             # again for its own transient.
@@ -1146,7 +1134,8 @@ class CIPSISolver:
                 cap_cycles=cap_cycles,
             )
             if cap_cycles > 0:
-                refined = bool(refiner.observe(self.basis, e0, psi_refs, e_ref, cap_cycles, cap_bound=basis_cap_bound))
+                kept = psi_refs if lowest else None
+                refined = bool(refiner.observe(self.basis, e0, kept, e_ref, cap_cycles, cap_bound=basis_cap_bound))
                 # Rank 0's verdict, broadcast on every rank that gets here (`cap_cycles` is replicated): the
                 # break was per rank before, replicated bitwise only in the `safe` build.
                 if self.basis.is_distributed:
@@ -1171,7 +1160,7 @@ class CIPSISolver:
             affordable_growth = None
             if measuring:
                 p_now = _psi_ref_width(psi_refs)
-                p_next = 1 if lowest else _manifold_request(p_now, self._prev_kept)
+                p_next = 1 if lowest else self._window_request()
                 krylov = 0 if lowest else gs_krylov_bytes(old_size, self._n_local_mean, self.n_random, p_next)
                 krylov_per_det = krylov / old_size
                 largest_solve = solves.largest_basis(old_size, krylov_per_det)
@@ -1250,7 +1239,9 @@ class CIPSISolver:
                 truncated = True
                 guard.note_truncation()
                 keep = max(int(guard.threshold) - n_new, int(guard.threshold) // 2, 1)
-                psi_refs = self.truncate(psi_refs, e_ref, target=keep, slaterWeightMin=slaterWeightMin)
+                psi_refs = self.truncate(
+                    psi_refs, e_ref, target=keep, slaterWeightMin=slaterWeightMin, return_states=lowest
+                )
                 if self.basis.verbose and (self.basis.comm is None or self.basis.comm.rank == 0):
                     print(
                         f"------> Basis truncated! (cycle {cap_cycles}: kept "
@@ -1273,15 +1264,12 @@ class CIPSISolver:
                 cycle_discarded_weight > _discard_weight_tol(slaterWeightMin) or selection_refused or guard.limited
             )
             self.basis.add_states(new_Dj)
-            # `redistribute_block`, not `redistribute_psis(*psi_refs)`: unpacking a block with `*` iterates
-            # its determinant KEYS (an error at >1 rank, silently wrong at 1). `prune_rows(0.0)` drops a row
-            # that cancelled exactly across ranks on every column.
-            psi_refs = self.basis.redistribute_block(psi_refs)
-            psi_refs.prune_rows(0.0)
             residual_current = not truncated and self.basis.size == old_size
             if cap_cycles == 0 and self.basis.size == old_size:
                 break
             e0 = np.inf  # the basis was mutated; e0 no longer describes it
+            if not lowest:
+                psi_refs = None
 
         restored = refiner.restore_if_worse(self.basis, e0)
         if restored is not None:
@@ -1294,7 +1282,7 @@ class CIPSISolver:
             # Enforce the hard threshold on exit. `e_ref` must describe the *current* `psi_refs`: after a
             # restore that is the best cycle's, not the last one's.
             guard.note_truncation()
-            self.psi_refs = self.truncate(self.psi_refs, e_ref, slaterWeightMin=slaterWeightMin)
+            self.psi_refs = self.truncate(self.psi_refs, e_ref, slaterWeightMin=slaterWeightMin, return_states=lowest)
             residual_current = False
             basis_cap_bound = basis_cap_bound or self.last_truncation["discarded_weight"] > _discard_weight_tol(
                 slaterWeightMin
@@ -1562,11 +1550,15 @@ class CIPSISolver:
 
         Later solves go by what the one before has found."""
         self._expected_states = int(states)
+        self._window_sizes = []
         self.n_random = max(_MIN_RANDOM_COLUMNS, int(copies) + 1)
 
-    def _eig_scale(self):
-        """Energies whose magnitude sets the degeneracy tolerance's roundoff term (the last result's)."""
-        return self.eig.e if self.eig is not None and len(self.eig.e) else np.zeros(1)
+    def _window_request(self):
+        """How many states the next window solve retains at first (:func:`_manifold_request`)."""
+        if not self._window_sizes:
+            return _manifold_request(self._expected_states, None)
+        *before, last = self._window_sizes
+        return _manifold_request(last, before[0] if before else None)
 
     def get_eigenvectors(
         self,
@@ -1592,16 +1584,17 @@ class CIPSISolver:
         manifold, so a group straddling the window edge is kept whole whichever branch ran.
 
         ``psi_refs``, if given, are the states of an earlier solve. ``Lowest`` starts from the first of them and a
-        generic vector, so every charge sector stays reachable. For ``Within`` only their number counts: the solve
-        first retains as many states and some more (:func:`_manifold_request`), and further ones as the window
-        demands; it always starts from generic vectors (:func:`~impurityModel.ed.eigensolvers.solve_window`). This
+        generic vector, so every charge sector stays reachable. ``Within`` ignores them: it always starts from generic
+        vectors (:func:`~impurityModel.ed.eigensolvers.solve_window`), retains at first as many states as the last
+        solve has found and some more (:func:`_manifold_request`), and further ones as the window demands. This
         method never reads or writes ``self.psi_refs``.
 
         ``reuse_last=True`` returns the states of the previous solve instead of solving again when
         that solve was certified, ran on the current determinant set (``Basis.generation``) and
         covered this request (a ``Within`` result covers a narrower window and ``Lowest``; a
         ``Lowest`` result covers only ``Lowest``). The caller asserts it is the same operator:
-        ``expand``'s last solve followed by a read of its result is the use case.
+        ``expand``'s last solve followed by a read of its result is the use case. What a new solve replaces is let go
+        of before it starts: with many states in the window they are a large part of what it needs.
 
         ``h_matrix``, if given, replaces ``build_sparse_matrix(self.basis, H)``: a caller sweeping a
         family ``H(mu) = H(0) - mu N_imp`` over one frozen determinant space builds once and shifts
@@ -1624,17 +1617,7 @@ class CIPSISolver:
             )
         lowest = isinstance(manifold, Lowest)
         max_energy = 0.0 if lowest else float(manifold.max_energy)
-        if lowest:
-            num_wanted = 1
-        elif psi_refs is None:
-            num_wanted = self._expected_states + _EIGENSTATE_PAD
-            self._prev_kept = None
-        else:
-            # `.width`, not `len()`: len() on a block is its rank-local ROW count, which would make
-            # num_wanted -- and the eigensolver collectives it sizes -- diverge across ranks.
-            n_kept = _psi_ref_width(psi_refs)
-            num_wanted = _manifold_request(n_kept, self._prev_kept)
-            self._prev_kept = n_kept
+        num_wanted = 1 if lowest else self._window_request()
         self._krylov_held = 0
 
         # A certified class expansion's Lowest solves (and its verdict solve) go sparse far below
@@ -1643,62 +1626,69 @@ class CIPSISolver:
         # milliseconds from a warm start.
         small_sparse = lowest and (self.davidson or self.sparse_lowest)
         sparse_from = min(dense_cutoff, CLASS_DENSE_MAX) if small_sparse else dense_cutoff
-        if self.basis.size >= sparse_from:
-            reusable = (
-                reuse_last
-                and h_matrix is None
-                and self.eig is not None
-                and self.eig.certified
-                and self.eig.generation == self.basis.generation
-                and _covers(self.eig.manifold, manifold)
-            )
-            if reusable:
-                eig = self.eig
+        sparse = self.basis.size >= sparse_from
+        last = self.eig
+        reused = (
+            sparse
+            and reuse_last
+            and h_matrix is None
+            and last is not None
+            and last.certified
+            and last.states is not None
+            and last.cutoff == slaterWeightMin
+            and last.generation == self.basis.generation
+            and _covers(last.manifold, manifold)
+        )
+        if not reused:
+            self.eig = last = None  # its states go before the next solve starts
+        if sparse:
+            if reused:
+                eig = last
             elif lowest:
                 eig = self._solve_lowest(H, h_matrix, slaterWeightMin, psi_refs, serial=self.basis.size < dense_cutoff)
             else:
                 eig = self._solve_window(H, h_matrix, manifold, num_wanted, slaterWeightMin)
-            assert eig is not None
-            e_ref, psi_refs_arr = eig.e, eig.vecs
-            valid_idx = None
-            if len(e_ref) > 0:
-                # Rank-locally, deliberately: this cut sets ``len(e_ref)``, which callers feeding ``psi_refs``
-                # into ``build_density_matrices`` turn into an ``Allreduce`` buffer shape. It is safe because
-                # ``e_ref`` is bit-identical across ranks (TSQR returns a bitwise-identical R everywhere and
-                # the Ritz values are a rank-local ``eigh`` on identical bytes).
-                if lowest:
-                    valid_idx = [0]
-                elif reusable and eig.manifold != manifold:
-                    # A reused wider result is cut to the narrower request ...
-                    valid_idx = _energy_cut_indices(e_ref, max_energy, tol=_degeneracy_tol(e_ref, slaterWeightMin))
-                else:
-                    # ... a fresh window solve keeps its own in-window set (it absorbed a straddling group whole).
-                    valid_idx = list(range(eig.n_in))
-                if not eig.certified and (self.basis.comm is None or self.basis.comm.rank == 0):
-                    what = (
-                        "the lowest eigenstate"
-                        if lowest
-                        else f"the {len(valid_idx)} eigenstates within {max_energy:.3g} of the lowest"
-                    )
-                    print(
-                        f"warning: {what} could not be certified (solver status {eig.status!r})."
-                        + ("" if lowest else " A degenerate manifold may be missing copies."),
-                        flush=True,
-                    )
-                _trace_note(
-                    "thermal_manifold",
-                    n_computed=len(e_ref),
-                    n_kept=len(valid_idx),
-                    num_wanted=int(num_wanted),
-                    n_dets=len(self.basis),
-                    certified=bool(eig.certified),
-                    max_multiplicity=int(eig.max_multiplicity),
-                    reused=bool(reusable),
+            if len(eig.e) == 0:
+                return eig.e, psi_refs
+            if not reused:
+                # The states inside the window: a level that its edge cut was taken in whole.
+                eig.states = build_state(self.basis, eig.vecs[:, : eig.n_in].T, slaterWeightMin=slaterWeightMin)
+                eig.vecs, eig.cutoff = None, slaterWeightMin
+                self._last_energies = eig.e
+            # Rank-locally, deliberately: this cut sets ``len(e_ref)``, which callers feeding ``psi_refs``
+            # into ``build_density_matrices`` turn into an ``Allreduce`` buffer shape. It is safe because
+            # ``e_ref`` is bit-identical across ranks (TSQR returns a bitwise-identical R everywhere and
+            # the Ritz values are a rank-local ``eigh`` on identical bytes).
+            e_ref, psi_refs = eig.e[: eig.n_in], eig.states
+            idx = range(eig.n_in)
+            if lowest:
+                idx = [0]
+            elif eig.manifold != manifold:  # a wider result, cut to this request
+                idx = _energy_cut_indices(e_ref, max_energy, tol=_degeneracy_tol(e_ref, slaterWeightMin))
+            if len(idx) < eig.n_in:
+                e_ref, psi_refs = e_ref[idx], psi_refs.select(idx)
+                psi_refs.prune_rows(0.0)
+            if not eig.certified and (self.basis.comm is None or self.basis.comm.rank == 0):
+                what = (
+                    "the lowest eigenstate"
+                    if lowest
+                    else f"the {len(e_ref)} eigenstates within {max_energy:.3g} of the lowest"
                 )
-                e_ref = e_ref[valid_idx]
-            if len(e_ref) > 0:
-                cols = psi_refs_arr[:, valid_idx]
-                psi_refs = build_state(self.basis, cols.T, slaterWeightMin=slaterWeightMin)
+                print(
+                    f"warning: {what} could not be certified (solver status {eig.status!r})."
+                    + ("" if lowest else " A degenerate manifold may be missing copies."),
+                    flush=True,
+                )
+            _trace_note(
+                "thermal_manifold",
+                n_computed=len(eig.e),
+                n_kept=len(e_ref),
+                num_wanted=int(num_wanted),
+                n_dets=len(self.basis),
+                certified=bool(eig.certified),
+                max_multiplicity=int(eig.max_multiplicity),
+                reused=bool(reused),
+            )
         else:
             H_mat = h_matrix if h_matrix is not None else self._build_h_matrix(H)
             with _trace_timed("dense_eigensolve", n=len(self.basis)):
@@ -1718,6 +1708,8 @@ class CIPSISolver:
                 idx = _energy_cut_indices(e_all, max_energy, tol=_degeneracy_tol(e_all, slaterWeightMin))
             e_ref = e_all[idx]
             psi_refs = build_state(self.basis, psi_dense[:, idx].T, slaterWeightMin=slaterWeightMin)
+        if not lowest and not reused:
+            self._window_sizes = [*self._window_sizes[-1:], len(e_ref)]
 
         return e_ref, psi_refs
 
@@ -1790,7 +1782,7 @@ class CIPSISolver:
         # The degeneracy tolerance is a function of the eigenvalues, which the solve is about to find:
         # use the previous result's scale when there is one, else the floor, and re-derive from the
         # converged energies below.
-        deg_tol = _degeneracy_tol(self._eig_scale(), slaterWeightMin)
+        deg_tol = _degeneracy_tol(self._last_energies, slaterWeightMin)
         _trace_note("eigensolve_block_width", p=int(self.n_random), num_wanted=int(num_wanted))
         with _trace_timed("eigensolve", n=len(self.basis), window=float(max_energy)):
             eig = solve_window(

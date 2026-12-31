@@ -240,8 +240,9 @@ class CapRefiner:
     """Fixed-budget refinement: the best capped basis seen so far, and when to stop cycling.
 
     Under a binding cap each cycle drops the least important determinants and admits the best candidates;
-    the energy can ping-pong, so the best basis (and its eigenvectors) is snapshotted and restored when the
-    last cycle left a worse one. The snapshot is packed, since it is held through every later cycle beside the basis.
+    the energy can ping-pong, so the best basis is snapshotted and restored when the last cycle left a worse one.
+    The snapshot is held through every later cycle beside the basis: its determinants are packed, and it has states only
+    where they start the next solve (:class:`~impurityModel.ed.eigensolvers.Lowest`).
     """
 
     def __init__(self, e_tol, max_cycles, patience=2):
@@ -251,6 +252,7 @@ class CapRefiner:
         self.patience = int(patience)
         self.best_e0 = None
         self._keys = None
+        self._size = 0
         self._psis = None
         self._e_ref = None
         self._cap_bound = False
@@ -260,13 +262,13 @@ class CapRefiner:
 
     def observe(self, basis: Basis, e0, psi_refs, e_ref, cycles, cap_bound=False):
         """Record this cycle's lowest energy; True when refinement should stop (``patience`` cycles in a row without a
-        gain above ``e_tol``, or out of cycles)."""
+        gain above ``e_tol``, or out of cycles). ``psi_refs`` is ``None`` when its states are not to be kept."""
         improved = self.best_e0 is None or e0 < self.best_e0 - self.e_tol
         self._snapshot_this_cycle = False
         if self.best_e0 is None or e0 < self.best_e0:
             self._snapshot_this_cycle = True
             self.best_e0 = e0
-            self._keys, self._psis, self._e_ref = basis.packed_keys(), psi_refs, e_ref
+            self._keys, self._size, self._psis, self._e_ref = basis.packed_keys(), basis.size, psi_refs, e_ref
             self._cap_bound = bool(cap_bound)
         self._no_improve = 0 if improved else self._no_improve + 1
         return self._no_improve >= self.patience or cycles >= self.max_cycles
@@ -283,17 +285,20 @@ class CapRefiner:
 
     def restore_if_worse(self, basis: Basis, e0):
         """Put the best basis back when the last cycle left a worse one: ``(psi_refs, e_ref)``, else ``None``.
+        ``psi_refs`` is ``None`` when the snapshot has no states.
 
         ``cap_bound`` then describes the restored basis (the flag recorded with its snapshot), not the last cycle.
+        A basis larger than the cap that has been lowered since is not put back.
         """
-        if self._keys is None or not e0 > self.best_e0:
+        if self._keys is None or not e0 > self.best_e0 or self._size > basis.truncation_threshold:
             return None
         basis.clear()
         basis.add_states(self._keys)
-        psis = self._psis
-        psi_refs = basis.redistribute_block(
-            psis if isinstance(psis, ManyBodyState) else ManyBodyState.from_states(list(psis))
-        )
-        psi_refs.prune_rows(0.0)
         self.restored_cap_bound = self._cap_bound
-        return psi_refs, self._e_ref
+        psis = self._psis
+        if psis is not None:
+            psis = basis.redistribute_block(
+                psis if isinstance(psis, ManyBodyState) else ManyBodyState.from_states(list(psis))
+            )
+            psis.prune_rows(0.0)
+        return psis, self._e_ref

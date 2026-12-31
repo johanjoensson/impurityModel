@@ -114,7 +114,9 @@ class EigenResult:
     """The low spectrum of one operator on one basis.
 
     ``e`` ascending and ``vecs`` ``(n_local, len(e))``: the states inside the window followed by
-    one bracket state just above it (``n_in`` counts the former). ``certified`` is True when
+    one bracket state just above it (``n_in`` counts the former). Who takes the states over as a ``ManyBodyState``
+    block puts it in ``states``, with the ``cutoff`` its amplitudes were pruned at, and ``vecs`` to ``None``: they are
+    held once. ``certified`` is True when
     every in-window level is shown complete (see :func:`solve_window`). ``max_multiplicity`` is
     the largest degenerate group in the window. ``krylov_columns`` is how many Krylov vectors a window
     solve had room for at most. ``generation`` is the ``Basis.generation`` the
@@ -123,7 +125,7 @@ class EigenResult:
     """
 
     e: np.ndarray
-    vecs: np.ndarray
+    vecs: np.ndarray | None
     n_in: int
     certified: bool
     max_multiplicity: int
@@ -131,6 +133,8 @@ class EigenResult:
     krylov_columns: int = 0
     generation: int | None = None
     manifold: Lowest | Within | None = None
+    states: object = None
+    cutoff: float = 0.0
 
 
 #: Fallback rounds before a still-saturating level is reported uncertified.

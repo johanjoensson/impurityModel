@@ -467,7 +467,6 @@ def _solve_window_per_label(
             Within(reach),
             dense_cutoff=dense_cutoff,
             slaterWeightMin=slater_weight_min,
-            psi_refs=solver.psi_refs,
             reuse_last=True,
         )
         es = np.real(np.asarray(es, dtype=complex))
@@ -706,7 +705,6 @@ def solve_certified(
                 manifold,
                 dense_cutoff=dense_cutoff,
                 slaterWeightMin=slater_weight_min,
-                psi_refs=solver.psi_refs,
                 reuse_last=True,
             )
             eig = getattr(solver, "eig", None)

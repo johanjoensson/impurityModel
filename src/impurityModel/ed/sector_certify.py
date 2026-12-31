@@ -600,9 +600,8 @@ def _class_window_levels(solver, h_op, within, dense_cutoff, slater_weight_min):
     with is not among them -- the limit of what a class expansion can see (review C7, oracle seed 1 m8).
     """
     es, _psis = solver.get_eigenvectors(
-        h_op, Within(float(within)), dense_cutoff=dense_cutoff, slaterWeightMin=slater_weight_min,
-        psi_refs=solver.psi_refs,
-    )  # fmt: skip
+        h_op, Within(float(within)), dense_cutoff=dense_cutoff, slaterWeightMin=slater_weight_min
+    )
     es = np.sort(np.real(np.asarray(es, dtype=complex)))
     return tuple(float(e) for e in es if e - es[0] <= within + 1e-12)
 

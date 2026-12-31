@@ -22,16 +22,18 @@ import pytest
 from mpi4py import MPI
 
 from impurityModel.ed import cipsi_solver, mpi_comm
+from impurityModel.ed.basis_transcription import build_state
 from impurityModel.ed.cipsi_budget import MemoryGuard, SolveMemory
 from impurityModel.ed.cipsi_solver import CIPSISolver, _manifold_request, _memory_growth_bound
-from impurityModel.ed.eigensolvers import Within
+from impurityModel.ed.eigensolvers import EigenResult, Within
 from impurityModel.ed.groundstate import GS_DE2_MIN
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, SlaterDeterminant
 from impurityModel.ed.memory_estimate import gs_krylov_bytes
-from impurityModel.ed.node_memory import MemoryLimit
+from impurityModel.ed.node_memory import MemoryLimit, current_rss_bytes, release_freed_heap
 from impurityModel.test.support.comms import COMMS
 from impurityModel.test.support.cubic_d_shell import cubic_d_shell
+from impurityModel.test.support.memory import resident_peak
 
 IMPURITY_ORBITALS = {0: [[0, 1]]}
 BATH_STATES = ({0: [[2, 3]]}, {0: [[4, 5]]})
@@ -201,6 +203,68 @@ def test_a_window_solve_takes_the_krylov_bytes_it_is_priced_at(monkeypatch):
     wanted = _manifold_request(states.width, states.width)
     assert held[1] == gs_krylov_bytes(len(basis), len(basis), solver.n_random, wanted)
     assert 0.8 < peaks[1] / held[1] < 1.25  # with so few determinants the pieces a rotation works on count
+
+
+@pytest.mark.parametrize("capped", [False, True], ids=["growing", "at the cap"])
+def test_a_window_solve_starts_without_the_states_of_the_one_before(monkeypatch, capped):
+    """With hundreds of states in the window they take as much memory as the vectors of the solve."""
+    layout = {0: [list(range(4))]}, ({0: [list(range(4, 11))]}, {0: [list(range(11, 18))]})
+    basis = Basis(*layout, nominal_impurity_occ={0: 2}, comm=None, verbose=False)
+    basis.add_states([_det(occ) for occ in itertools.combinations(range(18), 8)])
+    n, width = basis.size, 24
+    others = [_det(occ) for occ in itertools.islice(itertools.combinations(range(18), 9), 8)]
+    more = [others.pop() for _ in range(4)]
+    basis.truncation_threshold = n if capped else np.inf
+    solver, held, selecting = CIPSISolver(basis), [], []
+
+    def solve(h_mat, comm, hashes, **kwargs):
+        release_freed_heap()
+        held.append(current_rss_bytes())
+        energies = np.arange(width) - 0.1 * len(held)  # every cycle at the cap is the best one so far
+        return EigenResult(energies, np.full((len(hashes), width), 1e-3 + 0j), width, True, 1, "converged", 84)
+
+    def select(e_ref, psi_refs, *args, **kwargs):
+        assert psi_refs.width == width and len(psi_refs) == basis.size
+        release_freed_heap()
+        selecting.append(current_rss_bytes())
+        solver.last_selection = {"residual_pt2": 0.0}
+        return [more.pop()] if more else []
+
+    monkeypatch.setattr(cipsi_solver, "solve_window", solve)
+    monkeypatch.setattr(solver, "_build_h_matrix", lambda H: None)
+    monkeypatch.setattr(solver, "determine_new_Dj", select)
+    block = 16 * n * width  # 16 MiB
+    solver.expand(_hamiltonian(), Within(1.0), max_cap_cycles=3)
+    more.extend(others)
+    solver.expand(_hamiltonian(), Within(1.0), max_cap_cycles=3)  # does not hold the states of the first either
+    assert len(held) >= 4 and basis.size == (n if capped else n + 8)
+    assert max(held) - held[0] < 0.6 * block
+    assert max(selecting) - held[0] < 1.4 * block  # the states once, not also as the solver's own array
+
+
+def test_a_truncation_makes_no_copy_of_the_states():
+    """It runs where the basis is largest, and with many states a copy takes more than the solve did."""
+    basis = Basis(
+        {0: [list(range(4))]},
+        ({0: [list(range(4, 11))]}, {0: [list(range(11, 18))]}),
+        nominal_impurity_occ={0: 2},
+        comm=None,
+        verbose=False,
+    )
+    basis.add_states([_det(occ) for occ in itertools.combinations(range(18), 8)])
+    amplitudes = np.random.default_rng(1).normal(size=(24, basis.size)) + 0j
+    n, solver = basis.size, CIPSISolver(basis)
+    weights = dict(zip(basis.local_basis, (np.abs(amplitudes) ** 2).max(axis=0)))
+    psis = build_state(basis, amplitudes)
+    release_freed_heap()
+    _none, taken = resident_peak(lambda: solver.truncate(psis, target=n // 2))
+    assert taken < 0.5 * amplitudes.nbytes
+    assert len(psis) == n and basis.size == n // 2  # the states are as they were
+    kept = set(basis.local_basis)
+    assert min(weights[det] for det in kept) > max(w for det, w in weights.items() if det not in kept)
+
+    assert solver.truncate(psis, target=n // 4) is None
+    assert len(solver.truncate(psis, target=n // 8, return_states=True)) == n // 8 and len(psis) == n
 
 
 def test_only_a_measured_round_makes_its_bound_the_cap():
