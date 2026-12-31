@@ -155,3 +155,8 @@ def thick_restart_block_lanczos(
         **options,
     )
     return res.eigvals, res.eigvecs
+
+
+def build_qr(psi):
+    """The start block of a dense model: ``(q, r)`` with ``psi = q r`` and orthonormal columns in ``q``."""
+    return np.linalg.qr(psi)

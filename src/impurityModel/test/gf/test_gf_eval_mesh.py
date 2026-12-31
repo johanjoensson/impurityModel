@@ -33,9 +33,9 @@ from impurityModel.ed.greens_function import (
     DEFAULT_GF_TOL,
     _gf_eval_meshes,
     _gf_rel_tol,
-    build_qr,
     calc_G,
 )
+from impurityModel.test.support.lanczos_fixtures import build_qr
 
 _DELTA = 0.2
 _TAU = 0.002

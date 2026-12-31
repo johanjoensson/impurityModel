@@ -93,7 +93,7 @@ def lanczos_step(
     (:func:`_local_reort`) -- and then the ``locked`` columns; after it, a ``ManyBodyState`` block is
     truncated (``slaterWeightMin``, ``truncation_threshold``) and re-factored.
 
-    **Collective** when ``mpi``: the ``p x p`` overlap ``Allreduce``\ s, the TSQR's ``Allgather`` and
+    **Collective** when ``mpi``: the ``p x p`` overlap ``Allreduce``\ s, the TSQR's ``Gather`` and ``Bcast`` and
     the reorthogonalization's passes -- every rank takes the same branches because every decision is
     read off replicated data (``alpha``, the TSQR's ``R``).
 
@@ -155,7 +155,7 @@ def lanczos_step(
 
     # --- 5. X_{i+1}, beta_i = TSQR(W) --------------------------------------
     # The triangular factor is built from the block's own rows (panel Householder + Givens merges +
-    # one Allgather), never from <W|W>, so it is backward stable at any conditioning and the rank
+    # one Gather and one Bcast), never from <W|W>, so it is backward stable at any conditioning and the rank
     # decision is made on the block's true singular values. Breakdown is measured against the
     # operator scale, not against 1: a residual block is negligible when it is small compared to A.
     # `h_norm_est` is the driver's running estimate (0 on the first step of a cold start, where
@@ -413,27 +413,21 @@ def _lanczos_loop(
     cdef double beta_norm, alpha_norm
     cdef bint breakdown, diverged
     termination = "max_iter"
+    if mpi:
+        # Every product exchanges `rows x width` blocks. Ranks that disagree about the width would post one collective
+        # with different counts, and MPI then writes past the receive buffer without a word. From here on the width
+        # only changes through block_tsqr, where rank 0 decides it for all.
+        n_curr = block_cols(q_curr)
+        width_probe = np.array([n_curr, -n_curr], dtype=np.int64)
+        comm.Allreduce(MPI.IN_PLACE, width_probe, op=MPI.MAX)
+        if width_probe[0] != -width_probe[1]:
+            raise RuntimeError(
+                f"block width disagrees across ranks: this rank starts with {n_curr} columns, the communicator "
+                f"spans [{-width_probe[1]}, {width_probe[0]}]"
+            )
     while it < budget:
         it_abs = start_it + it
         n_curr = block_cols(q_curr)
-
-        # The matvec exchanges `rows x n_curr` blocks: if the ranks ever disagree about the width,
-        # they post the same collective with different counts and MPICH memcpys past the receive
-        # buffer -- a SIGSEGV inside MPI_Reduce, with no Python traceback, no core dump (the MPI
-        # runtime's own SIGSEGV handler exits 1 instead of re-raising) and every rank dying mute.
-        # Unconditional and collective on every rank, so it cannot itself desynchronize; one
-        # 2-element Allreduce against a matvec is not measurable.
-        if mpi:
-            width_probe = np.array([n_curr, -n_curr], dtype=np.int64)
-            comm.Allreduce(MPI.IN_PLACE, width_probe, op=MPI.MAX)
-            if width_probe[0] != -width_probe[1]:
-                raise RuntimeError(
-                    f"block width disagrees across ranks at iteration {it_abs}: this rank has "
-                    f"n_curr={n_curr}, the communicator spans [{-width_probe[1]}, {width_probe[0]}]. "
-                    "The width is set by block_tsqr's retained rank, which is computed from a "
-                    "replicated R and must therefore be rank-invariant; a disagreement means that "
-                    "invariant has broken."
-                )
 
         q_next, alpha_i, beta_i, beta_norm, active_k, breakdown = lanczos_step(
             matvec, q_prev, q_curr, store, alphas_buf, betas_buf, it_abs, reort, mpi, comm,
@@ -567,8 +561,8 @@ def _block_lanczos_mbs(
 
     * One ``MPI_Allreduce`` (``MPI.SUM``) for :math:`\\alpha_i` – shape
       ``(p, p)``; result is replicated on all ranks.
-    * One ``MPI_Allgather`` of the packed triangular factor – ``p(p+1)/2``
-      complex per rank; the TSQR of the residual block.
+    * One ``MPI_Gather`` of the packed triangular factor (``p(p+1)/2`` complex per rank) and one
+      ``MPI_Bcast`` of what rank 0 makes of it; the TSQR of the residual block.
     * Additional ``MPI_Allreduce`` calls inside reorthogonalization (see
       ``lanczos_step`` for details).
 

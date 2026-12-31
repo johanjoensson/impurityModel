@@ -538,11 +538,6 @@ def block_lanczos_discovered(
     retried = False  # this block's step was redone with a forced scoring decision (one retry per block)
     while it < max_blocks:
         n_curr = x.shape[1]
-        if comm is not None:
-            probe = np.array([n_curr, -n_curr], dtype=np.int64)
-            comm.Allreduce(MPI.IN_PLACE, probe, op=MPI.MAX)
-            if probe[0] != -probe[1]:
-                raise RuntimeError(f"block width disagrees across ranks at block {it}: [{-probe[1]}, {probe[0]}]")
         if small_exact and d.frozen and not reort and shifted is None and full_reort_fits(d.global_count):
             # Frozen and small: the exact recurrence (full reorthogonalization, from the seeds) is cheaper than an
             # unreorthogonalized one, which ends on an exact invariant subspace only by luck. Replicated (frozen, the

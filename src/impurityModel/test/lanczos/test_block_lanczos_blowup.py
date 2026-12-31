@@ -39,11 +39,10 @@ from impurityModel.ed.greens_function import (
     _greens_function_change,
     _sanitize_continued_fraction,
     _trim_blocks,
-    build_qr,
     calc_G,
 )
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant
-from impurityModel.test.support.lanczos_fixtures import MockBasis
+from impurityModel.test.support.lanczos_fixtures import MockBasis, build_qr
 
 SQRT_EPS = np.sqrt(np.finfo(float).eps)
 

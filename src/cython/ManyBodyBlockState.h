@@ -959,7 +959,7 @@ public:
       bool keep = false;
       const ConstRow src = row(r);
       for (const Value &v : src) {
-        if (std::norm(v) > cutoff2) {
+        if (!(std::norm(v) <= cutoff2)) { // also for NaN, which must not vanish
           keep = true;
           break;
         }

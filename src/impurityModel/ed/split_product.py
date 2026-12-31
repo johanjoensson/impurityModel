@@ -129,8 +129,6 @@ class SplitProduct:
         """Overwrite ``out`` with this rank's rows of ``H X``. ``X`` has a row for each of the plan's determinants, in
         the order the plan was given them."""
         p = X.shape[1]
-        if self.comm is not None:
-            agreed_block_width(self.comm, p)
         if p > self.width:
             raise ValueError(f"made for blocks of up to {self.width} columns, not {p}")
         out[...] = 0.0

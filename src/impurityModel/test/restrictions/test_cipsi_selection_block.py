@@ -175,3 +175,11 @@ def test_buffer_export_is_released_before_the_redistribute():
     block = solver._apply_block_and_redistribute(H, psi_ref, 0.0)
     # And the result must still be usable as a normal block afterward (buffer genuinely freed).
     block.prune_rows(0.0)
+
+
+def test_pruning_keeps_a_row_that_is_not_a_number():
+    """Dropped, a NaN from a broken solve would leave a finite, wrong state behind that no later check can recognize."""
+    one, two, three = (SlaterDeterminant.from_bytes(bytes([i])) for i in (1, 2, 3))
+    block = ManyBodyState({one: 1.0, two: float("nan"), three: 1e-9}, width=1)
+    block.prune_rows(1e-6)
+    assert set(block.keys()) == {one, two}

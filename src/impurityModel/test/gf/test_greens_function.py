@@ -8,7 +8,6 @@ from mpi4py import MPI
 from impurityModel.ed.block_structure import BlockStructure
 from impurityModel.ed.greens_function import (
     build_full_greens_function,
-    build_qr,
     calc_G,
     calc_thermally_averaged_G,
     get_Greens_function,
@@ -79,15 +78,6 @@ def test_build_full_greens_function_exceptions():
     b2_2d = np.array([[1.0, 0.5], [0.5, 2.0]])
     with pytest.raises(RuntimeError):
         build_full_greens_function([b1_2d, b2_2d, b2_2d], bs)  # wrong length
-
-
-def test_build_qr():
-    mat = np.array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]])
-    q, r = build_qr(mat)
-    assert q.shape == (3, 2)
-    assert r.shape == (2, 2)
-    assert np.allclose(q @ r, mat)
-    assert np.allclose(q.T @ q, np.eye(2))
 
 
 def test_calc_G():

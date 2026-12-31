@@ -386,7 +386,7 @@ class BlockBreakdown(ValueError):
     A distinct type because the callers that *recover* from a breakdown (a warm start in
     ``eigensolvers`` falls back to a cold one) sit around a **collective** call, and
     their recovery is only MPI-safe because this particular failure is rank-symmetric: it is
-    decided by ``block_tsqr``'s ``k``, which TSQR replicates bitwise. A bare ``except ValueError``
+    decided by ``block_tsqr``'s ``k``, which TSQR decides on rank 0 for all. A bare ``except ValueError``
     is wider than that argument. ``block_normalize``
     also raises before ever reaching the collective -- ``ManyBodyState.from_states`` rejects a
     width-0 block, and *that* is a rank-local condition (a rank whose local support is empty

@@ -42,10 +42,8 @@ from impurityModel.ed.gf_engine import (
 )
 from impurityModel.ed.gf_primitives import (  # noqa: F401  -- re-exported for backward compat
     SupportPolicy,
-    _distributed_seed_qr,
     _sanitize_continued_fraction,
     _trim_blocks,
-    build_qr,
     calc_G,
     calc_thermally_averaged_G,
 )

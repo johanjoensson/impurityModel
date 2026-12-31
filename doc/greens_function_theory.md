@@ -246,7 +246,7 @@ Casimirs ($S^2, L^2, J^2$) over whole shells.
 The oldest route to a resolvent matrix element, and the one taken here [16,17,18]: run the Lanczos
 recurrence of section 2.2 **seeded by the physical state itself**,
 $Q_1 = \mathrm{qr}(\,[c^\dagger_j|m\rangle]_j\,)$ (the thin-QR factor $r$ of the seed block is
-kept, `build_qr`). Because $T_k$ is the representation of $H$ in the Krylov space of the seed,
+kept, `gf_primitives._distributed_seed_qr`). Because $T_k$ is the representation of $H$ in the Krylov space of the seed,
 the resolvent matrix element over the seed block is, exactly,
 
 $$

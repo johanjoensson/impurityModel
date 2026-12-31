@@ -12,11 +12,12 @@ import numpy as np
 import pytest
 from mpi4py import MPI
 
-from impurityModel.ed.basis_transcription import build_sparse_matrix, build_vector
+from impurityModel.ed.basis_transcription import build_sparse_matrix
 from impurityModel.ed.BiCGSTAB import block_bicgstab
 from impurityModel.ed.GMRES import block_gmres
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, OccupationWindow, SlaterDeterminant
+from impurityModel.test.support.dense_vectors import build_vector
 from impurityModel.test.support.gf_oracles import _capped_solve_with, _dense_G_on
 
 

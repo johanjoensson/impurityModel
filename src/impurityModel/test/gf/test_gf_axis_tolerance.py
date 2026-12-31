@@ -25,8 +25,9 @@ from impurityModel.ed.gf_convergence import (
     _gf_monitor_tol,
     _gf_rel_tol,
 )
-from impurityModel.ed.greens_function import build_qr, calc_G
+from impurityModel.ed.greens_function import calc_G
 from impurityModel.ed.model import SolverOptions
+from impurityModel.test.support.lanczos_fixtures import build_qr
 
 _DELTA = 0.2
 _TAU = 0.002

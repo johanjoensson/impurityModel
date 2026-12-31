@@ -615,8 +615,7 @@ def agreed_block_width(comm, width, largest=0):
     if probe[1] != -probe[2]:
         raise RuntimeError(
             f"block width disagrees across ranks: this rank has width {width}, the communicator "
-            f"spans [{-probe[2]}, {probe[1]}]. The width is set by block_tsqr's retained rank, "
-            "computed from a replicated R, and must be rank-invariant."
+            f"spans [{-probe[2]}, {probe[1]}]"
         )
     return int(probe[0])
 

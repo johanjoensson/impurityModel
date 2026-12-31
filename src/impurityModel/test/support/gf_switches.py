@@ -6,6 +6,8 @@ test turns it off to exercise the plain path it replaces.
 
 from contextlib import contextmanager
 
+import numpy as np
+
 
 def _truthy(value):
     return str(value).strip().lower() not in ("0", "false", "no", "")
@@ -18,11 +20,25 @@ def set_gf_switches(monkeypatch, *, closure_freeze=None, full_reort_max=None, lo
     unreorthogonalized frozen path (the exhausted stop, the restart's necessity)
     that only supports above the bound take in production. ``local_reort`` sets ``BlockLanczosCore.LOCAL_REORT``:
     ``False`` with ``full_reort_max=0`` keeps such a fixture from ending on its exact invariant subspace within a few
-    blocks, which the pass lets a 10-determinant support do and a production-sized one never reaches."""
+    blocks, which the pass lets a 10-determinant support do and a production-sized one never reaches. Without the pass
+    a small support still ends there when the rounding happens to cancel, so each product gets a little noise, too."""
     from impurityModel.ed import BlockLanczosCore, gf_convergence, gf_solvers
 
     if local_reort is not None:
         monkeypatch.setattr(BlockLanczosCore, "LOCAL_REORT", bool(local_reort))
+        if not local_reort:
+            from impurityModel.ed import gf_recurrence
+
+            step, rng = gf_recurrence.lanczos_step, np.random.default_rng(0)
+
+            def noisy_step(apply, x, *args, **kwargs):
+                def noisy(block):
+                    w = np.array(apply(block), dtype=complex)
+                    return w + 1e-12 * rng.standard_normal(w.shape)
+
+                return step(noisy, x, *args, **kwargs)
+
+            monkeypatch.setattr(gf_recurrence, "lanczos_step", noisy_step)
 
     if full_reort_max is not None:
         monkeypatch.setattr(gf_convergence, "GF_FULL_REORT_MAX", int(full_reort_max))

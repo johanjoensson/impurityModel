@@ -291,10 +291,9 @@ def test_a_width_that_differs_between_ranks_is_an_error_on_all_of_them(monkeypat
     comm = MPI.COMM_WORLD
     matrix = _matrix(comm)
     monkeypatch.setenv("MATVEC_APPLY_PLAN", "1")
-    for _ in ("when the plan is made", "later"):
-        with pytest.raises(RuntimeError, match="block width disagrees"):
-            matrix.matvec(_block(matrix, 1 + (comm.rank == 0)), rows="all")
-        matrix.matvec(_block(matrix, 3), rows="all")
+    with pytest.raises(RuntimeError, match="block width disagrees"):
+        matrix.matvec(_block(matrix, 1 + (comm.rank == 0)), rows="all")
+    matrix.matvec(_block(matrix, 3), rows="all")
 
 
 @pytest.mark.parametrize("comm", COMMS)

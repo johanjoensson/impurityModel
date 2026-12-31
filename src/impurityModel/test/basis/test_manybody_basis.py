@@ -8,12 +8,12 @@ from impurityModel.ed.basis_transcription import (
     build_dense_matrix,
     build_distributed_vector,
     build_state,
-    build_vector,
     iter_local_operator_images,
 )
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant
 from impurityModel.test.support.comms import COMMS
+from impurityModel.test.support.dense_vectors import build_vector
 
 
 def build_operator_dict(basis, op):

@@ -10,14 +10,9 @@ either of those two, or from :mod:`greens_function` itself.
 from contextlib import contextmanager
 
 import numpy as np
-import scipy as sp
 from mpi4py import MPI
 
-from impurityModel.ed.basis_transcription import (
-    build_distributed_vector,
-    build_vector,
-    comm_support_filter,
-)
+from impurityModel.ed.basis_transcription import comm_support_filter
 from impurityModel.ed.BlockLanczosCore import BETA_BLOWUP_FACTOR
 from impurityModel.ed.manybody_basis import collective_first_keys, collective_top_k_bounds
 from impurityModel.ed.ManyBodyUtils import ManyBodyState
@@ -29,145 +24,34 @@ from impurityModel.ed.node_memory import (
     release_freed_heap,
     reset_peak_rss,
 )
-
-
-def build_qr(psi):
-    """
-    Perform an economic QR decomposition of a state matrix.
-
-    Parameters
-    ----------
-    psi : ndarray
-        The input state matrix.
-
-    Returns
-    -------
-    psi_orthogonal : ndarray
-        The orthogonalized matrix Q.
-    r : ndarray
-        The upper triangular matrix R.
-    """
-    # Do a QR decomposition of the starting block.
-    # Later on, use r to restore the psi block
-    psi, r = sp.linalg.qr(psi.copy(), mode="economic", overwrite_a=True, check_finite=False, pivoting=False)
-    return np.ascontiguousarray(psi), r
-
-
-def _scatter_qr_columns(comm, psi_dense, r, local_size):
-    """Scatter the row-distributed QR factor ``Q`` (held on rank 0) across MPI ranks.
-
-    Rank 0 holds the full ``(N, n)`` ``Q`` and the ``(n, n)`` ``R`` after :func:`build_qr`.
-    Broadcast ``R`` and the column count, then ``Scatterv`` ``Q``'s rows onto each rank's
-    local partition (``local_size`` rows). Part of :func:`_distributed_seed_qr`.
-
-    Returns
-    -------
-    psi_dense_local : ndarray
-        This rank's ``(local_size, n)`` slice of ``Q``.
-    r : ndarray
-        The ``(n, n)`` ``R`` factor (replicated on every rank).
-    """
-    rank = comm.rank
-    r = comm.bcast(r if rank == 0 else None, root=0)
-    columns = comm.bcast(psi_dense.shape[1] if rank == 0 else None, root=0)
-    psi_dense_local = np.empty((local_size, columns), dtype=complex, order="C")
-    send_counts = np.empty((comm.size), dtype=int) if rank == 0 else None
-    comm.Gather(np.array([psi_dense_local.size]), send_counts, root=0)
-    offsets = np.array([np.sum(send_counts[:rr]) for rr in range(comm.size)], dtype=int) if rank == 0 else None
-    comm.Scatterv(
-        [psi_dense, send_counts, offsets, MPI.C_DOUBLE_COMPLEX] if rank == 0 else None,
-        psi_dense_local,
-        root=0,
-    )
-    return psi_dense_local, r
-
-
-def _gather_qr_rows(comm, psi_local):
-    """Gather each rank's local ``(local_size, n)`` row-block onto rank 0 as ``(N, n)``.
-
-    The ``Gatherv`` counterpart of :func:`_scatter_qr_columns`. Every rank contributes only
-    its own local block; only rank 0 ever holds the full ``(N, n)`` array -- unavoidable
-    since the seed QR must run on the whole block, but a real bound compared to
-    :func:`~impurityModel.ed.basis_transcription.build_vector`'s ``root=0`` path, which
-    allocates the full ``(n, N)`` array on *every* rank before reducing into rank 0's copy
-    (see that function's ``Reduce`` branch and CLAUDE.md's "No full state-vector gathers").
-
-    Returns
-    -------
-    ndarray or None
-        The ``(N, n)`` matrix on rank 0; ``None`` on every other rank.
-    """
-    rank = comm.rank
-    n = psi_local.shape[1]
-    recv_counts = np.empty(comm.size, dtype=int) if rank == 0 else None
-    comm.Gather(np.array([psi_local.size]), recv_counts, root=0)
-    if rank == 0:
-        offsets = np.array([np.sum(recv_counts[:rr]) for rr in range(comm.size)], dtype=int)
-        # `// n` only when there is a column to divide by: a width-0 seed block gives every
-        # rank a (local_size, 0) slice and a zero element count, and `block_Green` calls
-        # this *before* its own `shape[1] == 0` early return, so this must stay
-        # total the way the `build_vector` path it replaced was. A (0, 0) result is what the
-        # QR and scatter below both expect on that path.
-        rows = int(np.sum(recv_counts)) // n if n else 0
-        psi_dense = np.empty((rows, n), dtype=complex, order="C")
-    else:
-        offsets = None
-        psi_dense = None
-    comm.Gatherv(
-        np.ascontiguousarray(psi_local),
-        [psi_dense, recv_counts, offsets, MPI.C_DOUBLE_COMPLEX] if rank == 0 else None,
-        root=0,
-    )
-    return psi_dense
+from impurityModel.ed.TSQR import tsqr
 
 
 def _distributed_seed_qr(basis, psi_arr, slaterWeightMin=0):
-    """Row-distributed orthonormal seed block + its ``R`` factor.
+    """The start block of a recurrence: ``(q, r)`` with ``q`` this rank's ``(n_local, k)`` rows of an orthonormal block
+    and ``r`` the replicated ``(k, n)`` factor that gives the seeds back, ``psi = q r``.
 
-    Shared preamble of every resolvent solver that needs an orthonormal seed block
-    distributed by ``basis``'s ownership (:func:`~impurityModel.ed.gf_recurrence.block_Green`,
-    :class:`KrylovShiftedResolvent`): build the dense seed
-    matrix, QR it on rank 0 (:func:`build_qr`), then scatter ``Q``'s rows onto each rank's
-    local partition (:func:`_scatter_qr_columns`) so every rank ends up with only its own
-    slice. Serial (``basis.comm is None``) just runs ``build_qr`` directly.
-
-    The MPI branch builds the seed matrix via
-    :func:`~impurityModel.ed.basis_transcription.build_distributed_vector` (local-shaped,
-    ``(n, len(local_basis))`` per rank) and :func:`_gather_qr_rows`, not
-    ``build_vector(..., root=0)``: the latter allocates the full ``(n, basis.size)`` array
-    on every rank before its ``Reduce`` (``doc/plans/dc_smo_memory.md``, "GF unit memory", item 5).
-    Only rank 0 now holds a global-shaped array, which is unavoidable since the QR itself runs there.
-
-    Returns
-    -------
-    psi_dense_local : ndarray
-        This rank's ``(local_size, n)`` slice of the orthonormal seed block ``Q``.
-    r : ndarray
-        The ``(n, n)`` ``R`` factor (replicated on every rank).
+    ``k`` is smaller than the number ``n`` of seeds when some depend linearly on the others or are zero (0 when all
+    are). The seeds are brought to norm 1 first, so a weak seed counts as much as a strong one. Amplitudes below
+    ``slaterWeightMin`` are left out. The factorization is :func:`~impurityModel.ed.TSQR.tsqr`: no rank holds more than
+    its own rows. **Collective** on ``basis.comm``.
     """
-    comm = basis.comm
-    mpi = comm is not None
-    rank = comm.rank if mpi else 0
-    if mpi:
-        psi_local = build_distributed_vector(basis, psi_arr).T
-        if slaterWeightMin > 0:
-            # Reproduce build_vector's amplitude cutoff (entries below slaterWeightMin are
-            # left at their initialized zero there); applied post-hoc since
-            # build_distributed_vector has no cutoff parameter of its own.
-            psi_local[np.abs(psi_local) < slaterWeightMin] = 0
-        psi_dense = _gather_qr_rows(comm, psi_local)
-    else:
-        psi_dense = build_vector(basis, psi_arr, slaterWeightMin=slaterWeightMin).T
-    r = None
-    if rank == 0:
-        psi_dense, r = build_qr(psi_dense)
-    if mpi:
-        psi_dense_local, r = _scatter_qr_columns(
-            comm, psi_dense if rank == 0 else None, r if rank == 0 else None, len(basis.local_basis)
-        )
-    else:
-        psi_dense_local = psi_dense
-    return psi_dense_local, r
+    n, comm = len(psi_arr), basis.comm
+    psis = [psi if psi.width else ManyBodyState(width=1) for psi in basis.redistribute_psis(*psi_arr)]
+    seeds = block_to_local_dense(basis, ManyBodyState.from_states(psis), n)
+    if slaterWeightMin > 0:
+        seeds[np.abs(seeds) < slaterWeightMin] = 0
+    norms = np.sum(np.abs(seeds) ** 2, axis=0)
+    if comm is not None:
+        comm.Allreduce(MPI.IN_PLACE, norms, op=MPI.SUM)
+    norms = np.sqrt(norms)
+    seeds /= np.where(norms > 0, norms, 1.0)
+    q, r, k, _sv = tsqr(seeds, comm)
+    if k < 0:
+        raise FloatingPointError("the start vectors of a Green's function hold numbers that are not finite")
+    if k == 0:
+        return seeds[:, :0], np.zeros((0, n), dtype=complex)
+    return q, r * norms
 
 
 def calc_thermally_averaged_G(alphas, betas, r, mesh, es, e0, tau, delta):

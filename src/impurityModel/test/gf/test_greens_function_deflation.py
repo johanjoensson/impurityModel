@@ -22,9 +22,9 @@ check that the resulting ``calc_G`` reproduces the exact diagonal resolvent
 import numpy as np
 
 from impurityModel.ed.BlockLanczosCore import block_lanczos
-from impurityModel.ed.greens_function import _trim_blocks, build_qr, calc_G
+from impurityModel.ed.greens_function import _trim_blocks, calc_G
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant
-from impurityModel.test.support.lanczos_fixtures import MockBasis
+from impurityModel.test.support.lanczos_fixtures import MockBasis, build_qr
 
 # Diagonal one-body energies on 5 orbitals; single particle -> 5 determinants,
 # 5-dimensional Hilbert space, all distinct energies (no accidental degeneracy).

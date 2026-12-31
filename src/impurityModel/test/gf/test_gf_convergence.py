@@ -19,9 +19,9 @@ from impurityModel.ed.gf_convergence import ConvergenceMonitor
 from impurityModel.ed.greens_function import (
     _sanitize_continued_fraction,
     _trim_blocks,
-    build_qr,
     calc_G,
 )
+from impurityModel.test.support.lanczos_fixtures import build_qr
 
 DELTA = 0.1
 
