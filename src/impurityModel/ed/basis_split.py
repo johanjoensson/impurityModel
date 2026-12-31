@@ -145,8 +145,8 @@ def _pack_units(
 
 
 #: Peak bytes per seed row a rank holds while a batch is shipped (:func:`_send_to_colors`), the finished rows not
-#: counted: the packed rows it sends and receives with the arrays that order them, measured on 1.5M rows of 8-byte keys (67 B).
-#: What a finished row takes is ``gf_units._SEED_HELD_BYTES_PER_ROW``.
+#: counted: the packed rows it sends and receives with the arrays that order them (67 B measured on 1.5M rows of 8-byte
+#: keys). What a finished row takes is ``gf_units._SEED_HELD_BYTES_PER_ROW``.
 _SEED_TRANSIT_BYTES_PER_ROW = 80
 
 #: Per-rank transit budget of one batch of seeds in :func:`split_basis_and_redistribute_psi`.

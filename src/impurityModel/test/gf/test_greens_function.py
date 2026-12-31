@@ -1,3 +1,4 @@
+import dataclasses
 import os
 
 import numpy as np
@@ -501,7 +502,7 @@ def test_get_Greens_function_mesh_is_none():
 
 def test_get_Greens_function_reports_solver_own_verdict(monkeypatch):
     """The ``lanczos`` diagnostic must report the solver's *own* runtime verdict (threaded out
-    via ``block_Green``'s ``info`` dict through ``_block_green_group`` and aggregated in
+    via ``block_Green``'s report through ``_block_green_group`` and aggregated in
     ``get_Greens_function``), not a silent "converged" fallback.
 
     Regression for the reporting bug this module fixes: the old ``check_lanczos_convergence``
@@ -509,7 +510,7 @@ def test_get_Greens_function_reports_solver_own_verdict(monkeypatch):
     ``_lanczos_convergence_summary`` measured a different (band-wide) quantity than the runtime
     monitor decided on. Here the real block-Lanczos run is left untouched (the returned
     coefficients are genuine and downstream ``G`` is unaffected -- see the causality/sum-rule
-    checks below) and only the ``info`` dict populated by ``block_Green`` is overwritten
+    checks below) and only the report of ``block_Green`` is overwritten
     after the fact, to a value the tiny fixture's own real recurrence would never produce on its
     own. If ``conv_stats`` were not actually wired end-to-end (e.g. a mismatched ``block_i`` key
     silently falling back to the aggregation's default), this forced value would never reach the
@@ -520,11 +521,9 @@ def test_get_Greens_function_reports_solver_own_verdict(monkeypatch):
 
     forced = {"converged": False, "d_g": 0.0234, "n_blocks": 17, "tol": 1e-9}
 
-    def fake_block_Green_sparse(*args, info=None, **kwargs):
-        result = real_block_Green_sparse(*args, info=info, **kwargs)
-        if info is not None:
-            info.update(forced)
-        return result
+    def fake_block_Green_sparse(*args, **kwargs):
+        *result, report = real_block_Green_sparse(*args, **kwargs)
+        return *result, dataclasses.replace(report, **forced)
 
     # _block_green_group (gf_engine) resolves block_Green from its own module.
     monkeypatch.setattr(gf_engine_mod, "block_Green", fake_block_Green_sparse)

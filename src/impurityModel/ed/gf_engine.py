@@ -43,7 +43,6 @@ def _block_green_group(
     excited_restrictions,
     excited_weighted_restrictions,
     eval_meshes=None,
-    conv_stats=None,
     unit_label=None,
     pt2_tol=None,
     refine=None,
@@ -52,24 +51,19 @@ def _block_green_group(
 
     ``group_seed_states`` is the flat list of seed columns for an eigenstate group (length
     ``len(group) * n_ops`` in ``(eigenstate, operator)`` order). Builds the excited basis from
-    their union, points ``hOp`` at its restrictions, and runs the block Lanczos. Returns
-    ``(alphas, betas, r, cap_stats)``; the caller slices ``r``'s columns per eigenstate (``r[:, p*n_ops:(p+1)*n_ops]``)
-    since ``(alphas, betas)`` are shared by the group. ``cap_stats`` is ``{"cap_hit", "retained_size", "cap"}``
-    describing whether this solve froze at ``truncation_threshold`` (feeds the basis_cap diagnostic).
+    their union, restricts it to the unit's windows, and runs the block Lanczos. Returns
+    ``(alphas, betas, r, cap_stats, conv_stats)``; the caller slices ``r``'s columns per eigenstate
+    (``r[:, p*n_ops:(p+1)*n_ops]``) since ``(alphas, betas)`` are shared by the group.
 
-    ``retained_size`` is the global determinant count the recurrence ran on, which is this unit's
-    maximum basis size (``None`` if there was nothing to solve).
+    ``cap_stats`` says how large the unit became and what stopped it (it feeds the basis_cap diagnostic), its
+    ``retained_size`` being the global number of determinants the recurrence ran on, 0 if there was nothing to solve.
+    ``conv_stats`` is the solver's own verdict on convergence, ``{"converged", "d_g", "n_blocks", "tol"[, "status"]}``.
+    Both come from the :class:`~impurityModel.ed.gf_recurrence.UnitReport` and are plain numbers, to be sent between
+    ranks.
 
     ``eval_meshes`` (:func:`_gf_eval_meshes`) tells the convergence monitor which frequencies this
-    unit's ``G`` will be evaluated on. Passing ``None`` -- the default, and what the spectra/RIXS
-    callers do -- leaves it converging the real-axis resolvent over the resolved Ritz band.
-
-    ``conv_stats`` (optional dict) is filled with the solver's own convergence verdict --
-    ``{"converged", "d_g", "n_blocks", "tol"}``, forwarded verbatim from
-    :func:`~impurityModel.ed.gf_recurrence.block_Green` (see its ``info`` parameter). ``None``
-    (the default) skips it -- only the caller assembling the ``lanczos`` diagnostic needs it.
-    This function always reads ``n_blocks`` back for its own memory report below, regardless
-    of whether the caller wants the rest of ``conv_stats``.
+    unit's ``G`` will be evaluated on; ``None`` leaves it converging the real-axis resolvent over the
+    resolved Ritz band.
 
     ``unit_label`` (optional) identifies this unit in the memory report below -- a plain
     string or index, not interpreted otherwise.
@@ -97,47 +91,38 @@ def _block_green_group(
     # The seed support: the union of the unit's seed columns, before any recurrence step. When it
     # alone reaches the cap the solve is frozen at its seeds (gf_diagnostics.check_basis_truncation).
     seed_size = int(excited_basis.size)
-    # `conv_stats` stays None to the caller that didn't ask for it; this function still wants
-    # `n_blocks` for its own report, so it reads back through its own dict either way.
-    info = {} if conv_stats is None else conv_stats
-    cap_info = {}
     seeds = excited_basis.redistribute_psis(*group_seed_states)
-    alphas, betas, r = block_Green(
+    alphas, betas, r, report = block_Green(
+        hOp,
+        seeds,
+        excited_basis,
+        delta,
         reort=reort,
-        hOp=hOp,
-        psi_arr=seeds,
-        basis=excited_basis,
-        delta=delta,
         slaterWeightMin=slaterWeightMin,
         verbose=verbose,
-        cap_info=cap_info,
         eval_meshes=eval_meshes,
-        info=info,
         pt2_tol=pt2_tol,
         refine=refine,
     )
-    if info is not None and cap_info.get("status") is not None:
-        info["status"] = cap_info["status"]
-    # `retained_size` is the support the recurrence ran on (`gf_recurrence` counts the determinants its matrix
-    # discovers whether or not a cap is set), never `len(excited_basis)`: that is the clone of the seed support
-    # and the matvec never adds to it, so it is the SEED size, not the Krylov support -- measured 1 vs 15
-    # determinants for identical physics.
+    conv_stats = {"converged": report.converged, "d_g": report.d_g, "n_blocks": report.n_blocks, "tol": report.tol}
+    if report.status is not None:
+        conv_stats["status"] = report.status
+    # `retained_size` is never `len(excited_basis)`: that is the clone of the seed support and the matvec never adds to
+    # it -- measured 1 vs 15 determinants for identical physics.
     cap_stats = {
-        "cap_hit": bool(cap_info.get("cap_hit", False)),
-        "retained_size": cap_info.get("retained_size"),
         "cap": cap,
         "seed_size": seed_size,
-        "memory_frozen": bool(cap_info.get("memory_frozen", False)),
-        # The support is the whole space H reaches from the seeds: final, and not limited by the cap.
-        "closed": bool(cap_info.get("closed", False)),
-        # Blocks and seconds of the first run and of the restart on the final P (gf_recurrence).
-        "passes": cap_info.get("passes"),
-        # |K| / |P| of a unit that grew by a rule (nan elsewhere): what ``matrix_need_bytes`` prices
-        # at K_OVER_P_ESTIMATE.
-        "k_over_p": cap_info.get("k_over_p", float("nan")),
+        "cap_hit": report.cap_hit,
+        "retained_size": report.retained_size,
+        "memory_frozen": report.memory_frozen,
+        "closed": report.closed,
+        "passes": report.passes,
+        "k_over_p": report.k_over_p,
     }
-    if cap_info.get("refine") is not None:
-        cap_stats["refine"] = cap_info["refine"]
+    if report.refine is not None:
+        cap_stats["refine"] = report.refine
+    passes, retained_size, n_blocks = report.passes or {}, report.retained_size, report.n_blocks
+    del report  # it holds the matrix
     comm = split_basis.comm
     peak = peak_rss_bytes(entered)
     seconds = time.perf_counter() - t_start
@@ -153,31 +138,25 @@ def _block_green_group(
         local_min = comm.allreduce(local_count, op=MPI.MIN)
     # A cumulative mark is not this unit's peak; say so rather than quietly overstating it.
     peak_kind = "unit" if peak_is_own else "cumulative"
-    retained_size = cap_stats["retained_size"]
-    n_blocks = info.get("n_blocks")
     last_unit_passes.clear()
-    last_unit_passes.update(cap_stats.get("passes") or {})
-    last_unit_passes["status"] = info.get("status")
-    last_unit_passes["n_blocks"] = n_blocks
+    last_unit_passes.update(passes, status=conv_stats.get("status"), n_blocks=n_blocks)
     _trace_note(
         "gf_unit_memory",
         unit=unit_label,
-        retained_size=int(retained_size) if retained_size is not None else None,
+        retained_size=int(retained_size),
         cap=float(cap) if np.isfinite(cap) else None,
         cap_hit=bool(cap_stats["cap_hit"]),
-        n_blocks=int(n_blocks) if n_blocks is not None else None,
+        n_blocks=int(n_blocks),
         peak_rss_bytes=int(peak),
         peak_is_unit_transient=bool(peak_is_own),
         wall_seconds=float(seconds),
-        **(cap_stats.get("passes") or {}),
+        **passes,
     )
     if verbose and (comm is None or comm.rank == 0):
         label = f"unit {unit_label}" if unit_label is not None else "unit"
-        retained_display = f"{retained_size:,}" if retained_size is not None else "n/a"
         # n_blocks counts the blocks of the recurrence the Green's function is read from. growth= is the first run
         # (until the support froze, then its frozen continuation) and restart=
         # the rerun from the seeds on the final support, each with its own blocks and wall.
-        passes = cap_stats.get("passes")
         csr = (
             f", growth={passes['growth_blocks']} blk/{passes['growth_seconds']:.1f} s"
             f", restart={passes['restart_blocks']} blk/{passes['restart_seconds']:.1f} s"
@@ -185,13 +164,13 @@ def _block_green_group(
             else ""
         )
         print(
-            f"  {label}: excited basis {retained_display} determinants "
+            f"  {label}: excited basis {retained_size:,} determinants "
             f"(cap={cap:,.0f}, cap_hit={cap_stats['cap_hit']}{csr}) n_blocks={n_blocks} "
             f"seed-local[min,max]=[{local_min:,},{local_max:,}] "
             f"largest VmHWM={format_bytes(peak)} ({peak_kind}) wall={seconds:.1f} s",
             flush=True,
         )
-    return alphas, betas, r, cap_stats
+    return alphas, betas, r, cap_stats, conv_stats
 
 
 def print_excited_windows(window, weighted_window):
@@ -296,8 +275,7 @@ def lanczos_unit_kernel(
         unit_rank0 = split_basis.comm is None or split_basis.comm.rank == 0
         if print_windows and unit_rank0:
             print_excited_windows(unit_windows[u], weighted_window)
-        conv_stats = {}
-        alphas, betas, r, cap_stats = _block_green_group(
+        alphas, betas, r, cap_stats, conv_stats = _block_green_group(
             split_basis,
             hOp,
             seeds,
@@ -308,7 +286,6 @@ def lanczos_unit_kernel(
             unit_windows[u],
             weighted_window,
             eval_meshes=eval_meshes_for(unit) if eval_meshes_for is not None else None,
-            conv_stats=conv_stats,
             unit_label=u if unit_ids is None else unit_ids[u],
             pt2_tol=pt2_tol,
             refine=refine_for(unit) if refine_for is not None else refine,

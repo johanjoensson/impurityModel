@@ -40,8 +40,8 @@ def test_a_column_that_deflates_early_still_has_its_basis_grown(reort):
     support = sorted({d for s in seeds for d in s.to_dict()})
     basis = Basis(imp, baths, initial_basis=support, comm=MPI.COMM_SELF, verbose=False)
 
-    info = {}
-    alphas, betas, r = block_Green(hOp, seeds, basis, DELTA, reort, verbose=False, cap_info=info)
+    alphas, betas, r, report = block_Green(hOp, seeds, basis, DELTA, reort, verbose=False)
+    info = vars(report)
 
     e = oracle.gs.e[STATE]
     g = calc_G(alphas, betas, r, IW, e, 0.0)

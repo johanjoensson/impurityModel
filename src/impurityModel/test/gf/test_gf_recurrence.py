@@ -14,7 +14,14 @@ from impurityModel.ed.greens_function import calc_G
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState
 from impurityModel.test.gf.test_gf_support_freeze import _exact_sector_g, _g
 from impurityModel.test.support.comms import COMMS
-from impurityModel.test.support.gf_chain_fixtures import _basis, _det, chain_operator, exact_chain_g, run_chain
+from impurityModel.test.support.gf_chain_fixtures import (
+    NeverConverged,
+    _basis,
+    _det,
+    chain_operator,
+    exact_chain_g,
+    run_chain,
+)
 from impurityModel.test.support.testtol import ORACLE_GF_TOL, solver_atol
 
 #: Two recurrences that both stop at ``ORACLE_GF_TOL`` (``run_chain``) are each 1e-9 to 6e-9 from the exact resolvent,
@@ -33,7 +40,7 @@ def test_uncapped_it_is_the_exact_resolvent(comm, kw):
 @pytest.mark.parametrize("reort", [None, True])
 def test_capped_it_is_the_exact_resolvent_on_what_it_kept(comm, cap, reort):
     run = run_chain(comm, cap=cap, reort=reort)
-    keys = run[3]["proxy"].retained_keys()
+    keys = run[3]["support"].retained_keys()
     keys = keys if comm is None else [k for part in comm.allgather(keys) for k in part]
     assert run[3]["cap_hit"] and len(keys) == cap
     np.testing.assert_allclose(_g(run), exact_chain_g(keys), atol=1e-6)
@@ -106,7 +113,7 @@ def test_a_recurrence_that_fills_the_space_is_exact_not_truncated(seed):
         x = np.zeros((n, 1), dtype=complex)
         x[0, 0] = 1.0
         alphas, betas, widths, status, _x = block_lanczos_discovered(
-            matrix, DiscoveredSupport(matrix, decisions), x, lambda *a, **k: False
+            matrix, DiscoveredSupport(matrix, decisions), x, NeverConverged(0, 0)
         )
         # Not provably exact, so it ends either on the breakdown floor or on the vector backstop; never "max_iter".
         assert status in ("invariant_subspace", "exhausted")
@@ -133,10 +140,7 @@ def test_a_frozen_unreorthogonalized_run_that_cannot_converge_ends_exhausted(com
 
     monkeypatch.setattr(gf_convergence, "EXHAUSTED_VECTORS_OVER_P", 1.5)  # well before the divergence guard
 
-    def never(delta, slater_weight_min, eval_meshes=None):
-        return (lambda *a, **k: False), [False], 1e-9, [None]
-
-    monkeypatch.setattr(gf_recurrence, "_make_gf_convergence_monitor", never)
+    monkeypatch.setattr(gf_recurrence, "ConvergenceMonitor", NeverConverged)
     _alphas, _betas, _r, info = run_chain(comm, cap=2500)
     assert info["cap_hit"], "premise: the support is frozen by the cap"
     assert info["status"] == "exhausted"
@@ -168,43 +172,32 @@ def test_a_recurrence_without_full_reorthogonalization_may_make_more_vectors_tha
     e, u = np.linalg.eigh(build_dense_matrix(basis, op).real)
     uv = u.T @ v
     exact = np.einsum("ki,wk,kj->wij", uv, 1.0 / (w[:, None] + 1j * delta - e[None, :]), uv)
-    info, cap_info = {}, {}
-    alphas, betas, r = block_Green(
+    alphas, betas, r, report = block_Green(
         op,
         seeds,
         basis,
         delta,
         verbose=False,
-        info=info,
-        cap_info=cap_info,
         eval_meshes=[w + 1j * delta],
         slaterWeightMin=cutoff,
     )
-    assert cap_info["closed"] == closed and cap_info["retained_size"] == len(dets), cap_info
-    assert info["converged"] and cap_info["n_vectors"] > 1.2 * len(dets), (info, cap_info["n_vectors"])
+    assert report.closed == closed and report.retained_size == len(dets), report
+    assert report.converged and report.n_vectors > 1.2 * len(dets), report
     np.testing.assert_allclose(calc_G(alphas, betas, r, w, 0.0, delta), exact, atol=1e-6 * abs(exact).max())
 
 
 @pytest.mark.parametrize("comm", COMMS)
 def test_a_plateau_verdict_reaches_info_status(comm, monkeypatch):
     """A monitor that ends the run on a plateau (verdict True, ``plateau_hit`` set, flag set) is reported as
-    ``status == "plateau"`` with ``converged`` True -- not relabelled ``converged`` on the way through
-    ``cap_info`` and ``gf_engine``, and not ``exhausted``."""
+    ``status == "plateau"`` with ``converged`` True: not relabelled ``converged``, and not ``exhausted``."""
     from impurityModel.ed import gf_recurrence
 
-    monkeypatch.setattr(gf_recurrence, "_make_gf_convergence_monitor", _plateau_monitor_factory)
+    monkeypatch.setattr(gf_recurrence, "ConvergenceMonitor", _PlateauMonitor)
     _alphas, _betas, _r, info = run_chain(comm, cap=2500)
-    assert info["status"] == "plateau"
+    assert info["status"] == "plateau" and info["converged"]
 
 
-def _plateau_monitor_factory(delta, slater_weight_min, eval_meshes=None):
-    hit, flag = [False], [False]
-
-    def conv(alphas, betas, *a, **k):
-        if len(alphas) >= 40:
-            hit[0] = flag[0] = True
-        return hit[0]
-
-    conv.plateau_hit = hit
-    conv.arm_plateau = lambda: None
-    return conv, flag, 1e-9, [None]
+class _PlateauMonitor(NeverConverged):
+    def __call__(self, alphas, betas, **_kwargs):
+        self.plateau_hit = self.converged = len(alphas) >= 40
+        return self.converged

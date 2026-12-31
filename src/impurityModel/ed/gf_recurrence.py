@@ -23,6 +23,8 @@ there are, under the cap and in the memory, by :class:`~impurityModel.ed.gf_prim
 """
 
 import time
+from dataclasses import dataclass, field
+from typing import NamedTuple, Optional
 
 import numpy as np
 from mpi4py import MPI
@@ -33,8 +35,8 @@ from impurityModel.ed.BlockLanczosCore import divergence_guard
 from impurityModel.ed.DistributedSparseMatrix import DistributedSparseMatrix
 from impurityModel.ed.gf_convergence import (
     STALLED_VECTORS_OVER_P,
+    ConvergenceMonitor,
     _gf_monitor_tol,
-    _make_gf_convergence_monitor,
     full_reort_fits,
     krylov_exhausted,
 )
@@ -453,14 +455,14 @@ def _global_k_and_p(matrix, comm):
     return sizes
 
 
-def _arm_plateau(converged):
-    """Let the convergence monitor ``converged`` stop on a plateau (:data:`gf_convergence._GF_PLATEAU_FACTOR`): only a
-    frozen recurrence without full reorthogonalization calls this, the one that can stall above the tolerance. A
-    stand-in monitor
-    without the hook is left alone."""
-    arm = getattr(converged, "arm_plateau", None)
-    if arm is not None:
-        arm()
+class Recurrence(NamedTuple):
+    """What a block-Lanczos recurrence gives: see :func:`block_lanczos_discovered`."""
+
+    alphas: np.ndarray
+    betas: np.ndarray
+    widths: list
+    status: str
+    q_last: np.ndarray
 
 
 def block_lanczos_discovered(
@@ -485,15 +487,16 @@ def block_lanczos_discovered(
     """Block Lanczos of ``H`` on the discovered-key matrix ``matrix`` from the orthonormal seed block ``q0``
     (``(n_p_local, n)``, rows in P-slot order), growing ``P`` through ``support``'s decisions.
 
-    Returns ``(alphas, betas, widths, status, q_last)``: the padded ``(m, n, n)`` coefficient arrays, the
-    per-block widths, why it stopped (``"converged"``, ``"quiet"``, ``"closed"``, ``"stalled"``,
+    Returns a :class:`Recurrence` ``(alphas, betas, widths, status, q_last)``: the padded ``(m, n, n)`` coefficient
+    arrays, the per-block widths, why it stopped (``"converged"``, ``"quiet"``, ``"closed"``, ``"stalled"``,
     ``"invariant_subspace"``, ``"diverged"``, ``"exhausted"`` or ``"max_iter"``; ``"exhausted"`` = a frozen reort-off
     recurrence has used :data:`~impurityModel.ed.gf_convergence.EXHAUSTED_VECTORS_OVER_P` times as many vectors as the
     support has determinants without meeting the tolerance; ``"closed"`` = a pruned support that grew closed under
     ``H``, and ``"stalled"`` = a growing support admitted nothing for as many vectors as it has determinants, both
     leaving for the restart on the final ``P``) and this rank's rows of the last accepted block (P-slot order of the
     final matrix).
-    **Collective.** ``converged`` is the GF convergence monitor, called every block on every rank.
+    **Collective.** ``converged`` is the :class:`~impurityModel.ed.gf_convergence.ConvergenceMonitor`,
+    called every block on every rank.
     ``shifted`` (a :class:`~impurityModel.ed.gf_shift_recycling.ShiftedGalerkin`) is stepped with every block the
     recurrence accepts (a diverged step is not folded in; an invariant subspace is, as an exact solution) and told
     of every deflation; its blocks grow with the support. With ``shifted_rtol`` the recurrence also runs until
@@ -615,7 +618,7 @@ def block_lanczos_discovered(
             if diag["dropped"].size:
                 shifted.note_deflation(diag["dropped"])
         if d.frozen and not reort and shifted is None:
-            _arm_plateau(converged)
+            converged.arm_plateau()
         if d.closed and shifted is None and support.prunes and support.retained_size > n_seed:
             # Closed after a pruned growth: nothing can be admitted any more, and the recurrence so far ran on a
             # support that grew under it. Leave for the restart on the final P (as after ``quiet``). Replicated.
@@ -697,7 +700,7 @@ def block_lanczos_discovered(
             store.append(x)
         widths.append(n_curr)
         it += 1
-    return alphas[:it], betas[:it], widths, status, x
+    return Recurrence(alphas[:it], betas[:it], widths, status, x)
 
 
 def start_discovered(
@@ -831,6 +834,351 @@ def _gf_reort(reort):
     return bool(reort)
 
 
+@dataclass
+class UnitReport:
+    """What one block of the Green's function ran on, how it ended and what it took. The same on every rank, except for
+    the seconds in ``passes`` and for ``matrix`` and ``support``, which are this rank's part."""
+
+    #: The relative change of ``G`` that was asked for, the last one measured (``None``: no test was made), and
+    #: whether the recurrence met the tolerance (or used up the Krylov space, where ``G`` is exact).
+    tol: float
+    d_g: Optional[float] = float("nan")
+    converged: bool = True
+    #: Why the last recurrence stopped (:func:`block_lanczos_discovered`), or ``"plateau"``; ``None``: nothing to solve.
+    status: Optional[str] = None
+    n_blocks: int = 0
+    n_vectors: int = 0
+    #: The determinants it ran on, and what ended their growth: a cap or the memory (``cap_hit``), the memory
+    #: (``memory_frozen``), or that they are all that ``H`` reaches (``closed``).
+    retained_size: int = 0
+    cap_hit: bool = False
+    memory_frozen: bool = False
+    closed: bool = False
+    #: Determinants reached per determinant kept, for a unit grown by a rule.
+    k_over_p: float = float("nan")
+    #: Blocks and seconds of the growth and of the restart, and remarks for the summary line; ``None``: nothing ran.
+    passes: Optional[dict] = None
+    #: The records of the growth by the second-order rule and of the swap refinement.
+    pt2: Optional[dict] = None
+    refine: Optional[dict] = None
+    #: The :class:`DistributedSparseMatrix` and the :class:`DiscoveredSupport` it ended on: never to be kept for long.
+    matrix: Optional[DistributedSparseMatrix] = field(default=None, repr=False)
+    support: Optional["DiscoveredSupport"] = field(default=None, repr=False)
+
+
+class _UnitSolve:
+    """One block of the Green's function: grow the determinants, restart on the final ones, refine them, report.
+
+    Everything is collective on the communicator of the basis, and what decides on the next step is the same on every
+    rank.
+    """
+
+    def __init__(self, hOp, basis, q_local, *, delta, reort, slater_weight_min, eval_meshes, pt2_tol, refine, prints):
+        self.comm = basis.comm
+        self.delta, self.eval_meshes, self.slater_weight_min = delta, eval_meshes, slater_weight_min
+        self.reort, self.pt2_tol, self.prints = reort, pt2_tol, prints
+        self.refine_spec = refine
+        self.refining = refine is not None and refine.rounds > 0
+        self.monitor = None  # of the recurrence that gives G
+
+        cap = getattr(basis, "truncation_threshold", np.inf)
+        self.grows = room_to_grow(basis, hOp, q_local.shape[1])
+        self.matrix, self.support, self.q0 = start_discovered(
+            hOp, basis, q_local, cap if np.isfinite(cap) else 2**62, grows=self.grows, prunes=pt2_tol > 0.0
+        )
+        support = self.support
+        self.scorer = None
+        if support.prunes:
+            self.scorer = support.scorer = GrowthScorer(pt2_mesh(eval_meshes, delta), pt2_tol, self.comm)
+            self.scorer.n_start = support.retained_size
+        self.n_seed = support.retained_size
+        # For a restart, the seeds on the slots they have now. A pruned unit restarts, and so may a small one (the
+        # exact reorthogonalized run), which a seed set above GF_FULL_REORT_MAX can never become.
+        self.seeds = None
+        if self.refining:
+            self.seeds = self.matrix.p_keys(), self.q0.copy()
+        elif support.prunes or full_reort_fits(self.n_seed):
+            self.seeds = self.matrix.p_keys(), self.q0
+        self.operator_real = all(np.imag(amp) == 0 for _term, amp in hOp.items())  # replicated: every rank holds hOp
+        self.report = UnitReport(tol=float("nan"), matrix=self.matrix, support=support)
+        #: The scoring solutions a refinement needs, in a list that hands over the one reference to them.
+        self.scores: list = []
+        self.scoring = None  # their plan
+
+    def _run(self, q0, *, reort, frontier_wanted, max_blocks=None, **how):
+        """One recurrence from the seed block ``q0``, with a fresh convergence monitor."""
+        self.monitor = ConvergenceMonitor(self.delta, self.slater_weight_min, self.eval_meshes)
+        return block_lanczos_discovered(
+            self.matrix,
+            self.support,
+            q0,
+            self.monitor,
+            slater_weight_min=self.slater_weight_min,
+            deflate_tol=DEFLATE_TOL_SEEDS,
+            reort=reort,
+            frontier_wanted=frontier_wanted,
+            max_blocks=_GROWTH_MAX_BLOCKS if max_blocks is None else max_blocks,
+            **how,
+        )
+
+    def _seed_block(self):
+        return _seed_block_on_final_slots(self.matrix, *self.seeds)
+
+    def grow(self):
+        """The first recurrence, on a set of determinants that grows while it runs."""
+        started = time.perf_counter()
+        support = self.support
+        run = self._run(
+            self.q0,
+            reort=self.reort,
+            frontier_wanted=self.refining,
+            small_exact=not self.reort,
+            # The restart is certain once a pruned growth froze on more than the seeds: end the growth at the freeze
+            # instead of running on to a result that the restart discards.
+            stop_at_freeze=lambda: _needs_restart(support, self.n_seed),
+        )
+        if self.scorer is not None:
+            self.scorer.release()  # GBs on a large unit, and nothing reads it any more
+        support.scorer = None
+        self.report.passes = {
+            "growth_blocks": len(run.widths),
+            "growth_seconds": time.perf_counter() - started,
+            "growth_stop": run.status,
+            "restart_blocks": 0,
+            "restart_seconds": 0.0,
+        }
+        if (
+            run.status == "stalled"
+            and not _needs_restart(support, self.n_seed)
+            and not full_reort_fits(support.retained_size)
+        ):
+            # No restart follows, and the recurrence has made as many vectors on the final P as a frozen one gets (a
+            # unit that grew without a rule admitted its rows whole, so its run is still the Lanczos of P H P).
+            run = run._replace(status="exhausted")
+        return run
+
+    def _decline(self, why, said="declined"):
+        self.report.refine = {"declined": why, "rounds": 0, "swapped": [], "gain": []}
+        if self.prints:
+            print(f"GF refinement {said}: {why.removeprefix('not attempted: ')}", flush=True)
+
+    def plan_refinement(self):
+        """Prepare to swap determinants of a unit the cap stopped, or say why not. The restart then also computes the
+        solutions that the scores are taken from."""
+        support, matrix = self.support, self.matrix
+        if not self.refining:
+            return
+        if support.memory_frozen:
+            self._decline("not attempted: the memory was used up", "not attempted")
+            return
+        if not support.cap_hit:
+            return
+        from impurityModel.ed.gf_refinement import anything_swappable, scoring_plan
+        from impurityModel.ed.gf_shift_recycling import ShiftedGalerkin
+
+        matrix.store_columns()  # the refinement reads them, on some paths before any product
+        plan, why = scoring_plan(self.refine_spec, self._seed_block(), matrix, self.operator_real)
+        if plan is None:
+            self._decline(why)
+        elif not anything_swappable(matrix, self.seeds[0], self._seed_block()):
+            # Every retained row is a seed or a heavy first-shell row: no score can change P.
+            self._decline("nothing is swappable: the seeds and the first shell fill the cap")
+        elif not self._scores_fit(len(plan.accumulator_shifts)):
+            self._decline("there is no memory for its scores")
+        else:
+            self.scoring = plan
+            self.scores = [ShiftedGalerkin(plan.accumulator_shifts, matrix.n_p_local)]
+
+    def _scores_fit(self, n_shifts):
+        """Whether there is room for the two blocks that a refinement keeps for each of its shifts (collective)."""
+        memory = self.support.decisions.memory
+        return memory is None or memory.fits(self.comm, 2 * n_shifts * self.matrix.n_p_local * self.q0.shape[1] * 16)
+
+    def restart(self, run):
+        """Run again from the seeds on the final determinants where the growth's result cannot be used; else ``run``.
+
+        A determinant that a growth rule put off can enter at a later step, so the growth ran on a set that changed
+        under it. On the final set the recurrence gives the exact resolvent of ``P H P``. A unit to be refined restarts
+        too, for its scoring solutions.
+        """
+        support, matrix = self.support, self.matrix
+        grew, scoring = _needs_restart(support, self.n_seed), bool(self.scores)
+        # A small frozen support is solved exactly: reorthogonalized, the recurrence ends on a genuine invariant
+        # subspace within |P| vectors. With scoring always: such a run has no ``exhausted`` stop, and unreorthogonalized
+        # on a small stiff space it ran to the divergence guard (NiO 2p+3d: 34,350 blocks on 72 determinants).
+        solved = self.report.passes["growth_stop"] in ("converged", "invariant_subspace")
+        exact = not self.reort and full_reort_fits(support.retained_size) and (grew or scoring or not solved)
+        if not (grew or scoring or exact):
+            return run
+        if matrix.keep_frontier and not scoring:
+            # Only a refinement reads the rows outside P from here on. On SrMnO3 their entries and lookups were most of
+            # a block's cost. The report wants their number.
+            if support.prunes:
+                self._count_reached()
+            release_freed_heap()  # what the growth has freed, before a matrix is built that did not store its columns
+            matrix.drop_frontier()
+        support.decisions.frozen = True
+        q0 = self.q0 = self._seed_block()
+        started = time.perf_counter()
+        run = self._run(
+            q0,
+            reort=self.reort or exact,
+            frontier_wanted=self.refining,
+            shifted=self.scores[0] if scoring else None,
+            shifted_rtol=self.scoring.stop_rtol if scoring else None,
+            # Reorthogonalized, |P| vectors span the space (width >= 1): two more blocks see the breakdown.
+            max_blocks=min(_GROWTH_MAX_BLOCKS, support.retained_size + 2) if exact else None,
+        )
+        self.report.passes.update(restart_blocks=len(run.widths), restart_seconds=time.perf_counter() - started)
+        return run
+
+    def refine(self, run, r):
+        """Swap the determinants that matter least for the best ones left out, where :meth:`plan_refinement` prepared
+        for it. ``r`` is the factor of the seeds."""
+        if not self.scores:
+            return run
+        from impurityModel.ed.gf_refinement import refine_frozen_unit
+
+        n_first = len(run.widths)
+
+        def rerun(q0, shifted, shifted_rtol, score_only=False):
+            self.support.decisions.frozen = True
+            return self._run(
+                q0,
+                # A small support is reorthogonalized here too (see `restart`). A swap keeps its size.
+                reort=self.reort or full_reort_fits(self.support.retained_size),
+                frontier_wanted=True,
+                shifted=shifted,
+                shifted_rtol=shifted_rtol,
+                score_only=score_only,
+                # A scoring run that cannot reach its residual must not outlive the Green's function by much.
+                max_blocks=4 * n_first + 100 if score_only else None,
+            )
+
+        def g_cf(result, zs, framed=True):
+            # ``framed=False``: the orthonormal seeds' frame (r -> 1), the one the scores are taken in.
+            frame = r if framed else np.eye(r.shape[0], dtype=r.dtype)
+            alphas, betas = _trim_blocks(result.alphas, result.betas, result.widths)
+            return calc_G(alphas, betas, frame, np.asarray(zs, dtype=complex), 0.0, 0.0)
+
+        monitor = self.monitor
+        outcome = refine_frozen_unit(
+            self.matrix,
+            self.refine_spec,
+            self.scoring,
+            *self.seeds,
+            run,
+            self.scores,
+            rerun,
+            g_cf,
+            self.eval_meshes,
+            _seed_block_on_final_slots,
+        )
+        self.report.refine = outcome.record
+        if self.prints:
+            print(_refine_line(outcome.record), flush=True)
+        if outcome.result is None:
+            self.monitor = monitor  # the result is still the one from before
+            return run
+        return outcome.result
+
+    def _count_reached(self):
+        """Record how many determinants were reached per one kept, and print it (collective)."""
+        reached, kept = _global_k_and_p(self.matrix, self.comm)
+        self.report.k_over_p = float(reached) / max(float(kept), 1.0)
+        if self.prints:
+            print(
+                f"GF pruned growth: |K| = {int(reached):,}, |P| = {int(kept):,}, "
+                f"|K|/|P| = {self.report.k_over_p:.2f}, admitted per depth {self.support.depth_histogram()}",
+                flush=True,
+            )
+
+    def _report_growth(self):
+        """Record what the second-order rule did, and print it."""
+        rule, support, report = self.scorer, self.support, self.report
+        n_rule = int(rule.admitted)
+        n_first = max(int(support.retained_size) - self.n_seed - n_rule, 0)
+        stop = report.passes["growth_stop"]
+        if support.cap_hit:
+            stop = "the memory limit" if support.memory_frozen else "the cap"
+        elif stop == "quiet":
+            stop = "twice its last admission" if rule.last_active is not None else "its quiet floor"
+        report.pt2 = {
+            "first_shell_rows": n_first,
+            "rule_rows": n_rule,
+            "mesh_points": int(rule.zs0.size),
+            "mesh_points_kept": int(rule.kept.size),
+            "blocks": int(rule.blocks),
+            "last_admission": rule.last_admission,
+            "last_active": rule.last_active,
+            "stop": stop,
+        }
+        # For the summary line every unit gets on rank 0's output.
+        few = f", scored at {rule.kept.size} frequencies to fit the memory" if rule.thinned else ""
+        report.passes["growth_rule"] = f"second-order rule (gf_pt2_tol {self.pt2_tol:g}{few})"
+        if not self.prints:
+            return
+        last = "never" if rule.last_admission is None else f"block {rule.last_admission}"
+        if rule.last_admission is not None and rule.last_active != rule.last_admission:
+            # Admissions from a frontier within PT2_ACTIVE_MASS tau did not keep the growth alive: say so, or a
+            # stop long after "twice the last admission" reads as a broken rule.
+            active = "none" if rule.last_active is None else f"block {rule.last_active}"
+            last += f" (last above {gf_growth_score.PT2_ACTIVE_MASS:g} x gf_pt2_tol: {active})"
+        print(
+            f"GF second-order growth: {n_first:,} rows from the first shell, {n_rule:,} from the rule, "
+            f"{rule.kept.size} of {rule.zs0.size} mesh points kept, last admission {last} of {rule.blocks}, "
+            f"growth ended by {'closure under H' if stop == 'closed' else stop}",
+            flush=True,
+        )
+
+    def finish(self, run, r):
+        """The coefficients of ``run``, trimmed, and the report (collective)."""
+        support, report, monitor = self.support, self.report, self.monitor
+        if self.prints and (support.cap_hit or support.closed):
+            print(support.freeze_message(), flush=True)
+        if self.scorer is not None:
+            self._report_growth()
+        if self.grows and support.prunes and np.isnan(report.k_over_p):  # else counted before the restart
+            self._count_reached()
+        report.tol, report.d_g = monitor.tol, monitor.last_change
+        report.converged = monitor.converged or run.status in ("converged", "invariant_subspace")
+        report.status = "plateau" if run.status == "converged" and monitor.plateau_hit else run.status
+        report.n_blocks, report.n_vectors = len(run.alphas), int(sum(run.widths))
+        for name in ("retained_size", "cap_hit", "memory_frozen", "closed"):
+            setattr(report, name, getattr(support, name))
+        alphas, betas = _trim_blocks(run.alphas, run.betas, run.widths)
+        alphas, betas = _sanitize_continued_fraction(alphas, betas, rank=0 if self.comm is None else self.comm.rank)
+        spec = self.refine_spec
+        if spec is not None and spec.shifts:
+            # After the sanitising, so it describes the continued fraction that is returned. Local arithmetic on
+            # replicated coefficients, never raising.
+            report.passes["peak_shifts"] = peak_shift_check(
+                alphas, betas, r, [z for z, _w in spec.shifts], complete=run.status == "invariant_subspace"
+            )
+        elif spec is not None and spec.note:
+            report.passes["peak_shifts_note"] = spec.note
+        return alphas, betas
+
+
+def _warn_unconverged(report):
+    if report.status == "diverged":
+        why = "its divergence guard truncated a corrupted tail"
+    elif report.status == "exhausted":
+        change = "n/a" if report.d_g is None else format(report.d_g, ".1e")
+        why = (
+            f"the Krylov space is used up without reorthogonalization, so the recurrence is on its rounding "
+            f"floor (last relative change {change})"
+        )
+    else:
+        why = "the block budget ran out before the monitor's tolerance was met"
+    print(
+        f"warning: block Green's function did not reach the convergence tolerance {report.tol:.1e}; the "
+        f"block-Lanczos recurrence stopped after {report.n_blocks} block(s) ({why}). The continued "
+        "fraction uses the subspace built so far.",
+        flush=True,
+    )
+
+
 def block_Green(
     hOp,
     psi_arr,
@@ -839,379 +1187,54 @@ def block_Green(
     reort=None,
     slaterWeightMin=0,
     verbose=True,
-    cap_info=None,
     eval_meshes=None,
-    info=None,
     pt2_tol=None,
     refine=None,
     warn=True,
 ):
-    """One block of the Green's function from the recurrence on a discovered-key matrix.
+    """One block of the Green's function: ``(alphas, betas, r, report)``.
 
-    The counterpart of ``gf_recurrence.block_Green`` with the same arguments and return value
-    ``(alphas, betas, r)``; ``cap_info`` additionally gets ``matrix``, the :class:`DistributedSparseMatrix` it ended on
-    (never put it in ``cap_stats``). ``pt2_tol`` is the second-order growth rule
-    (:mod:`~impurityModel.ed.gf_growth_score`, ``doc/plans/pt2_growth_rule.md``); with ``None`` or 0 everything that
-    the recurrence reaches is admitted.
-    ``refine`` (a :class:`~impurityModel.ed.gf_refinement.RefineSpec` with ``rounds > 0``)
-    swaps the least important retained determinants of a unit the cap froze for the most important discovered ones
-    (the record lands in ``cap_info["refine"]``). The determinant cap is ``basis.truncation_threshold`` and the memory
-    the unit keeps to is ``basis.memory_limit``. ``warn=False`` leaves an unconverged recurrence to ``info`` instead of
-    printing it, for a caller with thousands of solves that sums them up itself (RIXS).
+    ``alphas`` and ``betas`` are the coefficients of the continued fraction of the seeds ``psi_arr`` and ``r`` the
+    factor that takes them there (:func:`~impurityModel.ed.gf_primitives.calc_G`); ``report`` is a
+    :class:`UnitReport`. The recurrence starts on the determinants of ``basis`` and adds what it reaches, up to
+    ``basis.truncation_threshold`` determinants and within ``basis.memory_limit``.
+
+    ``pt2_tol`` is the tolerance of the second-order growth rule (:mod:`~impurityModel.ed.gf_growth_score`,
+    ``doc/plans/pt2_growth_rule.md``); with ``None`` or 0 everything that the recurrence reaches is admitted.
+    ``refine`` (a :class:`~impurityModel.ed.gf_refinement.RefineSpec` with ``rounds > 0``) swaps the least important
+    retained determinants of a unit the cap froze for the most important discovered ones. ``eval_meshes`` are the
+    frequencies ``G`` is wanted at (:class:`~impurityModel.ed.gf_convergence.ConvergenceMonitor`). ``warn=False``
+    leaves an unconverged recurrence to the report instead of printing it, for a caller with thousands of solves that
+    sums them up itself (RIXS). **Collective** on ``basis.comm``.
     """
-    pt2_tol = 0.0 if pt2_tol is None else float(pt2_tol)
-    comm = basis.comm
-    rank = comm.rank if comm is not None else 0
     n = len(psi_arr)
-    if info is not None:
-        info["converged"] = True
-        info["d_g"] = float("nan")
-        info["n_blocks"] = 0
-        info["tol"] = _gf_monitor_tol(slaterWeightMin, eval_meshes)
-    if cap_info is not None:
-        cap_info["cap_hit"] = False
-        cap_info["retained_size"] = None
-        cap_info["proxy"] = None
-        cap_info["passes"] = None
-        cap_info["matrix"] = None
+    on_root = basis.comm is None or basis.comm.rank == 0
+    reort = _gf_reort(reort)
+    no_blocks = np.empty((0, n, n), dtype=complex)
+    nothing = UnitReport(tol=_gf_monitor_tol(slaterWeightMin, eval_meshes))
     if len(basis) == 0 or n == 0:
-        if cap_info is not None:
-            cap_info["retained_size"] = 0
-        return np.empty((0, n, n), dtype=complex), np.empty((0, n, n), dtype=complex), np.zeros((n, n), dtype=complex)
-    psi_dense_local, r = _distributed_seed_qr(basis, psi_arr, slaterWeightMin)
-    if psi_dense_local.shape[1] == 0:
-        if cap_info is not None:
-            cap_info["retained_size"] = 0
-        return np.empty((0, n, n), dtype=complex), np.empty((0, n, n), dtype=complex), r
+        return no_blocks, no_blocks.copy(), np.zeros((n, n), dtype=complex), nothing
+    q_local, r = _distributed_seed_qr(basis, psi_arr, slaterWeightMin)
+    if q_local.shape[1] == 0:
+        return no_blocks, no_blocks.copy(), r, nothing
 
-    converged, converged_flag, delta_min, last_dg = _make_gf_convergence_monitor(delta, slaterWeightMin, eval_meshes)
-    plateau_cell = [
-        getattr(converged, "plateau_hit", [False])
-    ]  # the evaluation monitor whose verdict is reported (a restart/rerun replaces it)
-    cap = getattr(basis, "truncation_threshold", np.inf)
-    cap = cap if np.isfinite(cap) else 2**62
-    resolved_reort = _gf_reort(reort)
-    grows = room_to_grow(basis, hOp, n)
-    matrix, support, q0 = start_discovered(
+    unit = _UnitSolve(
         hOp,
         basis,
-        psi_dense_local,
-        cap,
-        grows=grows,
-        prunes=pt2_tol > 0.0,
-    )
-    pt2_scorer = None
-    if support.prunes:
-        pt2_scorer = support.scorer = GrowthScorer(pt2_mesh(eval_meshes, delta), pt2_tol, comm)
-        pt2_scorer.n_start = support.retained_size
-    t0 = time.perf_counter()
-    n_seed = support.retained_size
-    # The seeds' P slots, for a restart on the final P: a pruned unit restarts, and so may a small one (the exact
-    # reorthogonalized run), which a seed set above GF_FULL_REORT_MAX can never become.
-    seed_keys = matrix.p_keys() if support.prunes or full_reort_fits(n_seed) else None
-    refining = refine is not None and refine.rounds > 0
-    seeds_initial = (matrix.p_keys(), q0.copy()) if refining else None
-    operator_real = all(np.imag(amp) == 0 for _term, amp in hOp.items())  # replicated: every rank holds hOp
-    plan, acc = None, None
-
-    def _swappable_gate():
-        from impurityModel.ed.gf_refinement import anything_swappable
-
-        return anything_swappable(matrix, seeds_initial[0], _seed_block_on_final_slots(matrix, *seeds_initial))
-
-    def _decline_nothing_swappable():
-        # Every retained row is a seed or a heavy first-shell row: no score can change P (the frozen cap is final).
-        why = "nothing is swappable: the seeds and the first shell fill the cap"
-        if cap_info is not None:
-            cap_info["refine"] = {"declined": why, "rounds": 0, "swapped": [], "gain": []}
-        if verbose and rank == 0:
-            print(f"GF refinement declined: {why}", flush=True)
-
-    alphas, betas, widths, status, _q_last = block_lanczos_discovered(
-        matrix,
-        support,
-        q0,
-        converged,
+        q_local,
+        delta=delta,
+        reort=reort,
         slater_weight_min=slaterWeightMin,
-        deflate_tol=DEFLATE_TOL_SEEDS,
-        reort=resolved_reort,
-        frontier_wanted=refining,
-        max_blocks=_GROWTH_MAX_BLOCKS,
-        small_exact=not resolved_reort,
-        # The restart below is certain once a pruned growth froze on a support larger than the seeds'
-        # (``_needs_restart``): end the growth at the freeze instead of running a frozen continuation the restart
-        # discards. G is the restart's either way, bitwise.
-        stop_at_freeze=lambda: _needs_restart(support, n_seed),
+        eval_meshes=eval_meshes,
+        pt2_tol=0.0 if pt2_tol is None else float(pt2_tol),
+        refine=refine,
+        prints=bool(verbose) and on_root,
     )
-    growth_status = status
-    if status == "stalled" and not _needs_restart(support, n_seed) and not full_reort_fits(support.retained_size):
-        # No restart follows, and the recurrence has made as many vectors on the final P as a frozen one gets (a unit
-        # that grew earlier without a rule admitted its rows whole, so its run is still the Lanczos of P H P).
-        status = "exhausted"
-    if pt2_scorer is not None:
-        pt2_scorer.release()  # the accumulator is GBs on a large unit: the restart and the refinement never read it
-    support.scorer = None
-    # The unit's wall by pass: the first run (growth, and the frozen continuation of a unit the cap
-    # froze) and the restart on the final P. Rank-local clocks; the caller reports rank 0's.
-    passes = {"growth_blocks": len(widths), "growth_seconds": time.perf_counter() - t0, "growth_stop": growth_status}
-    passes.update(restart_blocks=0, restart_seconds=0.0)
-    if refining and support.memory_frozen:
-        why = "the memory was used up"
-        if cap_info is not None:
-            cap_info["refine"] = {"declined": f"not attempted: {why}", "rounds": 0, "swapped": [], "gain": []}
-        if verbose and rank == 0:
-            print(f"GF refinement not attempted: {why}", flush=True)
-
-    def _scores_fit(n_shifts):
-        """Whether there is room for the two blocks that a refinement keeps for each of its shifts. Replicated;
-        **collective** when there is a limit."""
-        memory = support.decisions.memory
-        return memory is None or memory.fits(comm, 2 * n_shifts * matrix.n_p_local * q0.shape[1] * 16)
-
-    if refining and support.cap_hit and not support.memory_frozen:
-        matrix.store_columns()  # the refinement reads them, on some paths before any product
-        from impurityModel.ed.gf_refinement import scoring_plan
-        from impurityModel.ed.gf_shift_recycling import ShiftedGalerkin
-
-        plan, why = scoring_plan(
-            refine,
-            _seed_block_on_final_slots(matrix, *seeds_initial),
-            matrix,
-            operator_real,
-        )
-        if plan is None:
-            if cap_info is not None:
-                cap_info["refine"] = {"declined": why, "rounds": 0, "swapped": [], "gain": []}
-            if verbose and rank == 0:
-                print(f"GF refinement declined: {why}", flush=True)
-        elif not _swappable_gate():
-            plan = None
-            _decline_nothing_swappable()
-        elif not _scores_fit(len(plan.accumulator_shifts)):
-            plan = None
-            why = "there is no memory for its scores"
-            if cap_info is not None:
-                cap_info["refine"] = {"declined": why, "rounds": 0, "swapped": [], "gain": []}
-            if verbose and rank == 0:
-                print(f"GF refinement declined: {why}", flush=True)
-        else:
-            acc = ShiftedGalerkin(plan.accumulator_shifts, matrix.n_p_local)
-    # A small frozen support is solved exactly: a reorthogonalized restart from the seeds, which ends on a genuine
-    # invariant subspace within |P| vectors, unless the growth already did (replicated: statuses and counts are). A
-    # refining unit's restart (``acc``) too: a scoring run has no ``exhausted`` stop, and unreorthogonalized on a small
-    # stiff space it ran to the divergence guard (NiO 2p+3d: 34,350 blocks on 72 determinants).
-    exact = (
-        not resolved_reort
-        and full_reort_fits(support.retained_size)
-        and (
-            growth_status not in ("converged", "invariant_subspace")
-            or _needs_restart(support, n_seed)
-            or acc is not None
-        )
-    )
-    k_sizes = None  # global (|K|, |P|) of a pruned discovered unit, for its report
-    if _needs_restart(support, n_seed) or acc is not None or exact:
-        # A row the cut deferred can enter a later step, so the recurrence above ran on a support that grew under
-        # it. Restart from the seeds on the final P, which is then the exact resolvent of P H P (what the banned
-        # rule of the ManyBodyState kernel got by never admitting a row twice). A refining unit
-        # restarts too: the scoring solutions are accumulated on that run, which is on the final P.
-        if matrix.keep_frontier and acc is None:
-            # Only a refinement reads the rows outside P after the growth, and none follows (``acc`` is replicated):
-            # drop them, so the restart's matvec scatters the P H P entries alone. Measured on SMO unit 12, the
-            # frontier's entries and their K -> P lookups were most of a restart block. ``k_sizes`` keeps the
-            # report's |K|. Collective, on every rank or none.
-            if support.prunes:
-                k_sizes = _global_k_and_p(matrix, comm)
-            release_freed_heap()  # what the growth has freed, before a matrix is built that did not store its columns
-            matrix.drop_frontier()
-        q0 = _seed_block_on_final_slots(matrix, *(seeds_initial if seeds_initial else (seed_keys, q0)))
-        support.decisions.frozen = True
-        t_restart = time.perf_counter()
-        converged, converged_flag, delta_min, last_dg = _make_gf_convergence_monitor(
-            delta, slaterWeightMin, eval_meshes
-        )
-        plateau_cell[0] = getattr(converged, "plateau_hit", [False])
-        alphas, betas, widths, status, _q_last = block_lanczos_discovered(
-            matrix,
-            support,
-            q0,
-            converged,
-            slater_weight_min=slaterWeightMin,
-            deflate_tol=DEFLATE_TOL_SEEDS,
-            reort=resolved_reort or exact,
-            frontier_wanted=refining,
-            shifted=acc,
-            shifted_rtol=None if plan is None else plan.stop_rtol,
-            # Reorthogonalized, |P| vectors span the space (width >= 1): two more blocks see the breakdown.
-            max_blocks=min(_GROWTH_MAX_BLOCKS, support.retained_size + 2) if exact else _GROWTH_MAX_BLOCKS,
-        )
-        passes.update(restart_blocks=len(widths), restart_seconds=time.perf_counter() - t_restart)
-    if acc is not None:
-        from impurityModel.ed.gf_refinement import refine_frozen_unit
-
-        n_first = len(widths)
-
-        def rerun(q0_new, shifted, shifted_rtol, score_only=False):
-            nonlocal converged_flag, delta_min, last_dg
-            support.decisions.frozen = True
-            conv, converged_flag, delta_min, last_dg = _make_gf_convergence_monitor(delta, slaterWeightMin, eval_meshes)
-            plateau_cell[0] = getattr(conv, "plateau_hit", [False])
-            # A small support is reorthogonalized here too: see ``exact``. A swap keeps its size.
-            return block_lanczos_discovered(
-                matrix,
-                support,
-                q0_new,
-                conv,
-                slater_weight_min=slaterWeightMin,
-                deflate_tol=DEFLATE_TOL_SEEDS,
-                reort=resolved_reort or full_reort_fits(support.retained_size),
-                frontier_wanted=True,
-                shifted=shifted,
-                shifted_rtol=shifted_rtol,
-                score_only=score_only,
-                # A scoring run that cannot reach its residual must not outlive the Green's function by much.
-                max_blocks=4 * n_first + 100 if score_only else _GROWTH_MAX_BLOCKS,
-            )
-
-        def g_cf(result, zs, framed=True):
-            # ``framed=False``: the orthonormal seeds' frame (r -> 1), the one the scores are taken in.
-            a_t, b_t = _trim_blocks(result[0], result[1], result[2])
-            return calc_G(
-                a_t, b_t, r if framed else np.eye(r.shape[0], dtype=r.dtype), np.asarray(zs, dtype=complex), 0.0, 0.0
-            )
-
-        monitor_state = (
-            converged_flag,
-            delta_min,
-            last_dg,
-            plateau_cell[0],
-        )  # round 0's, for a refinement that keeps round 0
-        holder = [acc]
-        acc = None  # the refinement owns it now (and frees it before it swaps)
-        outcome = refine_frozen_unit(
-            matrix,
-            refine,
-            plan,
-            seeds_initial[0],
-            seeds_initial[1],
-            (alphas, betas, widths, status, _q_last),
-            holder,
-            rerun,
-            g_cf,
-            eval_meshes,
-            _seed_block_on_final_slots,
-        )
-        if cap_info is not None:
-            cap_info["refine"] = outcome.record
-        if outcome.result is not None:
-            alphas, betas, widths, status, _q_last = outcome.result
-        else:
-            converged_flag, delta_min, last_dg, plateau_cell[0] = monitor_state
-        if verbose and rank == 0:
-            print(_refine_line(outcome.record), flush=True)
-    if status in ("converged", "invariant_subspace"):
-        converged_flag[0] = True
-    if (support.cap_hit or support.closed) and verbose and rank == 0:
-        print(support.freeze_message(), flush=True)
-    k_over_p = float("nan")
-    if pt2_scorer is not None:
-        sc = pt2_scorer
-        n_rule = int(sc.admitted)
-        n_first = max(int(support.retained_size) - n_seed - n_rule, 0)
-        why_stop = (
-            ("the memory limit" if support.memory_frozen else "the cap")
-            if support.cap_hit
-            else (
-                ("twice its last admission" if sc.last_active is not None else "its quiet floor")
-                if growth_status == "quiet"
-                else growth_status
-            )
-        )
-        if cap_info is not None:
-            cap_info["pt2"] = {
-                "first_shell_rows": n_first,
-                "rule_rows": n_rule,
-                "mesh_points": int(sc.zs0.size),
-                "mesh_points_kept": int(sc.kept.size),
-                "blocks": int(sc.blocks),
-                "last_admission": sc.last_admission,
-                "last_active": sc.last_active,
-                "stop": why_stop,
-            }
-        if verbose and rank == 0:
-            last = "never" if sc.last_admission is None else f"block {sc.last_admission}"
-            if sc.last_admission is not None and sc.last_active != sc.last_admission:
-                # Admissions from a frontier within PT2_ACTIVE_MASS tau did not keep the growth alive: say so, or a
-                # stop long after "twice the last admission" reads as a broken rule.
-                active = "none" if sc.last_active is None else f"block {sc.last_active}"
-                last += f" (last above {gf_growth_score.PT2_ACTIVE_MASS:g} x gf_pt2_tol: {active})"
-            print(
-                f"GF second-order growth: {n_first:,} rows from the first shell, {n_rule:,} from the rule, "
-                f"{sc.kept.size} of {sc.zs0.size} mesh points kept, last admission {last} of {sc.blocks}, "
-                f"growth ended by {'closure under H' if why_stop == 'closed' else why_stop}",
-                flush=True,
-            )
-    if grows and support.prunes:
-        # A deferred row stays in K, so under pruning |K|/|P| is unbounded in principle: report it. The sums are
-        # collective and the branch is replicated, never gated on the verbose rank.
-        # Measured before the restart dropped the rows outside P, when it did (``k_sizes`` is replicated).
-        sizes = k_sizes if k_sizes is not None else _global_k_and_p(matrix, comm)
-        k_over_p = float(sizes[0]) / max(float(sizes[1]), 1.0)
-        if verbose and rank == 0:
-            print(
-                f"GF pruned growth: |K| = {int(sizes[0]):,}, |P| = {int(sizes[1]):,}, "
-                f"|K|/|P| = {k_over_p:.2f}, admitted per depth {support.depth_histogram()}",
-                flush=True,
-            )
-    if cap_info is not None:
-        cap_info["cap_hit"] = support.cap_hit
-        cap_info["retained_size"] = support.retained_size
-        cap_info["memory_frozen"] = support.memory_frozen
-        cap_info["closed"] = support.closed  # the support is the whole space H reaches (final, not cap-bound)
-        cap_info["proxy"] = support
-        cap_info["status"] = "plateau" if status == "converged" and plateau_cell[0][0] else status
-        cap_info["n_vectors"] = int(sum(widths))  # Krylov vectors the final recurrence produced
-        cap_info["matrix"] = matrix
-        cap_info["passes"] = passes
-        if pt2_scorer is not None:
-            # Plain words for the per-unit summary, the one line every unit gets on rank 0's output (the unit's own
-            # lines above are printed by its colour's root only).
-            few = f", scored at {pt2_scorer.kept.size} frequencies to fit the memory" if pt2_scorer.thinned else ""
-            passes["growth_rule"] = f"second-order rule (gf_pt2_tol {pt2_tol:g}{few})"
-        cap_info["k_over_p"] = k_over_p
-    n_blocks = len(alphas)
-    if warn and not converged_flag[0] and rank == 0:
-        why = (
-            "its divergence guard truncated a corrupted tail"
-            if status == "diverged"
-            else (
-                f"the Krylov space is used up without reorthogonalization, so the recurrence is on its rounding "
-                f"floor (last relative change {'n/a' if last_dg[0] is None else format(last_dg[0], '.1e')})"
-                if status == "exhausted"
-                else "the block budget ran out before the monitor's tolerance was met"
-            )
-        )
-        print(
-            f"warning: block Green's function did not reach the convergence tolerance {delta_min:.1e}; the "
-            f"block-Lanczos recurrence stopped after {n_blocks} block(s) ({why}). The continued "
-            "fraction uses the subspace built so far.",
-            flush=True,
-        )
-    if info is not None:
-        info["converged"] = converged_flag[0]
-        info["d_g"] = last_dg[0]
-        info["n_blocks"] = n_blocks
-        info["tol"] = delta_min
-        if status == "converged" and plateau_cell[0][0]:
-            info["status"] = "plateau"
-    alphas, betas = _trim_blocks(alphas, betas, widths)
-    alphas, betas = _sanitize_continued_fraction(alphas, betas, rank=rank)
-    if cap_info is not None and refine is not None and refine.shifts:
-        # After the sanitising, so it describes the continued fraction that is returned. Local arithmetic on replicated
-        # coefficients, never raising: no rank can leave before the collectives above or below it.
-        passes["peak_shifts"] = peak_shift_check(
-            alphas, betas, r, [z for z, _w in refine.shifts], complete=status == "invariant_subspace"
-        )
-    elif cap_info is not None and refine is not None and refine.note:
-        passes["peak_shifts_note"] = refine.note
-    return alphas, betas, r
+    run = unit.grow()
+    unit.plan_refinement()
+    run = unit.restart(run)
+    run = unit.refine(run, r)
+    alphas, betas = unit.finish(run, r)
+    if warn and on_root and not unit.report.converged:
+        _warn_unconverged(unit.report)
+    return alphas, betas, r, unit.report

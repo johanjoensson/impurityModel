@@ -101,17 +101,16 @@ def _run_capped(cap, reort=None, comm=None, memory=None, **kwargs):
     # rank), so only rank 0 may provide the full amplitudes here.
     seeds_full = _seeds()
     seeds = _redistribute_as_width1(basis, seeds_full if comm is None or comm.rank == 0 else None, len(seeds_full))
-    info = {}
     kwargs.setdefault("verbose", False)
-    alphas, betas, r = block_Green(
+    alphas, betas, r, report = block_Green(
         _siam_6(),
         seeds,
         basis,
         DELTA,
         reort=reort,
-        cap_info=info,
         **kwargs,
     )
+    info = vars(report)
     return calc_G(alphas, betas, r, OMEGA, 0.0, DELTA), info
 
 
@@ -143,7 +142,7 @@ def test_uncapped_matches_dense_full_sector():
     g, _ = _run_capped(np.inf)
     # the reachable space: run once capped-with-huge-cap to collect the retained keys
     _, info = _run_capped(1000)
-    retained = info["proxy"].retained_keys()
+    retained = info["support"].retained_keys()
     # H conserves N_up and N_dn separately; the seeds span (N_dn, N_up) = (2,1) + (1,2),
     # two 9-determinant sectors of the 20-determinant N=3 space.
     assert len(retained) == 18
@@ -159,7 +158,7 @@ def test_capped_gf_equals_dense_php_resolvent(cap, reort, full_reort_max, monkey
     g, info = _run_capped(cap, reort=reort)
     assert info["cap_hit"]
     assert info["retained_size"] <= cap
-    retained = info["proxy"].retained_keys()
+    retained = info["support"].retained_keys()
     assert len(retained) == info["retained_size"]
     np.testing.assert_allclose(g, _dense_reference_on(retained), atol=1e-9)
     # causality: Im G_ii <= 0 on the retarded mesh
@@ -174,7 +173,7 @@ def test_cap_at_seed_size_freezes_immediately(full_reort_max, monkeypatch):
     seed_size = basis.size
     g, info = _run_capped(seed_size)
     assert info["cap_hit"] and info["retained_size"] <= seed_size
-    np.testing.assert_allclose(g, _dense_reference_on(info["proxy"].retained_keys()), atol=1e-9)
+    np.testing.assert_allclose(g, _dense_reference_on(info["support"].retained_keys()), atol=1e-9)
 
 
 def test_admission_prefers_large_amplitude_rows():
@@ -313,7 +312,7 @@ def test_capped_gf_mpi_matches_dense_php(full_reort_max, monkeypatch):
         assert info["cap_hit"]
         assert info["retained_size"] <= cap
         # retained keys are rank-local; gather for the dense reference
-        local = info["proxy"].retained_keys()
+        local = info["support"].retained_keys()
         gathered = comm.allgather(local)
         retained = sorted({k for part in gathered for k in part})
         assert len(retained) == info["retained_size"]
@@ -333,7 +332,7 @@ def test_capped_gf_mpi_matches_serial():
 
 
 def _assert_php_oracle(g, info, comm=None):
-    local = info["proxy"].retained_keys()
+    local = info["support"].retained_keys()
     retained = sorted({k for part in (comm.allgather(local) if comm is not None else [local]) for k in part})
     np.testing.assert_allclose(g, _dense_reference_on(retained), atol=1e-9)
 

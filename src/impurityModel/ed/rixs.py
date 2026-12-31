@@ -473,8 +473,7 @@ def _final_state_green(hOp, seeds, green_basis, w_loss, e_state, delta, slater_w
     green_basis.clear()
     for seed in seeds:
         green_basis.add_states(seed.keys())
-    info, cap_info = {}, {}
-    alphas, betas, r = gf.block_Green(
+    alphas, betas, r, report = gf.block_Green(
         hOp,
         seeds,
         green_basis,
@@ -482,17 +481,15 @@ def _final_state_green(hOp, seeds, green_basis, w_loss, e_state, delta, slater_w
         slaterWeightMin=slater_weight_min,
         verbose=False,
         warn=False,
-        cap_info=cap_info,
         eval_meshes=_gf_eval_meshes(None, w_loss, 0, delta, [e_state]),
-        info=info,
         pt2_tol=pt2_tol,
     )
     solver_stats["r2_lanczos"] += 1
-    if not info["converged"]:
+    if not report.converged:
         solver_stats["r2_unconverged"] += 1
-    if info["d_g"] is not None:
-        solver_stats["r2_worst_d_g"] = max(solver_stats["r2_worst_d_g"], info["d_g"])
-    return gf.calc_G(alphas, betas, r, w_loss, e_state, delta), int(cap_info["retained_size"])
+    if report.d_g is not None:
+        solver_stats["r2_worst_d_g"] = max(solver_stats["r2_worst_d_g"], report.d_g)
+    return gf.calc_G(alphas, betas, r, w_loss, e_state, delta), report.retained_size
 
 
 def _n_live_sector_caches(psis):

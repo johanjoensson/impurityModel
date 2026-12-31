@@ -45,18 +45,17 @@ def _run(cap, refine=None, comm=None, pt2_tol=None, memory=None):
     basis.memory_limit = memory
     full = _seeds()
     seeds = _redistribute_as_width1(basis, full if comm is None or comm.rank == 0 else None, len(full))
-    info = {}
-    alphas, betas, r = block_Green(
+    alphas, betas, r, report = block_Green(
         _siam_6(),
         seeds,
         basis,
         DELTA,
         verbose=False,
-        cap_info=info,
         eval_meshes=_mesh(),
         refine=refine,
         pt2_tol=pt2_tol,
     )
+    info = vars(report)
     return calc_G(alphas, betas, r, OMEGA, 0.0, DELTA), info
 
 
@@ -119,13 +118,13 @@ def test_a_refinement_whose_scores_do_not_fit_is_declined(comm, monkeypatch):
 
 def test_no_refinement_without_a_cap_hit():
     _g, info = _run(np.inf, RefineSpec(rounds=3))
-    assert "refine" not in info
+    assert info["refine"] is None
 
 
 @pytest.mark.parametrize("comm", COMMS)
 def test_the_refined_support_is_the_exact_resolvent_of_PHP(comm):
     g_ref, info = _run(10, RefineSpec(rounds=3, tol=1e-12, swap=0.4), comm=comm)
-    kept = _gather(info["proxy"].retained_keys(), comm)
+    kept = _gather(info["support"].retained_keys(), comm)
     np.testing.assert_allclose(g_ref, _dense_G_on(kept, OMEGA + 1j * DELTA), atol=1e-9)
 
 
@@ -224,7 +223,7 @@ def test_a_refinement_whose_estimate_grows_falls_back_to_round_zeros_support(mon
     g_ref, info = _run(10, RefineSpec(rounds=3, tol=1e-12, swap=0.4), comm=comm)
     assert info["refine"].get("fell_back") is True, info["refine"]
     np.testing.assert_allclose(g_ref, g_breadth, atol=1e-10)
-    assert _gather(info["proxy"].retained_keys(), comm) == _gather(info0["proxy"].retained_keys(), comm)
+    assert _gather(info["support"].retained_keys(), comm) == _gather(info0["support"].retained_keys(), comm)
 
 
 @pytest.mark.parametrize("pt2_tol", [None, 1e-6])
@@ -273,7 +272,7 @@ def test_a_final_recurrence_that_diverges_falls_back_to_round_zeros_support(monk
     g_ref, info = _run(10, RefineSpec(rounds=8, tol=1e-12, swap=0.4), comm=comm)
     assert info["refine"].get("fell_back") is True and "final" in info["refine"]["stopped"], info["refine"]
     np.testing.assert_allclose(g_ref, g_breadth, atol=1e-10)
-    assert _gather(info["proxy"].retained_keys(), comm) == _gather(info0["proxy"].retained_keys(), comm)
+    assert _gather(info["support"].retained_keys(), comm) == _gather(info0["support"].retained_keys(), comm)
 
 
 @pytest.mark.parametrize("comm", COMMS)
@@ -476,7 +475,7 @@ def test_a_round_that_raises_the_estimated_sigma_error_is_undone_and_ends_the_re
 
     assert "round 1 rejected" in _refine_line(rec)  # the -v line says why nothing was swapped
     np.testing.assert_allclose(g_bad, g_breadth, atol=1e-10)
-    assert _gather(info["proxy"].retained_keys(), comm) == _gather(info0["proxy"].retained_keys(), comm)
+    assert _gather(info["support"].retained_keys(), comm) == _gather(info0["support"].retained_keys(), comm)
 
     monkeypatch.undo()
     g_one, info_one = _run(10, RefineSpec(rounds=1, tol=1e-12, swap=0.4), comm=comm)
@@ -486,7 +485,7 @@ def test_a_round_that_raises_the_estimated_sigma_error_is_undone_and_ends_the_re
     assert rec["rejected"] == 2 and len(rec["swapped"]) == 1, rec
     assert len(rec["gain"]) == 2  # rounds 0 and 1: the fall-back test reads round 1's, the support it keeps
     np.testing.assert_allclose(g_later, g_one, atol=1e-10)
-    assert _gather(info_later["proxy"].retained_keys(), comm) == _gather(info_one["proxy"].retained_keys(), comm)
+    assert _gather(info_later["support"].retained_keys(), comm) == _gather(info_one["support"].retained_keys(), comm)
 
 
 @pytest.mark.parametrize("comm", COMMS)

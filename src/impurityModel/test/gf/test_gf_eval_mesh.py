@@ -1,6 +1,6 @@
 r"""The Green's-function convergence monitor must test ``G`` where the caller evaluates it.
 
-`_make_gf_convergence_monitor`'s original mesh came from `_gf_converged_mesh`: the resolved Ritz
+`ConvergenceMonitor`'s original mesh came from `_gf_converged_mesh`: the resolved Ritz
 band, on the line :math:`\omega + i\delta`. It therefore converged the **real-axis** resolvent at
 broadening ``delta`` whether or not a real-axis mesh had been requested, and over the whole band
 rather than the window the caller asked about. A Matsubara point :math:`i\omega_n` sits a distance
@@ -27,12 +27,12 @@ import numpy as np
 import scipy.linalg as la
 
 from impurityModel.ed.BlockLanczosCore import block_lanczos
+from impurityModel.ed.gf_convergence import ConvergenceMonitor
 from impurityModel.ed.greens_function import (
     _GF_MONITOR_POINTS,
     DEFAULT_GF_TOL,
     _gf_eval_meshes,
     _gf_rel_tol,
-    _make_gf_convergence_monitor,
     build_qr,
     calc_G,
 )
@@ -165,8 +165,8 @@ def test_a_matsubara_only_run_stops_far_earlier_and_stays_exact():
         )
         return a, b
 
-    matsubara_aware, _f1, _d1, _dg1 = _make_gf_convergence_monitor(_DELTA, 0.0, eval_meshes=eval_meshes)
-    band_wide, _f2, _d2, _dg2 = _make_gf_convergence_monitor(_DELTA, 0.0)
+    matsubara_aware = ConvergenceMonitor(_DELTA, 0.0, eval_meshes=eval_meshes)
+    band_wide = ConvergenceMonitor(_DELTA, 0.0)
 
     a_m, b_m = run(matsubara_aware)
     a_w, _b_w = run(band_wide)

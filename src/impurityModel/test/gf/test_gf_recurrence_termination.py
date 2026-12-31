@@ -27,6 +27,7 @@ from impurityModel.test.gf.test_gf_truncation import (
     _seeds,
     _siam_6,
 )
+from impurityModel.test.support.gf_chain_fixtures import NeverConverged
 from impurityModel.test.support.gf_switches import set_gf_switches
 
 #: Far above any block count the stop rules need on the 18-determinant fixture, far below a hang.
@@ -43,22 +44,16 @@ def _shipped_defaults(monkeypatch):
 def _never_converging(monkeypatch):
     """Replace the GF monitor by one that is never satisfied (a rounding floor above the tolerance)."""
 
-    def make(delta, slaterWeightMin, eval_meshes=None):
-        def converged(alphas, betas, verbose=False, block_widths=None, **kwargs):
-            return False
-
-        return converged, [False], 1e-9, [None]
-
-    monkeypatch.setattr(gf_recurrence, "_make_gf_convergence_monitor", make)
+    monkeypatch.setattr(gf_recurrence, "ConvergenceMonitor", NeverConverged)
 
 
 def _run(comm=None, **kwargs):
     basis = _excited_basis(np.inf, comm=comm)
     seeds_full = _seeds()
     seeds = _redistribute_as_width1(basis, seeds_full if comm is None or comm.rank == 0 else None, len(seeds_full))
-    info = {}
     kwargs.setdefault("verbose", False)
-    alphas, betas, r = block_Green(_siam_6(), seeds, basis, DELTA, cap_info=info, **kwargs)
+    alphas, betas, r, report = block_Green(_siam_6(), seeds, basis, DELTA, **kwargs)
+    info = vars(report)
     return calc_G(alphas, betas, r, OMEGA, 0.0, DELTA), info
 
 
@@ -80,7 +75,7 @@ def test_a_closed_support_ends_without_the_monitor(pt2_tol, monkeypatch):
     _g, info = _run(pt2_tol=pt2_tol)
     _assert_ended_by_a_rule(info)
     assert info["retained_size"] == 18
-    assert info["proxy"].decisions.closed
+    assert info["support"].decisions.closed
     assert not info["cap_hit"], "a closed support is not cap-bound"
 
 
@@ -104,7 +99,7 @@ def test_a_small_closed_support_is_solved_exactly(monkeypatch):
     g, info = _run()
     _assert_ended_by_a_rule(info)
     assert info["status"] == "invariant_subspace", info["status"]
-    np.testing.assert_allclose(g, _dense_reference_on(info["proxy"].retained_keys()), atol=1e-10)
+    np.testing.assert_allclose(g, _dense_reference_on(info["support"].retained_keys()), atol=1e-10)
 
 
 def test_a_large_closed_support_ends_exhausted(monkeypatch):

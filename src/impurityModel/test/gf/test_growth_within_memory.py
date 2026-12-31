@@ -75,7 +75,7 @@ def _run(rule, bytes_of_all, comm=None):
     n_ranks = 1 if comm is None else comm.size
     _Rows.unit.support, _Rows.unit.steps = None, []
     a, b, r, info = run_chain(comm=comm, memory=_Rows(bytes_of_all / n_ranks), **RULES[rule])
-    keys = info["proxy"].retained_keys()
+    keys = info["support"].retained_keys()
     steps = np.array(_Rows.unit.steps, dtype=np.int64)
     if comm is not None:
         keys = [k for part in comm.allgather(keys) for k in part]
@@ -117,7 +117,7 @@ def test_a_unit_that_is_not_pruned_stops_at_the_first_row_that_does_not_fit(comm
 def test_memory_that_is_never_short_changes_nothing(rule):
     a, b, r, info = run_chain(**RULES[rule])
     g, keys, watched, _steps = _run(rule, 10**7)
-    assert not watched["cap_hit"] and keys == sorted(set(info["proxy"].retained_keys()))
+    assert not watched["cap_hit"] and keys == sorted(set(info["support"].retained_keys()))
     np.testing.assert_array_equal(g, calc_G(a, b, r, OMEGA, 0.0, DELTA))
     if rule == "not pruned":
         assert len(keys) == SECTOR

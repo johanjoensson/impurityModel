@@ -38,6 +38,22 @@ def chain_operator(n_orb=N_ORB, seed=3):
     return ManyBodyOperator(terms)
 
 
+class NeverConverged:
+    """Stands in for :class:`~impurityModel.ed.gf_convergence.ConvergenceMonitor`: never satisfied, as on a rounding
+    floor above the tolerance."""
+
+    tol, converged, plateau_hit, last_change = 1e-9, False, False, None
+
+    def __init__(self, delta, slater_weight_min, eval_meshes=None):
+        pass
+
+    def arm_plateau(self):
+        pass
+
+    def __call__(self, alphas, betas, **_kwargs):
+        return False
+
+
 def chain_seeds():
     return [
         ManyBodyState({_det([0, 1, 2, 3, 4, 5, 6]): 1.0 + 0j, _det([0, 1, 2, 3, 4, 5, 7]): 0.5 + 0j}),
@@ -54,19 +70,18 @@ def run_chain(
     basis.truncation_threshold, basis.memory_limit = cap, memory
     full = chain_seeds()
     seeds = _redistribute_as_width1(basis, full if comm is None or comm.rank == 0 else None, len(full))
-    info = {}
     with oracle_gf_tolerance():
-        alphas, betas, r = (block_Green if kernel is None else kernel)(
+        alphas, betas, r, report = (block_Green if kernel is None else kernel)(
             chain_operator() if op is None else op,
             seeds,
             basis,
             DELTA,
             reort=reort,
             verbose=verbose,
-            cap_info=info,
             slaterWeightMin=slater_min,
             **kernel_kw,
         )
+        info = vars(report)
     return alphas, betas, r, info
 
 

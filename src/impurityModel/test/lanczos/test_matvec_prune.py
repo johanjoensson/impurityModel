@@ -333,10 +333,8 @@ def _block_green(comm, cutoff):
     if comm is not None:
         seeds = basis.redistribute_psis(*seeds)
     omega = np.linspace(-6.0, 6.0, 25)
-    info = {}
-    alphas, betas, r = block_Green(
-        _model12(), seeds, basis, 0.2, False, slaterWeightMin=cutoff, verbose=False, cap_info=info
-    )
+    alphas, betas, r, report = block_Green(_model12(), seeds, basis, 0.2, False, slaterWeightMin=cutoff, verbose=False)
+    info = vars(report)
     return calc_G(alphas, betas, r, omega, 0.0, 0.2), info["retained_size"]
 
 

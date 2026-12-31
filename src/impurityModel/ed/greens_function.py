@@ -31,7 +31,6 @@ from impurityModel.ed.gf_convergence import (  # noqa: F401  -- re-exported for 
     _gf_signed_axes,
     _greens_function_change,
     _lanczos_convergence_summary,
-    _make_gf_convergence_monitor,
 )
 from impurityModel.ed.gf_engine import (
     combine_sides,

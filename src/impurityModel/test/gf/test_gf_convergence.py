@@ -15,8 +15,8 @@ import pytest
 import scipy.linalg as la
 
 from impurityModel.ed.BlockLanczosCore import block_lanczos
+from impurityModel.ed.gf_convergence import ConvergenceMonitor
 from impurityModel.ed.greens_function import (
-    _make_gf_convergence_monitor,
     _sanitize_continued_fraction,
     _trim_blocks,
     build_qr,
@@ -38,15 +38,15 @@ def _H_and_seed(d, seed):
 
 
 def _gf_monitor():
-    """The *production* GF convergence monitor (:func:`_make_gf_convergence_monitor`), wrapped
+    """The *production* GF convergence monitor (:class:`ConvergenceMonitor`), wrapped
     only to record the iteration at which it first declares convergence. Using the real monitor
     (rather than a hand-copy) keeps this test honest: it exercises the actual adaptive-freeze +
     consecutive-step logic and breaks if that logic regresses."""
-    converged_fn, _flag, _tol, _dg = _make_gf_convergence_monitor(DELTA, slaterWeightMin=0.0)
+    monitor = ConvergenceMonitor(DELTA, 0.0)
     stop_it = [None]
 
-    def converged(alphas, betas, verbose=False, block_widths=None, **kw):
-        ok = converged_fn(alphas, betas, verbose=verbose, block_widths=block_widths, **kw)
+    def converged(alphas, betas, verbose=False, block_widths=None):
+        ok = monitor(alphas, betas, verbose=verbose, block_widths=block_widths)
         if ok and stop_it[0] is None:
             stop_it[0] = len(alphas)
         return ok

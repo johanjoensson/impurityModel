@@ -38,19 +38,18 @@ def _coefficients(pt2_tol, cap=np.inf, comm=None, meshes="real", memory=None, **
     basis.memory_limit = memory
     full = _seeds()
     seeds = _redistribute_as_width1(basis, full if comm is None or comm.rank == 0 else None, len(full))
-    info = {}
     em = _gf_eval_meshes(None, OMEGA, 0, DELTA, [0.0]) if meshes == "real" else meshes
-    a, b, r = block_Green(
+    a, b, r, report = block_Green(
         _siam_6(),
         seeds,
         basis,
         DELTA,
         verbose=False,
-        cap_info=info,
         pt2_tol=pt2_tol,
         eval_meshes=em,
         **kwargs,
     )
+    info = vars(report)
     return a, b, r, info
 
 
@@ -60,7 +59,7 @@ def _run(pt2_tol, **kwargs):
 
 
 def _keys(info, comm=None):
-    keys = info["proxy"].retained_keys()
+    keys = info["support"].retained_keys()
     if comm is not None:
         keys = [k for part in comm.allgather(keys) for k in part]
     return sorted(set(keys))
@@ -277,7 +276,7 @@ def test_the_unit_reports_where_its_rows_came_from(capsys):
     assert rec["rule_rows"] > 0 and rec["stop"] == "closed"
     n_seed = len({k for seed in _seeds() for k in seed.keys()})
     assert rec["first_shell_rows"] + rec["rule_rows"] + n_seed == CLOSURE
-    assert "pt2" not in _run(None)[1]
+    assert _run(None)[1]["pt2"] is None
 
 
 def test_a_unit_that_never_grew_is_not_cut_by_the_quiet_stop(monkeypatch):
@@ -291,8 +290,8 @@ def test_a_unit_that_never_grew_is_not_cut_by_the_quiet_stop(monkeypatch):
     def run(pt2):
         basis = Basis(O._IMP, O._BATHS, initial_basis=closure, truncation_threshold=np.inf, comm=None, verbose=False)
         em = _gf_eval_meshes(None, OMEGA, 0, DELTA, [0.0])
-        a, b, r = block_Green(
-            _siam_6(), _seeds(), basis, DELTA, verbose=False, cap_info={}, pt2_tol=pt2,
+        a, b, r, _report = block_Green(
+            _siam_6(), _seeds(), basis, DELTA, verbose=False, pt2_tol=pt2,
             eval_meshes=em,
         )  # fmt: skip
         return calc_G(a, b, r, OMEGA, 0.0, DELTA)
@@ -333,13 +332,13 @@ def test_a_step_that_is_redone_goes_on_with_the_rows_it_has_admitted(monkeypatch
     terms = {((i, "c"), (j, "a")): t for (a, b), t in hops.items() for i, j in {(a, b), (b, a)}}
     dets = [SlaterDeterminant.from_bytes(bytes([1 << (7 - orb)]).ljust(8, b"\0")) for orb in range(4)]
     basis = Basis({0: [[0]]}, ({0: [[1, 2, 3]]}, {0: []}), initial_basis=dets[:2], comm=None, verbose=False)
-    info = {}
     em = _gf_eval_meshes(None, OMEGA, 0, DELTA, [0.0])
     seed = ManyBodyState({dets[0]: 1.0}, width=1)
-    a, b, r = block_Green(
-        ManyBodyOperator(terms), [seed], basis, DELTA, verbose=False, cap_info=info, pt2_tol=1e-3, eval_meshes=em
+    a, b, r, report = block_Green(
+        ManyBodyOperator(terms), [seed], basis, DELTA, verbose=False, pt2_tol=1e-3, eval_meshes=em
     )
-    assert set(info["proxy"].retained_keys()) > set(dets[:2])
+    info = vars(report)
+    assert set(info["support"].retained_keys()) > set(dets[:2])
     h = np.array([[hops.get((min(i, j), max(i, j)), 0.0) for j in range(4)] for i in range(4)])
     exact = [np.linalg.inv((w + 1j * DELTA) * np.eye(4) - h)[0, 0] for w in OMEGA]
     np.testing.assert_allclose(calc_G(a, b, r, OMEGA, 0.0, DELTA)[:, 0, 0], exact, atol=1e-9)
@@ -479,7 +478,7 @@ def test_a_unit_whose_scores_fit_at_no_mesh_stops_growing_and_is_exact_on_what_i
     left = _memory_answers(monkeypatch, 0, 0, 0, 0)
     g, info = _run(1e-3, comm=comm, memory=PLENTY)
     assert not left, "asked with 31, 16, 8 and 4 points"
-    assert info["cap_hit"] and info["proxy"].memory_frozen
+    assert info["cap_hit"] and info["support"].memory_frozen
     kept = _keys(info, comm)
     assert len(kept) < len(_keys(_run(1e-3)[1]))
     np.testing.assert_allclose(g, _dense_G_on(kept, OMEGA + 1j * DELTA), atol=1e-9)

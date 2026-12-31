@@ -326,7 +326,7 @@ def check_lanczos_convergence(
     r"""Surface the block-Lanczos Green's-function solver's *own* convergence verdict.
 
     ``converged``/``d_g``/``n_blocks`` come straight from the runtime monitor
-    (:func:`gf_convergence._make_gf_convergence_monitor`, threaded out via the ``info`` dict of
+    (:class:`gf_convergence.ConvergenceMonitor`, threaded out via the ``info`` dict of
     :func:`gf_recurrence.block_Green`) -- this is the actual decision the solver made, tested on the caller's own
     evaluation mesh (``eval_meshes``), not a post-hoc recompute. There is no iteration cap to raise: it only stops
     unconverged when its divergence guard truncates a corrupted tail (``status == "diverged"``) or when it has made

@@ -42,26 +42,25 @@ def _run(tau, cap=np.inf, reort=None, comm=None, slater=0.0, **kwargs):
     basis = _seed_basis(cap=cap, comm=comm)
     full = _seeds()
     seeds = _redistribute_as_width1(basis, full if comm is None or comm.rank == 0 else None, len(full))
-    info = {}
-    alphas, betas, r = block_Green(
+    alphas, betas, r, report = block_Green(
         _siam_6(),
         seeds,
         basis,
         DELTA,
         reort=reort,
         verbose=kwargs.pop("verbose", False),
-        cap_info=info,
         slaterWeightMin=slater,
         pt2_tol=tau,
         eval_meshes=_gf_eval_meshes(None, OMEGA, 0, DELTA, [0.0]),
         **kwargs,
     )
+    info = vars(report)
     z = OMEGA + 1j * DELTA
     return calc_G(alphas, betas, r, OMEGA, 0.0, DELTA), info, z
 
 
 def _retained(info, comm=None):
-    keys = info["proxy"].retained_keys()
+    keys = info["support"].retained_keys()
     if comm is not None:
         keys = [k for part in comm.allgather(keys) for k in part]
     return sorted(set(keys))
@@ -118,7 +117,7 @@ def test_the_seeds_and_their_first_shell_are_never_pruned(comm):
     """What the first step admits is the first shell; with a tolerance near one it is nearly all there is."""
     _G, info, _z = _run(0.9, comm=comm)
     shell, seeds = _first_shell()
-    support = info["proxy"]
+    support = info["support"]
     assert seeds | shell <= set(_retained(info, comm))
     kept = list(support.shell_mask.keys())
     assert {k for part in (comm.allgather(kept) if comm is not None else [kept]) for k in part} == shell
@@ -142,7 +141,7 @@ def test_a_cap_still_binds_under_pruning():
 def test_off_by_default_leaves_the_unpruned_path_alone():
     for off in (None, 0.0):
         _G, info, _z = _run(off)
-        assert not info["proxy"].prunes and len(_retained(info)) == CLOSURE
+        assert not info["support"].prunes and len(_retained(info)) == CLOSURE
 
 
 def test_the_memory_is_measured_once_per_admission_and_freezes_the_support(monkeypatch):
@@ -174,7 +173,7 @@ def test_the_pruned_set_and_its_depths_do_not_depend_on_the_rank_count(tau, slat
     G1, info, _z = _run(tau, slater=slater, cap=cap, comm=comm)
     G2, _again, _z = _run(tau, slater=slater, cap=cap, comm=comm)
     assert _retained(info, comm) == _retained(serial)
-    assert info["proxy"].depth_histogram() == serial["proxy"].depth_histogram()
+    assert info["support"].depth_histogram() == serial["support"].depth_histogram()
     np.testing.assert_allclose(G1, G0, atol=1e-9)
     assert np.array_equal(G1, G2)
 
