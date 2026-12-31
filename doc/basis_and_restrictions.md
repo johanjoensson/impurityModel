@@ -109,7 +109,7 @@ fixed-budget (refine to a budget, then top-K amplitude truncate); the GF excited
 | `unlimited` (or `inf`) | no cap | no cap | may hold a ground-state expansion or a Green's-function unit lower |
 
 The memory limit (`node_memory.MemoryLimit`) is settled when a stage starts, from what is free on each node at that
-moment: each rank may take the part `MEMORY_FRACTION` of its equal share (default 0.5; `0` switches the limit off).
+moment: each rank may take the part `MEMORY_FRACTION` of its equal share (default 0.95; `0` switches the limit off).
 What the ranks of a node hold is measured, with shared memory counted once for the node, and judged by their mean. All
 units of a Green's-function stage keep to the limit it started with, whichever ranks run them and whenever.
 

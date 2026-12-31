@@ -115,17 +115,17 @@ common cut. Limits:
 - An orbit more or less can go in on another number of ranks: the weights are sums, rounded differently.
 - Per-block caps are not yet reduced under a memory limit to keep symmetric blocks equal.
 
-## The ground state can take more memory than its guard allows
+## A calculation can still run out of memory
 
-The guard leaves a part of the free memory unused (`MEMORY_FRACTION`), for two reasons:
+Every step that grows with the basis is measured or priced before it is taken, and may use the part `MEMORY_FRACTION`
+(0.95) of the memory that is free when its stage starts. What is left has to cover the rest:
 
-- One eigensolve can take twice as much as another on the same determinants, depending on how long it iterates. In 44
-  test runs with budgets of 140 to 600 MiB, the largest solve took 0.8 to 1.3 times what the guard allows on top of
-  what is held at the start, and in five of them up to 1.6 times.
-- It does not limit the thermal window. That starts with one solve for all its states on all its symmetry classes
-  together. An `auto` cap is sized for it, but not safely if little memory is free: LaMnO3 with 14 states took 0.7 to 0.9
-  of the free memory with 600 to 1200 MiB for each rank, all of it with 200 or 300, and 1.2 times that with 150. With
-  `truncation_threshold unlimited` it can take several times what is free.
+- Other programs on the node that take memory after that moment. Lower `MEMORY_FRACTION` if there are any.
+- A determinant cap that you have set (`truncation_threshold`). It is kept, with a warning.
+- The seeds of a Green's-function unit, which are never cut. An automatic cap of the ground state leaves room for those
+  of the largest unit on all ranks together; the seeds of dipole operators in spectra are estimated from those of single
+  orbitals.
+- Little memory for each rank. Buffers of a fixed size, tens of MiB, are not priced one by one.
 
 ## Sector certification ranks at a ranking cap
 

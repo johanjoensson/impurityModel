@@ -196,7 +196,7 @@ ROUTING_HASH = Knob(
 MEMORY_FRACTION = Knob(
     name="MEMORY_FRACTION",
     kind="float",
-    default=0.5,
+    default=0.95,
     minimum=0.0,
     group="memory",
     doc="""How much of the memory that is free when a stage of the calculation starts it may fill, as a fraction. A
@@ -204,7 +204,8 @@ MEMORY_FRACTION = Knob(
     the ranks on a node. With it an automatic `truncation_threshold` is chosen, and while a basis grows the memory in
     use is measured: the basis stops growing where the next step would go over. A `truncation_threshold` that you have
     set is kept, and only a warning says that the memory runs short. Lower the fraction if other programs on the
-    machine need memory as well. `0` switches the checks off: a basis then grows until the system ends the job.""",
+    machine will need more memory while the calculation runs. `0` switches the checks off: a basis then grows until
+    the system ends the job.""",
 )
 
 # --- RIXS: shift-recycling solver tiers -----------------------------------------------------
