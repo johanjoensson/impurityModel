@@ -108,7 +108,7 @@ def test_truncation_threshold_keeps_auto_and_unlimited_distinct():
 def test_truncation_threshold_reads_every_spelling(written, expected):
     """TOML writes `2e6` as a float; it must read as the count it denotes, and end up as the
     solver's value through the one shared parser."""
-    from impurityModel.ed.memory_estimate import parse_truncation_threshold
+    from impurityModel.ed.cap_policy import parse_truncation_threshold
     from impurityModel.inputformat.reader import _coerce
 
     key = next(k for k in schema.TABLES["many_body_basis"].keys if k.name == "truncation_threshold")

@@ -36,7 +36,7 @@ gets the inputs of the self-energy's ground state:
 
 Like :func:`selfenergy.calc_selfenergy` and :func:`groundstate.find_ground_state_sector`, both
 derive their determinant budget from available per-rank memory
-(:func:`impurityModel.ed.memory_estimate.resolve_cap_policy`) when
+(:func:`impurityModel.ed.cap_policy.resolve_cap_policy`) when
 ``BasisOptions.truncation_threshold`` is left at ``None``, and honor
 ``BasisOptions.chain_restrict`` through the same
 :func:`impurityModel.ed.basis_restrictions.build_weighted_restrictions` the other ED drivers use
@@ -52,6 +52,7 @@ import numpy as np
 from impurityModel.ed import config
 from impurityModel.ed.average import energy_cut
 from impurityModel.ed.basis_restrictions import build_weighted_restrictions
+from impurityModel.ed.cap_policy import CapPolicy, resolve_cap_policy
 from impurityModel.ed.dc_search import (
     DoubleCountingUnreachable,
     resolve_cap_at_max,
@@ -60,7 +61,6 @@ from impurityModel.ed.density_matrices import occupations as state_occupations
 from impurityModel.ed.gs_connectivity import solver_basis_connectivity
 from impurityModel.ed.lie_algebra import extract_tensors, tensors_to_operator
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState
-from impurityModel.ed.memory_estimate import CapPolicy, resolve_cap_policy
 from impurityModel.ed.observables import shell_index_of_orbitals
 from impurityModel.ed.sector_ensemble import resolve_mixed_valence
 from impurityModel.ed.sector_solver import SectorPlanStore
@@ -484,7 +484,7 @@ class _SectorContext:
     cap_from_memory: bool = False
     #: The :class:`~impurityModel.ed.node_memory.MemoryLimit` the cap was sized to: every sector solve keeps to it.
     memory: object = None
-    #: The caller's :class:`~impurityModel.ed.memory_estimate.CapLedger`; :func:`_calibrate_cap` records in it the cap
+    #: The caller's :class:`~impurityModel.ed.cap_policy.CapLedger`; :func:`_calibrate_cap` records in it the cap
     #: the search settled on.
     cap_ledger: object = None
     n_center_at: dict | None = None

@@ -27,8 +27,8 @@ from impurityModel.ed.atomic_physics import (
     exchange_array_length,
     octahedral_level_structure,
 )
+from impurityModel.ed.cap_policy import parse_truncation_threshold
 from impurityModel.ed.hamiltonian_io import cf_bath_blocks, cf_parameter_names
-from impurityModel.ed.memory_estimate import parse_truncation_threshold
 from impurityModel.ed.sector_ensemble import resolve_mixed_valence
 from impurityModel.inputformat.reader import InputError, shell_name
 

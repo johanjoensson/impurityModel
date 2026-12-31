@@ -14,7 +14,7 @@ from types import SimpleNamespace
 import pytest
 from mpi4py import MPI
 
-from impurityModel.ed import groundstate, gs_ensemble, node_memory
+from impurityModel.ed import cap_policy, groundstate, gs_ensemble, node_memory
 from impurityModel.ed import memory_estimate as me
 from impurityModel.ed.cipsi_budget import MemoryGuard, StepPrices
 from impurityModel.ed.cipsi_solver import CIPSISolver
@@ -36,8 +36,8 @@ def _pretend_node(monkeypatch, free, held):
 @pytest.fixture
 def settled(monkeypatch):
     """Counts how often a limit is settled."""
-    calls, real = [], me.settle_memory_limit
-    monkeypatch.setattr(me, "settle_memory_limit", lambda *args: calls.append(args) or real(*args))
+    calls, real = [], cap_policy.settle_memory_limit
+    monkeypatch.setattr(cap_policy, "settle_memory_limit", lambda *args: calls.append(args) or real(*args))
     return calls
 
 
@@ -50,7 +50,7 @@ def test_a_basis_at_the_cap_is_expected_to_stay_inside_the_limit(monkeypatch, fr
     """Whatever the process holds already: that is no part of what a basis takes."""
     monkeypatch.setenv("MEMORY_FRACTION", fraction)
     _pretend_node(monkeypatch, 1.3 * GIB, held_gib * GIB)
-    policy, _ = me.resolve_cap_policy(None, N_SPIN_ORBITALS, log="never")
+    policy, _ = cap_policy.resolve_cap_policy(None, N_SPIN_ORBITALS, log="never")
     memory = policy.watch(None)
     assert memory.held() + me.estimate_gs_peak_bytes(policy.gs, N_SPIN_ORBITALS) <= memory.limit
     assert memory.held() + me.estimate_gs_peak_bytes(policy.gs + 1, N_SPIN_ORBITALS) > memory.limit
@@ -58,25 +58,25 @@ def test_a_basis_at_the_cap_is_expected_to_stay_inside_the_limit(monkeypatch, fr
 
 
 def test_the_cap_and_the_solves_go_by_one_limit(settled):
-    policy, _ = me.resolve_cap_policy(None, N_SPIN_ORBITALS, log="never")
+    policy, _ = cap_policy.resolve_cap_policy(None, N_SPIN_ORBITALS, log="never")
     assert len(settled) == 1
-    assert policy.gs == me.suggest_gs_truncation_threshold(N_SPIN_ORBITALS, room=policy.memory.growth)
+    assert policy.gs == cap_policy.suggest_gs_truncation_threshold(N_SPIN_ORBITALS, room=policy.memory.growth)
     assert policy.watch(None) == policy.memory and policy.watch(None).enforced
     # Passed down resolved, it keeps its limit.
-    again, _ = me.resolve_cap_policy(policy, N_SPIN_ORBITALS, log="never")
+    again, _ = cap_policy.resolve_cap_policy(policy, N_SPIN_ORBITALS, log="never")
     assert len(settled) == 1 and again.memory is policy.memory and again == policy
 
 
 def test_a_limit_is_settled_for_a_cap_that_never_was_resolved(settled):
     """A plain number handed to a solve. A cap the user has set is final: too much memory in use is worth a warning."""
-    assert me.CapPolicy.coerce(float("inf")).watch(None).enforced
-    assert not me.CapPolicy.coerce(5000).watch(None).enforced
+    assert cap_policy.CapPolicy.coerce(float("inf")).watch(None).enforced
+    assert not cap_policy.CapPolicy.coerce(5000).watch(None).enforced
     assert len(settled) == 2
 
 
 def test_nothing_is_watched_when_the_checks_are_off(monkeypatch):
     monkeypatch.setenv("MEMORY_FRACTION", "0")
-    policy, _ = me.resolve_cap_policy(None, N_SPIN_ORBITALS, log="never")
+    policy, _ = cap_policy.resolve_cap_policy(None, N_SPIN_ORBITALS, log="never")
     assert policy.watch(None) is None and policy.gs > 1
 
 
@@ -131,7 +131,7 @@ def test_the_expansions_of_a_sector_share_one_limit_and_one_record_of_their_pric
 
     monkeypatch.setattr(CIPSISolver, "expand", spy)
     _h, h_op, impurity, baths = cubic_d_shell(n_bath_sets=1)
-    policy, _ = me.resolve_cap_policy(cap, 20, comm, log="never")
+    policy, _ = cap_policy.resolve_cap_policy(cap, 20, comm, log="never")
     for _ in range(2):
         records.append([])
         groundstate.solve_sector(
@@ -175,7 +175,7 @@ class _StopAtRefine(Exception):
 def test_the_production_solve_starts_from_the_resolved_cap_policy(monkeypatch):
     """The walk keeps no basis, so there is no lowered cap to inherit: the thermal solve is handed the
     resolved policy the walk announced, and builds its own basis (and its own guard) from it."""
-    policy = me.CapPolicy(gs=50_000, gf=50_000, from_memory=True)
+    policy = cap_policy.CapPolicy(gs=50_000, gf=50_000, from_memory=True)
     winner = groundstate.SectorRecord({0: 1}, -1.0, 0.0, True, False, None)
     search = groundstate.SectorSearch({0: 1}, -1.0, None, policy, solved=(winner,))
     monkeypatch.setattr(gs_ensemble, "find_ground_state_sector", lambda *a, **k: search)

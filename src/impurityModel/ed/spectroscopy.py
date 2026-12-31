@@ -19,6 +19,7 @@ import numpy as np
 
 from impurityModel.ed import config
 from impurityModel.ed.block_structure import BlockStructure
+from impurityModel.ed.cap_policy import resolve_cap_policy
 from impurityModel.ed.groundstate import GS_DE2_MIN, GS_E_PT2_TOL
 from impurityModel.ed.gs_connectivity import measure_gs_connectivity
 from impurityModel.ed.gs_report import ReportFiles
@@ -32,7 +33,6 @@ from impurityModel.ed.gs_stage import (
 )
 from impurityModel.ed.lie_algebra import extract_tensors
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator
-from impurityModel.ed.memory_estimate import resolve_cap_policy
 from impurityModel.ed.model import load_model
 
 # Local stuff

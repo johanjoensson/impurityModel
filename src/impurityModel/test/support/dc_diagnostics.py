@@ -59,9 +59,9 @@ import pytest
 
 from impurityModel.ed import config, solver_trace
 from impurityModel.ed.archive import load_selfenergy_archive
+from impurityModel.ed.cap_policy import suggest_gs_truncation_threshold
 from impurityModel.ed.dc_occupation import _evaluate_occupation_and_energy_at_mu, _prepare_occupation_context
 from impurityModel.ed.dc_static import with_bathless_shells_at_nominal_fll
-from impurityModel.ed.memory_estimate import suggest_gs_truncation_threshold
 from impurityModel.ed.selfenergy import fixed_gap_dc, fixed_occupation_dc, fixed_peak_dc
 from impurityModel.test.support.bench_opts import bench_opt
 from impurityModel.test.support.real_workload import WORKLOADS

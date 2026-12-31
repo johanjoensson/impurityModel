@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 from mpi4py import MPI
 
-from impurityModel.ed import cipsi_budget, memory_estimate, sector_solver
+from impurityModel.ed import cipsi_budget, node_memory, sector_solver
 from impurityModel.ed.cipsi_budget import StepPrices, window_cap
 from impurityModel.ed.eigensolvers import Lowest, Within
 from impurityModel.ed.groundstate import solve_sector
@@ -127,12 +127,12 @@ def test_the_prices_of_an_earlier_certification_are_handed_on_with_it(monkeypatc
 @pytest.mark.parametrize("comm", COMMS)
 def test_a_union_that_does_not_fit_is_solved_block_by_block(comm, monkeypatch, capfd):
     """Every block gets the same room, priced with the results of all."""
-    memory_estimate.reset_memory_warnings()
+    node_memory.reset_memory_warnings()
     caps, real = [], sector_solver.add_classes
     monkeypatch.setattr(sector_solver, "add_classes", lambda *args: caps.append(args[-1]) or real(*args))
     result, expansions, asked = _solve(monkeypatch, comm, 200, later=180)
     assert caps == [200, 180, 180]
-    memory_estimate.reset_memory_warnings()
+    node_memory.reset_memory_warnings()
     blocks = expansions[-2:]
     assert [cap for _start, cap, _end in blocks] == [180, 180]
     assert all(start <= 180 and end <= 180 for start, _cap, end in blocks)

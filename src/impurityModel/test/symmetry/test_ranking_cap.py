@@ -330,7 +330,7 @@ def test_a_capped_partner_of_a_converged_lowest_class_is_continued_with_it():
 def test_a_malformed_ranking_cap_raises_and_the_cap_line_survives_it(monkeypatch, setting):
     from types import SimpleNamespace as NS
 
-    from impurityModel.ed.memory_estimate import describe_gs_cap
+    from impurityModel.ed.cap_policy import describe_gs_cap
 
     monkeypatch.setenv("GS_RANKING_CAP", setting)
     with pytest.raises(ValueError, match="GS_RANKING_CAP"):
@@ -342,7 +342,7 @@ def test_a_malformed_ranking_cap_raises_and_the_cap_line_survives_it(monkeypatch
 def test_the_cap_line_names_the_ranking_cap(monkeypatch):
     from types import SimpleNamespace as NS
 
-    from impurityModel.ed.memory_estimate import describe_gs_cap
+    from impurityModel.ed.cap_policy import describe_gs_cap
 
     monkeypatch.setenv("GS_RANKING_CAP", "auto")
     assert "first ranked at 125,000" in describe_gs_cap(NS(source="auto", gs=1_000_000))

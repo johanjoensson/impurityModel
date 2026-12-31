@@ -44,8 +44,7 @@ import numpy as np
 import pytest
 from mpi4py import MPI
 
-import impurityModel.ed.memory_estimate as _memory_estimate
-from impurityModel.ed import dc_gap, dc_occupation, dc_peak, dc_sector_context
+from impurityModel.ed import cap_policy, dc_gap, dc_occupation, dc_peak, dc_sector_context
 from impurityModel.ed.average import thermal_average_scale_indep
 from impurityModel.ed.dc_gap import GAP_ENERGY_TOLERANCE_FRACTION
 from impurityModel.ed.dc_search import bracket_width_tol
@@ -478,7 +477,7 @@ def test_the_dc_search_records_its_auto_cap():
     user set leaves the ledger empty."""
     import dataclasses
 
-    from impurityModel.ed.memory_estimate import CapLedger
+    from impurityModel.ed.cap_policy import CapLedger
 
     kwargs, _ = _split_block_kwargs()
     auto = dataclasses.replace(kwargs["basis"], truncation_threshold=None)
@@ -1477,8 +1476,8 @@ def test_fixed_occupation_dc_derives_cap_when_threshold_is_none(monkeypatch):
         calls.append(kwargs)
         return 50
 
-    monkeypatch.setattr(_memory_estimate, "suggest_gs_truncation_threshold", fake_suggest)
-    monkeypatch.setattr(_memory_estimate, "log_memory_budget", lambda *a, **kw: None)
+    monkeypatch.setattr(cap_policy, "suggest_gs_truncation_threshold", fake_suggest)
+    monkeypatch.setattr(cap_policy, "log_memory_budget", lambda *a, **kw: None)
     captured = _capture_prepared_bases(monkeypatch)
 
     kwargs, dc_guess = common_kwargs(v=0.3, tau=1e-2)
@@ -1504,9 +1503,9 @@ def test_fixed_peak_dc_derives_cap_when_threshold_is_none(monkeypatch):
         calls.append(kwargs)
         return 50
 
-    monkeypatch.setattr(_memory_estimate, "suggest_gs_truncation_threshold", fake_suggest)
-    monkeypatch.setattr(_memory_estimate, "log_memory_budget", lambda *a, **kw: None)
-    stage_may_take(monkeypatch, 2**30, module=_memory_estimate)
+    monkeypatch.setattr(cap_policy, "suggest_gs_truncation_threshold", fake_suggest)
+    monkeypatch.setattr(cap_policy, "log_memory_budget", lambda *a, **kw: None)
+    stage_may_take(monkeypatch, 2**30, module=cap_policy)
     captured = _capture_prepared_bases(monkeypatch)
 
     kwargs, _ = common_kwargs(v=0.01, tau=1e-3)
@@ -1530,8 +1529,8 @@ def test_explicit_threshold_skips_memory_probe(monkeypatch):
         calls.append(1)
         return 50
 
-    monkeypatch.setattr(_memory_estimate, "suggest_gs_truncation_threshold", fake_suggest)
-    monkeypatch.setattr(_memory_estimate, "log_memory_budget", lambda *a, **kw: None)
+    monkeypatch.setattr(cap_policy, "suggest_gs_truncation_threshold", fake_suggest)
+    monkeypatch.setattr(cap_policy, "log_memory_budget", lambda *a, **kw: None)
 
     # Positive control first. Every assertion below is `not calls`, which a monkeypatch that
     # missed its call site satisfies vacuously -- exactly the failure mode a re-export shim
@@ -1568,8 +1567,8 @@ def test_fixed_occupation_dc_calibrates_and_records_the_cap_when_threshold_is_no
 
     monkeypatch.setattr(dc_sector_context, "resolve_cap_at_max", fake_ladder)
 
-    monkeypatch.setattr(_memory_estimate, "suggest_gs_truncation_threshold", lambda n, **kw: 50)
-    monkeypatch.setattr(_memory_estimate, "log_memory_budget", lambda *a, **kw: None)
+    monkeypatch.setattr(cap_policy, "suggest_gs_truncation_threshold", lambda n, **kw: 50)
+    monkeypatch.setattr(cap_policy, "log_memory_budget", lambda *a, **kw: None)
 
     kwargs, _ = common_kwargs(v=0.3, tau=1e-2)
     kwargs["basis"] = replace(kwargs["basis"], truncation_threshold=None)
@@ -1609,8 +1608,8 @@ def test_fixed_gap_dc_calibrates_and_records_the_cap_when_threshold_is_none(monk
 
     monkeypatch.setattr(dc_sector_context, "resolve_cap_at_max", fake_ladder)
 
-    monkeypatch.setattr(_memory_estimate, "suggest_gs_truncation_threshold", lambda n, **kw: 50)
-    monkeypatch.setattr(_memory_estimate, "log_memory_budget", lambda *a, **kw: None)
+    monkeypatch.setattr(cap_policy, "suggest_gs_truncation_threshold", lambda n, **kw: 50)
+    monkeypatch.setattr(cap_policy, "log_memory_budget", lambda *a, **kw: None)
 
     kwargs, _ = common_kwargs(v=0.01, tau=1e-3)
     kwargs["basis"] = replace(kwargs["basis"], truncation_threshold=None)
@@ -1661,8 +1660,8 @@ def _run_gap_dc_with_a_fake_cap_search(monkeypatch, accepted_cap, evaluated_cap=
 
     monkeypatch.setattr(dc_sector_context, "resolve_cap_at_max", fake_ladder)
 
-    monkeypatch.setattr(_memory_estimate, "suggest_gs_truncation_threshold", lambda n, **kw: 10**6)
-    monkeypatch.setattr(_memory_estimate, "log_memory_budget", lambda *a, **kw: None)
+    monkeypatch.setattr(cap_policy, "suggest_gs_truncation_threshold", lambda n, **kw: 10**6)
+    monkeypatch.setattr(cap_policy, "log_memory_budget", lambda *a, **kw: None)
 
     kwargs, _ = common_kwargs(v=0.01, tau=1e-3)
     kwargs["basis"] = replace(kwargs["basis"], truncation_threshold=None)
@@ -2458,8 +2457,8 @@ def test_fixed_gap_dc_runs_at_the_ceiling_and_records_whether_the_cap_bound(monk
     and the strong statement that no larger cap could move the answer.
     """
 
-    monkeypatch.setattr(_memory_estimate, "suggest_gs_truncation_threshold", lambda n, **kw: 100_000)
-    monkeypatch.setattr(_memory_estimate, "log_memory_budget", lambda *a, **kw: None)
+    monkeypatch.setattr(cap_policy, "suggest_gs_truncation_threshold", lambda n, **kw: 100_000)
+    monkeypatch.setattr(cap_policy, "log_memory_budget", lambda *a, **kw: None)
 
     kwargs, _ = common_kwargs(v=0.3, tau=1e-2)
     kwargs["basis"] = replace(kwargs["basis"], truncation_threshold=None)
@@ -2481,8 +2480,8 @@ def test_fixed_occupation_dc_probes_whether_the_cap_bound_it(monkeypatch):
     ``dc_cap_bound = "unknown"`` and paid an extra half-cap evaluation it did not need.
     """
 
-    monkeypatch.setattr(_memory_estimate, "suggest_gs_truncation_threshold", lambda n, **kw: 100_000)
-    monkeypatch.setattr(_memory_estimate, "log_memory_budget", lambda *a, **kw: None)
+    monkeypatch.setattr(cap_policy, "suggest_gs_truncation_threshold", lambda n, **kw: 100_000)
+    monkeypatch.setattr(cap_policy, "log_memory_budget", lambda *a, **kw: None)
 
     kwargs, _ = common_kwargs(v=0.3, tau=1e-2)
     kwargs["basis"] = replace(kwargs["basis"], truncation_threshold=None)
@@ -2809,7 +2808,7 @@ def test_an_unlimited_cap_never_runs_the_cap_search(monkeypatch, which):
 def test_the_ledger_records_the_cap_the_search_settled_on(monkeypatch):
     """The interface stores ``ledger.resolved`` with the double counting: it must be the cap the DC solved at,
     not the one sized before the search lowered it."""
-    from impurityModel.ed.memory_estimate import CapLedger
+    from impurityModel.ed.cap_policy import CapLedger
 
     def fake(quantity, tol, **kwargs):
         quantity(7)

@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from impurityModel.ed import config, dc_gap, dc_occupation, dc_peak, dc_sector_context, memory_estimate
+from impurityModel.ed import cap_policy, config, dc_gap, dc_occupation, dc_peak, dc_sector_context, memory_estimate
 from impurityModel.ed.node_memory import MemoryLimit
 
 
@@ -20,7 +20,7 @@ def _no_inherited_knob(monkeypatch):
 
 def _gs_cap(num_wanted):
     """The auto ground-state cap at production's rank count (256) and room (half of 5 GiB)."""
-    return memory_estimate._largest_fitting(
+    return cap_policy._largest_fitting(
         lambda n: memory_estimate.estimate_gs_peak_bytes(n, 58, 256, 100, num_wanted=num_wanted) <= 0.5 * 5.0 * 2**30
     )
 
@@ -42,10 +42,10 @@ def test_every_driver_honours_it_through_the_one_resolver(monkeypatch):
     src = "".join(Path(m.__file__).read_text() for m in (dc_sector_context, dc_peak, dc_gap, dc_occupation))
     assert src.count("resolve_cap_policy(") == 2
     room = MemoryLimit(1, free=5 * 2**30, growth=5 * 2**29)
-    monkeypatch.setattr(memory_estimate, "settle_memory_limit", lambda comm: room)
-    unset, _ = memory_estimate.resolve_cap_policy(None, 58, log="never")
+    monkeypatch.setattr(cap_policy, "settle_memory_limit", lambda comm: room)
+    unset, _ = cap_policy.resolve_cap_policy(None, 58, log="never")
     monkeypatch.setenv("GS_NUM_WANTED", "105")
-    supplied, _ = memory_estimate.resolve_cap_policy(None, 58, log="never")
+    supplied, _ = cap_policy.resolve_cap_policy(None, 58, log="never")
     assert supplied.gs < unset.gs
 
 

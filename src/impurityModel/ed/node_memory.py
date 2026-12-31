@@ -9,17 +9,22 @@ What is compared with the limit is measured, not predicted, and it is what the r
 not what each of them holds: the determinants are spread unevenly over the ranks (:meth:`MemoryLimit.room`).
 
 This module knows nothing of determinants. What a basis of some size is expected to need is in
-:mod:`~impurityModel.ed.memory_estimate`.
+:mod:`~impurityModel.ed.memory_estimate`, and what cap follows from both in :mod:`~impurityModel.ed.cap_policy`.
+
+The messages about memory start here too (:func:`emit_memory_warning`), so that each is printed once per calculation,
+and so does the measurement of what a step took (:func:`measured_phase`).
 """
 
 import os
+import sys
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from typing import NamedTuple
 
 import numpy as np
 from mpi4py import MPI
 
-from impurityModel.ed import config
+from impurityModel.ed import config, solver_trace
 from impurityModel.ed.mpi_comm import node_group
 
 # cgroup v1 reports "no limit" as a huge number (PAGE_COUNTER_MAX); anything this large
@@ -406,3 +411,146 @@ def settle_memory_limit(comm=None, enforced=True):
     part = fraction if fraction > 0.0 else config.MEMORY_FRACTION.default  # a cap has to be sized all the same
     settled = MemoryLimit(np.inf, free=float(free), growth=part * free, node_ranks=node_ranks, enforced=enforced)
     return settled if fraction <= 0.0 else replace(settled, limit=settled.held() + fraction * share)
+
+
+#: Cap and memory messages of the current calculation, counted per kind ("gs-memory",
+#: "gf-memory", "gs-cap"), so one kind never silences another. Rank-local; the conditions that
+#: update it are replicated, and only rank 0 (of a GF color, its root) prints.
+_MEMORY_WARNINGS: dict[str, int] = {}
+
+
+def note_memory_warning(kind="memory"):
+    """Record one message of ``kind``; ``True`` only for the first of the calculation.
+
+    A double-counting search runs dozens of expansions -- printing each would bury the line that
+    matters. Every driver resets the counts when it resolves its cap (:func:`resolve_cap_policy`),
+    so each calculation -- each DMFT iteration under RSPt -- still says each thing once, at any
+    verbosity. Under a GF color split each color's root prints its own first message.
+    """
+    _MEMORY_WARNINGS[kind] = _MEMORY_WARNINGS.get(kind, 0) + 1
+    return _MEMORY_WARNINGS[kind] == 1
+
+
+#: Depth of :func:`quiet_memory_warnings` blocks; inside one, :func:`emit_memory_warning` neither prints nor counts.
+_QUIET_DEPTH = [0]
+
+
+@contextmanager
+def quiet_memory_warnings():
+    """Silence :func:`emit_memory_warning` (and the CIPSI not-converged warning) for a measurement that hits its caps
+    on purpose.
+
+    A probe (:func:`impurityModel.ed.basis_cost.probe_basis_cost`) runs the ground-state expansion under a small
+    cap by design; its cap warnings would read as the calculation's own and would use up the once-per-calculation
+    message the real solve must still print.  Enter it on every rank alike.
+    """
+    _QUIET_DEPTH[0] += 1
+    try:
+        yield
+    finally:
+        _QUIET_DEPTH[0] -= 1
+
+
+def memory_warnings_quiet():
+    """Whether a :func:`quiet_memory_warnings` block is active (a probe's cap-bound solve says nothing)."""
+    return _QUIET_DEPTH[0] > 0
+
+
+def reset_memory_warnings():
+    """Start a new calculation's counts; returns how many messages the previous one recorded."""
+    previous = sum(_MEMORY_WARNINGS.values())
+    _MEMORY_WARNINGS.clear()
+    return previous
+
+
+def emit_memory_warning(message, *, root, kind, force=False):
+    """Print ``message`` on ``root`` to stdout and stderr, once per calculation per ``kind``.
+
+    ``force`` prints every occurrence (``-vv`` behaviour). stderr as well as stdout, because under
+    the RSPt interface rank 0's stdout goes to a per-cluster file nobody reads when a job dies.
+    Every rank must call it (the count is kept on all of them); only ``root`` prints.
+    """
+    if _QUIET_DEPTH[0]:
+        return False
+    first = note_memory_warning(kind)
+    if root and (first or force):
+        tail = "" if force else " (More of the same is not printed.)"
+        print(message + tail, flush=True)
+        print(message + tail, file=sys.__stderr__ or sys.stderr, flush=True)
+    return first
+
+
+class PhaseMemory:
+    """What :func:`measured_phase` recorded: the phase's peak RSS, the resident set before it, and its size."""
+
+    def __init__(self, name):
+        self.name = name
+        self.dets = 0
+        self.peak = 0
+        self.resident = 0
+        self.own_peak = False
+
+    @property
+    def increment(self):
+        """Bytes the phase added above the resident set it started from (0 if the peak was not its own)."""
+        return max(0, self.peak - self.resident) if self.own_peak else 0
+
+    def bytes_per_det(self, ranks):
+        """The increment per rank-local determinant (``dets`` is global), or 0 when unknown."""
+        return self.increment * max(1, ranks) / self.dets if self.dets and self.own_peak else 0.0
+
+
+@contextmanager
+def measured_phase(name, comm=None, *, verbose=False):
+    """Measure the peak RSS of the block, MAX-reduced over ``comm`` and reported once. Collective on ``comm``.
+
+    The high-water mark is reset on entry, so the peak is the block's own (:func:`reset_peak_rss`;
+    when the reset is refused the peak is cumulative and ``own_peak`` is False -- nothing is claimed
+    from it). The body sets ``record.dets`` to the global determinant count the phase ran on. Rank 0
+    prints one line when ``verbose``, and a ``gs_phase_memory`` trace note records it either way:
+    this is the measurement the cap model is checked against (``estimate_gs_peak_bytes``).
+    """
+    record = PhaseMemory(name)
+    ranks = comm.size if comm is not None else 1
+    start = reset_peak_rss()
+    resident = current_rss_bytes()
+    yield record
+    peak, own = peak_rss_bytes(start), start is not None
+    if comm is not None and ranks > 1:
+        # Unconditional: a rank-local `own` must not decide whether this reduction runs.
+        peak, resident, own_all = comm.allreduce((peak, resident, int(own)), op=_phase_reduce)
+        own = bool(own_all)
+    record.peak, record.resident, record.own_peak = int(peak), int(resident), bool(own)
+    solver_trace.note(
+        "gs_phase_memory",
+        phase=name,
+        peak_bytes=record.peak,
+        resident_bytes=record.resident,
+        own_peak=record.own_peak,
+        dets=int(record.dets),
+        ranks=int(ranks),
+    )
+    if verbose and (comm is None or comm.rank == 0):
+        if record.own_peak:
+            per = record.bytes_per_det(ranks)
+            detail = f"+{format_bytes(record.increment)} over the {format_bytes(record.resident)} resident"
+            if per:
+                detail += f", {per / 1024:.1f} kB per local determinant on {record.dets:,}"
+        else:
+            detail = "peak not isolable on this system (cumulative VmHWM)"
+        print(f"memory, {name}: peak {format_bytes(record.peak)} ({detail})", flush=True)
+
+
+def _phase_reduce(a, b):
+    """MAX of peak and resident, AND of ``own``: a tuple reduction for :func:`measured_phase`."""
+    return (max(a[0], b[0]), max(a[1], b[1]), min(a[2], b[2]))
+
+
+def format_bytes(n):
+    """Human-readable bytes (binary units)."""
+    x = float(n)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if x < 1024 or unit == "TiB":
+            return f"{x:.1f} {unit}"
+        x /= 1024
+    return f"{x:.1f} TiB"

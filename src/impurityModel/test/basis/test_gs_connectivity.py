@@ -7,11 +7,12 @@ from pathlib import Path
 import pytest
 from mpi4py import MPI
 
-from impurityModel.ed import gs_connectivity
+from impurityModel.ed import cap_policy, gs_connectivity
 from impurityModel.ed import memory_estimate as me
 from impurityModel.ed.density_matrices import key_words, occupied
-from impurityModel.ed.gs_connectivity import GsConnectivity, measure_gs_connectivity
+from impurityModel.ed.gs_connectivity import measure_gs_connectivity
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator
+from impurityModel.ed.memory_estimate import GsConnectivity
 from impurityModel.ed.node_memory import MemoryLimit
 from impurityModel.test.support.comms import COMMS
 from impurityModel.test.symmetry.test_seed_sectors import BATH_STATES, IMPURITY_ORBITALS, _hamiltonian
@@ -89,7 +90,9 @@ def test_every_rank_gets_the_same_numbers():
 
 
 def test_the_measured_connectivity_sizes_the_cap_and_the_log_says_so(monkeypatch, capsys):
-    monkeypatch.setattr(me, "settle_memory_limit", lambda comm: MemoryLimit(1, free=5 * 2**30, growth=5 * 2**29))
+    monkeypatch.setattr(
+        cap_policy, "settle_memory_limit", lambda comm: MemoryLimit(1, free=5 * 2**30, growth=5 * 2**29)
+    )
     measured = GsConnectivity(nnz_per_state=12.0, selection_fanout=4.0, probe_dets=15_000, seed_dets=100, seconds=0.5)
     called = []
 
@@ -97,8 +100,8 @@ def test_the_measured_connectivity_sizes_the_cap_and_the_log_says_so(monkeypatch
         called.append(1)
         return measured
 
-    policy, _ = me.resolve_cap_policy(None, 100, verbose=True, connectivity=lazy)
-    unmeasured, _ = me.resolve_cap_policy(None, 100, verbose=True)
+    policy, _ = cap_policy.resolve_cap_policy(None, 100, verbose=True, connectivity=lazy)
+    unmeasured, _ = cap_policy.resolve_cap_policy(None, 100, verbose=True)
     out = capsys.readouterr().out
     assert called == [1]
     assert policy.gs > unmeasured.gs
@@ -108,7 +111,7 @@ def test_the_measured_connectivity_sizes_the_cap_and_the_log_says_so(monkeypatch
 def test_a_cap_the_user_set_is_not_measured():
     """The probe is only worth its seconds when a cap is sized or reported from it."""
     called = []
-    me.resolve_cap_policy(50_000, 100, verbose=False, log="derived", connectivity=lambda: called.append(1))
+    cap_policy.resolve_cap_policy(50_000, 100, verbose=False, log="derived", connectivity=lambda: called.append(1))
     assert called == []
 
 
@@ -158,11 +161,11 @@ def test_the_window_width_is_the_lowest_levels_degeneracy_of_the_seed():
 def test_the_probe_leaves_the_callers_restrictions_on_the_operator(comm):
     """H-GS13: the probe ran on rank 0 only and reset the shared operator's restrictions to None there."""
     from impurityModel.ed.eigensolvers import Lowest
-    from impurityModel.ed.groundstate import build_probe_seed
+    from impurityModel.ed.groundstate import build_basis_and_solver
     from impurityModel.ed.ManyBodyUtils import ManyBodyState
 
     h_op = _hamiltonian()
-    basis, _ = build_probe_seed(
+    basis, _ = build_basis_and_solver(
         h_op, IMPURITY_ORBITALS, BATH_STATES, {0: 2}, tau=0, chain_restrict=True, truncation_threshold=None,
         comm=None, verbose=False, frozen_occupations=None, weighted_restrictions=None, slaterWeightMin=0,
         manifold=Lowest(),

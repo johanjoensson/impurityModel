@@ -390,7 +390,7 @@ class Basis:
             that would overflow); importance-based truncation is the solvers' job (CIPSI
             for the ground state, the capped GF drivers for spectra). ``None`` is
             normalized to ``np.inf``; drivers derive RAM-fitted values via
-            :mod:`impurityModel.ed.memory_estimate`.
+            :mod:`impurityModel.ed.cap_policy`.
         tau : float, default 0
             Tau parameter.
         chain_restrict : bool, default False
@@ -540,7 +540,7 @@ class Basis:
         new._refresh_partition()
         return new
 
-    #: The :class:`~impurityModel.ed.memory_estimate.CapPolicy` of the ground state this basis came from, which says who
+    #: The :class:`~impurityModel.ed.cap_policy.CapPolicy` of the ground state this basis came from, which says who
     #: has set the cap. ``None`` for a basis built directly.
     cap_policy = None
     #: The :class:`~impurityModel.ed.node_memory.MemoryLimit` that solves which grow a copy of this basis keep to;

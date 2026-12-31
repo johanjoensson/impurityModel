@@ -13,9 +13,9 @@ import pytest
 from mpi4py import MPI
 
 from impurityModel.ed import greens_function, gs_problem, restart, sigma_estimators
+from impurityModel.ed.cap_policy import CapPolicy
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyState, SlaterDeterminant
-from impurityModel.ed.memory_estimate import CapPolicy
 from impurityModel.ed.node_memory import settle_memory_limit
 from impurityModel.ed.restart import FinishedUnits, RestartFolder
 from impurityModel.ed.selfenergy import selfenergy_from_ground_state

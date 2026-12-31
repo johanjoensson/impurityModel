@@ -21,8 +21,7 @@ import numpy as np
 from mpi4py import MPI
 
 from impurityModel.ed.gf_recurrence import block_Green
-from impurityModel.ed.memory_estimate import format_bytes
-from impurityModel.ed.node_memory import peak_rss_bytes, reset_peak_rss
+from impurityModel.ed.node_memory import format_bytes, peak_rss_bytes, reset_peak_rss
 from impurityModel.ed.solver_trace import note as _trace_note
 from impurityModel.ed.symmetries import weighted_parts
 

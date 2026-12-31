@@ -33,7 +33,7 @@ N_ELECTRONS = 3
 @pytest.fixture(autouse=True)
 def _fresh_warning_latch():
     """The user-cap memory warning prints once per calculation; each test is one."""
-    from impurityModel.ed.memory_estimate import reset_memory_warnings
+    from impurityModel.ed.node_memory import reset_memory_warnings
 
     reset_memory_warnings()
     yield
@@ -281,7 +281,8 @@ def test_the_trip_wire_sees_a_peak_that_happens_during_the_eigensolve(monkeypatc
 def test_the_user_cap_warning_prints_once_per_calculation(capfd):
     """A double-counting search runs dozens of expansions; one warning per calculation, counted,
     and a new calculation (a driver resolving its cap) warns again."""
-    from impurityModel.ed.memory_estimate import reset_memory_warnings, resolve_cap_policy
+    from impurityModel.ed.cap_policy import resolve_cap_policy
+    from impurityModel.ed.node_memory import reset_memory_warnings
 
     H = _hamiltonian()
     for _ in range(3):

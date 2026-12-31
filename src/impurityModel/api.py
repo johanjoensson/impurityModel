@@ -31,13 +31,13 @@ still be described by one file instead of a shell's worth of exported variables.
 
 from impurityModel.ed.archive import load_selfenergy_archive, write_selfenergy_group
 from impurityModel.ed.basis_cost import BasisCost, probe_basis_cost
+from impurityModel.ed.cap_policy import CapLedger, parse_truncation_threshold
 from impurityModel.ed.dc_record import dc_levels, dc_spread
 from impurityModel.ed.dc_record import emit as emit_dc_record
 from impurityModel.ed.greens_function import save_Greens_function
 from impurityModel.ed.gs_problem import solve_valence_ground_state
 from impurityModel.ed.gs_stage import GroundStateResult, ReleasedMemberError
 from impurityModel.ed.local_operators import LocalOperators, SiteFrame, site_frames
-from impurityModel.ed.memory_estimate import CapLedger, parse_truncation_threshold
 from impurityModel.ed.model import (
     BasisOptions,
     ImpurityModel,

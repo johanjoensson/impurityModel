@@ -7,12 +7,12 @@ import numpy as np
 import pytest
 from mpi4py import MPI
 
+from impurityModel.ed import cap_policy, config, node_memory
 from impurityModel.ed import memory_estimate as me
-from impurityModel.ed import node_memory
 from impurityModel.ed.groundstate import find_ground_state_sector
-from impurityModel.ed.gs_connectivity import GsConnectivity
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator
+from impurityModel.ed.memory_estimate import GsConnectivity
 from impurityModel.ed.node_memory import MemoryLimit
 from impurityModel.ed.packed_keys import PackedKeys
 from impurityModel.test.support.memory import PretendProcess, resident_peak
@@ -56,7 +56,7 @@ def test_the_buffers_of_the_matrix_product_are_bounded(monkeypatch):
     big = me.estimate_gs_peak_bytes(20_000_000, 100, 256, 5.0, selection_fanout=1.0, window_states=50)
     monkeypatch.setenv("GS_MATVEC_EXCHANGE_BYTES", "16")
     capped = me.estimate_gs_peak_bytes(20_000_000, 100, 256, 5.0, selection_fanout=1.0, window_states=50)
-    assert big - capped == 2 * me.config.GS_MATVEC_EXCHANGE_BYTES.default - 2 * 16
+    assert big - capped == 2 * config.GS_MATVEC_EXCHANGE_BYTES.default - 2 * 16
     # Below the bound: two ranks have one neighbour each, and a class expansion multiplies two columns.
     tiny = me.estimate_gs_peak_bytes(1000, 100, 2, 5.0, selection_fanout=1.0)
     monkeypatch.delenv("GS_MATVEC_EXCHANGE_BYTES", raising=False)
@@ -67,7 +67,7 @@ def test_the_suggested_cap_is_the_largest_that_fits_in_the_room(monkeypatch):
     monkeypatch.delenv("GS_NUM_WANTED", raising=False)
     caps = []
     for room in (2**29, 2**30, 2**31):
-        n = me.suggest_gs_truncation_threshold(100, room=room)
+        n = cap_policy.suggest_gs_truncation_threshold(100, room=room)
         assert me.estimate_gs_peak_bytes(n, 100) <= room < me.estimate_gs_peak_bytes(n + 1, 100)
         caps.append(n)
     assert caps == sorted(caps) and caps[0] > 1
@@ -83,7 +83,7 @@ def test_the_cap_leaves_room_for_the_seeds_of_the_greens_functions(ranks):
     cut. A narrow one takes less than the ground state did, and then nothing is held back for it."""
     room, comm = 2**30, types.SimpleNamespace(size=ranks)
     alone, narrow, wide = (
-        me.suggest_gs_truncation_threshold(100, comm=comm, room=room, connectivity=_connectivity(**seeds))
+        cap_policy.suggest_gs_truncation_threshold(100, comm=comm, room=room, connectivity=_connectivity(**seeds))
         for seeds in ({}, {"seed_fanout": 0.6, "seed_width": 1}, {"seed_fanout": 7.0, "seed_width": 10})
     )
     assert alone == narrow > wide
@@ -136,12 +136,14 @@ def test_a_ground_state_needs_what_its_dearest_step_needs(monkeypatch):
 
 
 def test_without_a_room_the_cap_is_sized_to_what_is_free_now(monkeypatch):
-    monkeypatch.setattr(me, "settle_memory_limit", lambda comm: MemoryLimit(1, free=2**31, growth=2**30))
-    assert me.suggest_gs_truncation_threshold(100) == me.suggest_gs_truncation_threshold(100, room=2**30)
+    monkeypatch.setattr(cap_policy, "settle_memory_limit", lambda comm: MemoryLimit(1, free=2**31, growth=2**30))
+    assert cap_policy.suggest_gs_truncation_threshold(100) == cap_policy.suggest_gs_truncation_threshold(
+        100, room=2**30
+    )
 
 
 def test_log_memory_budget_serial(capsys):
-    report = me.log_memory_budget(100_000, 100, comm=None, verbose=True, label="test")
+    report = cap_policy.log_memory_budget(100_000, 100, comm=None, verbose=True, label="test")
     out = capsys.readouterr().out
     assert "ground-state cap 100,000" in out
     assert report["available_per_rank"] > 0
@@ -150,22 +152,22 @@ def test_log_memory_budget_serial(capsys):
 
 def test_log_memory_budget_uncapped(capsys):
     for uncapped in (None, np.inf, float("inf")):
-        report = me.log_memory_budget(uncapped, 100, comm=None, verbose=True)
+        report = cap_policy.log_memory_budget(uncapped, 100, comm=None, verbose=True)
         assert report["gs_peak"] is None
     assert "unlimited" in capsys.readouterr().out
 
 
 def test_log_peak_vs_predicted_serial(capsys):
-    budget = me.log_memory_budget(100_000, 100, comm=None, verbose=False)
-    measured = me.log_peak_vs_predicted(budget, comm=None, verbose=True, label="test")
+    budget = cap_policy.log_memory_budget(100_000, 100, comm=None, verbose=False)
+    measured = cap_policy.log_peak_vs_predicted(budget, comm=None, verbose=True, label="test")
     out = capsys.readouterr().out
     assert measured > 0
     assert "measured per-rank peak RSS" in out and "predicted" in out
 
 
 def test_log_peak_vs_predicted_uncapped(capsys):
-    budget = me.log_memory_budget(np.inf, 100, comm=None, verbose=False)
-    me.log_peak_vs_predicted(budget, comm=None, verbose=True)
+    budget = cap_policy.log_memory_budget(np.inf, 100, comm=None, verbose=False)
+    cap_policy.log_peak_vs_predicted(budget, comm=None, verbose=True)
     assert "predicted uncapped" in capsys.readouterr().out
 
 
@@ -173,14 +175,14 @@ def test_the_steps_inside_do_not_hide_the_peak_of_a_phase_or_of_the_run(monkeypa
     """Every expansion cycle resets the high-water mark for itself. A phase used to report the peak of its last one."""
     process = PretendProcess(monkeypatch, held=100)
     process.spike(900)
-    with me.measured_phase("a phase") as phase:
+    with node_memory.measured_phase("a phase") as phase:
         for peak in (300, 700, 200):
             node_memory.reset_peak_rss()
             process.spike(peak)
     assert phase.own_peak and (phase.peak, phase.resident, phase.increment) == (700, 100, 600)
-    assert me.log_peak_vs_predicted(None, verbose=False) == 900
-    monkeypatch.setattr(me, "reset_peak_rss", lambda: None)
-    with me.measured_phase("a phase") as phase:
+    assert cap_policy.log_peak_vs_predicted(None, verbose=False) == 900
+    monkeypatch.setattr(node_memory, "reset_peak_rss", lambda: None)
+    with node_memory.measured_phase("a phase") as phase:
         process.spike(300)
     assert not phase.own_peak and phase.increment == 0
 
@@ -189,20 +191,20 @@ def test_the_steps_inside_do_not_hide_the_peak_of_a_phase_or_of_the_run(monkeypa
 def test_log_peak_vs_predicted_mpi_rank_local_verbose():
     """Collectives must run unconditionally under per-rank verbose flags."""
     comm = MPI.COMM_WORLD
-    budget = me.log_memory_budget(10_000, 100, comm=comm, verbose=False)
+    budget = cap_policy.log_memory_budget(10_000, 100, comm=comm, verbose=False)
     # Sample the reference *before* the call. VmHWM is a high-water mark, so it only ever grows:
     # comparing the MAX-allreduce taken inside log_peak_vs_predicted against a reading taken
     # after it raced the rank-0 print's own allocations and failed by two pages (143147008 vs
     # 143155200) roughly one run in three at -n 3. The property under test is that the collective
     # ran on this rank and returned at least this rank's own peak, which a before-reading pins
     # without racing the process against itself.
-    before = me.peak_rss_bytes(0)
-    measured = me.log_peak_vs_predicted(budget, comm=comm, verbose=comm.rank == 0)
+    before = node_memory.peak_rss_bytes(0)
+    measured = cap_policy.log_peak_vs_predicted(budget, comm=comm, verbose=comm.rank == 0)
     assert measured >= before
 
 
 def test_log_memory_budget_warns_when_too_big(capsys):
-    report = me.log_memory_budget(10**12, 60, comm=None, verbose=True)
+    report = cap_policy.log_memory_budget(10**12, 60, comm=None, verbose=True)
     assert not report["fits"]
     assert "WARNING" in capsys.readouterr().out
 
@@ -222,7 +224,7 @@ def test_the_states_the_user_expects_are_priced_beside_those_of_the_seed():
 
 def test_the_expected_states_reach_the_suggested_cap(monkeypatch):
     monkeypatch.delenv("GS_NUM_WANTED", raising=False)
-    caps = [me.suggest_gs_truncation_threshold(106, gs_num_wanted=n, room=5 * 2**29) for n in (None, 50, 400)]
+    caps = [cap_policy.suggest_gs_truncation_threshold(106, gs_num_wanted=n, room=5 * 2**29) for n in (None, 50, 400)]
     assert caps == sorted(caps, reverse=True) and len(set(caps)) == 3
 
 
@@ -276,7 +278,7 @@ def test_log_memory_budget_mpi_verbose_rank_local():
     """Per-rank verbose flags must be safe: collectives run unconditionally."""
     comm = MPI.COMM_WORLD
     # Drivers commonly set verbosity only on rank 0 -- this must not deadlock.
-    report = me.log_memory_budget(10_000, 100, comm=comm, verbose=comm.rank == 0)
+    report = cap_policy.log_memory_budget(10_000, 100, comm=comm, verbose=comm.rank == 0)
     assert report["available_per_rank"] > 0
 
 
@@ -310,9 +312,9 @@ def test_every_driver_sizes_the_auto_cap_through_the_one_ground_state_function()
 
 def test_the_ground_state_sizing_reads_gs_num_wanted(monkeypatch):
     monkeypatch.delenv("GS_NUM_WANTED", raising=False)
-    unset = me.suggest_gs_truncation_threshold(58, room=5 * 2**29)
+    unset = cap_policy.suggest_gs_truncation_threshold(58, room=5 * 2**29)
     monkeypatch.setenv("GS_NUM_WANTED", "105")
-    assert me.suggest_gs_truncation_threshold(58, room=5 * 2**29) < unset
+    assert cap_policy.suggest_gs_truncation_threshold(58, room=5 * 2**29) < unset
 
 
 def test_the_double_counting_search_resolves_its_cap_like_every_other_driver():
@@ -369,22 +371,22 @@ def test_the_price_of_the_window_is_near_the_measured_one(monkeypatch, orbitals,
 def fixed_auto_cap(monkeypatch):
     """The memory probe pinned to a constant: the auto cap is otherwise re-derived from live ``MemAvailable``,
     so two calls in one test can differ by whatever else the machine did in between."""
-    monkeypatch.setattr(me, "suggest_gs_truncation_threshold", lambda *a, **k: 40_000)
+    monkeypatch.setattr(cap_policy, "suggest_gs_truncation_threshold", lambda *a, **k: 40_000)
     return 40_000
 
 
 def test_a_cap_ledger_records_the_automatic_cap_and_limits_nothing(fixed_auto_cap, capsys):
     """Every call may take the memory that is free now, whatever an earlier one had: a ceiling lowered the cap of the
     self-energy to the one the double-counting search before it had run at."""
-    for ledger in (me.CapLedger(), me.CapLedger(ceiling=10_000), me.CapLedger(ceiling=90_000)):
-        policy, _ = me.resolve_cap_policy(None, 58, comm=None, log="always", ledger=ledger)
+    for ledger in (cap_policy.CapLedger(), cap_policy.CapLedger(ceiling=10_000), cap_policy.CapLedger(ceiling=90_000)):
+        policy, _ = cap_policy.resolve_cap_policy(None, 58, comm=None, log="always", ledger=ledger)
         assert policy.gs == ledger.resolved == fixed_auto_cap
         line = next(ln for ln in capsys.readouterr().out.splitlines() if "determinant cap:" in ln)
         assert "GS 40,000 (auto" in line
 
 
 def test_a_cap_ledger_leaves_a_user_cap_alone():
-    ledger = me.CapLedger()
-    policy, _ = me.resolve_cap_policy(5000, 58, comm=None, log="never", ledger=ledger)
+    ledger = cap_policy.CapLedger()
+    policy, _ = cap_policy.resolve_cap_policy(5000, 58, comm=None, log="never", ledger=ledger)
     assert policy.gs == 5000 and not policy.from_memory
     assert ledger.resolved is None

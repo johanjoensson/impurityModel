@@ -101,7 +101,7 @@ import Python modules at runtime.
 ## MPI rules (violations have caused real deadlocks)
 
 - No `MPI.COMM_WORLD` below an entry point. Only the roots choose a communicator: the CLIs in
-  `scripts/`, `memory_estimate._main`, impmod_interface's entry and the tests. Everything else
+  `scripts/`, `cap_policy._main`, impmod_interface's entry and the tests. Everything else
   takes `comm` as an argument (or reads `basis.comm`) and runs every collective on it.
   `comm=None` means serial, never "world", so a function whose collectives need a communicator
   takes `comm` with no default. `test/gf/test_dc_comm_is_honoured.py` shows how to test this:

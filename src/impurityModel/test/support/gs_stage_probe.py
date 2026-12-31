@@ -6,7 +6,7 @@ ground-state ensemble loop. This script records what that changes, one run per p
 and the two JSON files compared:
 
 * per Green's-function call (one per member, plus any settle retry): its peak RSS
-  (:func:`memory_estimate.measured_phase`, reset on entry, so it is the call's own peak and not the
+  (:func:`node_memory.measured_phase`, reset on entry, so it is the call's own peak and not the
   ground state's ``VmHWM``), ``anon`` resident before and after, and its units -- how many hit the cap,
   froze on memory, the largest retained support;
 * the layout lines the run printed (``GF split``, ``determinant cap: GF``, colour cuts, memory guard,
@@ -108,7 +108,7 @@ def _units_summary(report):
 
 def install_probes(record, comm):
     """Wrap the per-member Green's-function call ; return an undo function."""
-    from impurityModel.ed import memory_estimate, node_memory, selfenergy
+    from impurityModel.ed import node_memory, selfenergy
 
     original_gf = selfenergy.get_Greens_function
 
@@ -117,7 +117,7 @@ def install_probes(record, comm):
         gf_comm = basis.comm if basis is not None and basis.comm is not None else comm
         anon_before = node_memory.rss_breakdown()["anon"]
         t0 = time.perf_counter()
-        with memory_estimate.measured_phase("gs_stage_probe_gf", gf_comm) as phase:
+        with node_memory.measured_phase("gs_stage_probe_gf", gf_comm) as phase:
             out = original_gf(*args, **kwargs)
         seconds = time.perf_counter() - t0
         anon_after = node_memory.rss_breakdown()["anon"]

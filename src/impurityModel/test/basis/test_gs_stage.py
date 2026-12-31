@@ -10,6 +10,7 @@ import pytest
 from mpi4py import MPI
 
 from impurityModel.ed.block_structure import BlockStructure
+from impurityModel.ed.cap_policy import CapPolicy
 from impurityModel.ed.gs_report import ReportFiles
 from impurityModel.ed.gs_stage import (
     GroundStateProblem,
@@ -18,7 +19,6 @@ from impurityModel.ed.gs_stage import (
     ReleasedMemberError,
     solve_ground_state_stage,
 )
-from impurityModel.ed.memory_estimate import CapPolicy
 from impurityModel.test.support.comms import COMMS
 from impurityModel.test.support.ground_state import calc_gs
 from impurityModel.test.support.gs_oracle import pinned_model

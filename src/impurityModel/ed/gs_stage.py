@@ -19,6 +19,7 @@ from impurityModel.ed.basis_restrictions import (
     build_weighted_restrictions,
 )
 from impurityModel.ed.block_structure import BlockStructure
+from impurityModel.ed.cap_policy import CapPolicy
 from impurityModel.ed.groundstate import GS_DE2_MIN, GS_E_PT2_TOL
 from impurityModel.ed.gs_ensemble import solve_charge_sector_ensemble
 from impurityModel.ed.gs_report import (
@@ -28,7 +29,6 @@ from impurityModel.ed.gs_report import (
     sharpen_for_report,
 )
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState
-from impurityModel.ed.memory_estimate import CapPolicy
 from impurityModel.ed.node_memory import release_freed_heap
 from impurityModel.ed.sector_ensemble import (
     resolve_mixed_valence,

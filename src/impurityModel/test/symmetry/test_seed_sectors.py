@@ -115,7 +115,7 @@ def _plan(h_op):
 def test_a_single_expansion_is_trapped_in_the_seed_ground_multiplet(monkeypatch):
     """The failure this module exists for, pinned so a fixture change cannot quietly remove it."""
     h_op = _hamiltonian()
-    monkeypatch.setattr("impurityModel.ed.memory_estimate.SECTOR_CERTIFY", False)
+    monkeypatch.setattr("impurityModel.ed.cap_policy.SECTOR_CERTIFY", False)
     assert _sector_energy(h_op) - _exact_ground_energy(h_op) > 0.1
 
 

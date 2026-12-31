@@ -3,13 +3,14 @@ from typing import NamedTuple
 
 import numpy as np
 
-from impurityModel.ed import config, memory_estimate, solver_trace
+from impurityModel.ed import cap_policy, config, solver_trace
 from impurityModel.ed.basis_generation import SeedWindow
 from impurityModel.ed.basis_restrictions import (
     build_excited_restrictions,
     excitation_bound_restrictions,
     get_effective_excitation_bounds,
 )
+from impurityModel.ed.cap_policy import CapPolicy, cap_value, resolve_cap_policy
 from impurityModel.ed.cipsi_budget import StepPrices
 from impurityModel.ed.cipsi_solver import DEFAULT_E_PT2_TOL, CIPSISolver
 from impurityModel.ed.eigensolvers import Lowest, Within
@@ -18,7 +19,6 @@ from impurityModel.ed.hartree_fock import hartree_fock_occupation
 from impurityModel.ed.lie_algebra import tensors_to_operator
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import SlaterDeterminant
-from impurityModel.ed.memory_estimate import CapPolicy, cap_value, resolve_cap_policy
 from impurityModel.ed.mpi_root import on_root
 from impurityModel.ed.orbits import build_orbits
 from impurityModel.ed.sector_certify import WINDOW_OVERTAKE_WARN, certification_plan, describe_plan, window_overtake
@@ -129,12 +129,6 @@ def build_basis_and_solver(
 
     basis.restrictions = build_excited_restrictions(basis, h_op, psis=None, es=None, slater_weight_min=slaterWeightMin)
     return basis, solver
-
-
-#: ``build_basis_and_solver`` under a second name. The connectivity probe's seed is a measurement
-#: instrument, not one of the walk's trial bases; going through this name keeps it out of anything that
-#: hooks ``build_basis_and_solver`` to see the bases the calculation solves.
-build_probe_seed = build_basis_and_solver
 
 
 class SectorSolve(NamedTuple):
@@ -331,7 +325,7 @@ def solve_sector(
             memory=CapPolicy.coerce(truncation_threshold).watch(comm),
             step_prices=StepPrices(),
         )
-        if memory_estimate.SECTOR_CERTIFY:
+        if cap_policy.SECTOR_CERTIFY:
             store = plan_store
             max_seed = config.GS_CERTIFY_MAX_SEED.get()
 
@@ -918,7 +912,7 @@ def find_ground_state_sector(
     truncation_threshold (default None): global cap on the number of Slater determinants in
     the basis; when the basis would grow past it, only the currently most important
     determinants are kept. ``None`` derives the cap from the available per-rank memory
-    (:func:`impurityModel.ed.memory_estimate.resolve_cap_policy`; collective on
+    (:func:`impurityModel.ed.cap_policy.resolve_cap_policy`; collective on
     ``comm``), ``np.inf`` disables capping.
     """
     config.assert_uniform(comm)  # public entry (review H-GS3)

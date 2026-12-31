@@ -2,7 +2,7 @@
 
 from argparse import ArgumentTypeError
 
-from impurityModel.ed.memory_estimate import parse_truncation_threshold
+from impurityModel.ed.cap_policy import parse_truncation_threshold
 
 #: argparse default telling "not given" apart from an explicit ``auto`` (which parses to ``None``):
 #: under ``--from-archive`` only a cap actually passed may override the archived one.

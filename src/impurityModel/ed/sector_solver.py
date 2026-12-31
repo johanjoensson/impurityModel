@@ -49,7 +49,7 @@ from impurityModel.ed.cipsi_solver import (
 from impurityModel.ed.degeneracy import degenerate_groups
 from impurityModel.ed.eigensolvers import Lowest, Within
 from impurityModel.ed.ManyBodyUtils import ManyBodyState
-from impurityModel.ed.memory_estimate import emit_memory_warning, measured_phase
+from impurityModel.ed.node_memory import emit_memory_warning, measured_phase
 from impurityModel.ed.observables import (
     casimir_operator,
     casimir_to_quantum_number,

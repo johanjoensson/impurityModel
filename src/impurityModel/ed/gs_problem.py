@@ -10,6 +10,7 @@ import time
 from dataclasses import dataclass, replace
 
 from impurityModel.ed import config
+from impurityModel.ed.cap_policy import resolve_cap_policy
 from impurityModel.ed.groundstate import GS_DE2_MIN, GS_E_PT2_TOL
 from impurityModel.ed.gs_connectivity import solver_basis_connectivity
 from impurityModel.ed.gs_report import ReportFiles
@@ -20,7 +21,6 @@ from impurityModel.ed.gs_stage import (
     OrbitalLayout,
     solve_ground_state_stage,
 )
-from impurityModel.ed.memory_estimate import resolve_cap_policy
 from impurityModel.ed.sector_ensemble import resolve_mixed_valence
 from impurityModel.ed.solver_basis import solver_basis_for
 from impurityModel.ed.utils import V_RESULT, V_SUMMARY, Reporter
@@ -29,7 +29,7 @@ from impurityModel.ed.utils import V_RESULT, V_SUMMARY, Reporter
 def valence_spec(basis, solver, cap_policy, mixed_valence):
     """The :class:`GroundStateSpec` of a valence problem from its ``BasisOptions``/``SolverOptions``.
 
-    ``cap_policy`` is :func:`~impurityModel.ed.memory_estimate.resolve_cap_policy`'s policy (not a bare number,
+    ``cap_policy`` is :func:`~impurityModel.ed.cap_policy.resolve_cap_policy`'s policy (not a bare number,
     so the solves know whether memory may hold the basis below it); ``mixed_valence`` the resolved switch.
     """
     return GroundStateSpec(
@@ -85,7 +85,7 @@ class ValenceContext:
     ``sb`` is the derived :class:`~impurityModel.ed.solver_basis.SolverBasis` (one-body ``h0_solve``, block
     structure, groups); ``basis_options`` the run's ``BasisOptions`` (the second stage reads only its GF-side
     values: ``occ_cutoff``, ``dN``, ``slater_weight_min``, ``tau``); ``memory_budget`` what
-    :func:`~impurityModel.ed.memory_estimate.resolve_cap_policy` logged, for the predicted-vs-measured peak line;
+    :func:`~impurityModel.ed.cap_policy.resolve_cap_policy` logged, for the predicted-vs-measured peak line;
     ``cluster_label`` the run's label and ``report_dir`` the folder of its files (``None``: the current one).
     """
 
@@ -115,7 +115,7 @@ def solve_valence_ground_state(
     Collective on ``comm``. Prints the ground-state report and writes ``ground_state-<label>.{txt,json}`` (into
     ``report_dir``) before it returns. The model's ``operators`` (its spin ladder) reach the spin layout through
     :func:`~impurityModel.ed.solver_basis.solver_basis_for`. ``log``, ``cap_label`` and ``cap_ledger`` go to
-    :func:`~impurityModel.ed.memory_estimate.resolve_cap_policy` (``cap_label`` defaults to ``cluster_label``).
+    :func:`~impurityModel.ed.cap_policy.resolve_cap_policy` (``cap_label`` defaults to ``cluster_label``).
     With a ``restart`` (:class:`~impurityModel.ed.restart.RestartFolder`) the ground state is taken from there when
     it holds the one of this calculation, else solved and stored there. The result's ``problem.context`` is a
     :class:`ValenceContext`.

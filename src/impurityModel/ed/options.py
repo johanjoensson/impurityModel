@@ -710,7 +710,7 @@ def _read_value(spec, word, text):
             return None
         return lowered  # the dataclass refuses a word it does not know, with the reason
     if kind == "cap":
-        from impurityModel.ed.memory_estimate import parse_truncation_threshold
+        from impurityModel.ed.cap_policy import parse_truncation_threshold
 
         return parse_truncation_threshold(text)
     raise ValueError(f"'{word}' cannot take a value")

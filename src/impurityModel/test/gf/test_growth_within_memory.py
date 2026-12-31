@@ -18,8 +18,8 @@ from impurityModel.ed import gf_growth_score, gf_recurrence, node_memory
 from impurityModel.ed.gf_convergence import _gf_eval_meshes
 from impurityModel.ed.gf_growth_score import GrowthScorer
 from impurityModel.ed.greens_function import calc_G
-from impurityModel.ed.memory_estimate import K_OVER_P_ESTIMATE, matrix_need_bytes, reset_memory_warnings
-from impurityModel.ed.node_memory import MemoryLimit
+from impurityModel.ed.memory_estimate import K_OVER_P_ESTIMATE, matrix_need_bytes
+from impurityModel.ed.node_memory import MemoryLimit, reset_memory_warnings
 from impurityModel.test.support.comms import COMMS
 from impurityModel.test.support.gf_chain_fixtures import DELTA, OMEGA, SECTOR, exact_chain_g, run_chain
 

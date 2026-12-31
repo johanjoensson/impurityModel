@@ -233,8 +233,8 @@ def test_every_unit_has_the_cap_that_was_asked_for(policy, cap, monkeypatch):
     determinants once froze every SrMnO3 unit at 120 and made Sigma acausal. Afterwards the basis is as it was, also
     when the units ran on it itself: the next spectrum computed from it would go by the cap and the limit of this one.
     """
+    from impurityModel.ed.cap_policy import CapPolicy
     from impurityModel.ed.gf_units import run_units_distributed
-    from impurityModel.ed.memory_estimate import CapPolicy
 
     comm = MPI.COMM_WORLD if MPI.COMM_WORLD.size > 1 else None
     monkeypatch.setattr("impurityModel.ed.basis_split._QUEUE_COLOR_MARGIN", 1.0)

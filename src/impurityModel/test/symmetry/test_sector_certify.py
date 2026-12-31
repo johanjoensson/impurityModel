@@ -118,7 +118,7 @@ def _solve_sector(h_op, comm, manifold):
 def test_solve_sector_certifies_by_default_and_the_switch_restores_a_single_expansion(comm, monkeypatch):
     exact = _exact_ground_energy(_hamiltonian())
     certified, _result = _solve_sector(_hamiltonian(), comm, Lowest())
-    monkeypatch.setattr("impurityModel.ed.memory_estimate.SECTOR_CERTIFY", False)
+    monkeypatch.setattr("impurityModel.ed.cap_policy.SECTOR_CERTIFY", False)
     single, _result = _solve_sector(_hamiltonian(), comm, Lowest())
     assert abs(certified - exact) < 1e-8
     assert single > exact + 1e-3

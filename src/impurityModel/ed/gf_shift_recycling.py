@@ -22,8 +22,7 @@ from impurityModel.ed.basis_transcription import build_sparse_matrix, build_stat
 from impurityModel.ed.BlockLanczosCore import block_lanczos
 from impurityModel.ed.gf_primitives import _distributed_seed_qr, _trim_blocks, guarded_proxy
 from impurityModel.ed.ManyBodyUtils import ManyBodyState
-from impurityModel.ed.memory_estimate import format_bytes
-from impurityModel.ed.node_memory import settle_memory_limit
+from impurityModel.ed.node_memory import format_bytes, settle_memory_limit
 from impurityModel.ed.paged_array import give_back, paged_zeros
 from impurityModel.ed.SparseScatter import shifted_update, shifted_update_many
 from impurityModel.ed.TSQR import DEFLATE_TOL_SEEDS

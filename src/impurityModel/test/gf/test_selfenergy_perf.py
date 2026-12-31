@@ -27,7 +27,7 @@ Strong-scaling sweep (fixed problem, more ranks)::
    The 20-bath workload is verified to complete on the production
    Lanczos path (``dense_cutoff=500``); the 100-bath default is memory-bound — bound it with
    ``SELFENERGY_BENCH_TRUNC`` (see
-   ``memory_estimate.suggest_gs_truncation_threshold`` for sizing). The quick smoke config
+   ``cap_policy.suggest_gs_truncation_threshold`` for sizing). The quick smoke config
    remains the small 10-bath workload::
 
        pytest -s -m benchmark src/impurityModel/test/gf/test_selfenergy_perf.py \

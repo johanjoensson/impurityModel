@@ -31,10 +31,9 @@ from impurityModel.ed.gf_recurrence import GROWTH_PRICE_FACTOR, unit_need_bytes
 from impurityModel.ed.gf_solvers import mean_fanout
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState
-from impurityModel.ed.memory_estimate import format_bytes
 from impurityModel.ed.mpi_comm import gather_distributed_results
 from impurityModel.ed.mpi_root import collective_finally, everyone_is_here, raise_on_every_rank, ranks_text
-from impurityModel.ed.node_memory import release_freed_heap, settle_memory_limit
+from impurityModel.ed.node_memory import format_bytes, release_freed_heap, settle_memory_limit
 from impurityModel.ed.work_queue import UnitQueue, queue_order
 
 #: How Green's-function units are handed to the MPI colors. ``"queue"``: equal-width colors take the
@@ -55,7 +54,7 @@ def gf_cap(basis):
     """The determinant cap of a Green's-function unit built from ``basis``: the user's, or ``inf`` when there is none
     and the memory alone stops a unit.
 
-    It is the cap the driver was asked for (:class:`~impurityModel.ed.memory_estimate.CapPolicy`, which the
+    It is the cap the driver was asked for (:class:`~impurityModel.ed.cap_policy.CapPolicy`, which the
     ground-state solve attaches to its basis), *not* the ``basis.truncation_threshold`` that solve leaves behind: that
     says how large a ground state the memory allowed, and nothing about a Green's-function unit. Inheriting it is how
     a 120-determinant ground state once froze every SrMnO3 unit at 120 determinants and made Sigma acausal. Without a

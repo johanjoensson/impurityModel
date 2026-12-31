@@ -10,6 +10,7 @@ import numpy as np
 from impurityModel.ed import config, dc_record, solver_trace
 from impurityModel.ed.average import thermal_average_scale_indep
 from impurityModel.ed.basis_restrictions import build_weighted_restrictions
+from impurityModel.ed.cap_policy import CapPolicy, resolve_cap_policy
 from impurityModel.ed.dc_reference import (
     _SATURATION_ADVICE,
     _noninteracting_impurity_occupation,
@@ -40,7 +41,6 @@ from impurityModel.ed.dc_static import with_bathless_shells_at_nominal_fll
 from impurityModel.ed.density_matrices import occupation_moments
 from impurityModel.ed.gs_connectivity import solver_basis_connectivity
 from impurityModel.ed.lie_algebra import extract_tensors, tensors_to_operator
-from impurityModel.ed.memory_estimate import CapPolicy, resolve_cap_policy
 from impurityModel.ed.sector_ensemble import resolve_mixed_valence
 from impurityModel.ed.sector_solver import SectorPlanStore
 from impurityModel.ed.solver_basis import solver_basis_for

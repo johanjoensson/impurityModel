@@ -6,6 +6,7 @@ import numpy as np
 
 from impurityModel.ed import config
 from impurityModel.ed.archive import selfenergy_filename, write_selfenergy_result
+from impurityModel.ed.cap_policy import log_peak_vs_predicted
 from impurityModel.ed.causality import UnphysicalGreensFunctionError, find_violation, orbitals_text
 from impurityModel.ed.cipsi_solver import _degeneracy_tol
 
@@ -37,7 +38,6 @@ from impurityModel.ed.greens_function import (
 )
 from impurityModel.ed.gs_problem import solve_valence_ground_state
 from impurityModel.ed.gs_stage import GroundStateMember, clear_masks
-from impurityModel.ed.memory_estimate import log_peak_vs_predicted
 from impurityModel.ed.mpi_root import from_root, on_every_rank
 from impurityModel.ed.sigma import (  # noqa: F401
     get_hcorr_v_hbath,
@@ -228,7 +228,7 @@ def calc_selfenergy(
         Verbosity level.
     cluster_label : str, optional
         Label for the cluster.
-    cap_ledger : impurityModel.ed.memory_estimate.CapLedger, optional
+    cap_ledger : impurityModel.ed.cap_policy.CapLedger, optional
         Its ``resolved`` receives the automatic ground-state cap; it stays ``None`` when the user set the cap.
     report_dir : str or Path, optional
         Where the ground-state report files go; ``None``: the current directory.

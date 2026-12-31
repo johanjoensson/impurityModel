@@ -12,12 +12,12 @@ import pytest
 from mpi4py import MPI
 
 from impurityModel.ed import gf_units, node_memory
+from impurityModel.ed.cap_policy import CapPolicy
 from impurityModel.ed.gf_primitives import SupportPolicy, guarded_proxy
 from impurityModel.ed.greens_function import get_Greens_function
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant
-from impurityModel.ed.memory_estimate import CapPolicy, reset_memory_warnings
-from impurityModel.ed.node_memory import MemoryLimit
+from impurityModel.ed.node_memory import MemoryLimit, reset_memory_warnings
 from impurityModel.test.support.memory import PretendProcess
 
 # Six impurity orbitals with nearest-neighbour hopping: the removal recurrence provably grows past

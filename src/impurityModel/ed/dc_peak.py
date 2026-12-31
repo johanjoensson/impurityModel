@@ -89,7 +89,7 @@ def fixed_peak_dc(
         spin-flip determinants,
         temperature and the determinant budget. ``truncation_threshold=None`` (the default)
         derives the cap from the memory each rank may take (collective on ``comm``,
-        :func:`impurityModel.ed.memory_estimate.resolve_cap_policy`), as for one ground
+        :func:`impurityModel.ed.cap_policy.resolve_cap_policy`), as for one ground
         state: the three sector solves run one after another. ``numpy.inf`` disables capping.
     solver : impurityModel.ed.model.SolverOptions
         Provides the dense-eigensolver cutoff.

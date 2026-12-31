@@ -125,7 +125,7 @@ A cap you set is **final**. If the ranks hold more than the limit you get one li
 An `auto` cap is sized the same way by every driver (`calc_selfenergy`, the
 double-counting search, spectra, susceptibility): the largest with which the ground state, and after it the seeds of
 the largest Green's-function unit on all ranks together, are expected to fit
-(`memory_estimate.suggest_gs_truncation_threshold`). So the double counting is found at the same determinant budget the
+(`cap_policy.suggest_gs_truncation_threshold`). So the double counting is found at the same determinant budget the
 self-energy then solves with. Nothing is held back for a unit to grow: at a cap that binds, the error of the
 self-energy is that of the ground state, however far the units grow. The Green's-function units never inherit a
 cap the ground-state guard lowered (`gf_units.gf_cap`). Likewise the ground-state refinement starts from the

@@ -171,7 +171,7 @@ def _solve_only(units, comm):
 def cap_policy(cap, gs_cap=None, gf_cap=None):
     """The ``truncation_threshold`` a replay hands the driver: ``cap`` unless a separate GS / GF cap is named.
 
-    ``gs_cap`` / ``gf_cap`` give a :class:`~impurityModel.ed.memory_estimate.CapPolicy`, an unset side being
+    ``gs_cap`` / ``gf_cap`` give a :class:`~impurityModel.ed.cap_policy.CapPolicy`, an unset side being
     ``inf``. This is how a Green's-function cap that binds is pinned on a model whose ground state converges below
     it, with the ground state left alone -- ``cap`` alone pins both, which on a cap-bound ground state truncates
     it too. With both sides finite the caps are final (``from_memory=False``, the measured-RSS guards do not move
@@ -180,7 +180,7 @@ def cap_policy(cap, gs_cap=None, gf_cap=None):
     """
     if gs_cap is None and gf_cap is None:
         return cap
-    from impurityModel.ed.memory_estimate import CapPolicy
+    from impurityModel.ed.cap_policy import CapPolicy
 
     inf = float("inf")
     return CapPolicy(

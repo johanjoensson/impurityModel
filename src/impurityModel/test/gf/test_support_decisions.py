@@ -15,8 +15,7 @@ from impurityModel.ed import gf_primitives, node_memory
 from impurityModel.ed.gf_primitives import SupportDecisions, SupportPolicy
 from impurityModel.ed.gf_recurrence import _Admission
 from impurityModel.ed.ManyBodyUtils import SlaterDeterminant
-from impurityModel.ed.memory_estimate import reset_memory_warnings
-from impurityModel.ed.node_memory import MemoryLimit, Room
+from impurityModel.ed.node_memory import MemoryLimit, Room, reset_memory_warnings
 from impurityModel.test.gf.test_gf_lanczos_pruning import _seed_basis
 from impurityModel.test.support.memory import PretendProcess
 

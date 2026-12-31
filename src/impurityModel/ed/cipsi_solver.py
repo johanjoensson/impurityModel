@@ -30,15 +30,11 @@ from impurityModel.ed.manybody_basis import (
     collective_top_k_mask,
 )
 from impurityModel.ed.ManyBodyUtils import KeyIndex, ManyBodyOperator, ManyBodyState, split_diagonal
-from impurityModel.ed.memory_estimate import (
+from impurityModel.ed.memory_estimate import gs_krylov_bytes, krylov_bytes, krylov_columns_within
+from impurityModel.ed.node_memory import (
     emit_memory_warning,
     format_bytes,
-    gs_krylov_bytes,
-    krylov_bytes,
-    krylov_columns_within,
     memory_warnings_quiet,
-)
-from impurityModel.ed.node_memory import (
     peak_rss_bytes,
     rss_breakdown,
 )

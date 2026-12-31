@@ -25,7 +25,7 @@ from impurityModel.ed import config
 from impurityModel.ed.eigensolvers import Lowest
 from impurityModel.ed.groundstate import GS_DE2_MIN, GS_E_PT2_TOL, solve_sector
 from impurityModel.ed.gs_connectivity import measure_gs_connectivity
-from impurityModel.ed.memory_estimate import quiet_memory_warnings
+from impurityModel.ed.node_memory import quiet_memory_warnings
 from impurityModel.ed.solver_basis import solver_basis_for
 
 #: Default largest probe cap. The smaller probe runs at a quarter of it.
