@@ -88,9 +88,8 @@ _UNMEASURED_NNZ_PER_STATE = 100
 # matrix `overlaps` (complex128, 16 B each -- roughly equal-sized and briefly coexistent, so
 # counted as 2x16), the Epstein-Nesbet denominator `de` (float64, 8 B) and numerator `de2`
 # (float64, 8 B -- was complex128 before the dtype fix Phase 2 also made) and the `>1e-12` mask
-# (bool, 1 B). `_score_candidates` chunks this last group over `GS_SELECTION_CHUNK`, but this
-# constant does not assume the knob is set (its default, unchunked, is what every call site gets
-# unless someone opts in) -- see `estimate_gs_peak_bytes`'s `selection_bytes` term.
+# (bool, 1 B). A round now holds these for a few states at a time (`cipsi_solver._STATES_AT_ONCE`),
+# which this constant does not know -- see `estimate_gs_peak_bytes`'s `selection_bytes` term.
 #
 # 50 is derived from these array sizes, not fitted to a VmHWM measurement: the pre-Phase-2
 # round trip this replaced measured 80-170 B/pair end to end (see the growth-cycle fit in

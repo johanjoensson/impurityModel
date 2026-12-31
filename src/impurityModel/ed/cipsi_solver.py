@@ -186,88 +186,58 @@ def _degeneracy_tol(e_ref, slaterWeightMin):
     )
 
 
-def _chunk_groups(groups, chunk_size):
-    """Batch ``groups`` (a list of index lists) into runs of at least ``chunk_size`` reference
-    rows each, never splitting a group across a batch. ``chunk_size=None`` yields one batch
-    holding every group -- today's unchunked behaviour exactly."""
-    if chunk_size is None or not groups:
-        return [groups] if groups else []
-    batches = []
-    pending: list = []
-    pending_width = 0
-    for g in groups:
-        pending.append(g)
-        pending_width += len(g)
-        if pending_width >= chunk_size:
-            batches.append(pending)
-            pending, pending_width = [], 0
-    if pending:
-        batches.append(pending)
+#: Reference states whose couplings a selection round holds at a time, or all of a degenerate level if it has more. The
+#: couplings of all the states were the largest array of the ground-state stage when there were many. Taking a few at a
+#: time costs nothing (32 states on NiO and SrMnO3: as fast 1 at a time as all together). With 4, finding and scoring
+#: the candidates takes less than building the matrix of the same basis does: 1.3 and 2.0 kB for each local determinant,
+#: where all together took 4.8 and 6.2.
+_STATES_AT_ONCE = 4
+
+
+def _batches(groups, at_once):
+    """``groups`` in lists of together at most ``at_once`` members, or of a single group: none is ever split."""
+    batches, size = [], 0
+    for group in groups:
+        if batches and size + len(group) <= at_once:
+            batches[-1].append(group)
+            size += len(group)
+        else:
+            batches.append([group])
+            size = len(group)
     return batches
 
 
-def _score_candidates(overlaps, e_ref, e_Dj, groups, chunk_size=None):
-    """Manifold-summed Epstein-Nesbet importance ``max over degenerate groups of
-    (group-summed de2)``, computed in group-aligned batches over the reference (``p``) axis
-    instead of materializing the whole ``(p, n_Dj)`` de2/mask stack at once.
+def _score_candidates(overlaps, e_ref, e_Dj, groups):
+    """Epstein-Nesbet importance of candidate determinants: ``max`` over the reference levels of the ``de2`` summed
+    over the states of the level.
 
-    Exactly equal to the unchunked computation (``np.max(np.stack([...for g in groups]))``):
-    each group's contribution ``sum_{i in g} |<Dj|H|psi_i>|^2 / |E_i - E_Dj|`` is independent
-    of every other group, so accumulating an elementwise running max over already-processed
-    groups is identical to stacking every group's sum and maxing once at the end -- the same
-    "a degenerate manifold has no preferred basis, so only a quantity summed over the whole
-    manifold is well defined" argument :data:`DEGENERACY_TOL` and :func:`~impurityModel.ed.degeneracy.degenerate_groups`
-    already rest on, one level up: a batch boundary is only ever placed *between* manifolds.
-
-    Written to size the CIPSI selection round's memory peak
-    (``doc/plans/dc_smo_memory.md``): the temporaries this function needs live only for one
-    batch's rows (``de``, ``de2``, ``mask``, all ``(batch_width, n_Dj)``) rather than for the
-    whole ``p``, at the cost of processing ``overlaps`` in ``ceil(p / chunk_size)`` passes
-    instead of one. :func:`_score_reached` cuts the other axis, the candidates.
+    A degenerate level has no preferred basis, so only a sum over all its states is well defined
+    (:data:`DEGENERACY_TOL`, :func:`~impurityModel.ed.degeneracy.degenerate_groups`).
 
     Parameters
     ----------
     overlaps : ndarray, complex, shape (p, n_Dj)
         ``overlaps[i, j] = <Dj_j | H | psi_i>``.
     e_ref : ndarray, shape (p,)
-        Reference-state energies (ascending), the axis ``groups`` partitions.
+        Energies of the reference states.
     e_Dj : ndarray, shape (n_Dj,)
-        Diagonal-probe candidate energies.
+        ``<Dj_j | H | Dj_j>``.
     groups : list of list of int
-        Degenerate-manifold partition of ``range(p)`` (:func:`~impurityModel.ed.degeneracy.degenerate_groups`).
-    chunk_size : int, optional
-        Target number of reference rows per batch (:func:`_chunk_groups`); ``None``
-        processes every group in one batch -- the unchunked computation, bit-for-bit.
+        The levels, as indices into ``range(p)``.
 
     Returns
     -------
     ndarray, shape (n_Dj,)
-        Real, non-negative candidate importance scores.
+        Real and non-negative.
     """
-    n_Dj = overlaps.shape[1]
-    scores = np.zeros(n_Dj, dtype=float)
-    for batch in _chunk_groups(groups, chunk_size):
-        idx = np.fromiter(itertools.chain.from_iterable(batch), dtype=np.intp)
-        size = np.abs(overlaps[idx])
-        de2 = np.square(size)
-        de2 /= np.maximum(np.abs(e_ref[idx, None] - e_Dj[None, :]), 1e-12)
-        de2[~(size > 1e-12)] = 0.0
-        offset = 0
-        for g in batch:
-            width = len(g)
-            np.maximum(scores, de2[offset : offset + width].sum(axis=0), out=scores)
-            offset += width
+    size = np.abs(overlaps)
+    de2 = np.square(size)
+    de2 /= np.maximum(np.abs(e_ref[:, None] - e_Dj[None, :]), 1e-12)
+    de2[~(size > 1e-12)] = 0.0
+    scores = np.zeros(overlaps.shape[1])
+    for g in groups:
+        np.maximum(scores, de2[g].sum(axis=0), out=scores)
     return scores
-
-
-class _Reached(NamedTuple):
-    """What ``H`` makes of the reference states on one rank, and the candidates among it: what the basis lacks."""
-
-    couplings: np.ndarray  #: ``(rows, p)``, ``<D|H|psi_i>`` of every determinant ``D`` reached
-    rows: np.ndarray  #: the candidates' rows in it
-    candidates: PackedKeys  #: the candidates, in no order that anything may rely on
-    energies: np.ndarray  #: ``<D|H|D>`` of each
-    n_rows: int  #: how many rows have a coupling
 
 
 #: Couplings that are scored at a time. The temporaries then stay in the cache, and the candidates' couplings are never
@@ -275,15 +245,23 @@ class _Reached(NamedTuple):
 _SCORED_AT_ONCE = 1 << 17
 
 
-def _score_reached(reached, e_ref, groups, chunk_size=None):
-    """:func:`_score_candidates` of every candidate of ``reached`` (a :class:`_Reached`), some at a time."""
-    scores = np.empty(len(reached.rows))
+def _raise_scores(scores, couplings, rows, e_ref, energies, groups):
+    """Raise ``scores`` to the importance (:func:`_score_candidates`) that some reference states give each candidate.
+    ``couplings`` has a column for each of these states, whose energies are ``e_ref`` and whose levels are ``groups``;
+    the candidates are its rows ``rows``."""
     step = max(2, _SCORED_AT_ONCE // len(e_ref))
     for lo in range(0, len(scores), step):
         part = slice(lo, lo + step)
-        couplings = np.ascontiguousarray(reached.couplings[reached.rows[part]].T)
-        scores[part] = _score_candidates(couplings, e_ref, reached.energies[part], groups, chunk_size=chunk_size)
-    return scores
+        new = _score_candidates(np.ascontiguousarray(couplings[rows[part]].T), e_ref, energies[part], groups)
+        np.maximum(scores[part], new, out=scores[part])
+
+
+class _Candidates(NamedTuple):
+    """What a selection round chooses from on one rank: the determinants ``H`` reaches that the basis lacks."""
+
+    keys: PackedKeys  #: in no order that anything may rely on
+    scores: np.ndarray  #: the importance of each
+    n_rows: int  #: how many determinants ``H`` reaches, those of the basis included
 
 
 def _psi_ref_width(psi_refs):
@@ -747,9 +725,9 @@ class CIPSISolver:
         merged.prune_rows(0.0)
         return merged
 
-    def _candidates_of(self, H, block):
+    def _candidates_of(self, H, block, e_ref, groups):
         """The candidates among the rows of ``block``, ``H`` on the reference states as
-        :meth:`_apply_block_and_redistribute` returns it (a list of width-1 states will do): a :class:`_Reached`.
+        :meth:`_apply_block_and_redistribute` returns it (a list of width-1 states will do), with their importance.
 
         Rank-local. The energies are the exact diagonal elements (:meth:`ManyBodyOperator.diagonal`), which depend on
         nothing but the determinant. An estimate from one random superposition of all candidates, which this once was,
@@ -765,48 +743,45 @@ class CIPSISolver:
         known = KeyIndex(words)
         known.add(self.basis.packed_keys())
         rows = np.flatnonzero(known.find(keys) < 0)
-        return _Reached(
-            couplings=np.asarray(block),
-            rows=rows,
-            candidates=PackedKeys(keys.reshape(-1, words)[rows]),
-            energies=np.real(H.diagonal(block))[rows],
-            n_rows=len(block),
-        )
+        scores = np.zeros(len(rows))
+        _raise_scores(scores, np.asarray(block), rows, e_ref, np.real(H.diagonal(block))[rows], groups)
+        return _Candidates(PackedKeys(keys.reshape(-1, words)[rows]), scores, len(block))
 
-    def _reached_by_plan(self, H, psi_ref, cutoff):
+    def _candidates_by_plan(self, H, psi_ref, cutoff, e_ref, groups):
         """What :meth:`_candidates_of` makes of :meth:`_apply_block_and_redistribute`, from a
         :class:`~impurityModel.ed.ManyBodyUtils.SplitPlan`; ``None`` on every rank when that is not for ``H``.
 
-        Every coupling is summed at its determinant's owner before it is cut, as there. One copy of the couplings is
-        all that grows with the number of reference states: a rank sends each row once, some at a time.
-        **Collective**.
+        The reference states are taken a few at a time (:data:`_STATES_AT_ONCE`), so the couplings of all of them never
+        exist together. Every coupling is summed at its determinant's owner before it is cut, as there.
+        **Collective**: ``groups`` has to be the same on every rank.
         """
         basis = self.basis
         words = basis.chunks_per_state
         block = psi_ref if isinstance(psi_ref, ManyBodyState) else ManyBodyState.from_states(psi_ref)
-        found = rows_reached(
-            H,
-            block.packed_keys(words),
-            np.asarray(block),
-            words,
-            basis.comm if basis.is_distributed else None,
-            first=basis.packed_keys(),
-        )
+        batches = _batches(groups, _STATES_AT_ONCE)
+        width = max(sum(len(level) for level in batch) for batch in batches)
+        found = rows_reached(H, block.packed_keys(words), words, self._comm, width, first=basis.packed_keys())
         if found is None:
             return None
-        index, couplings = found
-        if cutoff > 0.0:
-            _zero_entries_at_most(couplings, cutoff)
-        touched = np.flatnonzero(couplings.any(axis=1))
-        rows = touched[touched >= len(basis.local_basis)]  # the basis has the first ones
-        keys = index.take(rows)
-        return _Reached(
-            couplings=couplings,
-            rows=rows,
-            candidates=PackedKeys(keys.reshape(-1, words)),
-            energies=np.real(split_diagonal(H, keys, words)),
-            n_rows=len(touched),
-        )
+        index, product = found
+        new = np.arange(len(basis.local_basis), len(index))  # the basis has the first rows
+        keys = index.take(new)
+        energies = np.real(split_diagonal(H, keys, words))
+        amplitudes = np.asarray(block)
+        reached = np.zeros(len(index), dtype=bool)
+        scores = np.zeros(len(new))
+        room = np.empty(len(index) * width, dtype=complex)
+        for batch in batches:
+            states = np.concatenate(batch)
+            columns = np.split(np.arange(len(states)), np.cumsum([len(level) for level in batch])[:-1])
+            couplings = room[: len(index) * len(states)].reshape(len(index), len(states))
+            product(np.ascontiguousarray(amplitudes[:, states]), couplings)
+            if cutoff > 0.0:
+                _zero_entries_at_most(couplings, cutoff)
+            reached |= couplings.any(axis=1)
+            _raise_scores(scores, couplings, new, e_ref[states], energies, columns)
+        kept = np.flatnonzero(reached[new])
+        return _Candidates(PackedKeys(keys.reshape(-1, words)[kept]), scores[kept], int(np.count_nonzero(reached)))
 
     def _top_k_mask(self, scores, keys, k):
         """Local mask of the global top ``k`` of ``scores`` (``keys``: this rank's determinants, aligned).
@@ -921,40 +896,40 @@ class CIPSISolver:
         if measure:
             held_at_start = memory.held()
             peak_is_own = reset_peak_rss() is not None
-        reached = self._reached_by_plan(H, psi_ref, slater_cutoff) if config.MATVEC_APPLY_PLAN.get() else None
-        if reached is None:
-            reached = self._candidates_of(H, self._apply_block_and_redistribute(H, psi_ref, slater_cutoff))
-        candidates = reached.candidates
-        # Global row count of the shared support H|psi_ref> spans (before the not-in-basis
-        # filter): the quantity `_apply_block_and_redistribute`'s per-round
-        # transient scale with (see doc/plans/dc_smo_memory.md) -- recorded here, once, rather
-        # than re-derived by every caller that wants the per-cycle memory/timing picture.
-        hpsi_rows = self._allreduce_sum(reached.n_rows)
-        # Importance = max over reference *manifolds* of the manifold-summed de2, not max over
-        # individual reference states. Within a degenerate manifold the eigensolver returns an
+        # Importance = max over reference *levels* of the de2 summed over the level, not max over
+        # individual reference states. Within a degenerate level the eigensolver returns an
         # arbitrary basis (all rotations share the same residual), and `max_i |<Dj|H|psi_i>|^2`
         # moves with that rotation -- measured: 2% between a serial and a 2-rank run, enough to
         # flip a candidate across `de2_min` and, through the resulting cascade, change the basis
-        # by 5% and the Green's function by 1e-7. The manifold sum
-        # `Sum_{i in block} |<Dj|H|psi_i>|^2` is the squared norm of the projection of H|Dj> onto
+        # by 5% and the Green's function by 1e-7. The sum
+        # `Sum_{i in level} |<Dj|H|psi_i>|^2` is the squared norm of the projection of H|Dj> onto
         # that eigenspace and is rotation invariant; the shared `|e_i - e_Dj|` denominator makes
         # summing de2 directly equivalent. Reduces to the old max when the spectrum is
         # non-degenerate.
-        if len(candidates):
-            groups = degenerate_groups(e_ref, tol=_degeneracy_tol(e_ref, slater_cutoff))
-            scores = _score_reached(reached, e_ref, groups, chunk_size=config.GS_SELECTION_CHUNK.get())
-        else:
-            scores = np.zeros(0)
+        e_ref = np.real(np.asarray(e_ref))
+        if self.basis.is_distributed:  # the levels decide how many products, all of them collective, follow
+            e_ref = self.basis.comm.bcast(e_ref, root=0)
+        levels = degenerate_groups(e_ref, tol=_degeneracy_tol(e_ref, slater_cutoff))
+        found = None
+        if config.MATVEC_APPLY_PLAN.get():
+            found = self._candidates_by_plan(H, psi_ref, slater_cutoff, e_ref, levels)
+        if found is None:
+            block = self._apply_block_and_redistribute(H, psi_ref, slater_cutoff)
+            found = self._candidates_of(H, block, e_ref, levels)
+            del block
+        candidates, scores = found.keys, found.scores
+        # How many determinants `H` reaches from the reference states, those of the basis included: what the memory of
+        # a round scales with (doc/plans/dc_smo_memory.md).
+        hpsi_rows = self._allreduce_sum(found.n_rows)
         memory_stats = {}
         if measure:
-            # The apply, the redistribution and the overlaps above are where this round peaks
-            # (measured: ~6x the owned candidate block, doc/plans/dc_smo_memory.md round 6);
-            # `_admit_top` below adds only per-candidate scalars. Reduced unconditionally -- the callable is
-            # replicated, so every rank takes this branch.
+            # The products and the couplings above are where this round peaks; `_admit_top` below adds only
+            # per-candidate scalars. Reduced unconditionally -- the callable is replicated, so every rank takes
+            # this branch.
             #
-            # The room is what was left when the round *started*, not now: at this point the candidate space
-            # (`reached`, `scores`) is still there, and would count twice. Measured on SrMnO3 at
-            # 2 ranks: 953 MiB "now" against a ~600 MiB start, under a 1.2 GiB transient.
+            # The room is what was left when the round *started*, not now: at this point the candidates are still
+            # there, and would count twice. Measured on SrMnO3 at 2 ranks: 953 MiB "now" against a ~600 MiB start,
+            # under a 1.2 GiB transient.
             room = memory.room_beside(self._comm, held_at_start).left
             transient = heaviest_node(self._comm, memory.peak() - held_at_start)
             measured = self._on_every_rank(peak_is_own)

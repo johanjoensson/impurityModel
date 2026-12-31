@@ -350,49 +350,6 @@ GS_CERTIFY_WINDOW_FACTOR = Knob(
     covers every crossover that a single hybridization shell can drive, with margin.""",
 )
 
-GS_SELECTION_CHUNK = Knob(
-    name="GS_SELECTION_CHUNK",
-    kind="int",
-    default=None,  # unset = unchunked (today's behaviour): the whole (p, n_Dj) score stack at once
-    minimum=1,
-    group="groundstate",
-    doc="""Caps how many reference rows (`p`, `len(psi_ref)` in `CIPSISolver.determine_new_Dj`)
-    the CIPSI selection round's Epstein-Nesbet score computation processes at once
-    (`cipsi_solver._score_candidates`), instead of materializing the whole `(p, n_Dj)` de2/mask
-    temporary stack in one shot. `n_Dj` here is this rank's **local** candidate count, not the
-    global one the cycle log reports (that field is an `_allreduce_sum`), so the stack this knob
-    bounds is smaller than the log suggests by roughly the rank count over the routing skew: see
-    `doc/plans/dc_smo_memory.md`, written against the SrMnO3 double-counting search that was
-    OOM-killed with a selection round at p~68-104. **Measured verdict: leave it unset -- it is a
-    no-op at production rank counts.** At 1 rank, once the CIPSI candidate energies became exact
-    and this site started setting the peak, the knob moved a full solve 1306.3 -> 1109.6 MiB at
-    chunk 8 (-15%) with `e0` bit-identical. That did not survive contact with the cluster: on the
-    128-rank SrMnO3 gap-DC run, a chunk-8 job and an unchunked one hit the *identical* memory-guard
-    message (a 2.9 GiB round transient over a 1.9 GiB resident set) and tightened to the *same*
-    3,630,778 determinants.
-
-    **The reason is not that the score stack is small, and the verdict is conditional on
-    `GS_APPLY_ROW_CHUNKS`.** A 128-rank site ledger on the N-1 sector (`p` around 320) measures
-    `_score_candidates` growing by **1,331 MiB**: `n_Dj` is rank-local, but `p` is not, and it
-    reaches the hundreds at production, so the `(p, n_Dj)` stack is over a gigabyte. At the
-    default `GS_APPLY_ROW_CHUNKS=4` bounding it still buys nothing, because it is not the
-    peak-setter -- `_apply_block_and_redistribute` reaches **5,508 MiB** absolute against
-    `_score_candidates`' 4,747. **At `GS_APPLY_ROW_CHUNKS=8` that inverts**: the apply drops to
-    4,323 MiB and `_score_candidates` becomes the high-water mark at 4,778, with
-    `_candidates_of` next at 4,114. So on a workload whose `p` is in the
-    hundreds, set the apply chunking first; this knob is then the one acting on the peak, and
-    its remaining headroom is the ~660 MiB between those two sites. Measured at 128 ranks, cap
-    2,745,510 (`doc/plans/dc_smo_memory.md`, round 9 step 7). Chunking happens on
-    group boundaries only
-    (`degeneracy.degenerate_groups`) -- a degenerate manifold is never split across a chunk -- which is what
-    keeps the result exact: the manifold-summed score is `max over independent groups of
-    (group-summed de2)`, and an elementwise running max over already-processed groups equals
-    stacking every group and maxing once at the end. Unset (the default) processes every group in
-    one chunk, i.e. today's behaviour, bit-for-bit; a chosen chunk size should come from the same
-    width sweep that sets `GS_MAX_BLOCK_WIDTH`, not from a guess.""",
-)
-
-
 GS_MATVEC_EXCHANGE_BYTES = Knob(
     name="GS_MATVEC_EXCHANGE_BYTES",
     kind="int",
@@ -525,7 +482,6 @@ KNOBS: dict[str, Knob] = _register(
     GS_SECTOR_PRUNE,
     GS_CERTIFY_WINDOW,
     GS_CERTIFY_WINDOW_FACTOR,
-    GS_SELECTION_CHUNK,
     GS_MATVEC_EXCHANGE_BYTES,
     MATVEC_DIRECT_READS,
     MATVEC_APPLY_PLAN,
