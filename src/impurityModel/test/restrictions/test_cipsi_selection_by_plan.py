@@ -84,9 +84,9 @@ def test_the_ranks_agree_on_the_levels(monkeypatch):
     monkeypatch.setattr(cipsi_solver, "_STATES_AT_ONCE", 1)
     solver, op = _solver(MPI.COMM_WORLD), _operator()
     states = _states(solver, 6)
-    want = solver.determine_new_Dj(ENERGIES, states, op, 1e-3)
+    want = set(solver.determine_new_Dj(ENERGIES, states, op, 1e-3))
     mine = ENERGIES if MPI.COMM_WORLD.rank == 0 else np.arange(6.0)
-    assert solver.determine_new_Dj(mine, states, op, 1e-3) == want
+    assert set(solver.determine_new_Dj(mine, states, op, 1e-3)) == want
 
 
 def test_the_couplings_of_all_states_are_never_held_together():
@@ -138,7 +138,7 @@ def test_the_round_admits_the_same_determinants(comm, max_new, orbits, monkeypat
 def test_one_rank_without_a_plan(comm, monkeypatch):
     monkeypatch.setenv("MATVEC_APPLY_PLAN", "1")
     solver, op = _solver(comm), _operator()
-    want = solver.determine_new_Dj(np.array([-9.0]), _states(solver, 1), op, 1e-3)
+    want = set(solver.determine_new_Dj(np.array([-9.0]), _states(solver, 1), op, 1e-3))
     if comm is None or comm.rank == comm.size - 1:
 
         def no(*args):
@@ -146,7 +146,7 @@ def test_one_rank_without_a_plan(comm, monkeypatch):
 
         monkeypatch.setattr(split_product, "SplitPlan", no)
     assert solver._candidates_by_plan(op, _states(solver, 1), 0.0, np.array([-9.0]), [[0]]) is None
-    assert solver.determine_new_Dj(np.array([-9.0]), _states(solver, 1), op, 1e-3) == want
+    assert set(solver.determine_new_Dj(np.array([-9.0]), _states(solver, 1), op, 1e-3)) == want
 
 
 @pytest.mark.parametrize("words, n_orb", [(1, 12), (2, 100)])

@@ -115,7 +115,8 @@ def test_apply_count_follows_the_knob(n_chunks, expected_applies, monkeypatch):
     original = Basis.redistribute_block
 
     def counting(self, block, *args, **kwargs):
-        calls.append(len(block))
+        if block.width:  # a key-only block is of determinants that are added to the basis
+            calls.append(len(block))
         return original(self, block, *args, **kwargs)
 
     monkeypatch.setattr(Basis, "redistribute_block", counting)

@@ -939,7 +939,7 @@ def test_the_gap_criterion_measures_its_own_impurity_character(capsys):
     earlier version of this test put the ``rank != 0: return`` between the two searches, so rank 0
     entered the second ``fixed_gap_dc`` -- and every collective under it -- while the other ranks
     walked out to teardown. It hung the ``-n 2`` gate for seven minutes at 24% before ``py-spy``
-    showed rank 0 inside ``distribute_determinants`` and rank 1 already in
+    showed rank 0 inside the exchange of ``Basis.add_states`` and rank 1 already in
     ``pytest_runtest_teardown``. Exactly the rule in CLAUDE.md, broken in a test written to check
     something else: **never gate a collective on rank-local state.**
     """

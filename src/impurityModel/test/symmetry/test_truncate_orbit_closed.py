@@ -146,13 +146,13 @@ def test_retain_fills_the_room_with_zero_importance_orbits_whole():
     assert orbits is not None
     solver.orbits = orbits
     solver.expand(H, manifold, dense_cutoff=500, de2_min=0.0, e_pt2_tol=1e-8, slaterWeightMin=SWMIN_DEFAULT)
-    dets = list(basis.local_basis)
+    dets = basis.as_packed(basis.packed_keys())
     importance = np.zeros(len(dets))
     importance[:3] = 1.0  # only three determinants (a few orbits) carry weight
     rep, _ = orbits.canonical(orbits.pattern(_bits(dets, orbits.n_orb)))
     largest = max(len(orbits.members(r[None, :])) for r in np.unique(rep, axis=0))
     target = len(dets) - 1
-    retained = orbits.retain(basis, dets, importance, target)
+    retained = dets.take(orbits.retain(basis, dets, importance, target))
     assert len(dets) - largest <= len(retained) <= target, (len(retained), target, largest)
     basis.clear()
     basis.add_states(retained)

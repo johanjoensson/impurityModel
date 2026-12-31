@@ -15,7 +15,6 @@ from impurityModel.ed.ManyBodyUtils import (
     applyOp,
 )
 from impurityModel.ed.mpi_comm import (
-    distribute_determinants,
     forget_comm,
     graph_alltoall,
     graph_alltoall_block,
@@ -256,6 +255,11 @@ class PackedKeys(Sequence):
     def take(self, rows):
         """Those at ``rows`` (indices or a mask)."""
         return PackedKeys(self.words[rows])
+
+    @property
+    def flat(self):
+        """The words of all of them, one determinant after another."""
+        return np.ascontiguousarray(self.words).reshape(-1)
 
 
 class _LocalBasisView:
@@ -605,6 +609,10 @@ class Basis:
         """This rank's determinants in order, packed back to back (a copy)."""
         return self._keys.packed_keys(self.chunks_per_state)
 
+    def as_packed(self, flat):
+        """Determinants packed back to back as :class:`PackedKeys`."""
+        return PackedKeys(flat.reshape(-1, self.chunks_per_state))
+
     def _as_determinant(self, state):
         """Convert ``state`` to this basis's determinant type at its canonical width.
 
@@ -634,37 +642,30 @@ class Basis:
             state = state[: self.n_bytes]
         return self.type.from_bytes(state.ljust(self.n_bytes, b"\x00"))
 
-    def add_states(self, new_states: Iterable[bytes]) -> None:
+    def add_states(self, new_states) -> None:
+        """Extend the basis by ``new_states``: :class:`PackedKeys`, or any iterable of determinants or byte strings.
+
+        They may come from any rank and in any number of copies. **Collective** on a distributed basis.
         """
-        Extend the current basis by adding the new_states to it.
-        """
-        new_states = [self._as_determinant(state) for state in new_states]
-        if not self.is_distributed:
-            unique_new = [s for s in sorted(set(new_states)) if not self._contains_local(s)]
-            if unique_new:
-                self._keys.merge_keys(ManyBodyState.from_keys(unique_new))
-                self._refresh_partition()
+        if not isinstance(new_states, PackedKeys):
+            block = ManyBodyState.from_keys([self._as_determinant(state) for state in new_states])
+            new_states = self.as_packed(block.packed_keys(self.chunks_per_state))
+        new = self.missing(new_states)
+        n_new = len(new)
+        if self.is_distributed:
+            n_new = self.comm.allreduce(n_new, op=MPI.SUM)
+        if n_new == 0:
             return
-
-        unique_new_states = list(set(new_states))
-        received_list = distribute_determinants(unique_new_states, self.n_bytes, self.comm)
-
-        all_received = []
-        for r_data in received_list:
-            if r_data:
-                all_received.extend(r_data)
-
-        unique_received = sorted(set(all_received))
-        unique_new = [s for s in unique_received if not self._contains_local(s)]
-
-        local_added = len(unique_new)
-        any_added = self.comm.allreduce(local_added, op=MPI.SUM)
-        if any_added == 0:
-            return
-
-        if unique_new:
-            self._keys.merge_keys(ManyBodyState.from_keys(unique_new))
+        self._keys.merge_keys(ManyBodyState.from_packed_keys(new.flat, self.chunks_per_state)[0])
         self._refresh_partition()
+
+    def missing(self, keys):
+        """Those of ``keys`` (:class:`PackedKeys`, from any rank and in any number of copies) that the basis does not
+        hold, each once and on the rank that owns it. **Collective** on a distributed basis."""
+        words = self.chunks_per_state
+        block, _rows = ManyBodyState.from_packed_keys(keys.flat, words)
+        flat = self.redistribute_block(block).packed_keys(words)
+        return self.as_packed(flat).take(self._keys.find_rows_packed(flat, words) >= len(self._keys))
 
     def _refresh_partition(self) -> None:
         """Recompute the global size and this rank's index range from the local key store.
@@ -1073,10 +1074,9 @@ class Basis:
 
         # `n_bytes` counts BYTES per determinant, not 64-bit words: `Basis.__init__` derives it
         # as ceil(num_spin_orbitals / 8) rounded up to whole chunks, so a 10-spin-orbital basis
-        # has n_bytes = 2. The chunk count is ceil(n_bytes / 8) -- the spelling
-        # `distribute_determinants` already uses. `n_bytes // 8` is 0 for every basis under 64
-        # spin-orbitals, which sends zero bytes while still counting determinants.
-        chunks_per_state = (self.n_bytes + 7) // 8
+        # has n_bytes = 2. The chunk count is ceil(n_bytes / 8); `n_bytes // 8` is 0 for every basis
+        # under 64 spin-orbitals, which sends zero bytes while still counting determinants.
+        chunks_per_state = self.chunks_per_state
 
         def _resolve(buf):
             """Answer the determinants this rank owns, without unpacking them into objects."""

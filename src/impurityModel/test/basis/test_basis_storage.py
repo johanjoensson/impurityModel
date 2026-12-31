@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 from mpi4py import MPI
 
-from impurityModel.ed.manybody_basis import Basis
+from impurityModel.ed.manybody_basis import Basis, PackedKeys
 from impurityModel.ed.ManyBodyUtils import SlaterDeterminant
 
 N_BYTES = 8
@@ -116,6 +116,46 @@ def test_clear_empties_basis():
     b.clear()
     assert len(b) == 0
     assert list(b) == []
+
+
+@pytest.mark.mpi
+@pytest.mark.parametrize("n_orb", [10, 70])
+@pytest.mark.parametrize("packed", [False, True], ids=["bytes", "packed"])
+def test_determinants_may_be_added_from_any_rank_and_in_many_copies(packed, n_orb):
+    """``add_states`` and ``missing`` against a set that every rank knows; one rank adds nothing and takes part."""
+    comm = MPI.COMM_WORLD
+    words = (n_orb + 63) // 64
+    top = np.uint64(2**64 - 2 ** (64 - min(n_orb, 64)))  # orbitals are counted from the highest bit
+    every = np.random.default_rng(7).integers(0, 2**63, (60, words), dtype=np.uint64) & top
+    if words == 2:
+        every[:, 1] &= np.uint64(2**64 - 2**58)
+    everything = PackedKeys(every)
+
+    def given(rows):
+        if packed:
+            return everything.take(rows)
+        return [bytes(everything[i].to_bytearray()) for i in rows]
+
+    basis = Basis(
+        {0: [list(range(n_orb))]}, ({0: []}, {0: []}), initial_basis=given(range(20)), comm=comm, verbose=False
+    )  # fmt: skip
+    known = set(everything.take(slice(0, 20)))
+    last = comm.size > 1 and comm.rank == comm.size - 1
+    mine = np.zeros(0, dtype=int) if last else np.random.default_rng(comm.rank).integers(0, 60, 40)
+    asked = set().union(*comm.allgather([everything[i] for i in mine]))
+
+    absent = basis.missing(everything.take(mine))
+    assert all(det.routing_hash() % comm.size == comm.rank for det in absent)
+    found = [det for part in comm.allgather(list(absent)) for det in part]
+    assert len(found) == len(set(found)) and set(found) == asked - known
+
+    basis.add_states(given(mine))
+    held = [det for part in comm.allgather(list(basis.local_basis)) for det in part]
+    assert len(held) == basis.size == len(known | asked) and set(held) == known | asked
+    generation = basis.generation
+    basis.add_states(given(mine))
+    assert basis.generation == generation, "nothing was new: indices and matrices of this basis stay valid"
+    assert len(basis.missing(everything.take(mine))) == 0
 
 
 # --------------------------------------------------------------------------- #

@@ -126,6 +126,7 @@ def test_an_anonymous_allocation_lands_in_anon_and_not_in_shmem():
     pool every rank counts, does not move ``MemAvailable``, and no allocator tuning returns
     (``malloc_trim`` measured 0% at 256 ranks). A site's cost is its ``anon`` delta.
     """
+    node_memory.release_freed_heap()  # else memory that earlier tests have freed may be used again, and nothing grows
     before = node_memory.rss_breakdown()
     block = np.ones((3000, 3000))  # ~68.7 MiB, touched by `ones` so it is resident
     after = node_memory.rss_breakdown()

@@ -590,23 +590,23 @@ class CIPSISolver:
             # otherwise group differently and desync which determinants survive.
             if self.basis.is_distributed:
                 e_ref = self.basis.comm.bcast(e_ref, root=0)
-            keys = list(blk.keys())
-            # A copy, not a view: np.asarray(blk) would hold a live buffer export on ``blk``
-            # (ManyBodyState.__getbuffer__ increments its export count), and the keep_rows call
-            # below refuses to run while any buffer view of the block is still alive.
-            amps = np.array(blk)
-            norms2 = np.zeros(len(keys), dtype=float)
-            if amps.size > 0:
-                # A certified manifold groups at its certification error bar when that is wider than roundoff: a
-                # level split above roundoff by a symmetry the code did not detect is one level, and a partner
-                # scored state by state loses its support to the cut.
-                tol = max(_degeneracy_tol(e_ref, slaterWeightMin), self.group_tol or 0.0)
-                for group in degenerate_groups(e_ref, tol=tol):
-                    group_amps = amps[:, group]
-                    group_norms2 = np.real(group_amps * np.conj(group_amps)).sum(axis=1)
-                    norms2 = np.maximum(norms2, group_norms2)
+            # A certified manifold groups at its certification error bar when that is wider than roundoff: a
+            # level split above roundoff by a symmetry the code did not detect is one level, and a partner
+            # scored state by state loses its support to the cut.
+            tol = max(_degeneracy_tol(e_ref, slaterWeightMin), self.group_tol or 0.0)
+            levels = degenerate_groups(e_ref, tol=tol)
         else:
-            keys, norms2 = blk.row_max_norms2()
+            levels = [[i] for i in range(blk.width)]
+        words = self.basis.chunks_per_state
+        keys = PackedKeys(blk.packed_keys(words).reshape(-1, words))
+        # A copy, not a view: np.asarray(blk) would hold a live buffer export on ``blk``
+        # (ManyBodyState.__getbuffer__ increments its export count), and the keep_rows call
+        # below refuses to run while any buffer view of the block is still alive.
+        weights = np.abs(np.array(blk)) ** 2
+        importance = np.zeros(len(keys))
+        for level in levels:
+            np.maximum(importance, weights[:, level].sum(axis=1), out=importance)
+        del weights
         if self.orbits is not None:
             # The orbits are cut over the whole BASIS, not over the block's support: ``build_state`` drops
             # a row whose every amplitude is <= slaterWeightMin, so a member of a kept orbit can sit in the
@@ -614,17 +614,14 @@ class CIPSISolver:
             # (measured: 118 missing members at the default slaterWeightMin on the capped cubic d-shell,
             # 0 at slaterWeightMin=0). Unsupported members carry importance 0, so they never change which
             # orbits are ranked in, only that a kept orbit is kept whole.
-            on_block = set(keys)
-            extra = [k for k in self.basis.local_basis if k not in on_block]
-            all_keys = list(keys) + extra
-            importance = np.concatenate([np.asarray(norms2, dtype=float), np.zeros(len(extra))])
-            retained = self.orbits.retain(self.basis, all_keys, importance, int(target))
-            keep_mask = np.fromiter((k in retained for k in keys), dtype=bool, count=len(keys))
+            keys = PackedKeys(self.basis.packed_keys().reshape(-1, words))
+            importance = np.append(importance, 0.0)[blk.find_rows_packed(keys.flat, words)]
+            kept = self.orbits.retain(self.basis, keys, importance, int(target))
         else:
-            keep_mask = self._top_k_mask(norms2, keys, int(target))
-            retained = set(itertools.compress(keys, keep_mask))
-        kept_weight = self._allreduce_sum(float(norms2[keep_mask].sum()))
-        total_weight = self._allreduce_sum(float(norms2.sum()))
+            kept = self._top_k_mask(importance, keys, int(target))
+        retained = keys.take(kept)
+        kept_weight = self._allreduce_sum(float(importance[kept].sum()))
+        total_weight = self._allreduce_sum(float(importance.sum()))
         self.last_truncation = {
             "target": int(target),
             "retained": self._allreduce_sum(len(retained)),
@@ -647,13 +644,7 @@ class CIPSISolver:
         # space `determine_new_Dj` builds), so it isn't subject to that function's
         # MIXED fill-gate verdict (Phase 6b of the state-unification refactor; see
         # doc/plans/manybodystate_block_unification.md).
-        # A rank may legitimately retain zero determinants (small target, most weight
-        # elsewhere): dict.fromkeys(retained, ...) is then {}, which must stay an
-        # explicit width-1 empty block, not the width-0 polymorphic zero -- the latter
-        # makes from_states raise on this rank only, an asymmetric exception against
-        # the other ranks' populated masks that deadlocks redistribute_block below.
-        mask = ManyBodyState.from_states([ManyBodyState(dict.fromkeys(retained, 1.0 + 0j), width=1)])
-        blk.keep_rows(mask)
+        blk.keep_rows(ManyBodyState.from_packed_keys(retained.flat, words)[0])
         blk = self.basis.redistribute_block(blk)
         # The list form this used to return went out through `to_states()`, which drops a
         # column's exact zeros, so a row that was zero in *every* column disappeared and the
@@ -857,7 +848,7 @@ class CIPSISolver:
         e_pt2_tol=None,
         memory=None,
     ):
-        """Select the candidate determinants to add to the basis.
+        """The candidate determinants to add to the basis, :class:`PackedKeys`: every one once, on its owner.
 
         Candidates connected to ``psi_ref`` through ``H`` are kept when their de2
         importance (max over the reference states) reaches ``de2_min`` and, with
@@ -957,6 +948,7 @@ class CIPSISolver:
             new_Dj, selection_stats = self.orbits.select_new(self.basis, candidates, scores, preselect, max_new)
         else:
             de2_mask, selection_stats = self._admit_top(scores, preselect, max_new, candidates)
+            new_Dj = candidates.take(de2_mask)
         selection_stats["hpsi_rows"] = hpsi_rows
         # The reference states this round scored, i.e. the states `residual_pt2` covers. Not
         # `psi_refs` after `expand` returns: a capped run exits at the loop head, after an
@@ -964,9 +956,6 @@ class CIPSISolver:
         selection_stats["n_references"] = _psi_ref_width(psi_ref)
         selection_stats.update(memory_stats)
         self.last_selection = selection_stats
-        if self.orbits is None:
-            new_Dj = set(candidates.take(de2_mask))
-
         return new_Dj
 
     def expand(

@@ -15,6 +15,7 @@ from impurityModel.ed.cipsi_solver import (
 )
 from impurityModel.ed.density_matrices import occupations as state_occupations
 from impurityModel.ed.eigensolvers import Lowest, Within
+from impurityModel.ed.manybody_basis import PackedKeys
 from impurityModel.ed.ManyBodyUtils import ManyBodyState, SlaterDeterminant
 from impurityModel.ed.mpi_root import from_root
 from impurityModel.ed.orbits import _bits, _keys_of
@@ -939,8 +940,10 @@ def _image_keys(keys, sp, n_orb, n_bytes):
     A width-0 block, like ``Basis._keys``, of determinants at the basis's canonical width ``n_bytes``. Rank-local,
     as :func:`_spin_partner_rows` is: ``add_states`` routes the images to their owners afterwards.
     """
-    dets = list(keys.keys())
-    return ManyBodyState.from_keys(_keys_of(sp.map_bits(_bits(dets, n_orb)), n_bytes) if dets else [])
+    words = (n_bytes + 7) // 8
+    dets = PackedKeys(keys.packed_keys(words).reshape(-1, words))
+    images = _keys_of(sp.map_bits(_bits(dets, n_orb)), n_bytes)
+    return ManyBodyState.from_packed_keys(images.flat, words)[0]
 
 
 def sector_lower_bound(verdicts):

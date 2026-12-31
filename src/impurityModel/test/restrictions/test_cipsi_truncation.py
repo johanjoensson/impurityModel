@@ -277,6 +277,24 @@ def test_truncate_importance_is_max_over_psis():
     assert _all_retained(basis) == sorted(dets[:2])
 
 
+@pytest.mark.parametrize("angle", [0.0, 0.3, np.pi / 4])
+def test_truncate_ranks_by_the_level_and_not_by_the_states_chosen_in_it(angle):
+    """The states of a degenerate level come in any rotation, and the cut may not depend on it: a determinant weighs
+    what the whole level has on it."""
+    basis = _make_basis(comm=None)
+    dets = _four_electron_dets(4)
+    basis.clear()
+    basis.add_states(dets)
+    solver = CIPSISolver(basis)
+    # On the first two determinants the level weighs 0.5 altogether, on the third 0.4, wholly in one of the states.
+    level = np.array([[0.5, 0.5], [0.5, -0.5], [np.sqrt(0.4), 0.0], [0.1, 0.1]])
+    rotation = np.array([[np.cos(angle), -np.sin(angle)], [np.sin(angle), np.cos(angle)]])
+    columns = (level @ rotation).T
+    psis = [ManyBodyState(dict(zip(dets, column))) for column in columns]
+    solver.truncate(psis, e_ref=np.array([-1.0, -1.0]), target=2)
+    assert _all_retained(basis) == sorted(dets[:2])
+
+
 def test_truncate_default_target_is_threshold():
     basis = _make_basis(comm=None, truncation_threshold=5)
     dets = _four_electron_dets(9)

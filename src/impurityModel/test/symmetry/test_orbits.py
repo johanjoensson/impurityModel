@@ -1,11 +1,13 @@
 """The orbit structure behind orbit-closed selection and truncation (review S2)."""
 
 import itertools
+import tracemalloc
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
+from impurityModel.ed import orbits as orbits_module
 from impurityModel.ed.orbits import Orbits, _group_closure, _pair_closed
 
 PAIRS = [(0, 1), (2, 3), (4, 5)]  # (dn, up)
@@ -99,11 +101,11 @@ N_ORB = 8
 PAIRS4 = [(0, 1), (2, 3), (4, 5), (6, 7)]
 
 
-def _basis(comm):
-    """A basis holding only the all-empty determinant (outside every candidate orbit)."""
+def _basis(comm, dets=(bytes(1),)):
+    """A basis of ``dets``; the all-empty determinant is outside every candidate orbit."""
     return Basis(
         impurity_orbitals={0: [list(range(N_ORB))]}, bath_states=({0: [[]]}, {0: [[]]}),
-        initial_basis=[bytes(1)], verbose=False, comm=comm,
+        initial_basis=list(dets), verbose=False, comm=comm,
     )  # fmt: skip
 
 
@@ -156,6 +158,114 @@ def test_the_selected_orbits_are_whole_and_the_same_set_at_every_rank_count(max_
         assert len(selected) <= max_new
     if max_new is None:
         assert len(selected) == 16  # the 4 doubly occupied pairs and the 12 S_z = 0 pairs of singles (M = 0)
+
+
+@pytest.mark.mpi
+@pytest.mark.parametrize("max_new", [None, 5, 20, 33])
+@pytest.mark.parametrize("at_once", [2, 4096])
+def test_the_best_orbits_are_admitted_by_the_sum_of_their_scores(max_new, at_once, monkeypatch):
+    """Against a list of the orbits of all three-electron determinants, every score being different: the same are taken,
+    best first, wherever a determinant was found, and however many determinants are looked at together."""
+    monkeypatch.setattr(orbits_module, "_AT_ONCE", at_once)
+    comm = MPI.COMM_WORLD
+    orbits = Orbits(N_ORB, 1, np.array([[0, 1, 2, 3], [1, 0, 2, 3]]), PAIRS4, 1)
+    bits = np.array([[int(o in occ) for o in range(N_ORB)] for occ in combinations(range(N_ORB), 3)], dtype=np.uint8)
+    keep = np.abs(bits[:, 1::2].sum(axis=1).astype(int) - bits[:, ::2].sum(axis=1)) <= 1
+    bits = bits[keep]
+    scores = np.random.default_rng(3).random(len(bits))
+    of = {}
+    for row, score in zip(bits, scores):
+        pattern = tuple(int(x) for x in orbits.pattern(row[None, :])[0])
+        of.setdefault(min(pattern, (pattern[1], pattern[0], *pattern[2:])), []).append((tuple(row), score))
+    assert len(of) > 8, "premise: many orbits"
+    want, left = set(), np.inf if max_new is None else max_new
+    for members in sorted((m for m in of.values() if len(m) <= left), key=lambda m: -sum(s for _, s in m)):
+        if len(members) > left:
+            break
+        want |= {row for row, _ in members}
+        left -= len(members)
+    assert want
+
+    mine = np.random.default_rng(8).integers(0, comm.size, len(bits)) == comm.rank
+    new, stats = orbits.select_new(
+        _basis(comm), _keys_of(bits[mine], 1), scores[mine], np.ones(np.count_nonzero(mine), dtype=bool), max_new
+    )
+    got = [tuple(row) for part in comm.allgather(_bits(new, N_ORB)) for row in part]
+    assert len(got) == len(want) == stats["n_admitted"] and set(got) == want
+
+
+def _cut(comm, target, weights):
+    """What a cut to ``target`` leaves of the basis of all two-electron determinants. ``weights`` are the importance of
+    a determinant by the number of its doubly occupied pairs; only its first occupied orbital's share of the orbit
+    carries it, so that most members of a kept orbit have none of their own."""
+    every = _keys_of(_two_electron_dets(), 1)
+    basis = _basis(comm, [bytes(d.to_bytearray())[:1] for d in every])
+    orbits, mine = _orbits4(), basis.as_packed(basis.packed_keys())
+    bits = _bits(mine, N_ORB)
+    importance = np.array(weights)[(orbits.pattern(bits) == 2).sum(axis=1)] * bits[:, 0]
+    kept = orbits.retain(basis, mine, importance, target)
+    assert kept.dtype == bool and len(kept) == len(mine)
+    keys = [bytes(d.to_bytearray())[:1] for d in mine.take(kept)]
+    return sorted(keys if comm is None else [k for part in comm.allgather(keys) for k in part])
+
+
+@pytest.mark.mpi
+@pytest.mark.parametrize(
+    "target, weights, want",
+    [
+        (28, (1.0, 1.0), 28),
+        (27, (1.0, 7.0), 4),  # the four doubly occupied pairs are ahead (7 against 6), and the 24 others do not fit
+        (27, (1.0, 2.0), 24),  # the other way round: the six determinants of weight 1 are together ahead
+        (24, (2.0, 1.0), 24),
+        (27, (2.0, 0.0), 24),  # nor do four that weigh nothing, as the room left is three
+        (28, (2.0, 0.0), 28),
+        (4, (0.0, 1.0), 4),
+    ],
+)
+def test_a_cut_keeps_whole_orbits_and_the_same_at_every_rank_count(target, weights, want, monkeypatch):
+    kept = _cut(MPI.COMM_WORLD, target, weights)
+    assert len(kept) == want
+    monkeypatch.setattr(orbits_module, "_AT_ONCE", 3)
+    assert kept == _cut(None, target, weights)
+
+
+@pytest.mark.parametrize("at_once", [1, 5, 4096])
+def test_canonical_images_are_those_of_a_search_over_the_group(at_once, monkeypatch):
+    """Against every image written out: the one of the smallest hash, and how many are different."""
+    monkeypatch.setattr(orbits_module, "_AT_ONCE", at_once)
+    orbits = _orbits4()
+    patterns = np.random.default_rng(4).integers(0, 3, (60, 4), dtype=np.uint8)
+    rep, n_images = orbits.canonical(patterns)
+    weights = [int(w) for w in orbits_module._HASH_WEIGHTS[:4]]
+    for i, pattern in enumerate(patterns):
+        images = {tuple(int(x) for x in pattern[g]) for g in orbits.group}
+        assert n_images[i] == len(images)
+        assert tuple(rep[i]) == min(images, key=lambda im: sum(w * x for w, x in zip(weights, im)) % 2**64)
+    assert orbits.canonical(patterns[:0])[0].shape == (0, 4)
+
+
+def test_admitting_orbits_takes_little_memory_for_each_candidate():
+    """No object, and no byte for each orbital, of every candidate at once. It took more than 800 B for each."""
+    n_orb, n = 60, 100_000
+    bits = np.zeros((n, n_orb), dtype=np.uint8)
+    np.put_along_axis(bits, np.random.default_rng(0).random((n, n_orb)).argpartition(8, axis=1)[:, :8], 1, axis=1)
+    pairs = np.arange(n_orb).reshape(-1, 2)
+    swap = np.arange(n_orb // 2)
+    swap[[0, 1]] = [1, 0]
+    orbits = Orbits(n_orb, 8, np.stack((np.arange(n_orb // 2), swap)), pairs, 1)
+    basis = Basis(
+        impurity_orbitals={0: [list(range(n_orb))]}, bath_states=({0: [[]]}, {0: [[]]}),
+        initial_basis=[bytes(8)], verbose=False, comm=None,
+    )  # fmt: skip
+    dets, scores = _keys_of(bits, 8), np.random.default_rng(1).random(n)
+    del bits
+    tracemalloc.start()
+    try:
+        new, _stats = orbits.select_new(basis, dets, scores, scores > 0.5, 1000)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert 0 < len(new) <= 1000 and peak < 200 * n
 
 
 @pytest.mark.mpi

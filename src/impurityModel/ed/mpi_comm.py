@@ -11,13 +11,10 @@ from mpi4py import MPI
 
 from impurityModel.ed.ManyBodyUtils import (
     ManyBodyState,
-    SlaterDeterminant,
     pack_block_fused_cy,
-    pack_determinants_cy,
     pack_determinants_ordered_cy,
     packed_owners,
     unpack_block_fused_cy,
-    unpack_determinants_cy,
 )
 from impurityModel.ed.mpi_root import collective_finally
 
@@ -442,60 +439,6 @@ def routed_index_lookup(keys, chunks_per_state, resolve, comm):
     result = np.empty(n, dtype=np.int64)
     result[order] = back
     return result
-
-
-def distribute_determinants(
-    dets: "list[SlaterDeterminant]",
-    n_bytes: int,
-    comm: "MPI.Intracomm",  # graph-topology helpers (Create_dist_graph_adjacent) live on Intracomm
-) -> "list[list[SlaterDeterminant]]":
-    """
-    Partition and distribute SlaterDeterminants across MPI ranks.
-    """
-    if comm is None or comm.size <= 1:
-        return [dets]
-
-    size = comm.size
-    chunks_per_state = (n_bytes + 7) // 8
-
-    # 1. Pack in Cython (handles hash partitioning)
-    send_counts, state_send = pack_determinants_cy(dets, size)
-
-    # 2. Exchange counts
-    recv_counts = np.empty(size, dtype=np.int64)
-    comm.Alltoall(send_counts, recv_counts)
-
-    # 3. Build graph
-    destinations = [r for r in range(size) if send_counts[r] > 0]
-    sources = [r for r in range(size) if recv_counts[r] > 0]
-    graph_comm = comm.Create_dist_graph_adjacent(sources, destinations, reorder=False)
-
-    # 4. Buffers
-    s_counts_nb = np.array([send_counts[r] for r in destinations], dtype=np.int64)
-    s_displs_nb = (
-        np.concatenate(([0], np.cumsum(s_counts_nb[:-1]))) if len(s_counts_nb) else np.array([], dtype=np.int64)
-    )
-
-    total_recv = int(np.sum(recv_counts))
-    state_recv = np.empty(total_recv * chunks_per_state, dtype=np.uint64)
-
-    r_counts_nb = np.array([recv_counts[r] for r in sources], dtype=np.int64)
-    r_displs_nb = (
-        np.concatenate(([0], np.cumsum(r_counts_nb[:-1]))) if len(r_counts_nb) else np.array([], dtype=np.int64)
-    )
-
-    # 5. Exchange
-    graph_comm.Neighbor_alltoallv(
-        [state_send, s_counts_nb * chunks_per_state * 8, s_displs_nb * chunks_per_state * 8, MPI.BYTE],
-        [state_recv, r_counts_nb * chunks_per_state * 8, r_displs_nb * chunks_per_state * 8, MPI.BYTE],
-    )
-    graph_comm.Free()
-
-    # 6. Unpack
-    if total_recv > 0:
-        return unpack_determinants_cy(size, recv_counts, state_recv, chunks_per_state)
-    else:
-        return [[] for _ in range(size)]
 
 
 def graph_alltoall_block(
