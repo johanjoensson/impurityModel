@@ -218,3 +218,28 @@ def test_solve_dc_shift_wrong_sign_secant_across_sector_jump_does_not_ping_pong(
     assert report["status"] == "outside_nominal_sector"
     assert report["sector"] == 9
     assert len(calls) < 20
+
+
+@pytest.mark.parametrize("root_farther_out", [False, True])
+def test_a_criterion_undefined_between_two_signs_does_not_end_the_search(root_farther_out):
+    """``None`` in the middle of a bracket (a sector the model cannot represent) used to raise a ``TypeError``. A root
+    farther out is still found; without one the target is reported as unreachable."""
+
+    def observable(mu):
+        if 0.05 < mu < 0.95:
+            return None
+        if mu <= 0.05:
+            return mu
+        return 3.0 - mu if root_farther_out and mu > 2.0 else 1.0
+
+    def solve():
+        return _solve_dc_shift(
+            observable, 0.5, tol=1e-6, width_tol=1e-4, initial_step=1.0, max_shift=4.0, plateau_ok=False,
+            unreachable_message="target {target}, reached {value} at {mu}",
+        )  # fmt: skip
+
+    if root_farther_out:
+        assert solve() == pytest.approx(2.5, abs=1e-3)
+    else:
+        with pytest.raises(DoubleCountingUnreachable):
+            solve()

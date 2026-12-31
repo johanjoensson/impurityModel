@@ -112,8 +112,8 @@ def _refine_bracket(residual, mu_low, g_low, mu_high, g_high, tol, width_tol, ma
         otherwise the closer of the two endpoints of the fully narrowed bracket. ``step`` is
         ``None`` when the root was met, and otherwise ``(mu_low, g_low, mu_high, g_high)`` of the
         collapsed bracket -- a **discontinuity** in the observable, not a root: it changes sign
-        across an interval narrower than ``width_tol``, so the caller can report how large the
-        jump is and how close the returned ``mu`` sits to it. That distance is the real hazard;
+        across an interval narrower than ``width_tol`` (or one in which it is undefined), so the caller can
+        report how large the jump is and how close the returned ``mu`` sits to it. That distance is the real hazard;
         see :func:`_solve_dc_shift`'s plateau branch.
     """
     for _ in range(max_iter):
@@ -126,6 +126,9 @@ def _refine_bracket(residual, mu_low, g_low, mu_high, g_high, tol, width_tol, ma
         if not (mu_low + margin <= mu_mid <= mu_high - margin):
             mu_mid = 0.5 * (mu_low + mu_high)
         g_mid = residual(mu_mid)
+        if g_mid is None:
+            # The criterion is undefined in between, so nothing says on which side of that a root lies, if any.
+            break
         if abs(g_mid) <= tol:
             return mu_mid, g_mid, None
         # Keep the sub-bracket that still straddles a root (opposite-sign endpoints);
