@@ -20,7 +20,7 @@ from impurityModel.ed.BlockLanczosCore import DenseKrylovStore, block_lanczos
 from impurityModel.ed.DistributedSparseMatrix import DistributedSparseMatrix
 from impurityModel.ed.memory_estimate import gs_krylov_blocks, krylov_bytes
 from impurityModel.ed.trlm import Window, trlm
-from impurityModel.test.support.memory import resident_peak
+from impurityModel.test.support.memory import leave_a_hole_in_the_heap, resident_peak
 
 
 def _blocks(rng, n, widths):
@@ -137,7 +137,7 @@ def test_the_columns_survive_a_larger_buffer_and_a_smaller_one(rows, capacity):
     store.append_block(more)
     out = store.array()
     np.testing.assert_array_equal(out, np.hstack([q, more]))
-    assert out.flags.c_contiguous and out.base is None and len(store) == 0
+    assert out.flags.c_contiguous and len(store) == 0
 
 
 def test_a_view_of_the_columns_outlives_the_buffer_they_were_in():
@@ -154,7 +154,9 @@ def test_a_view_of_the_columns_outlives_the_buffer_they_were_in():
 
 
 def test_a_change_of_size_never_holds_the_columns_twice():
+    """Also when the process has a hole in its heap where the columns would fit."""
     rows, k = 100_000, 20
+    leave_a_hole_in_the_heap()
     column = 16 * rows
     store = DenseKrylovStore(rows, capacity=k)
     store.append_block(np.ones((rows, k), dtype=complex))
@@ -271,7 +273,7 @@ def test_a_restarted_solve_allocates_its_krylov_space_once(monkeypatch):
 def test_a_window_wider_than_expected_takes_the_memory_it_is_priced_at():
     """30 states where one was expected: the solve retains more at every restart, and two blocks of depth come with
     every block retained. It ends with one Krylov space of the size it reports, and the blocks it works with."""
-    n, p, inside = 60_000, 4, 30  # so that a store is above the 32 MiB from which freed memory goes back at once
+    n, p, inside = 60_000, 4, 30
     levels = np.concatenate([np.linspace(0, 0.9, inside), np.linspace(2, 30, n - inside)])
     rng = np.random.default_rng(8)
     psi0 = rng.standard_normal((n, p)) + 1j * rng.standard_normal((n, p))

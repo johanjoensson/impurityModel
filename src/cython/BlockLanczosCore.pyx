@@ -15,6 +15,7 @@ directly (no per-call imports on the hot path).
 """
 
 import time as _time
+from mmap import mmap
 import numpy as np
 cimport numpy as np
 from cpython.ref cimport Py_REFCNT
@@ -32,6 +33,7 @@ from mpi4py import MPI
 from impurityModel.ed import config
 from impurityModel.ed.DistributedSparseMatrix import DistributedSparseMatrix
 from impurityModel.ed.manybody_basis import collective_top_k_mask
+from impurityModel.ed.paged_array import give_back, paged_zeros
 from impurityModel.ed.TSQR import (
     EPS,
     BREAKDOWN_TOL,

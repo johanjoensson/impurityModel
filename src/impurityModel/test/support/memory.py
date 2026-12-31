@@ -41,6 +41,12 @@ class PretendProcess:
         return io.StringIO()
 
 
+def leave_a_hole_in_the_heap():
+    """Allocate and free many small objects: the C library then has room for a large array in its heap."""
+    objects = [bytes(700) for _ in range(300_000)]
+    del objects
+
+
 def resident_peak(run):
     """``(result, bytes)`` of ``run()``: how much more memory this process has in use at its peak than before.
 

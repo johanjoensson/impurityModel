@@ -24,6 +24,7 @@ from impurityModel.ed.gf_primitives import _distributed_seed_qr, _trim_blocks, g
 from impurityModel.ed.ManyBodyUtils import ManyBodyState
 from impurityModel.ed.memory_estimate import format_bytes
 from impurityModel.ed.node_memory import settle_memory_limit
+from impurityModel.ed.paged_array import give_back, paged_zeros
 from impurityModel.ed.SparseScatter import shifted_update, shifted_update_many
 from impurityModel.ed.TSQR import DEFLATE_TOL_SEEDS
 from impurityModel.ed.work_queue import queue_progress
@@ -426,7 +427,7 @@ class ShiftedGalerkin:
             rows = max(n - self._capacity, self._capacity // 4)
             for chunks in (self._pc, self._xc):
                 if chunks:
-                    chunks.append(np.zeros((rows,) + chunks[0].shape[1:], dtype=self.dtype))
+                    chunks.append(paged_zeros((rows,) + chunks[0].shape[1:], self.dtype))
             self._capacity += rows
         self.n_rows = int(n)
 
@@ -468,12 +469,12 @@ class ShiftedGalerkin:
         w = v.shape[1]
         d_inv, zeta, b_h = self._small(alpha, beta_prev, self._d_inv, self._zeta, w)
         if not self._xc:
-            self._xc = [np.zeros((self.n_rows, self.n_z, zeta.shape[2]), dtype=self.dtype)]
+            self._xc = [paged_zeros((self.n_rows, self.n_z, zeta.shape[2]), self.dtype)]
             self._capacity = self.n_rows
         prev = self._pc
         if beta_prev is None or not prev or prev[0].shape[2] != w:
             # The first block, or a width change: the old directions are read, new ones written.
-            self._pc = [np.zeros((c.shape[0], self.n_z, w), dtype=self.dtype) for c in self._xc]
+            self._pc = [paged_zeros((c.shape[0], self.n_z, w), self.dtype) for c in self._xc]
             if beta_prev is None:
                 prev = self._pc
         first = beta_prev is None
@@ -531,14 +532,14 @@ class ShiftedGalerkin:
             self._d_inv, self._zeta = np.ascontiguousarray(self._d_inv[mask]), np.ascontiguousarray(self._zeta[mask])
         for chunks in (self._pc, self._xc):
             left = self.n_rows
-            for chunk in chunks:
-                self._narrow(chunk, mask, max(0, min(left, chunk.shape[0])))
+            for i, chunk in enumerate(chunks):
+                chunks[i] = self._narrow(chunk, mask, max(0, min(left, chunk.shape[0])))
                 left -= chunk.shape[0]
 
     @staticmethod
     def _narrow(chunk, mask, used):
-        """``chunk`` becomes ``chunk[:, mask]`` in its own memory, and what is left over goes back. Its first ``used``
-        rows are in use, the others are zero and stay untouched."""
+        """``chunk[:, mask]`` in the memory of ``chunk``, which is overwritten; what is left over goes back. The first
+        ``used`` rows are in use, the others are zero and stay untouched."""
         rows, n_z, w = chunk.shape
         kept = np.flatnonzero(mask)
         flat = chunk.reshape(-1)
@@ -548,9 +549,10 @@ class ShiftedGalerkin:
             flat[to : to + part.size] = part.reshape(-1)
             to += part.size
         shape = (rows, len(kept), w)
-        flat[to : min(int(np.prod(shape)), used * n_z * w)] = 0
-        del flat
-        chunk.resize(shape, refcheck=False)  # no view of it is alive: the callers read the accumulator step by step
+        size = rows * len(kept) * w
+        flat[to : min(size, used * n_z * w)] = 0
+        give_back(chunk, size)
+        return flat[:size].reshape(shape)
 
     def note_deflation(self, sigma_dropped):
         """Account for a TSQR deflation that dropped singular values ``sigma_dropped`` at this step."""

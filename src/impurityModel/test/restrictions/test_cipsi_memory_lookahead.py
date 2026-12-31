@@ -17,7 +17,7 @@ import numpy as np
 import pytest
 from mpi4py import MPI
 
-from impurityModel.ed import cipsi_budget, cipsi_solver, mpi_comm, node_memory
+from impurityModel.ed import cipsi_budget, cipsi_solver, mpi_comm, node_memory, paged_array
 from impurityModel.ed.basis_transcription import build_state
 from impurityModel.ed.cipsi_budget import CapRefiner, MemoryGuard, StepPrices
 from impurityModel.ed.cipsi_solver import CIPSISolver, _manifold_request
@@ -282,6 +282,7 @@ def test_a_window_solve_takes_the_krylov_bytes_it_is_priced_at(monkeypatch):
         return result
 
     monkeypatch.setattr(cipsi_solver, "solve_window", measured)
+    monkeypatch.setattr(paged_array, "_SMALLEST", 2**60)  # `tracemalloc` sees numpy's memory, not a mapping
     states, held = None, []
     for _ in range(2):
         _es, states = solver.get_eigenvectors(h_op, Within(0.02), dense_cutoff=1, psi_refs=states)

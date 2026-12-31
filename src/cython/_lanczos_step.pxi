@@ -231,7 +231,7 @@ cdef class DenseKrylovStore:
             self._buf = initial
             self._cols = initial.shape[1]
         else:
-            self._buf = np.empty((rows, capacity), dtype=complex, order='C')
+            self._buf = paged_zeros((rows, capacity))
             self._cols = 0
 
     @staticmethod
@@ -276,22 +276,21 @@ cdef class DenseKrylovStore:
         cdef Py_ssize_t step = max(_ROTATED_AT_ONCE, rows // 64)
         cdef Py_ssize_t lo, hi
         self._buf = None
-        alone = buf.base is None and Py_REFCNT(buf) == 1
+        alone = isinstance(buf.base, mmap) and Py_REFCNT(buf) == 1
         if capacity < old and alone:
             flat = buf.reshape(-1)
             for lo in range(0, rows, step):
                 hi = min(rows, lo + step)
                 flat[lo * capacity : hi * capacity].reshape(hi - lo, capacity)[:, :k] = buf[lo:hi, :k].copy()
-            flat = None
-            buf.resize((rows, capacity), refcheck=False)
-            self._buf = buf
+            give_back(buf, rows * capacity)
+            self._buf = np.ndarray((rows, capacity), dtype=complex, buffer=buf.base)
             return
-        grown = np.empty((rows, capacity), dtype=complex, order='C')
+        grown = paged_zeros((rows, capacity))
         for lo in reversed(range(0, rows, step)):
             hi = min(rows, lo + step)
             grown[lo:hi, :k] = buf[lo:hi, :k]
             if alone:
-                buf.resize((lo, old), refcheck=False)
+                give_back(buf, lo * old)
         self._buf = grown
 
     def reserve(self, Py_ssize_t capacity):

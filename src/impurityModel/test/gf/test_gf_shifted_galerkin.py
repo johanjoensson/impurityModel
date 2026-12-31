@@ -10,7 +10,9 @@ import pytest
 
 from impurityModel.ed.gf_recurrence import lanczos_step
 from impurityModel.ed.gf_shift_recycling import ShiftedGalerkin, _shifted_tridiag_solutions
+from impurityModel.ed.node_memory import current_rss_bytes
 from impurityModel.ed.TSQR import DEFLATE_TOL_SEEDS
+from impurityModel.test.support.memory import leave_a_hole_in_the_heap, resident_peak
 
 N = 48
 ZS = [0.3 + 0.2j, -0.4 + 0.05j, 0.1 - 0.3j, -1.2 - 0.02j]  # both half planes (the removal side has Im z < 0)
@@ -277,6 +279,21 @@ def test_stepping_with_the_matvec_output_accumulates_H_X(deflating, drop):
         np.testing.assert_allclose(rho, want, atol=1e-10)
 
 
+def test_dropping_shifts_gives_their_memory_back():
+    """Also when the process has a hole in its heap where the accumulator would fit."""
+    rows, n_z, w = 20_000, 40, 4
+    leave_a_hole_in_the_heap()
+    g = ShiftedGalerkin(np.arange(n_z) + 0.1j, rows)
+    g.step(np.ones((rows, w), dtype=complex), np.eye(w, dtype=complex))
+    wanted = [c[:, ::4].copy() for c in g._xc + g._pc]
+    held, taken = current_rss_bytes(), g.nbytes
+    _, more = resident_peak(lambda: g.keep(np.arange(n_z) % 4 == 0))
+    assert taken == 2 * 16 * rows * n_z * w
+    assert more < 0.05 * taken and held - current_rss_bytes() > 0.7 * taken
+    for kept, want in zip(g._xc + g._pc, wanted):
+        np.testing.assert_array_equal(kept, want)
+
+
 def test_shifts_are_dropped_in_the_accumulators_own_memory(monkeypatch):
     """They go when the memory is used up, so a copy of what stays is out of the question. The rows in use keep their
     numbers, the ones to come are zero, and what was freed is given back."""
@@ -296,7 +313,7 @@ def test_shifts_are_dropped_in_the_accumulators_own_memory(monkeypatch):
                 before = g.nbytes
                 assert len(g._xc) == 2 and g._capacity == g.n_rows + 1, "premise: rows that are not in use yet"
                 g.keep(mask)
-                assert g.nbytes == before * 4 // 7 and all(c.base is None for c in g._xc + g._pc)
+                assert g.nbytes == before * 4 // 7
         return g
 
     whole, narrowed, small = run(None, zs), run(2, zs), run(None, zs[mask])
