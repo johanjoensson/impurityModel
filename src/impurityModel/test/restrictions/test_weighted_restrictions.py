@@ -2,7 +2,9 @@
 
 import numpy as np
 
+from impurityModel.ed.basis_restrictions import ShellChanges
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, OccupationWindow, SlaterDeterminant
+from impurityModel.ed.thermal_states import ThermalStates
 
 # 4 spin-orbitals: 0=dn0, 1=up0, 2=dn1, 3=up1.
 _UP = [1, 3]
@@ -234,16 +236,10 @@ def test_greens_function_weighted_restriction_unchanged():
             window=OccupationWindow(None, weighted),
         )
         return calc_Greens_function_with_offdiag(
-            hOp=hOp,
-            tOps=[tOp],
-            psis=[psi],
-            es=[0.0],
-            block_basis=basis,
-            delta=0.01,
-            dN=2,
-            occ_cutoff=1e-6,
-            slaterWeightMin=0.0,
-            verbose=False,
+            ThermalStates(hOp, [psi], [0.0], 1.0, basis, occ_cutoff=1e-6),
+            [tOp],
+            0.01,
+            ShellChanges.within(2, basis.impurity_orbitals),
         )
 
     # GS is in 2*S_z = 0 sector; restrict to it (the GF widens by one orbital weight).

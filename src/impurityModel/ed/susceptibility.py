@@ -50,13 +50,14 @@ import os
 import numpy as np
 
 from impurityModel.ed import config, spectra
-from impurityModel.ed.average import ThermalEnsemble
+from impurityModel.ed.basis_restrictions import ShellChanges
 from impurityModel.ed.degeneracy import MANIFOLD_TOL
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, inner
 from impurityModel.ed.mpi_root import on_every_rank
 from impurityModel.ed.observables import make_impurity_casimir_operators, make_spin_operators
 from impurityModel.ed.sector_ensemble import resolve_mixed_valence
 from impurityModel.ed.spin_pairs import spin_layout as resolve_spin_layout
+from impurityModel.ed.thermal_states import ThermalStates
 from impurityModel.ed.utils import report_banner
 
 DEGENERACY_TOL = MANIFOLD_TOL
@@ -179,26 +180,20 @@ def build_susceptibility_operators(hOp, basis, rot_to_spherical, spin_layout=Non
 
 
 def calc_susceptibility(
-    hOp,
-    psis,
-    es,
-    tau,
-    basis,
+    states,
     w,
     delta,
+    *,
     matsubara_mesh=None,
     operators=None,
     rot_to_spherical=None,
-    occ_cutoff=1e-12,
-    slaterWeightMin=0.0,
-    verbose=False,
     degeneracy_tol=DEGENERACY_TOL,
     spin_layout=None,
     shell_ls=None,
 ):
     r"""Compute the dynamical impurity susceptibilities ``chi(w + i delta)`` (+ Matsubara).
 
-    Collective over ``basis.comm``. This is a driver on top of
+    Collective over ``states.comm``. This is a driver on top of
     :func:`spectra.calc_spectra`: two resolvent branches per operator,
     :math:`\chi(z) = G_+(z) + G_-(-z)` (see the module docstring), with each Lanczos
     seed projected out of its state's degenerate manifold so the regular part is
@@ -206,13 +201,8 @@ def calc_susceptibility(
 
     Parameters
     ----------
-    hOp : ManyBodyOperator
-        The Hamiltonian.
-    psis, es, tau
-        Thermal eigenstates (rank-local when distributed, aligned with ``basis``),
-        energies, thermal energy scale.
-    basis : Basis
-        The ground-state basis the states live on.
+    states : ThermalStates
+        The eigenstates, their Hamiltonian and the accuracy.
     w : ndarray
         Real frequency mesh (eV).
     delta : float
@@ -226,8 +216,6 @@ def calc_susceptibility(
         :func:`build_susceptibility_operators` (which needs ``rot_to_spherical``).
     rot_to_spherical : ndarray or dict, optional
         Needed only when ``operators`` is None.
-    occ_cutoff, slaterWeightMin, verbose
-        Passed to :func:`spectra.calc_spectra`.
     degeneracy_tol : float, default 1e-6
         Energy window for the degenerate-manifold seed projection.
 
@@ -238,16 +226,16 @@ def calc_susceptibility(
         chi(w), "matsubara": chi(i nu) | None, "curie_coefficient": C, "expectation":
         <A_+>_th}}, "skipped": {name: reason}}``. ``None`` on other ranks.
     """
-    config.assert_uniform(basis.comm)  # collective: a rank-divergent env knob is an error, not a deadlock
-    comm = basis.comm
-    rank = comm.rank if comm is not None else 0
+    basis, psis, comm = states.basis, states.psis, states.comm
+    config.assert_uniform(comm)  # collective: a rank-divergent env knob is an error, not a deadlock
     skipped, notes = {}, {}
     if operators is None:
-        operators, skipped, notes = build_susceptibility_operators(hOp, basis, rot_to_spherical, spin_layout, shell_ls)
+        operators, skipped, notes = build_susceptibility_operators(
+            states.hOp, basis, rot_to_spherical, spin_layout, shell_ls
+        )
 
-    es = np.asarray(es, dtype=float)
-    boltzmann = ThermalEnsemble(es, tau).probabilities
-    manifolds = _group_manifolds(es, degeneracy_tol)
+    boltzmann = states.ensemble.probabilities
+    manifolds = _group_manifolds(states.ensemble.energies, degeneracy_tol)
     redistribute = basis.redistribute_psis if basis.is_distributed else (lambda state: (state,))
 
     # (branch, i_op, ei) -> projection coefficients onto the manifold members of ei.
@@ -273,19 +261,8 @@ def calc_susceptibility(
 
         return transform
 
-    dn_zero = dict.fromkeys(basis.impurity_orbitals, (0, 0))
-    common = dict(
-        psis=psis,
-        es=es,
-        tau=tau,
-        basis=basis,
-        slaterWeightMin=slaterWeightMin,
-        verbose=verbose,
-        occ_cutoff=occ_cutoff,
-        dN_imp=dn_zero,
-        dN_val=dn_zero,
-        dN_con=dn_zero,
-    )
+    # The operators move no electron between the impurity and the bath.
+    unchanged = ShellChanges.within(0, basis.impurity_orbitals)
     names = list(operators)
     tops_plus = [operators[name][0] for name in names]
     tops_minus = [operators[name][1] for name in names]
@@ -295,29 +272,29 @@ def calc_susceptibility(
     # chi(z) = G_+(z) + G_-(-z): the resonant branch on (w, delta) and the anti-resonant
     # branch on (-w, -delta) — the PES/IPS mesh-negation pattern of the spectra techniques.
     res_plus = spectra.calc_spectra(
-        hOp, tops_plus, w=w, delta=delta, extra_meshes=extra_plus, seed_transform=make_transform("+"), **common
+        states, tops_plus, w, delta, unchanged, extra_meshes=extra_plus, seed_transform=make_transform("+")
     )
     res_minus = spectra.calc_spectra(
-        hOp,
+        states,
         tops_minus,
-        w=-np.asarray(w),
-        delta=-delta,
+        -np.asarray(w),
+        -delta,
+        unchanged,
         extra_meshes=extra_minus,
         seed_transform=make_transform("-"),
-        **common,
     )
     if extra_plus is None:
         res_plus, res_minus = [res_plus], [res_minus]
 
     result = None
-    if rank == 0:
+    if states.is_root:
         result = {
             "w": np.asarray(w),
             "matsubara": None if matsubara_mesh is None else np.asarray(matsubara_mesh),
             "operators": {},
             "skipped": skipped,
             "notes": notes,
-            "tau": float(tau),
+            "tau": float(states.tau),
             "delta": float(delta),
         }
         for i, name in enumerate(names):
@@ -555,22 +532,24 @@ def susceptibility_from_ground_state(gs, meshes, *, verbosity=0, n_matsubara=64,
     sb = ctx.sb
     tau = problem.spec.tau
     matsubara_mesh = bosonic_matsubara_mesh(tau, n_matsubara) if n_matsubara > 0 else None
-    h = problem.h
     member_results = [None] * len(gs.members)
     for member in sorted(gs.members, key=lambda m: m.visit_index):
-        member_results[member.realised_index] = calc_susceptibility(
-            h,
+        states = ThermalStates(
+            problem.h,
             member.states,
             member.es,
             tau,
             member.basis,
+            occ_cutoff=ctx.basis_options.occ_cutoff,
+            slater_weight_min=problem.slater_weight_min,
+            verbose=verbosity >= 1,
+        )
+        member_results[member.realised_index] = calc_susceptibility(
+            states,
             meshes.w,
             meshes.delta,
             matsubara_mesh=matsubara_mesh,
             rot_to_spherical=sb.rot_to_spherical,
-            occ_cutoff=ctx.basis_options.occ_cutoff,
-            slaterWeightMin=problem.slater_weight_min,
-            verbose=verbosity >= 1,
             spin_layout=sb.spin_layout,
             shell_ls=sb.shell_ls,
         )

@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 from mpi4py import MPI
 
+from impurityModel.ed.basis_restrictions import ShellChanges
 from impurityModel.ed.basis_split import split_basis_and_redistribute_psi
 from impurityModel.ed.greens_function import (
     calc_Greens_function_with_offdiag,
@@ -11,6 +12,8 @@ from impurityModel.ed.greens_function import (
 )
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant
+from impurityModel.ed.options import Meshes
+from impurityModel.ed.thermal_states import ThermalStates
 from impurityModel.test.support.gf_switches import gf_tuning
 from impurityModel.test.support.memory import stage_may_take
 
@@ -599,16 +602,10 @@ def test_calc_Greens_function_with_offdiag_serial():
     tOp = ManyBodyOperator({((0, "a"),): 1.0})
 
     alphas, betas, r = calc_Greens_function_with_offdiag(
-        hOp=hOp,
-        tOps=[tOp],
-        psis=[psi],
-        es=[0.5],
-        block_basis=basis,
-        delta=0.01,
-        dN=1,
-        occ_cutoff=1e-6,
-        slaterWeightMin=0.0,
-        verbose=False,
+        ThermalStates(hOp, [psi], [0.5], 1.0, basis, occ_cutoff=1e-6),
+        [tOp],
+        0.01,
+        ShellChanges.within(1, basis.impurity_orbitals),
     )
 
     # alphas/betas are now ragged: one entry per state, each a list of variable-dim
@@ -646,16 +643,10 @@ def test_calc_Greens_function_with_offdiag_mpi():
     tOp = ManyBodyOperator({((0, "a"),): 1.0})
 
     alphas, betas, r = calc_Greens_function_with_offdiag(
-        hOp=hOp,
-        tOps=[tOp],
-        psis=[psi],
-        es=[0.5],
-        block_basis=basis,
-        delta=0.01,
-        dN=1,
-        occ_cutoff=1e-6,
-        slaterWeightMin=0.0,
-        verbose=False,
+        ThermalStates(hOp, [psi], [0.5], 1.0, basis, occ_cutoff=1e-6),
+        [tOp],
+        0.01,
+        ShellChanges.within(1, basis.impurity_orbitals),
     )
 
     if comm.rank == 0:
@@ -694,16 +685,10 @@ def test_calc_Greens_function_with_offdiag_mpi_sparse():
     tOp = ManyBodyOperator({((0, "a"),): 1.0})
 
     alphas, betas, r = calc_Greens_function_with_offdiag(
-        hOp=hOp,
-        tOps=[tOp],
-        psis=[psi],
-        es=[0.5],
-        block_basis=basis,
-        delta=0.01,
-        dN=1,
-        occ_cutoff=1e-6,
-        slaterWeightMin=0.0,
-        verbose=False,
+        ThermalStates(hOp, [psi], [0.5], 1.0, basis, occ_cutoff=1e-6),
+        [tOp],
+        0.01,
+        ShellChanges.within(1, basis.impurity_orbitals),
     )
 
     if comm.rank == 0:
@@ -763,19 +748,13 @@ def test_calc_map_mpi():
     from impurityModel.ed.spectra import calc_map
 
     gs = calc_map(
-        hOp=hOp,
-        tOpsIn=tOpsIn,
-        tOpsOut=tOpsOut,
-        psis=psis,
-        Es=np.array([0.5, 0.6]),
-        tau=tau,
-        wIns=wIns,
-        wLoss=wLoss,
-        delta1=delta1,
-        delta2=delta2,
-        basis=basis,
-        verbose=False,
-        slaterWeightMin=0.0,
+        ThermalStates(hOp, psis, np.array([0.5, 0.6]), tau, basis, occ_cutoff=1e-6),
+        tOpsIn,
+        tOpsOut,
+        wIns,
+        wLoss,
+        delta1,
+        delta2,
         l_core=1,
         l_valence=2,
     )
@@ -830,16 +809,10 @@ def test_mpi_load_balancing_gf_split_vs_unified():
             psi = ManyBodyState(width=1)
         (psi,) = _redistribute_as_width1(basis, [psi])
         return calc_Greens_function_with_offdiag(
-            hOp=hOp,
-            tOps=tOps,
-            psis=[psi],
-            es=[-0.5],
-            block_basis=basis,
-            delta=0.01,
-            dN=1,
-            occ_cutoff=1e-6,
-            slaterWeightMin=0.0,
-            verbose=False,
+            ThermalStates(hOp, [psi], [-0.5], 1.0, basis, occ_cutoff=1e-6),
+            tOps,
+            0.01,
+            ShellChanges.within(1, basis.impurity_orbitals),
         )
 
     a_split, b_split, r_split = run(1e9)  # force maximal split
@@ -884,21 +857,7 @@ def test_get_Greens_function_split_threshold_invariant_mpi():
             psis = [ManyBodyState(width=1), ManyBodyState(width=1)]
         psis = _redistribute_as_width1(basis, psis)
         _, gs_real, _ = get_Greens_function(
-            matsubara_mesh=None,
-            omega_mesh=omega,
-            psis=psis,
-            es=es,
-            tau=1.0,
-            basis=basis,
-            hOp=hOp,
-            delta=0.1,
-            blocks=[[0], [1]],
-            verbose=False,
-            verbose_extra=False,
-            reort=None,
-            dN=1,
-            occ_cutoff=1e-6,
-            slaterWeightMin=0.0,
+            ThermalStates(hOp, psis, es, 1.0, basis, occ_cutoff=1e-6), Meshes(None, omega, 0.1), [[0], [1]], dN=1
         )
         return gs_real
 
@@ -1021,20 +980,11 @@ def test_calc_spectra_split_threshold_invariant_mpi():
         psis = _redistribute_as_width1(basis, psis)
         with gf_tuning(eigenstate_group=group):
             gs = calc_spectra(
-                hOp,
+                ThermalStates(hOp, psis, es, 1.0, basis, occ_cutoff=1e-6),
                 tOps,
-                psis,
-                es,
-                1.0,
                 w,
-                basis,
                 0.1,
-                0.0,
-                False,
-                1e-6,
-                {0: (1, 1)},
-                {0: (1, 0)},
-                {0: (0, 1)},
+                ShellChanges({0: (1, 1)}, {0: (1, 0)}, {0: (0, 1)}),
             )
         return gs
 
@@ -1078,19 +1028,13 @@ def test_calc_map_win_chunk_invariant_mpi():
         os.environ["GF_RIXS_WIN_CHUNK"] = str(chunk)
         try:
             gs = calc_map(
-                hOp=hOp,
-                tOpsIn=tOpsIn,
-                tOpsOut=tOpsOut,
-                psis=psis,
-                Es=np.array([0.5, 0.6]),
-                tau=1.0,
-                wIns=wIns,
-                wLoss=wLoss,
-                delta1=0.1,
-                delta2=0.1,
-                basis=basis,
-                verbose=False,
-                slaterWeightMin=0.0,
+                ThermalStates(hOp, psis, np.array([0.5, 0.6]), 1.0, basis, occ_cutoff=1e-6),
+                tOpsIn,
+                tOpsOut,
+                wIns,
+                wLoss,
+                0.1,
+                0.1,
                 l_core=1,
                 l_valence=2,
             )

@@ -36,6 +36,7 @@ from mpi4py import MPI
 from impurityModel.ed import polarization, spectra
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant, applyOp, inner
+from impurityModel.ed.thermal_states import ThermalStates
 
 # Opt-in: `pytest -m benchmark` (it prints timing tables and is not a correctness gate for CI).
 pytestmark = [
@@ -177,19 +178,13 @@ def _run_perpol(op, psis, es, dets, in_comp, out_comp, epsIn, epsOut):
     t_ops_in = [spectra._combine_component_ops(in_comp, e) for e in epsIn]
     t_ops_out = [spectra._combine_component_ops(out_comp, np.conj(e)) for e in epsOut]
     return spectra.calc_map(
-        op,
+        ThermalStates(op, psis, es, TAU, _basis(dets), slater_weight_min=1e-12, occ_cutoff=1e-6),
         t_ops_in,
         t_ops_out,
-        psis,
-        es,
-        tau=TAU,
-        wIns=WIN,
-        wLoss=WLOSS,
-        delta1=D1,
-        delta2=D2,
-        basis=_basis(dets),
-        verbose=False,
-        slaterWeightMin=1e-12,
+        WIN,
+        WLOSS,
+        D1,
+        D2,
         l_core=1,
         l_valence=2,
     )
@@ -197,19 +192,13 @@ def _run_perpol(op, psis, es, dets, in_comp, out_comp, epsIn, epsOut):
 
 def _run_tensor(op, psis, es, dets, in_comp, out_comp, epsIn, epsOut):
     C = spectra.calc_tensor_map(
-        op,
+        ThermalStates(op, psis, es, TAU, _basis(dets), slater_weight_min=1e-12, occ_cutoff=1e-6),
         in_comp,
         out_comp,
-        psis,
-        es,
-        tau=TAU,
-        wIns=WIN,
-        wLoss=WLOSS,
-        delta1=D1,
-        delta2=D2,
-        basis=_basis(dets),
-        verbose=False,
-        slaterWeightMin=1e-12,
+        WIN,
+        WLOSS,
+        D1,
+        D2,
         l_core=1,
         l_valence=2,
     )

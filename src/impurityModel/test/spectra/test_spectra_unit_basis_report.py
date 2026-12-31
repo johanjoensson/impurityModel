@@ -13,9 +13,11 @@ per-operator row shape, the symmetry-reduced labelling, and the silence without 
 
 import numpy as np
 
+from impurityModel.ed.basis_restrictions import ShellChanges
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant
 from impurityModel.ed.spectra import calc_spectra
+from impurityModel.ed.thermal_states import ThermalStates
 
 from ..gf.test_gf_unit_basis_report import (
     GROUND,
@@ -39,20 +41,13 @@ def _basis(cap):
 
 def _run_spectra(unit_report_label, cap=NON_BINDING_CAP, equivalence_groups=None):
     return calc_spectra(
-        HOP,
+        ThermalStates(
+            HOP, [ManyBodyState({SlaterDeterminant.from_bytes(GROUND): 1.0})], [0.0], 1.0, _basis(cap), occ_cutoff=1e-9
+        ),
         [ManyBodyOperator({((0, "a"),): 1.0}), ManyBodyOperator({((1, "a"),): 1.0})],
-        [ManyBodyState({SlaterDeterminant.from_bytes(GROUND): 1.0})],
-        [0.0],
-        1.0,
         np.linspace(-3.0, 3.0, 21),
-        _basis(cap),
         0.1,
-        0.0,
-        False,
-        1e-9,
-        {0: (3, 3)},
-        {0: (0, 0)},
-        {0: (0, 0)},
+        ShellChanges({0: (3, 3)}, {0: (0, 0)}, {0: (0, 0)}),
         equivalence_groups=equivalence_groups,
         unit_report_label=unit_report_label,
     )

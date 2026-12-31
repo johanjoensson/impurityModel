@@ -20,11 +20,12 @@ provider (:class:`LabelledOperators` for the ``(l, s, m)``-labelled models of
 
 import time
 from collections import OrderedDict
-from dataclasses import dataclass
-from typing import Any, Optional
+from dataclasses import dataclass, field
+from typing import Any
 
 import numpy as np
 
+from impurityModel.ed.basis_restrictions import ShellChanges
 from impurityModel.ed.lie_algebra import component_symmetry_reduction, extract_tensors
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator
 from impurityModel.ed.operator_algebra import arrayOp2Dict, c2i, combineOp, daggerOp
@@ -37,6 +38,7 @@ from impurityModel.ed.spectra import (
     calc_spectra,
     calc_spectra_tensor,
 )
+from impurityModel.ed.thermal_states import ThermalStates
 from impurityModel.ed.transition_operators import (
     daggered_dipole_operators,
     dipole_operators,
@@ -278,42 +280,10 @@ class ShellLayout:
 
 
 @dataclass(frozen=True)
-class SpectraTarget:
-    """One ground-state member plus everything every technique needs.
+class SpectraTarget(ThermalStates):
+    """One ground-state member plus everything every technique needs: its thermal states and the shells ``layout``."""
 
-    Attributes
-    ----------
-    hOp : ManyBodyOperator
-        The full interacting Hamiltonian.
-    psis, es : sequence
-        The member's eigenstates and energies.
-    tau : float
-        ``k_B * T``.
-    basis : object
-        The member's many-body basis (carries the communicator).
-    occ_cutoff, slater_weight_min : float
-        Basis-expansion cutoffs.
-    verbose : bool
-        Forwarded to the kernels.
-    gf_pt2_tol : float or None
-        PT2 growth tolerance of the Green's-function kernel.
-    layout : ShellLayout
-    """
-
-    hOp: ManyBodyOperator
-    psis: Any
-    es: Any
-    tau: float
-    basis: Any
-    occ_cutoff: float
-    slater_weight_min: float
-    verbose: bool
-    gf_pt2_tol: Optional[float]
-    layout: ShellLayout
-
-    @property
-    def is_root(self):
-        return self.basis.comm.rank == 0
+    layout: ShellLayout = field(kw_only=True)
 
 
 def _prep_one_body(tOp_dicts):
@@ -349,40 +319,24 @@ def pes_spectrum(target: SpectraTarget, options: PESOptions):
         print("Inverse photoemission Green's function..", flush=True)
     assert isinstance(target.hOp, ManyBodyOperator)
     gsIPS = calc_spectra(
-        target.hOp,
+        target,
         [ManyBodyOperator(t) for t in tOpsIPS],
-        target.psis,
-        target.es,
-        target.tau,
         w,
-        target.basis,
         delta,
-        target.slater_weight_min,
-        target.verbose,
-        target.occ_cutoff,
-        **_shell_windows(l_valence, l_core, imp=(0, 1), val=(1, 0), con=(0, 1)),
+        _shell_windows(l_valence, l_core, imp=(0, 1), val=(1, 0), con=(0, 1)),
         equivalence_groups=correlated_groups,
         unit_report_label=f"inverse photoemission, l={l_valence} (create)",
-        gf_pt2_tol=target.gf_pt2_tol,
     )
     if root:
         print("Photoemission Green's function..", flush=True)
     gsPS = calc_spectra(
-        target.hOp,
+        target,
         [ManyBodyOperator(t) for t in tOpsPS],
-        target.psis,
-        target.es,
-        target.tau,
         -w,
-        target.basis,
         -delta,
-        target.slater_weight_min,
-        target.verbose,
-        target.occ_cutoff,
-        **_shell_windows(l_valence, l_core, imp=(1, 0), val=(1, 0), con=(0, 1)),
+        _shell_windows(l_valence, l_core, imp=(1, 0), val=(1, 0), con=(0, 1)),
         equivalence_groups=correlated_groups,
         unit_report_label=f"photoemission, l={l_valence} (annihilate)",
-        gf_pt2_tol=target.gf_pt2_tol,
     )
     gsPS *= -1
     gs = gsPS + gsIPS
@@ -409,20 +363,12 @@ def xps_spectrum(target: SpectraTarget, options: XPSOptions):
     tOpsPS = ops.photoemission(l_core)
     # Photoemission Green's function
     gs = calc_spectra(
-        target.hOp,
+        target,
         [ManyBodyOperator(t) for t in tOpsPS],
-        target.psis,
-        target.es,
-        target.tau,
         -w,
-        target.basis,
         -delta,
-        target.slater_weight_min,
-        target.verbose,
-        target.occ_cutoff,
-        **_shell_windows(l_valence, l_core, imp=(1, 1), val=(1, 0), con=(0, 1), core_imp=(1, 0)),
+        _shell_windows(l_valence, l_core, imp=(1, 1), val=(1, 0), con=(0, 1), core_imp=(1, 0)),
         unit_report_label=f"x-ray photoemission, core l={l_core} (annihilate)",
-        gf_pt2_tol=target.gf_pt2_tol,
     )
     gs *= -1
     if root:
@@ -447,22 +393,12 @@ def nixs_spectrum(target: SpectraTarget, options: NIXSOptions):
     tOps = ops.nixs(options.resolved_qs, li, lj, R_final, R_initial, radial_mesh, verbose=root)
     # Green's function
     gs = calc_spectra(
-        target.hOp,
+        target,
         _prep_one_body(tOps),
-        target.psis,
-        target.es,
-        target.tau,
         options.w_loss,
-        target.basis,
         options.delta,
-        target.slater_weight_min,
-        target.verbose,
-        target.occ_cutoff,
-        dN_imp={li: (1, 1), lj: (1, 1)},
-        dN_val={li: (1, 0), lj: (1, 0)},
-        dN_con={li: (0, 1), lj: (0, 1)},
+        ShellChanges({li: (1, 1), lj: (1, 1)}, {li: (1, 0), lj: (1, 0)}, {li: (0, 1), lj: (0, 1)}),
         unit_report_label="NIXS",
-        gf_pt2_tol=target.gf_pt2_tol,
     )
     if root:
         print("#q-points = {:d}".format(np.shape(gs)[1]))
@@ -495,20 +431,12 @@ def xas_spectrum(target: SpectraTarget, options: XASOptions):
             for op in tOps:
                 projectedTOps.append(ops.combine(proj, op))
         gs = calc_spectra(
-            target.hOp,
+            target,
             _prep_one_body(projectedTOps),
-            target.psis,
-            target.es,
-            target.tau,
             w,
-            target.basis,
             delta,
-            target.slater_weight_min,
-            target.verbose,
-            target.occ_cutoff,
-            **dN_XAS,
+            dN_XAS,
             unit_report_label=f"XAS, core l={l_core} (projected operators)",
-            gf_pt2_tol=target.gf_pt2_tol,
         )
         if root:
             print("#projected operators = {:d}".format(np.shape(gs)[1]))
@@ -524,21 +452,13 @@ def xas_spectrum(target: SpectraTarget, options: XASOptions):
         h_onebody = extract_tensors(target.hOp, n_orb=n_orb, two_body=False)[0]
         reduction = component_symmetry_reduction(cartesian_ops, h_onebody, n_orb=n_orb)
         chi = calc_spectra_tensor(
-            target.hOp,
+            target,
             cartesian_ops,
-            target.psis,
-            target.es,
-            target.tau,
             w,
-            target.basis,
             delta,
-            target.slater_weight_min,
-            target.verbose,
-            target.occ_cutoff,
+            dN_XAS,
             reduction=reduction,
-            **dN_XAS,
             unit_report_label=f"XAS, core l={l_core} (Cartesian tensor)",
-            gf_pt2_tol=target.gf_pt2_tol,
         )
         if root:
             print("#Cartesian components = {:d}".format(chi.shape[1]))
@@ -578,23 +498,15 @@ def rixs_spectrum(target: SpectraTarget, options: RIXSOptions):
             for opOut in tOpsOut:
                 projectedTOpsOut.append(ops.combine(opOut, proj))
         gs = calc_map(
-            target.hOp,
+            target,
             _prep_one_body(projectedTOpsIn),
             _prep_one_body(projectedTOpsOut),
-            target.psis,
-            target.es,
-            target.tau,
             wIn,
             wLoss,
             delta,
             deltaRIXS,
-            target.basis,
-            target.verbose,
-            slaterWeightMin=target.slater_weight_min,
             l_core=l_core,
             l_valence=l_valence,
-            occ_cutoff=target.occ_cutoff,
-            gf_pt2_tol=target.gf_pt2_tol,
         )
         if root:
             print("RIXS projectors = {}".format(options.projectors.keys()))
@@ -610,24 +522,16 @@ def rixs_spectrum(target: SpectraTarget, options: RIXSOptions):
         in_component_ops = _prep_one_body(ops.dipole(CARTESIAN, l_core, l_valence, explicit=options.dipole))
         out_component_ops = _prep_one_body(ops.daggered_dipole(CARTESIAN, l_core, l_valence, explicit=options.dipole))
         C = calc_tensor_map(
-            target.hOp,
+            target,
             in_component_ops,
             out_component_ops,
-            target.psis,
-            target.es,
-            target.tau,
             wIn,
             wLoss,
             delta,
             deltaRIXS,
-            target.basis,
-            target.verbose,
-            slaterWeightMin=target.slater_weight_min,
             l_core=l_core,
             l_valence=l_valence,
-            occ_cutoff=target.occ_cutoff,
             adaptive_wIn_tol=options.adaptive_tol,
-            gf_pt2_tol=target.gf_pt2_tol,
         )
         if root:
             print(f"shape(C) = {np.shape(C)}")

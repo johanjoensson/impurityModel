@@ -24,6 +24,8 @@ from mpi4py import MPI
 
 from impurityModel.ed import solver_trace
 from impurityModel.ed.greens_function import get_Greens_function
+from impurityModel.ed.options import Meshes
+from impurityModel.ed.thermal_states import ThermalStates
 from impurityModel.test.support.aim_fixtures import free_G_inverse, reference_G, self_energy
 from impurityModel.test.support.testtol import ORACLE_GF_TOL
 
@@ -71,9 +73,9 @@ def _knobs(method, cap, eta):
     """``get_Greens_function`` options and driver arguments that realize ``method`` at ``cap`` /
     threshold ``eta``."""
     if method == "lanczos-cap":
-        return dict(reort=True, slater=0.0, options={})
+        return dict(reort=True, slater=0.0, pt2=None)
     if method == "lanczos-pruned":
-        return dict(reort=True, slater=0.0, options={"gf_pt2_tol": float(eta)})
+        return dict(reort=True, slater=0.0, pt2=float(eta))
     raise ValueError(f"unknown method {method!r}; expected one of {METHODS}")
 
 
@@ -162,24 +164,23 @@ def run_cell(aim, mesh, method, cap=NON_BINDING, eta=0.0, comm=None):
         psis = distribute(basis, psis)
     t0 = time.perf_counter()
     with solver_trace.tracing() as trace, contextlib.redirect_stdout(io.StringIO()):
-        G_mats, G_real, report = get_Greens_function(
-            gf_tol=ORACLE_GF_TOL,
-            matsubara_mesh=mats,
-            omega_mesh=omega,
-            psis=psis,
-            es=[aim.e0],
-            tau=1e-3,
-            basis=basis,
-            hOp=aim.hOp,
-            delta=mesh.delta,
-            blocks=[aim.imp],
-            verbose=False,
-            verbose_extra=False,
-            reort=spec["reort"],
-            dN=None,
+        states = ThermalStates(
+            aim.hOp,
+            psis,
+            [aim.e0],
+            1e-3,
+            basis,
             occ_cutoff=0.0,
-            slaterWeightMin=spec["slater"],
-            **spec["options"],
+            slater_weight_min=spec["slater"],
+            gf_pt2_tol=spec["pt2"],
+        )
+        G_mats, G_real, report = get_Greens_function(
+            states,
+            Meshes(mats, omega, mesh.delta),
+            [aim.imp],
+            gf_tol=ORACLE_GF_TOL,
+            reort=spec["reort"],
+            gf_refine=spec.get("refine"),
         )
     wall = time.perf_counter() - t0
     notes = trace.of_kind("gf_unit_basis")

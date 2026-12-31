@@ -21,6 +21,7 @@ from impurityModel.ed.ManyBodyUtils import (
     applyOp,
     inner,
 )
+from impurityModel.ed.thermal_states import ThermalStates
 
 N_ORB = 4  # 0 = imp_dn, 1 = imp_up, 2 = bath_dn, 3 = bath_up
 
@@ -138,7 +139,7 @@ def test_susceptibility_matches_dense_lehmann():
     nu = susceptibility.bosonic_matsubara_mesh(tau, 6)
     ops = _operators()
     res = susceptibility.calc_susceptibility(
-        hOp, psis, es, tau, _basis(dets), w, delta, matsubara_mesh=nu, operators=ops
+        ThermalStates(hOp, psis, es, tau, _basis(dets)), w, delta, matsubara_mesh=nu, operators=ops
     )
     assert res is not None
 
@@ -169,7 +170,7 @@ def test_susceptibility_su2_transverse_is_twice_longitudinal():
     nu = susceptibility.bosonic_matsubara_mesh(tau, 4)
     ops = _operators()
     res = susceptibility.calc_susceptibility(
-        hOp, psis, es, tau, _basis(dets), w, 0.08, matsubara_mesh=nu, operators=ops
+        ThermalStates(hOp, psis, es, tau, _basis(dets)), w, 0.08, matsubara_mesh=nu, operators=ops
     )
     zz = res["operators"]["spin_z"]
     pm = res["operators"]["transverse"]
@@ -209,7 +210,7 @@ def test_susceptibility_atomic_doublet_is_pure_curie():
         comm=MPI.COMM_SELF,
     )
     res = susceptibility.calc_susceptibility(
-        hOp, psis, es, tau, basis, w, 0.05, matsubara_mesh=nu, operators=_operators()
+        ThermalStates(hOp, psis, es, tau, basis), w, 0.05, matsubara_mesh=nu, operators=_operators()
     )
     for name, curie in (("spin_z", 0.25), ("transverse", 0.5), ("charge", 0.0)):
         entry = res["operators"][name]
@@ -269,7 +270,9 @@ def test_susceptibility_distributed_matches_dense_lehmann():
     delta = 0.1
     nu = susceptibility.bosonic_matsubara_mesh(tau, 4)
     ops = _operators()
-    res = susceptibility.calc_susceptibility(hOp, psis, es, tau, basis, w, delta, matsubara_mesh=nu, operators=ops)
+    res = susceptibility.calc_susceptibility(
+        ThermalStates(hOp, psis, es, tau, basis), w, delta, matsubara_mesh=nu, operators=ops
+    )
 
     if comm.rank == 0:
         retained_idx = list(range(len(es)))
@@ -352,7 +355,7 @@ def test_build_operators_and_auto_path():
     tau = 0.02
     w = np.linspace(-4.0, 4.0, 17)
     res = susceptibility.calc_susceptibility(
-        hOp, psis, es, tau, basis, w, 0.1, rot_to_spherical=np.eye(2, dtype=complex)
+        ThermalStates(hOp, psis, es, tau, basis), w, 0.1, rot_to_spherical=np.eye(2, dtype=complex)
     )
     np.testing.assert_allclose(res["operators"]["orb_z"]["realaxis"], 0.0, atol=1e-12)
     assert res["operators"]["orb_z"]["curie_coefficient"] == pytest.approx(0.0, abs=1e-12)
@@ -390,7 +393,7 @@ def test_polarized_bath_transverse_matches_dense_lehmann():
     w = np.linspace(-4.0, 4.0, 33)
     delta = 0.1
     res = susceptibility.calc_susceptibility(
-        hOp, psis, es, tau, basis, w, delta, operators={"transverse": ops["transverse"]}
+        ThermalStates(hOp, psis, es, tau, basis), w, delta, operators={"transverse": ops["transverse"]}
     )
     a_p = V.conj().T @ _dense(ops["transverse"][0], dets) @ V
     a_m = V.conj().T @ _dense(ops["transverse"][1], dets) @ V

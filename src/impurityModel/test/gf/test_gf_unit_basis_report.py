@@ -16,9 +16,12 @@ plausible wrong one ends the investigation, so the uncapped path must say it doe
 
 import numpy as np
 
+from impurityModel.ed.basis_restrictions import ShellChanges
 from impurityModel.ed.greens_function import _report_max_unit_basis, _unit_basis_rows, get_Greens_function
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant
+from impurityModel.ed.options import Meshes
+from impurityModel.ed.thermal_states import ThermalStates
 
 # Six impurity orbitals, nearest-neighbour hopping: the Krylov space provably leaves the
 # single-determinant seed support, which is what makes the seed-vs-support distinction visible.
@@ -46,21 +49,12 @@ def _basis(cap):
 
 def _run(cap):
     get_Greens_function(
-        matsubara_mesh=None,
-        omega_mesh=np.linspace(-3.0, 3.0, 21),
-        psis=[ManyBodyState({SlaterDeterminant.from_bytes(GROUND): 1.0})],
-        es=[0.0],
-        tau=1.0,
-        basis=_basis(cap),
-        hOp=HOP,
-        delta=0.1,
-        blocks=BLOCKS,
-        verbose=False,
-        verbose_extra=False,
-        reort=None,
+        ThermalStates(
+            HOP, [ManyBodyState({SlaterDeterminant.from_bytes(GROUND): 1.0})], [0.0], 1.0, _basis(cap), occ_cutoff=1e-9
+        ),
+        Meshes(None, np.linspace(-3.0, 3.0, 21), 0.1),
+        BLOCKS,
         dN=3,
-        occ_cutoff=1e-9,
-        slaterWeightMin=0.0,
     )
 
 
@@ -218,18 +212,17 @@ def test_offdiag_driver_reports_its_one_transition_block(capsys):
     from impurityModel.ed.greens_function import calc_Greens_function_with_offdiag
 
     calc_Greens_function_with_offdiag(
-        HOP,
+        ThermalStates(
+            HOP,
+            [ManyBodyState({SlaterDeterminant.from_bytes(GROUND): 1.0})],
+            [0.0],
+            1.0,
+            _basis(NON_BINDING_CAP),
+            occ_cutoff=1e-9,
+        ),
         [ManyBodyOperator({((0, "a"),): 1.0}), ManyBodyOperator({((1, "a"),): 1.0})],
-        [ManyBodyState({SlaterDeterminant.from_bytes(GROUND): 1.0})],
-        [0.0],
-        _basis(NON_BINDING_CAP),
         0.1,
-        occ_cutoff=1e-9,
-        slaterWeightMin=0.0,
-        verbose=False,
-        dN_imp={0: (3, 3)},
-        dN_val={0: (0, 0)},
-        dN_con={0: (0, 0)},
+        ShellChanges({0: (3, 3)}, {0: (0, 0)}, {0: (0, 0)}),
         unit_report_label="XAS, core l=1 (Cartesian tensor)",
     )
     out = capsys.readouterr().out
@@ -241,21 +234,12 @@ def test_offdiag_driver_reports_its_one_transition_block(capsys):
 
 def _basis_cap_messages(cap):
     _, _, report = get_Greens_function(
-        matsubara_mesh=None,
-        omega_mesh=np.linspace(-3.0, 3.0, 21),
-        psis=[ManyBodyState({SlaterDeterminant.from_bytes(GROUND): 1.0})],
-        es=[0.0],
-        tau=1.0,
-        basis=_basis(cap),
-        hOp=HOP,
-        delta=0.1,
-        blocks=BLOCKS,
-        verbose=False,
-        verbose_extra=False,
-        reort=None,
+        ThermalStates(
+            HOP, [ManyBodyState({SlaterDeterminant.from_bytes(GROUND): 1.0})], [0.0], 1.0, _basis(cap), occ_cutoff=1e-9
+        ),
+        Meshes(None, np.linspace(-3.0, 3.0, 21), 0.1),
+        BLOCKS,
         dN=3,
-        occ_cutoff=1e-9,
-        slaterWeightMin=0.0,
     )
     return [d.message for d in report.diagnostics if d.name == "basis_cap"]
 
@@ -280,21 +264,18 @@ def test_the_excited_window_is_printed_once_per_distinct_window(capfd):
     on every colour root -- six identical copies per log on the NiO linked-chain run -- and is now -vv.
     """
     get_Greens_function(
-        matsubara_mesh=None,
-        omega_mesh=np.linspace(-3.0, 3.0, 21),
-        psis=[ManyBodyState({SlaterDeterminant.from_bytes(GROUND): 1.0})],
-        es=[0.0],
-        tau=1.0,
-        basis=_basis(NON_BINDING_CAP),
-        hOp=HOP,
-        delta=0.1,
-        blocks=[[0], [1], [2], [3]],
-        verbose=True,
-        verbose_extra=False,
-        reort=None,
+        ThermalStates(
+            HOP,
+            [ManyBodyState({SlaterDeterminant.from_bytes(GROUND): 1.0})],
+            [0.0],
+            1.0,
+            _basis(NON_BINDING_CAP),
+            verbose=True,
+            occ_cutoff=1e-9,
+        ),
+        Meshes(None, np.linspace(-3.0, 3.0, 21), 0.1),
+        [[0], [1], [2], [3]],
         dN=1,
-        occ_cutoff=1e-9,
-        slaterWeightMin=0.0,
     )
     out = capfd.readouterr().out
     assert out.count("Excited restrictions:") == 1, out
@@ -314,26 +295,19 @@ def test_offdiag_driver_hands_the_second_order_rule_and_its_window_to_the_growth
 
     monkeypatch.setattr(gf_engine, "block_Green", spy)
     omega = np.linspace(-3.0, 3.0, 13)
-    for extra in ({}, {"gf_pt2_tol": 1e-3, "eval_omega": omega}):
+    ground = [ManyBodyState({SlaterDeterminant.from_bytes(GROUND): 1.0})]
+    for pt2_tol, eval_omega in ((None, None), (1e-3, omega)):
         seen.clear()
         calc_Greens_function_with_offdiag(
-            HOP,
+            ThermalStates(HOP, ground, [0.0], 1.0, _basis(NON_BINDING_CAP), occ_cutoff=1e-9, gf_pt2_tol=pt2_tol),
             [ManyBodyOperator({((0, "a"),): 1.0}), ManyBodyOperator({((1, "a"),): 1.0})],
-            [ManyBodyState({SlaterDeterminant.from_bytes(GROUND): 1.0})],
-            [0.0],
-            _basis(NON_BINDING_CAP),
             0.1,
-            occ_cutoff=1e-9,
-            slaterWeightMin=0.0,
-            verbose=False,
-            dN_imp={0: (3, 3)},
-            dN_val={0: (0, 0)},
-            dN_con={0: (0, 0)},
-            **extra,
+            ShellChanges({0: (3, 3)}, {0: (0, 0)}, {0: (0, 0)}),
+            eval_omega=eval_omega,
         )
         assert seen
         pt2, meshes = seen[0]
-        if extra:
+        if pt2_tol:
             assert pt2 == 1e-3 and meshes is not None
             assert np.allclose(np.unique(np.asarray(meshes[0]).real), omega)
         else:

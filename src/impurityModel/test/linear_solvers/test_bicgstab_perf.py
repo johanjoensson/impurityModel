@@ -46,10 +46,12 @@ import numpy as np
 import pytest
 from mpi4py import MPI
 
+from impurityModel.ed.basis_restrictions import ShellChanges
 from impurityModel.ed.BiCGSTAB import block_bicgstab
 from impurityModel.ed.eigensolvers import Lowest
 from impurityModel.ed.greens_function import _build_excited_restrictions
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, OccupationWindow, applyOp, inner
+from impurityModel.ed.thermal_states import ThermalStates
 from impurityModel.test.support.bench_opts import bench_opt
 
 pytestmark = [
@@ -182,7 +184,7 @@ def gf_workload():
     psi0 = psis.to_states()[int(np.argmin(es))]
 
     excited_restrictions, excited_weighted = _build_excited_restrictions(
-        basis, h, [psi0], [e0], dN=DN, occ_cutoff=1e-12
+        ThermalStates(h, [psi0], [e0], 1.0, basis), ShellChanges.within(DN, basis.impurity_orbitals)
     )
     # Addition (c^dag) seeds, ranked by seed norm. The NiO d8 ground state fills one spin
     # channel of the d shell completely, so c^dag annihilates those orbitals outright and a

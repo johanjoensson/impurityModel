@@ -59,6 +59,7 @@ from impurityModel.ed.solver_basis import (  # noqa: F401
     prepare_solver_basis,
     solver_basis_for,
 )
+from impurityModel.ed.thermal_states import ThermalStates
 from impurityModel.ed.utils import V_DETAIL, V_RESULT, V_SUMMARY, Reporter
 
 #: Relative tolerance of the self-energy causality check when ``SolverOptions.sigma_causality_tol`` is unset: above
@@ -549,28 +550,28 @@ class _Calculation:
                 "slater_weight_min": problem.slater_weight_min,
             }
             finished = self.restart.units(m.member.total, settings)
-        gs_matsubara, gs_realaxis, gf_report = get_Greens_function(
-            matsubara_mesh=self.meshes.iw,
-            omega_mesh=self.meshes.w,
-            psis=m.states,
-            es=m.es,
-            tau=self.tau,
-            basis=basis,
-            hOp=problem.h,
-            delta=self.meshes.delta,
-            blocks=blocks,
-            verbose=report.verbosity >= 1,
-            verbose_extra=report.verbosity >= 2,
-            reort=None,  # off, except on a small frozen support (gf_convergence.GF_FULL_REORT_MAX), solved exactly
-            dN=options.dN,
+        states = ThermalStates(
+            problem.h,
+            m.states,
+            m.es,
+            self.tau,
+            basis,
             occ_cutoff=options.occ_cutoff,
-            slaterWeightMin=problem.slater_weight_min,
+            slater_weight_min=problem.slater_weight_min,
             gf_pt2_tol=solver.resolved_gf_pt2_tol,
-            gf_refine=refine,
+            verbose=report.verbosity >= 1,
+        )
+        gs_matsubara, gs_realaxis, gf_report = get_Greens_function(
+            states,
+            self.meshes,
+            blocks,
+            dN=options.dN,
             gf_tol=solver.gf_tol,
             gf_real_tol=solver.gf_real_tol,
+            gf_refine=refine,
             operator_families=lambda block: estimator.operator_families(block, self.sb),
             finished_units=finished,
+            verbose_extra=report.verbosity >= 2,
         )
         _report_phase_time(report, "Green's function", t_start)
         if gf_report is None:

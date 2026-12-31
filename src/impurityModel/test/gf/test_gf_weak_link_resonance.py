@@ -65,8 +65,7 @@ def test_a_spec_with_no_rounds_reports_the_peak_shifts_and_does_not_refine(model
     assert not checks  # no tables, no line
 
     def with_tables(*args):
-        spec = knobs(*args)
-        return {**spec, "options": {**spec["options"], "gf_refine": _shift_tables(aim, mesh)}}
+        return {**knobs(*args), "refine": _shift_tables(aim, mesh)}
 
     monkeypatch.setattr(harness, "_knobs", with_tables)
     cell = run_cell(aim, mesh, "lanczos-pruned", eta=0.2)

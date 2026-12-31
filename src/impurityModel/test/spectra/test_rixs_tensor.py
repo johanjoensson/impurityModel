@@ -24,6 +24,7 @@ from mpi4py import MPI
 from impurityModel.ed import polarization, rixs, spectra
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant, applyOp, inner
+from impurityModel.ed.thermal_states import ThermalStates
 from impurityModel.test.support.basis_rotation import impurity_eigenbasis, rotate_operator
 from impurityModel.test.support.gf_switches import set_gf_switches
 
@@ -128,24 +129,17 @@ def _tin_tout():
     return tin, tout
 
 
-def _run_rixs(op, psis, es, tin, tout, dets, **kw):
+def _run_rixs(op, psis, es, tin, tout, dets, gf_pt2_tol=None):
     return spectra.calc_map(
-        op,
+        ThermalStates(op, psis, es, TAU, _basis(dets), occ_cutoff=1e-6, gf_pt2_tol=gf_pt2_tol),
         tin,
         tout,
-        psis,
-        es,
-        tau=TAU,
-        wIns=WIN,
-        wLoss=WLOSS,
-        delta1=D1,
-        delta2=D2,
-        basis=_basis(dets),
-        verbose=False,
-        slaterWeightMin=0.0,
+        WIN,
+        WLOSS,
+        D1,
+        D2,
         l_core=1,
         l_valence=2,
-        **kw,
     )
 
 
@@ -215,24 +209,17 @@ def _dense_rixs_pol(op, tin_comp, tout_comp, epsIn, epsOut, es, vecs, states):
     return out / Z
 
 
-def _run_rixs_tensor(op, psis, es, tin, tout, dets, epsIn, epsOut, **kw):
+def _run_rixs_tensor(op, psis, es, tin, tout, dets, epsIn, epsOut, gf_pt2_tol=None):
     C = spectra.calc_tensor_map(
-        op,
+        ThermalStates(op, psis, es, TAU, _basis(dets), occ_cutoff=1e-6, gf_pt2_tol=gf_pt2_tol),
         tin,
         tout,
-        psis,
-        es,
-        tau=TAU,
-        wIns=WIN,
-        wLoss=WLOSS,
-        delta1=D1,
-        delta2=D2,
-        basis=_basis(dets),
-        verbose=False,
-        slaterWeightMin=0.0,
+        WIN,
+        WLOSS,
+        D1,
+        D2,
         l_core=1,
         l_valence=2,
-        **kw,
     )
     return polarization.contract_rixs_tensor(C, epsIn, epsOut)
 
@@ -319,19 +306,13 @@ def test_rixs_tensor_adaptive_matches_dense(monkeypatch):
 
     def run(adaptive_tol):
         C = spectra.calc_tensor_map(
-            op,
+            ThermalStates(op, psis, es, TAU, _basis(dets), occ_cutoff=1e-6),
             tin,
             tout,
-            psis,
-            es,
-            tau=TAU,
-            wIns=WIN_ADAPTIVE,
-            wLoss=WLOSS,
-            delta1=D1,
-            delta2=D2,
-            basis=_basis(dets),
-            verbose=False,
-            slaterWeightMin=0.0,
+            WIN_ADAPTIVE,
+            WLOSS,
+            D1,
+            D2,
             adaptive_wIn_tol=adaptive_tol,
             l_core=1,
             l_valence=2,
@@ -343,10 +324,9 @@ def test_rixs_tensor_adaptive_matches_dense(monkeypatch):
     solved_counts = []
     real_flat = rixs._rixs_map_flat
 
-    def counting_flat(*args, **kwargs):
-        # positional arg 5 is the wIn subset (hOp, in_ops, psis, Es, tau, wIns, ...)
-        solved_counts.append(len(args[5]))
-        return real_flat(*args, **kwargs)
+    def counting_flat(sweep, wIns):
+        solved_counts.append(len(wIns))
+        return real_flat(sweep, wIns)
 
     monkeypatch.setattr(rixs, "_rixs_map_flat", counting_flat)
     adaptive = run(1e-8)
@@ -364,25 +344,19 @@ def test_rixs_tensor_adaptive_short_grid_stays_dense(monkeypatch):
     solved_counts = []
     real_flat = rixs._rixs_map_flat
 
-    def counting_flat(*args, **kwargs):
-        solved_counts.append(len(args[5]))
-        return real_flat(*args, **kwargs)
+    def counting_flat(sweep, wIns):
+        solved_counts.append(len(wIns))
+        return real_flat(sweep, wIns)
 
     monkeypatch.setattr(rixs, "_rixs_map_flat", counting_flat)
     spectra.calc_tensor_map(
-        op,
+        ThermalStates(op, psis, es, TAU, _basis(dets), occ_cutoff=1e-6),
         tin,
         tout,
-        psis,
-        es,
-        tau=TAU,
-        wIns=WIN,
-        wLoss=WLOSS,
-        delta1=D1,
-        delta2=D2,
-        basis=_basis(dets),
-        verbose=False,
-        slaterWeightMin=0.0,
+        WIN,
+        WLOSS,
+        D1,
+        D2,
         adaptive_wIn_tol=1e-6,
         l_core=1,
         l_valence=2,
@@ -398,25 +372,19 @@ def test_rixs_tensor_adaptive_tolerance_enables_the_sampler(monkeypatch):
     solved_counts = []
     real_flat = rixs._rixs_map_flat
 
-    def counting_flat(*args, **kwargs):
-        solved_counts.append(len(args[5]))
-        return real_flat(*args, **kwargs)
+    def counting_flat(sweep, wIns):
+        solved_counts.append(len(wIns))
+        return real_flat(sweep, wIns)
 
     monkeypatch.setattr(rixs, "_rixs_map_flat", counting_flat)
     spectra.calc_tensor_map(
-        op,
+        ThermalStates(op, psis, es, TAU, _basis(dets), occ_cutoff=1e-6),
         tin,
         tout,
-        psis,
-        es,
-        tau=TAU,
-        wIns=WIN_ADAPTIVE,
-        wLoss=WLOSS,
-        delta1=D1,
-        delta2=D2,
-        basis=_basis(dets),
-        verbose=False,
-        slaterWeightMin=0.0,
+        WIN_ADAPTIVE,
+        WLOSS,
+        D1,
+        D2,
         l_core=1,
         l_valence=2,
         adaptive_wIn_tol=1e-8,
@@ -442,19 +410,13 @@ def test_rixs_tensor_adaptive_distributed_matches_dense():
             comm=comm,
         )
         C = spectra.calc_tensor_map(
-            op,
+            ThermalStates(op, psis, es, TAU, world_basis, occ_cutoff=1e-6),
             tin,
             tout,
-            psis,
-            es,
-            tau=TAU,
-            wIns=WIN_ADAPTIVE,
-            wLoss=WLOSS,
-            delta1=D1,
-            delta2=D2,
-            basis=world_basis,
-            verbose=False,
-            slaterWeightMin=0.0,
+            WIN_ADAPTIVE,
+            WLOSS,
+            D1,
+            D2,
             adaptive_wIn_tol=adaptive_tol,
             l_core=1,
             l_valence=2,
@@ -807,19 +769,13 @@ def test_rixs_tensor_distributed_krylov_recycler_matches_dense(monkeypatch):
         comm=comm,
     )
     C = spectra.calc_tensor_map(
-        op,
+        ThermalStates(op, psis, es, TAU, world_basis, occ_cutoff=1e-6),
         tin,
         tout,
-        psis,
-        es,
-        tau=TAU,
-        wIns=WIN,
-        wLoss=WLOSS,
-        delta1=D1,
-        delta2=D2,
-        basis=world_basis,
-        verbose=False,
-        slaterWeightMin=0.0,
+        WIN,
+        WLOSS,
+        D1,
+        D2,
         l_core=1,
         l_valence=2,
     )
@@ -853,19 +809,13 @@ def test_rixs_tensor_final_states_on_a_multirank_color_match_dense(monkeypatch):
     (ground,) = basis.redistribute_psis(ground)
     tin, tout = _tin_tout()
     C = spectra.calc_tensor_map(
-        op,
+        ThermalStates(op, [ground.to_states()[0]], [es[0]], TAU, basis, occ_cutoff=1e-6),
         tin,
         tout,
-        [ground.to_states()[0]],
-        [es[0]],
-        tau=TAU,
-        wIns=WIN[:1],
-        wLoss=WLOSS,
-        delta1=D1,
-        delta2=D2,
-        basis=basis,
-        verbose=False,
-        slaterWeightMin=0.0,
+        WIN[:1],
+        WLOSS,
+        D1,
+        D2,
         l_core=1,
         l_valence=2,
     )
@@ -928,19 +878,13 @@ def test_rixs_solver_counts_are_not_multiplied_by_the_ranks_per_color(monkeypatc
     (ground,) = basis.redistribute_psis(ground)
     tin, tout = _tin_tout()
     spectra.calc_map(
-        op,
+        ThermalStates(op, [ground.to_states()[0]], [es[0]], TAU, basis, occ_cutoff=1e-6),
         tin,
         tout,
-        [ground.to_states()[0]],
-        [es[0]],
-        tau=TAU,
-        wIns=WIN[:1],
-        wLoss=WLOSS,
-        delta1=D1,
-        delta2=D2,
-        basis=basis,
-        verbose=False,
-        slaterWeightMin=0.0,
+        WIN[:1],
+        WLOSS,
+        D1,
+        D2,
         l_core=1,
         l_valence=2,
     )
@@ -963,22 +907,15 @@ def test_rixs_windows_use_the_callers_occupation_cutoff(monkeypatch):
     psis, es, dets, _states, _vecs = _thermal_states(op, 2)
     tin, tout = _tin_tout()
     spectra.calc_map(
-        op,
+        ThermalStates(op, psis[:1], es[:1], TAU, _basis(dets), occ_cutoff=1e-12),
         tin,
         tout,
-        psis[:1],
-        es[:1],
-        tau=TAU,
-        wIns=WIN[:1],
-        wLoss=WLOSS,
-        delta1=D1,
-        delta2=D2,
-        basis=_basis(dets),
-        verbose=False,
-        slaterWeightMin=0.0,
+        WIN[:1],
+        WLOSS,
+        D1,
+        D2,
         l_core=1,
         l_valence=2,
-        occ_cutoff=1e-12,
     )
     assert seen == [1e-12], seen
 

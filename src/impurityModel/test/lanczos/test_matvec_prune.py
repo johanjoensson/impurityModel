@@ -14,6 +14,7 @@ import pytest
 from mpi4py import MPI
 
 from impurityModel.ed import spectra
+from impurityModel.ed.basis_restrictions import ShellChanges
 from impurityModel.ed.BiCGSTAB import _make_matmat, block_bicgstab
 from impurityModel.ed.BlockLanczosCore import apply_and_redistribute, block_apply, matvec_cut_after_sum
 from impurityModel.ed.gf_primitives import SupportPolicy
@@ -22,6 +23,7 @@ from impurityModel.ed.gf_units import enumerate_gf_units
 from impurityModel.ed.greens_function import calc_G
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import KeyFilter, ManyBodyOperator, ManyBodyState, SlaterDeterminant, applyOp, inner
+from impurityModel.ed.thermal_states import ThermalStates
 
 _multirank = pytest.mark.skipif(MPI.COMM_WORLD.size == 1, reason="needs input rows on more than one rank")
 
@@ -438,20 +440,11 @@ def _spectrum(comm, cutoff):
         (psi,) = basis.redistribute_psis(psi)
     window = {0: (2, 2)}
     return spectra.calc_spectra(
-        _siam_6(),
+        ThermalStates(_siam_6(), [psi], [e0], 0.01, basis, slater_weight_min=cutoff, occ_cutoff=1e-12),
         [_many_term_op()],
-        [psi],
-        [e0],
-        tau=0.01,
-        w=np.linspace(-8, 8, 81),
-        delta=0.3,
-        basis=basis,
-        slaterWeightMin=cutoff,
-        verbose=False,
-        occ_cutoff=1e-12,
-        dN_imp=window,
-        dN_val=window,
-        dN_con=window,
+        np.linspace(-8, 8, 81),
+        0.3,
+        ShellChanges(window, window, window),
     )
 
 

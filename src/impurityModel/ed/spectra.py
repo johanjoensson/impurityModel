@@ -9,8 +9,7 @@ from mpi4py import MPI
 
 # Local imports
 import impurityModel.ed.greens_function as gf
-from impurityModel.ed.average import ThermalEnsemble
-from impurityModel.ed.basis_restrictions import intersect_sector_window
+from impurityModel.ed.basis_restrictions import ShellChanges, intersect_sector_window
 from impurityModel.ed.basis_transcription import comm_support_filter
 from impurityModel.ed.gf_convergence import _gf_eval_meshes
 from impurityModel.ed.gf_engine import lanczos_unit_kernel, states_by_group
@@ -75,7 +74,7 @@ CARTESIAN = [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
 
 
 def _shell_windows(l_valence, l_core, *, imp, val, con, core_imp=(0, 0)):
-    """Build the ``dN_imp``/``dN_val``/``dN_con`` basis-expansion windows for one technique.
+    """How far each shell's occupation may move in the excited states of one technique (:class:`ShellChanges`).
 
     The windows say how far each shell's occupation may move while the excited basis is
     generated. They used to be written as ``{1: ..., 2: ...}`` at every call site, which made
@@ -94,7 +93,7 @@ def _shell_windows(l_valence, l_core, *, imp, val, con, core_imp=(0, 0)):
     dN_imp[l_valence] = imp
     dN_val[l_valence] = val
     dN_con[l_valence] = con
-    return dict(dN_imp=dN_imp, dN_val=dN_val, dN_con=dN_con)
+    return ShellChanges(dN_imp, dN_val, dN_con)
 
 
 def _sector_restrictions_per_top(hOp, tOps, psis, basis):
@@ -132,62 +131,35 @@ def _sector_restrictions_per_top(hOp, tOps, psis, basis):
 
 
 def calc_spectra(
-    hOp,
+    states,
     tOps,
-    psis,
-    es,
-    tau,
     w,
-    basis,
     delta,
-    slaterWeightMin,
-    verbose,
-    occ_cutoff,
-    dN_imp,
-    dN_val,
-    dN_con,
+    changes,
+    *,
     equivalence_groups=None,
     extra_meshes=None,
     seed_transform=None,
     unit_report_label=None,
-    gf_pt2_tol=None,
-    _unit_row_indices=None,
 ):
     """
-    Calculate the Green's function spectra for a list of transition operators.
+    The spectrum of every operator in ``tOps``: ``<T^dagger (w + i delta + E - H)^-1 T>``, thermally averaged.
 
-    Supports both single-process and distributed parallel calculations over MPI.
+    Collective on the communicator of the states' basis.
 
     Parameters
     ----------
-    hOp : ManyBodyOperator
-        The Hamiltonian operator.
+    states : ThermalStates
+        The eigenstates, their Hamiltonian and the accuracy.
     tOps : list of ManyBodyOperator
         List of transition operators.
-    psis : list of ManyBodyState
-        List of many-body eigenstates.
-    es : list of float
-        Total energies of the eigenstates.
-    tau : float
-        Temperature parameter for Boltzmann averaging.
     w : ndarray
         Real energy mesh points.
-    basis : Basis
-        The basis container.
     delta : float
-        Broadening/resolution parameter (distance from the real axis).
-    slaterWeightMin : float
-        Minimum weight of Slater determinants to retain in basis expansion.
-    verbose : bool
-        If True, prints progress and diagnostic messages.
-    occ_cutoff : float
-        Occupation cutoff for state pruning.
-    dN_imp : dict
-        Restrictions on particle number change in the impurity shell.
-    dN_val : dict
-        Restrictions on particle number change in the valence shell.
-    dN_con : dict
-        Restrictions on particle number change in the conduction shell.
+        Broadening/resolution parameter (distance from the real axis). The second-order growth rule scores the
+        determinants over ``w`` at this broadening.
+    changes : ShellChanges
+        How far the occupation of each shell and its baths may move in the excited states.
     equivalence_groups : list, optional
         One hashable label per transition operator. Operators sharing a label are guaranteed
         (by symmetry) to yield identical spectra, so the Lanczos is run for one representative
@@ -206,20 +178,6 @@ def calc_spectra(
         manifold). Must be linear in ``seed`` and collective-safe: it is invoked in the
         identical order on every rank, so it may perform collectives on ``basis.comm``.
         Incompatible with ``equivalence_groups``.
-    gf_pt2_tol : float, optional
-        The tolerance of the second-order growth rule (``SolverOptions.gf_pt2_tol``), which scores over the mesh ``w``
-        at broadening ``delta``. ``None``: off.
-    unit_report_label : str, optional
-        When given, the completed calculation prints the maximum excited basis size each
-        work unit reached -- one line per transition operator -- under a heading naming this
-        spectrum (:func:`greens_function._report_max_unit_basis`). ``None`` (the default)
-        prints nothing, which is what a caller that runs this function several times for one
-        result wants (the susceptibility driver calls it once per spin sector).
-    _unit_row_indices : list of int, optional
-        Internal. The caller's operator index for each entry of ``tOps``, used only to label
-        the report's rows. The ``equivalence_groups`` recursion below passes the original
-        indices of the representatives it kept, so a row names the operator the reader has
-        rather than a position in a symmetry-reduced list.
 
     Returns
     -------
@@ -229,69 +187,38 @@ def calc_spectra(
         ``extra_meshes`` is given). Only returned on root process rank 0; other ranks
         return an empty array (or a list of empty arrays).
     """
-    if equivalence_groups is not None:
+    meshes = [(w, delta), *(extra_meshes or [])]
+    if equivalence_groups is None:
+        spectra = _spectra_of(states, tOps, meshes, changes, seed_transform, unit_report_label, range(len(tOps)))
+    else:
         assert seed_transform is None, "seed_transform is incompatible with equivalence_groups"
-        # Compute one representative per equivalence class, then broadcast columns. Every rank
-        # takes the same reduced path (the recursion is collective), so MPI stays in lock-step.
-        first_index = {}
-        rep_order = []
+        # One operator per class is solved; the rows of the report keep the caller's operator index.
+        first = {}
         for i, label in enumerate(equivalence_groups):
-            if label not in first_index:
-                first_index[label] = i
-                rep_order.append(label)
-        reduced = calc_spectra(
-            hOp,
-            [tOps[first_index[label]] for label in rep_order],
-            psis,
-            es,
-            tau,
-            w,
-            basis,
-            delta,
-            slaterWeightMin,
-            verbose,
-            occ_cutoff,
-            dN_imp,
-            dN_val,
-            dN_con,
-            equivalence_groups=None,
-            extra_meshes=extra_meshes,
-            unit_report_label=unit_report_label,
-            gf_pt2_tol=gf_pt2_tol,
-            _unit_row_indices=[first_index[label] for label in rep_order],
-        )
-        reduced_list = reduced if extra_meshes is not None else [reduced]
-        if reduced_list[0].size == 0:  # non-root ranks return (a list of) empty arrays
-            return reduced
-        pos = {label: k for k, label in enumerate(rep_order)}
-        full_list = []
-        for reduced_mesh in reduced_list:
-            full = np.empty((reduced_mesh.shape[0], len(equivalence_groups)), dtype=complex)
-            for i, label in enumerate(equivalence_groups):
-                full[:, i] = reduced_mesh[:, pos[label]]
-            full_list.append(full)
-        return full_list if extra_meshes is not None else full_list[0]
+            first.setdefault(label, i)
+        solved = list(first.values())
+        spectra = _spectra_of(states, [tOps[i] for i in solved], meshes, changes, None, unit_report_label, solved)
+        if spectra[0].size:  # the other ranks hold empty arrays
+            column = {label: k for k, label in enumerate(first)}
+            spectra = [g[:, [column[label] for label in equivalence_groups]] for g in spectra]
+    return spectra[0] if extra_meshes is None else spectra
 
-    comm = basis.comm
+
+def _spectra_of(states, tOps, meshes, changes, seed_transform, unit_report_label, labels):
+    """:func:`calc_spectra` for operators that are all solved: one array per ``(mesh, delta)`` of ``meshes``.
+
+    The recurrences converge, and grow their bases, for the first mesh. ``labels[i]`` is what the report calls operator
+    ``i``."""
+    w, delta = meshes[0]
+    basis, comm = states.basis, states.comm
     # Conserved-charge sector confinement, one restriction per transition operator (computed
     # on the full communicator before any basis split, since it measures the ground states).
-    sector_restrictions = _sector_restrictions_per_top(hOp, tOps, psis, basis)
+    sector_restrictions = _sector_restrictions_per_top(states.hOp, tOps, states.psis, basis)
 
     # Shared excited-sector occupation window (identical for every operator); the per-operator
     # window intersects it with that operator's charge sector -- it can only tighten, never
     # loosen. Built on the full basis before the split, so every rank holds the identical list.
-    base_restrictions, weighted_restrictions = gf._build_excited_restrictions(
-        basis,
-        hOp,
-        psis,
-        es,
-        None,
-        occ_cutoff,
-        dN_imp=dN_imp,
-        dN_val=dN_val,
-        dN_con=dN_con,
-        slater_weight_min=slaterWeightMin,
-    )
+    base_restrictions, weighted_restrictions = gf._build_excited_restrictions(states, changes)
     if sector_restrictions is None:
         group_restrictions = [base_restrictions] * len(tOps)
     else:
@@ -306,10 +233,10 @@ def calc_spectra(
     op_groups = [([tOp], delta) for tOp in tOps]
     units, unit_seeds, unit_restrictions = gf.enumerate_gf_units(
         op_groups,
-        psis,
+        states.psis,
         group_restrictions,
         weighted_restrictions,
-        slaterWeightMin,
+        states.slater_weight_min,
         basis=basis,
     )
     if seed_transform is not None:
@@ -322,56 +249,50 @@ def calc_spectra(
     # Spectra always run without reorthogonalization.
     kernel = lanczos_unit_kernel(
         units,
-        hOp,
+        states.hOp,
         unit_restrictions,
         weighted_restrictions,
         reort=None,
-        slaterWeightMin=slaterWeightMin,
-        solver_verbose=verbose,
-        print_size=verbose,
-        pt2_tol=gf_pt2_tol,
-        eval_meshes_for=lambda unit: _gf_eval_meshes(None, w, 0, delta, [es[ei] for ei in unit.chunk]),
+        slaterWeightMin=states.slater_weight_min,
+        solver_verbose=states.verbose,
+        print_size=states.verbose,
+        pt2_tol=states.gf_pt2_tol,
+        eval_meshes_for=lambda unit: _gf_eval_meshes(None, w, 0, delta, [states.es[ei] for ei in unit.chunk]),
     )
 
     results = gf.run_units_distributed(
-        basis, unit_seeds, unit_weights, kernel, verbose=verbose, unit_windows=unit_restrictions, hOp=hOp
+        basis, unit_seeds, unit_weights, kernel, verbose=states.verbose, unit_windows=unit_restrictions, hOp=states.hOp
     )
     if results is None:  # non-root rank of a distributed run
-        empty = np.empty((0, 0), dtype=complex)
-        return [empty] * (1 + len(extra_meshes)) if extra_meshes is not None else empty
+        return [np.empty((0, 0), dtype=complex) for _ in meshes]
 
     # Reassemble per-(tOp, eigenstate) coefficients (unit.group_i indexes tOps), then evaluate the
     # thermal average on the frequency mesh -- on the root rank only, matching the self-energy
     # path and shrinking the gather payload to the Lanczos coefficients.
-    by_op = states_by_group(units, results, len(tOps), len(psis))
+    by_op = states_by_group(units, results, len(tOps), len(states.psis))
     # Largest excited basis per transition operator, over the eigenstate chunks feeding it;
     # within one unit the basis only grows, so its final size is that unit's maximum.
     max_basis: dict[int, tuple[Optional[int], bool]] = {}
     for unit, (_alphas, _betas, _r_slices, cap_stats, _conv) in zip(units, results):
         gf._merge_unit_basis(max_basis, unit.group_i, cap_stats["retained_size"], cap_stats["cap_hit"])
     if unit_report_label is not None:
-        # One row per transition operator, named by the CALLER's operator index: under
-        # `equivalence_groups` the recursion above reduced `tOps` to one representative per
-        # symmetry class, so `group_i` is a position in that reduced list and labelling rows
-        # with it would point a reader at the wrong orbital.
-        names = {i: f"operator {i if _unit_row_indices is None else _unit_row_indices[i]}" for i in max_basis}
+        # One row per transition operator, named by the CALLER's operator index.
+        names = {i: f"operator {labels[i]}" for i in max_basis}
         width = max((len(name) for name in names.values()), default=0)
         gf._report_max_unit_basis(
             f"Maximum excited basis size per unit -- {unit_report_label}",
             [(names[i].ljust(width), *max_basis[i]) for i in sorted(max_basis)],
         )
 
-    thermal = ThermalEnsemble(es, tau)
-    e0, Z = thermal.e0, thermal.Z
-    meshes = [(w, delta)] + list(extra_meshes or [])
-    gs_per_mesh = []
+    thermal = states.ensemble
+    spectra = []
     for mesh, mesh_delta in meshes:
-        gs_mesh = np.empty((len(mesh), len(tOps)), dtype=complex)
-        for i in range(len(tOps)):
-            G_tOp = gf.calc_thermally_averaged_G(*by_op[i], mesh, es, e0, tau, mesh_delta)
-            gs_mesh[:, i] = G_tOp[:, 0, 0] / Z
-        gs_per_mesh.append(gs_mesh)
-    return gs_per_mesh if extra_meshes is not None else gs_per_mesh[0]
+        columns = [
+            gf.calc_thermally_averaged_G(*coefficients, mesh, states.es, thermal.e0, states.tau, mesh_delta)[:, 0, 0]
+            for coefficients in by_op
+        ]
+        spectra.append(np.stack(columns, axis=1).astype(complex) / thermal.Z)
+    return spectra
 
 
 def _combine_component_ops(component_ops, coeffs):
@@ -382,7 +303,7 @@ def _combine_component_ops(component_ops, coeffs):
     )
 
 
-def _component_seed_moments(hOp, comp_ops, psis, es, tau, basis):
+def _component_seed_moments(states, comp_ops):
     r"""Thermal seed norms ``<seed|seed>`` and energies ``<seed|H|seed>`` per component.
 
     Used as the point-group-dedup safety net: symmetry predicts equal moments within a
@@ -392,17 +313,16 @@ def _component_seed_moments(hOp, comp_ops, psis, es, tau, basis):
     under MPI (the apply-local -> redistribute -> local-inner -> Allreduce pattern).
     """
     m = len(comp_ops)
-    comm = basis.comm
-    weights = ThermalEnsemble(es, tau).weights
+    basis, comm = states.basis, states.comm
     m0 = np.zeros(m)
     m1 = np.zeros(m)
     work = basis.clone(initial_basis=[], verbose=False, comm=comm)
-    for psi, wgt in zip(psis, weights):
+    for psi, wgt in zip(states.psis, states.ensemble.weights):
         seeds = [applyOp(op, psi) for op in comp_ops]
         # <seed_a|H|seed_a> reads H|seed_a> only on the seeds' supports: generate nothing else. The
         # filter is collective, built once per state on every rank.
         keep = comm_support_filter(seeds, comm if basis.is_distributed else None)
-        hseeds = [hOp.apply_block(s, 0, keep) for s in seeds]
+        hseeds = [states.hOp.apply_block(s, 0, keep) for s in seeds]
         work.clear()
         for s in seeds + hseeds:
             work.add_states(s.keys())
@@ -439,25 +359,7 @@ def _moments_consistent(m0, m1, group_of_column, tol=1e-6):
     return True
 
 
-def calc_spectra_tensor(
-    hOp,
-    component_ops,
-    psis,
-    es,
-    tau,
-    w,
-    basis,
-    delta,
-    slaterWeightMin,
-    verbose,
-    occ_cutoff,
-    dN_imp,
-    dN_val,
-    dN_con,
-    reduction=None,
-    unit_report_label=None,
-    gf_pt2_tol=None,
-):
+def calc_spectra_tensor(states, component_ops, w, delta, changes, *, reduction=None, unit_report_label=None):
     r"""One-body spectral tensor over Cartesian transition components (B2b).
 
     A dipole (or NIXS) transition operator is *linear* in the polarization,
@@ -481,8 +383,8 @@ def calc_spectra_tensor(
 
     Parameters
     ----------
-    hOp : ManyBodyOperator
-        The Hamiltonian.
+    states : ThermalStates
+        The eigenstates, their Hamiltonian and the accuracy.
     component_ops : list of ManyBodyOperator
         The Cartesian component transition operators (e.g. the 3 dipole components).
     reduction : ComponentReduction, optional
@@ -509,8 +411,7 @@ def calc_spectra_tensor(
     # each group (the ensemble is a complete symmetry multiplet). Otherwise fall back to full.
     if diagonalizable and len(rep_ops) < m:
         all_rot_ops = [_combine_component_ops(component_ops, Q[:, a]) for a in range(m)]
-        e0 = ThermalEnsemble(es, tau).e0
-        m0, m1 = _component_seed_moments(hOp, all_rot_ops, psis, es, tau, basis)
+        m0, m1 = _component_seed_moments(states, all_rot_ops)
         if not _moments_consistent(m0, m1, reduction.group_of_column):
             diagonalizable = False
             Q = np.eye(m, dtype=complex)
@@ -527,35 +428,25 @@ def calc_spectra_tensor(
     # the core orbitals are separately conserved) had every other component's seed pruned to
     # nothing, and its spectrum came back identically zero. Disagreement now falls back to the
     # occupation window, exactly as a component with no definite sector already did.
-    sectors = _sector_restrictions_per_top(hOp, rep_ops, psis, basis)
+    sectors = _sector_restrictions_per_top(states.hOp, rep_ops, states.psis, states.basis)
     shared = sectors is not None and sectors[0] is not None and all(s == sectors[0] for s in sectors)
     extra = sectors[0] if shared else None
 
-    comm = basis.comm
-    thermal = ThermalEnsemble(es, tau)
-    e0, Z = thermal.e0, thermal.Z
     alphas, betas, r = gf.calc_Greens_function_with_offdiag(
-        hOp,
+        states,
         rep_ops,
-        psis,
-        es,
-        basis,
         delta,
-        occ_cutoff=occ_cutoff,
-        slaterWeightMin=slaterWeightMin,
-        verbose=verbose,
-        dN_imp=dN_imp,
-        dN_val=dN_val,
-        dN_con=dN_con,
+        changes,
         extra_restrictions=extra,
         unit_report_label=unit_report_label,
-        gf_pt2_tol=gf_pt2_tol,
         eval_omega=w,
     )
-    if comm is not None and comm.rank != 0:
+    if not states.is_root:
         return np.empty((0, 0, 0), dtype=complex)
 
-    chi_red = gf.calc_thermally_averaged_G(alphas, betas, r, w, es, e0, tau, delta) / Z  # (n_w, r, r)
+    thermal = states.ensemble
+    # (n_w, r, r)
+    chi_red = gf.calc_thermally_averaged_G(alphas, betas, r, w, states.es, thermal.e0, states.tau, delta) / thermal.Z
 
     if diagonalizable:
         rep_diag = np.diagonal(chi_red, axis1=1, axis2=2)  # (n_w, r)

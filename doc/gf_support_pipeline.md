@@ -218,7 +218,7 @@ holds two clusters 120 Ry apart. If no other stop can be reached, the unit runs 
 
 `closed`, `stalled`, `frozen` and `frozen_small` end the growth pass, and the driver restarts from the seeds on the final `P`.
 A closed support also freezes (`SupportDecisions.freeze_closed`: frozen, not `cap_hit`), so a unit that does not
-prune continues frozen in the same pass. It is reported as `closed` (cap_info, `UnitRecord`): it holds every
+prune continues frozen in the same pass. It is reported as `closed` (`UnitReport`, `UnitRecord`): it holds every
 determinant `H` reaches. Closure is a replicated count of
 the `K` rows outside `P`.
 

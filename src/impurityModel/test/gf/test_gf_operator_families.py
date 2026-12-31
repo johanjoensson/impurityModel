@@ -17,8 +17,10 @@ from mpi4py import MPI
 from impurityModel.ed.greens_function import get_Greens_function, get_greens_function_moments, impurity_operator_family
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator
+from impurityModel.ed.options import Meshes
 from impurityModel.ed.sigma import get_hcorr_v_hbath, get_Sigma_moments
 from impurityModel.ed.sigma_estimators import ImprovedEstimator
+from impurityModel.ed.thermal_states import ThermalStates
 from impurityModel.test.support.gf_branch_oracle import LehmannOracle, cached_oracle, distribute, two_orbital_model
 
 TAU = 0.3
@@ -45,21 +47,9 @@ def run_gf(comm, families, *, model=1):
     psis = distribute(basis, oracle.psis(idx))
     with contextlib.redirect_stdout(io.StringIO()):
         gs_iw, gs_w, report = get_Greens_function(
-            matsubara_mesh=IW,
-            omega_mesh=W,
-            psis=psis,
-            es=list(es),
-            tau=TAU,
-            basis=basis,
-            hOp=hOp,
-            delta=DELTA,
-            blocks=blocks,
-            verbose=False,
-            verbose_extra=False,
-            reort=None,
-            dN=None,
-            occ_cutoff=1e-12,
-            slaterWeightMin=0.0,
+            ThermalStates(hOp, psis, list(es), TAU, basis, occ_cutoff=1e-12),
+            Meshes(IW, W, DELTA),
+            blocks,
             operator_families=families,
         )
     return oracle, idx, blocks, gs_iw, gs_w, report
@@ -173,21 +163,9 @@ def _run_improved(comm, u, iw, w=None, *, taken_out=1.0):
     solver_basis = types.SimpleNamespace(h_int=h_int)
     with contextlib.redirect_stdout(io.StringIO()):
         gs_iw, gs_w, report = get_Greens_function(
-            matsubara_mesh=iw,
-            omega_mesh=w,
-            psis=psis,
-            es=list(es),
-            tau=TAU,
-            basis=basis,
-            hOp=hOp,
-            delta=DELTA,
-            blocks=blocks,
-            verbose=False,
-            verbose_extra=False,
-            reort=None,
-            dN=None,
-            occ_cutoff=1e-12,
-            slaterWeightMin=0.0,
+            ThermalStates(hOp, psis, list(es), TAU, basis, occ_cutoff=1e-12),
+            Meshes(iw, w, DELTA),
+            blocks,
             operator_families=lambda block: estimator.operator_families(block, solver_basis),
         )
     families = [estimator.operator_families(block, solver_basis)[1] for block in blocks]

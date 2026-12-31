@@ -1,14 +1,15 @@
 import math
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Optional
 
 import numpy as np
 from mpi4py import MPI
 
 from impurityModel.ed import gf_diagnostics as _gfd
-from impurityModel.ed.average import ThermalEnsemble, thermal_average_scale_indep
+from impurityModel.ed.average import thermal_average_scale_indep
 from impurityModel.ed.basis_restrictions import (
+    ShellChanges,
     build_excited_restrictions,
     floor_weighted_restrictions,
     format_chain_zones,
@@ -59,10 +60,11 @@ from impurityModel.ed.gf_units import (
     run_units_distributed,
     unit_cost_weights,
 )
-from impurityModel.ed.manybody_basis import Basis
-from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, inner_multi
+from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, inner_multi
+from impurityModel.ed.options import Meshes
 from impurityModel.ed.solver_trace import note as _trace_note
 from impurityModel.ed.symmetries import widen_weighted_restrictions
+from impurityModel.ed.thermal_states import ThermalStates
 
 
 def build_full_greens_function(block_gf, block_structure: BlockStructure):
@@ -390,9 +392,11 @@ class GFPlan:
     ``widths[block_i]`` describe the operator groups; ``axis_tols`` are the resolved ``(Matsubara, real)``
     convergence tolerances."""
 
+    states: ThermalStates
+    meshes: Meshes
+    blocks: list
     axis_tols: tuple
     excited_weighted_restrictions: object
-    n_psis: int
     units: list
     unit_seeds: list
     unit_restrictions: list
@@ -400,50 +404,37 @@ class GFPlan:
     group_meta: list
     op_groups: list
     widths: list
-    slater_weight_min: float = 0.0
 
 
 def _gf_lanczos_plan(
-    psis,
-    es,
-    basis,
-    hOp,
-    delta,
-    blocks,
-    verbose,
-    dN,
-    occ_cutoff,
-    slaterWeightMin,
-    gf_tol,
-    gf_real_tol,
-    operator_families,
-    verbose_extra=False,
+    states, meshes, blocks, dN, gf_tol=None, gf_real_tol=None, operator_families=None, verbose_extra=False
 ):
     """Validate the options, build the excited-sector windows and enumerate the work units. Collective.
 
-    At ``verbose`` the chain windows print as one line; ``verbose_extra`` adds one line per chain."""
+    At ``states.verbose`` the chain windows print as one line; ``verbose_extra`` adds one line per chain."""
+    basis, verbose = states.basis, states.verbose and states.is_root
     # Resolved (and validated) here, before any collective, so a bad value fails on every rank at once.
-    axis_tols = _gf_axis_tols(slaterWeightMin, gf_tol, gf_real_tol)
+    axis_tols = _gf_axis_tols(states.slater_weight_min, gf_tol, gf_real_tol)
     # Excited-sector restrictions are independent of the orbital block and of the spectral side
     # (the dN occupation window is symmetric and spans all impurity orbitals), so build them once
     # on the full basis instead of per block.
     chain_zones: list = []
+    changes = ShellChanges.within(dN, basis.impurity_orbitals)
     excited_restrictions, excited_weighted_restrictions = _build_excited_restrictions(
-        basis, hOp, psis, es, dN, occ_cutoff, slater_weight_min=slaterWeightMin, zones_out=chain_zones
+        states, changes, zones_out=chain_zones
     )
-    if verbose and basis.chain_restrict and (basis.comm is None or basis.comm.rank == 0):
+    if verbose and basis.chain_restrict:
         # Which sites carry which window (the occupation windows below are just their union): the same text a
         # comparison of two cutoffs or two iterations reads.
         print(format_chain_zones(chain_zones, verbose=verbose_extra), flush=True)
     # The per-unit kernels print the restrictions only when they exist, so an unrestricted run
     # would otherwise be silent -- indistinguishable from restrictions lost somewhere.
-    if verbose and (basis.comm is None or basis.comm.rank == 0):
+    if verbose:
         if excited_restrictions is None:
             reason = " (dN unset: no occupation window)" if dN is None else ""
             print(f"Excited restrictions: none{reason}", flush=True)
         if excited_weighted_restrictions is None:
             print("Weight restrictions: none", flush=True)
-    n_psis = len(psis)
 
     # Per-state excited windows (see _gf_per_state_restrict). Built on the full basis before the
     # split, from globally-reduced density matrices, so every rank holds the identical list and can
@@ -451,10 +442,8 @@ def _gf_lanczos_plan(
     # classification is not state-dependent (chain_restrict off, or a directly-hybridizing shell).
     if _gf_per_state_restrict(basis.chain_restrict):
         per_state_restrictions = [
-            _build_excited_restrictions(
-                basis, hOp, [psis[ei]], [es[ei]], dN, occ_cutoff, slater_weight_min=slaterWeightMin
-            )[0]
-            for ei in range(n_psis)
+            _build_excited_restrictions(replace(states, psis=[psi], es=[e]), changes)[0]
+            for psi, e in zip(states.psis, states.es)
         ]
     else:
         per_state_restrictions = None
@@ -467,7 +456,7 @@ def _gf_lanczos_plan(
     # production case).
     if operator_families is None:
         operator_families = impurity_operator_family
-    SIDE_DELTAS = (delta, -delta)  # 0 = addition (IPS), 1 = removal (PS)
+    SIDE_DELTAS = (meshes.delta, -meshes.delta)  # 0 = addition (IPS), 1 = removal (PS)
     op_groups = []
     group_meta = []  # (block_i, side_i) per operator group
     widths = []  # G width per block: the family's operator count
@@ -484,32 +473,33 @@ def _gf_lanczos_plan(
             group_meta.append((block_i, side_i))
     units, unit_seeds, unit_restrictions = enumerate_gf_units(
         op_groups,
-        psis,
+        states.psis,
         [excited_restrictions] * len(op_groups),
         excited_weighted_restrictions,
-        slaterWeightMin,
+        states.slater_weight_min,
         per_state_restrictions,
         basis=basis,
     )
     unit_weights = unit_cost_weights(unit_seeds, basis.comm)
-    if verbose and (basis.comm is None or basis.comm.rank == 0):
+    if verbose:
         # Once per distinct window, on the world root. The per-unit dump (now -vv) printed the same
         # restrictions for every unit on every colour root: six copies per log on the NiO run.
         for window in distinct_windows(unit_restrictions):
             print_excited_windows(window, None)
         print_excited_windows(None, excited_weighted_restrictions)
     return GFPlan(
-        axis_tols,
-        excited_weighted_restrictions,
-        n_psis,
-        units,
-        unit_seeds,
-        unit_restrictions,
-        unit_weights,
-        group_meta,
-        op_groups,
-        widths,
-        slaterWeightMin,
+        states=states,
+        meshes=meshes,
+        blocks=blocks,
+        axis_tols=axis_tols,
+        excited_weighted_restrictions=excited_weighted_restrictions,
+        units=units,
+        unit_seeds=unit_seeds,
+        unit_restrictions=unit_restrictions,
+        unit_weights=unit_weights,
+        group_meta=group_meta,
+        op_groups=op_groups,
+        widths=widths,
     )
 
 
@@ -527,37 +517,18 @@ def _describe_units(plan):
     ]
 
 
-def _gf_solve_units(
-    plan,
-    basis,
-    hOp,
-    matsubara_mesh,
-    omega_mesh,
-    es,
-    delta,
-    reort,
-    slaterWeightMin,
-    verbose_extra,
-    subset=None,
-    gf_pt2_tol=None,
-    gf_refine=None,
-    finished=None,
-):
+def _gf_solve_units(plan, *, subset=None, reort=None, refine=None, finished=None, verbose_extra=False):
     """Run the plan's Lanczos work units through the distribution engine; the gathered per-unit results on
     the root rank, ``None`` elsewhere. ``subset`` (global unit indices, replicated) runs only those units;
     the results are then positional over the subset, in its order. ``finished(unit, result, cut_short)`` is called on
     one rank for each unit (global index) as soon as it is done; ``cut_short``: the determinant cap or the memory
     limit stopped it. Collective."""
+    states, meshes, group_meta = plan.states, plan.meshes, plan.group_meta
     units, unit_seeds, unit_restrictions, unit_weights = (
         plan.units,
         plan.unit_seeds,
         plan.unit_restrictions,
         plan.unit_weights,
-    )
-    group_meta, axis_tols, excited_weighted_restrictions = (
-        plan.group_meta,
-        plan.axis_tols,
-        plan.excited_weighted_restrictions,
     )
     if subset is not None:
         units = [units[u] for u in subset]
@@ -571,34 +542,34 @@ def _gf_solve_units(
         # monitor resolves the real-axis resolvent at broadening `delta` even for a Matsubara-only
         # self-energy, which costs 3.6-4.1x the blocks such a run needs.
         return _gf_eval_meshes(
-            matsubara_mesh,
-            omega_mesh,
+            meshes.iw,
+            meshes.w,
             group_meta[unit.group_i][1],
-            delta,
-            [es[ei] for ei in unit.chunk],
-            axis_tols=axis_tols,
+            meshes.delta,
+            [states.es[ei] for ei in unit.chunk],
+            axis_tols=plan.axis_tols,
         )
 
     def refine_for(unit):
-        if gf_refine is None:
-            return gf_refine
+        if refine is None:
+            return None
         block_i, side_i = group_meta[unit.group_i]
-        return unit_refine_spec(gf_refine, block_i, side_i, [es[ei] for ei in unit.chunk])
+        return unit_refine_spec(refine, block_i, side_i, [states.es[ei] for ei in unit.chunk])
 
     kernel = lanczos_unit_kernel(
         units,
-        hOp,
+        states.hOp,
         unit_restrictions,
-        excited_weighted_restrictions,
+        plan.excited_weighted_restrictions,
         reort=reort,
-        slaterWeightMin=slaterWeightMin,
+        slaterWeightMin=states.slater_weight_min,
         solver_verbose=verbose_extra,
         print_windows=verbose_extra,
         print_size=verbose_extra,
         eval_meshes_for=eval_meshes_for,
         refine_for=refine_for,
-        pt2_tol=gf_pt2_tol,
-        refine=gf_refine,
+        pt2_tol=states.gf_pt2_tol,
+        refine=refine,
         unit_ids=None if subset is None else list(subset),
     )
 
@@ -612,16 +583,15 @@ def _gf_solve_units(
 
     # This unit-level dump belongs at -vv (verbose_extra): the roots/per-color summary is
     # detail beyond the -v per-block roll-up the caller already prints.
-    results = run_units_distributed(
-        basis,
+    return run_units_distributed(
+        states.basis,
         unit_seeds,
         unit_weights,
         solve_unit,
         verbose=verbose_extra,
         unit_windows=unit_restrictions,
-        hOp=hOp,
+        hOp=states.hOp,
     )
-    return results
 
 
 def _merge_unit_convergence(cstats, conv_stats):
@@ -648,205 +618,188 @@ def _merge_unit_convergence(cstats, conv_stats):
     cstats["n_blocks"] = max(cstats["n_blocks"], conv_stats.get("n_blocks", 0))
 
 
-def _gf_assemble(plan, results, blocks, matsubara_mesh, omega_mesh, es, tau, delta):
+def _account_units(plan, results):
+    """What the units of one calculation came to: ``(records, tallies, max_basis)``.
+
+    ``records`` holds a :class:`~impurityModel.ed.gf_diagnostics.UnitRecord` per unit. ``tallies[block]`` is the worst
+    over the block's units (every side and eigenstate): any unit that stopped at the cap marks the block, with the
+    smallest such size, and it converged only if every unit did, by the solver's own verdict. ``max_basis[(block,
+    side)]`` is the largest basis of any unit."""
+    thermal = plan.states.ensemble
+    e_gap, boltzmann = thermal.energies - thermal.e0, thermal.probabilities
+    records, max_basis = [], {}
+    tallies: dict[int, _BlockTally] = {}
+    for unit_i, (unit, (_alphas, _betas, r_slices, cap_stats, conv_stats)) in enumerate(zip(plan.units, results)):
+        block_i, side_i = plan.group_meta[unit.group_i]
+        record = _gfd.UnitRecord(
+            unit=unit_i,
+            block=int(block_i),
+            side=_UNIT_SIDE_NAMES[side_i],
+            states=tuple(int(i) for i in unit.chunk),
+            e_minus_e0=tuple(float(e_gap[i]) for i in unit.chunk),
+            boltzmann=tuple(float(boltzmann[i]) for i in unit.chunk),
+            seed_weight=float(math.fsum(float(np.linalg.norm(np.asarray(r))) ** 2 for r in r_slices)),
+            retained=cap_stats.get("retained_size"),
+            n_blocks=conv_stats.get("n_blocks"),
+            cap_hit=bool(cap_stats.get("cap_hit", False)),
+            memory_frozen=bool(cap_stats.get("memory_frozen", False)),
+            closed=bool(cap_stats.get("closed", False)),
+            seeds=cap_stats.get("seed_size"),
+            converged=bool(conv_stats.get("converged", True)),
+        )
+        records.append(record)
+        _merge_unit_basis(max_basis, (block_i, side_i), record.retained, record.cap_hit)
+        # Root-side record of every unit (the kernel's own `gf_unit_memory` note is emitted per
+        # color, so a traced rank 0 sees only its own color's units there).
+        _trace_note(
+            "gf_unit_basis",
+            method="lanczos",
+            block=record.block,
+            side=int(side_i),
+            retained_size=record.retained,
+            seed_size=record.seeds,
+            cap_hit=record.cap_hit,
+            n_blocks=record.n_blocks,
+        )
+        tally = tallies.setdefault(block_i, _BlockTally(cap_stats["cap"], conv_stats.get("tol", np.nan)))
+        tally.add(record, cap_stats["cap"], conv_stats)
+    return records, tallies, max_basis
+
+
+class _BlockTally:
+    """How the units of one block ended, taken together."""
+
+    def __init__(self, cap, tol):
+        self.cap = cap
+        self.cap_hit = self.seed_frozen = self.memory_frozen = False
+        #: The smallest basis that the cap stopped.
+        self.retained_size = None
+        self.convergence = {"converged": True, "d_g": 0.0, "n_blocks": 0, "tol": tol}
+
+    def add(self, record, cap, conv_stats):
+        if record.seeds is not None and np.isfinite(cap) and record.seeds >= cap:
+            self.seed_frozen = True
+        self.memory_frozen |= record.memory_frozen
+        if record.cap_hit:
+            self.cap_hit, self.cap = True, cap
+            if record.retained is not None:
+                self.retained_size = min(record.retained, self.retained_size or record.retained)
+        _merge_unit_convergence(self.convergence, conv_stats)
+
+    def checks(self):
+        """The report's rows on the basis size and on the convergence of the recurrences."""
+        c = self.convergence
+        return [
+            _gfd.check_basis_truncation(
+                self.cap_hit,
+                self.retained_size,
+                self.cap,
+                seed_frozen=self.seed_frozen,
+                memory_frozen=self.memory_frozen,
+            ),
+            _gfd.check_lanczos_convergence(c["converged"], c["d_g"], c["n_blocks"], c["tol"], status=c.get("status")),
+        ]
+
+
+def _gf_assemble(plan, results):
     """Reassemble the per-unit results into the thermally averaged ``G`` per block and its diagnostics report.
 
     ``results`` is the full gathered list in global unit order (``None`` off the root rank, where the three
     return values are ``None``). Prints the maximum-excited-basis table."""
-    units, group_meta, widths, axis_tols, n_psis = plan.units, plan.group_meta, plan.widths, plan.axis_tols, plan.n_psis
+    if results is None:
+        return None, None, None
+    assert isinstance(results, list)  # the calculation passes no reduce_fn, so results is the gathered list
+    states, meshes, blocks = plan.states, plan.meshes, plan.blocks
+    records, tallies, max_basis = _account_units(plan, results)
+    # coefficients[(block, side)] = (alphas, betas, r), each a list by eigenstate; r[ei] is that eigenstate's
+    # seed-projection matrix.
+    by_group = states_by_group(plan.units, results, len(plan.group_meta), len(states.psis))
+    coefficients = dict(zip(plan.group_meta, by_group))
+    thermal = states.ensemble
 
-    gs_matsubara = gs_realaxis = report = None
-    if results is not None:
-        assert isinstance(results, list)  # this call passes no reduce_fn, so results is the gathered list
-        # Reassemble the per-unit results (global unit order) into per-(block, side)
-        # eigenstate-indexed coefficient lists. acc[(block_i, side_i)] = (alphas_list, betas_list,
-        # r_list) indexed by eigenstate; r_list[ei] is that eigenstate's seed-projection matrix.
-        acc = dict(zip(group_meta, states_by_group(units, results, len(group_meta), n_psis)))
-        # Worst-case cap state per block over all its (side, eigenstate) solves: any
-        # frozen solve marks the block; retained_size is the smallest frozen size.
-        cap_acc: dict[int, dict] = {}
-        # Worst-case convergence verdict per block, over all its (side, eigenstate) solves --
-        # the solver's own runtime verdict (see block_Green's `info`),
-        # not a post-hoc recompute: a block reports converged only if every unit feeding it did,
-        # and d_g/n_blocks take the worst (max) over those units.
-        conv_acc: dict[int, dict] = {}
-        # Largest excited basis per (block, spectral side) work unit, over the eigenstate
-        # chunks feeding it. Separate from `cap_acc`, which takes
-        # the *smallest* frozen size and only of the units that actually hit the cap.
-        max_basis: dict[tuple[int, int], tuple[Optional[int], bool]] = {}
-        records: list[_gfd.UnitRecord] = []
-        e_gap = np.real(np.asarray(es, dtype=complex)) - float(np.min(np.real(np.asarray(es, dtype=complex))))
-        boltzmann = np.exp(-e_gap / tau) / float(np.sum(np.exp(-e_gap / tau)))
-        for unit_i, (unit, (_alphas, _betas, r_slices, cap_stats, conv_stats)) in enumerate(zip(units, results)):
-            block_i, unit_side_i = group_meta[unit.group_i]
-            records.append(
-                _gfd.UnitRecord(
-                    unit=unit_i,
-                    block=int(block_i),
-                    side=_UNIT_SIDE_NAMES[unit_side_i],
-                    states=tuple(int(i) for i in unit.chunk),
-                    e_minus_e0=tuple(float(e_gap[i]) for i in unit.chunk),
-                    boltzmann=tuple(float(boltzmann[i]) for i in unit.chunk),
-                    seed_weight=float(math.fsum(float(np.linalg.norm(np.asarray(r))) ** 2 for r in r_slices)),
-                    retained=cap_stats.get("retained_size"),
-                    n_blocks=conv_stats.get("n_blocks"),
-                    cap_hit=bool(cap_stats.get("cap_hit", False)),
-                    memory_frozen=bool(cap_stats.get("memory_frozen", False)),
-                    closed=bool(cap_stats.get("closed", False)),
-                    seeds=cap_stats.get("seed_size"),
-                    converged=bool(conv_stats.get("converged", True)),
-                )
-            )
-            _merge_unit_basis(max_basis, (block_i, unit_side_i), cap_stats.get("retained_size"), cap_stats["cap_hit"])
-            # Root-side record of every unit (the kernel's own `gf_unit_memory` note is emitted per
-            # color, so a traced rank 0 sees only its own color's units there).
-            _trace_note(
-                "gf_unit_basis",
-                method="lanczos",
-                block=int(block_i),
-                side=int(unit_side_i),
-                retained_size=cap_stats.get("retained_size"),
-                seed_size=cap_stats.get("seed_size"),
-                cap_hit=bool(cap_stats["cap_hit"]),
-                n_blocks=conv_stats.get("n_blocks"),
-            )
-            stats = cap_acc.setdefault(block_i, {"cap_hit": False, "retained_size": None, "cap": cap_stats["cap"]})
-            seed_size = cap_stats.get("seed_size")
-            if seed_size is not None and np.isfinite(cap_stats["cap"]) and seed_size >= cap_stats["cap"]:
-                stats["seed_frozen"] = True
-            if cap_stats.get("memory_frozen"):
-                stats["memory_frozen"] = True
-            if cap_stats["cap_hit"]:
-                stats["cap_hit"] = True
-                stats["cap"] = cap_stats["cap"]
-                retained = cap_stats.get("retained_size")
-                if retained is not None and (stats["retained_size"] is None or retained < stats["retained_size"]):
-                    stats["retained_size"] = retained
-            cstats = conv_acc.setdefault(
-                block_i,
-                {
-                    "converged": True,
-                    "d_g": 0.0,
-                    "n_blocks": 0,
-                    "tol": conv_stats.get("tol", np.nan),
-                },
-            )
-            _merge_unit_convergence(cstats, conv_stats)
+    def average(side, z, delta):
+        return calc_thermally_averaged_G(*side, z, states.es, thermal.e0, states.tau, delta)
 
-        thermal = ThermalEnsemble(es, tau)
-        e0, Z = thermal.e0, thermal.Z
-        gs_matsubara = (
-            [np.empty((len(matsubara_mesh), n, n), dtype=complex) for n in widths]
-            if matsubara_mesh is not None
-            else None
-        )
-        gs_realaxis = (
-            [np.empty((len(omega_mesh), n, n), dtype=complex) for n in widths] if omega_mesh is not None else None
-        )
-        report = _gfd.DiagnosticReport()
-        for block_i, block in enumerate(blocks):
-            a_add, b_add, r_add = acc[(block_i, 0)]
-            a_rem, b_rem, r_rem = acc[(block_i, 1)]
-            if matsubara_mesh is not None:
-                G_IPS = calc_thermally_averaged_G(a_add, b_add, r_add, matsubara_mesh, es, e0, tau, 0)
-                G_PS = calc_thermally_averaged_G(a_rem, b_rem, r_rem, -matsubara_mesh, es, e0, tau, 0)
-                gs_matsubara[block_i][:] = combine_sides(G_IPS, G_PS, Z)
-            G_IPS_real = G_PS_real = combined_real = None
-            if omega_mesh is not None:
-                G_IPS_real = calc_thermally_averaged_G(a_add, b_add, r_add, omega_mesh, es, e0, tau, delta)
-                G_PS_real = calc_thermally_averaged_G(a_rem, b_rem, r_rem, -omega_mesh, es, e0, tau, -delta)
-                combined_real = combine_sides(G_IPS_real, G_PS_real, Z)
-                gs_realaxis[block_i][:] = combined_real
+    gs_matsubara = None if meshes.iw is None else []
+    gs_realaxis = None if meshes.w is None else []
+    report = _gfd.DiagnosticReport()
+    for block_i, block in enumerate(blocks):
+        add, rem = coefficients[(block_i, 0)], coefficients[(block_i, 1)]
+        if meshes.iw is not None:
+            gs_matsubara.append(combine_sides(average(add, meshes.iw, 0), average(rem, -meshes.iw, 0), thermal.Z))
+        real = None
+        if meshes.w is not None:
+            real = average(add, meshes.w, meshes.delta), average(rem, -meshes.w, -meshes.delta)
+            gs_realaxis.append(combine_sides(*real, thermal.Z))
+        report.weights.append(_gfd.total_weight(add[2], rem[2], states.es, thermal.e0, states.tau))
+        diags = _block_checks(plan, block, add, rem, tallies[block_i])
+        if real is not None:
+            diags += _real_axis_checks(plan, block, add, rem, *real, gs_realaxis[block_i])
+        report.extend(str(block), diags)
+    report.units = records
+    # A unit that stopped on the memory limit says so in words: its size is what fitted, not what it wanted.
+    memory_notes = {
+        (rec.block, _UNIT_SIDE_NAMES.index(rec.side)): "stopped at the memory limit"
+        for rec in records
+        if rec.memory_frozen
+    }
+    _report_max_unit_basis("Maximum excited basis size per unit", _unit_basis_rows(blocks, max_basis, memory_notes))
+    return gs_matsubara, gs_realaxis, report
 
-            # --- per-block convergence / consistency diagnostics ---------------------------
-            diags = []
-            block_cap = cap_acc.get(block_i)
-            if block_cap is not None:
-                diags.append(
-                    _gfd.check_basis_truncation(
-                        block_cap["cap_hit"],
-                        block_cap["retained_size"],
-                        block_cap["cap"],
-                        seed_frozen=block_cap.get("seed_frozen", False),
-                        memory_frozen=block_cap.get("memory_frozen", False),
-                    )
-                )
-            report.weights.append(_gfd.total_weight(r_add, r_rem, es, e0, tau))
-            # The sum rule holds for the plain c/c^dag part of a family: its leading len(block) columns.
-            n_c = len(block)
-            if widths[block_i] != n_c:
-                r_add, r_rem = ([r[:, :n_c] for r in rs] for rs in (r_add, r_rem))
-            diags.insert(0, _gfd.check_spectral_sum_rule(r_add, r_rem, n_c))
-            lanczos_tol = min(axis_tols)
-            # The solver's own runtime verdict (block_Green's
-            # `converged_fn`, tested on the caller's actual eval_meshes) -- not a recompute.
-            conv_stats = conv_acc.get(block_i, {"converged": True, "d_g": 0.0, "n_blocks": 0, "tol": lanczos_tol})
-            diags.append(
-                _gfd.check_lanczos_convergence(
-                    conv_stats["converged"],
-                    conv_stats["d_g"],
-                    conv_stats["n_blocks"],
-                    conv_stats["tol"],
-                    status=conv_stats.get("status"),
-                )
-            )
-            # Complementary, band-wide measure: convergence of the *whole* resolved Ritz
-            # band, not just the caller's evaluation mesh -- signals spectral weight the
-            # solver never had to (and didn't) resolve, e.g. outside the omega window.
-            # A real-axis band measure, so it is judged at the real-axis tolerance.
-            band_tol = axis_tols[1]
-            conv_add = _lanczos_convergence_summary(a_add, b_add, delta, tol=band_tol)
-            conv_rem = _lanczos_convergence_summary(a_rem, b_rem, -delta, tol=band_tol)
-            band_value = max(conv_add[1], conv_rem[1])
-            diags.append(_gfd.check_lanczos_band_resolution(band_value, band_tol))
-            if G_IPS_real is not None:
-                diags.append(_gfd.check_mesh_density(omega_mesh, delta))
-                diags.append(
-                    _gfd.check_integrated_weight(G_IPS_real, r_add, es, e0, tau, omega_mesh, "add", delta=delta)
-                )
-                diags.append(
-                    _gfd.check_integrated_weight(G_PS_real, r_rem, es, e0, tau, -omega_mesh, "rem", delta=delta)
-                )
-                diags.append(_gfd.check_causality(combined_real, "G"))
-            report.extend(str(block), diags)
 
-        report.units = records
-        # A unit that stopped on the memory limit says so in words: its size is what fitted, not what it wanted.
-        memory_notes = {
-            (rec.block, _UNIT_SIDE_NAMES.index(rec.side)): "stopped at the memory limit"
-            for rec in records
-            if rec.memory_frozen
-        }
-        _report_max_unit_basis("Maximum excited basis size per unit", _unit_basis_rows(blocks, max_basis, memory_notes))
+def _own_columns(block, side):
+    """The seed projections of the plain ``c``/``c^dag`` part of a family: its leading ``len(block)`` columns."""
+    return [r[:, : len(block)] for r in side[2]]
 
-    return (gs_matsubara, gs_realaxis, report)
+
+def _block_checks(plan, block, add, rem, tally):
+    """The report's rows on one block that need no frequency mesh."""
+    band_tol, delta = plan.axis_tols[1], plan.meshes.delta
+    # Complementary, band-wide measure: convergence of the *whole* resolved Ritz
+    # band, not just the caller's evaluation mesh -- signals spectral weight the
+    # solver never had to (and didn't) resolve, e.g. outside the omega window.
+    # A real-axis band measure, so it is judged at the real-axis tolerance.
+    band = [_lanczos_convergence_summary(a, b, d, tol=band_tol)[1] for (a, b, _r), d in ((add, delta), (rem, -delta))]
+    return [
+        _gfd.check_spectral_sum_rule(_own_columns(block, add), _own_columns(block, rem), len(block)),
+        *tally.checks(),
+        _gfd.check_lanczos_band_resolution(max(band), band_tol),
+    ]
+
+
+def _real_axis_checks(plan, block, add, rem, g_add, g_rem, g):
+    """The report's rows on one block's real-axis Green's function ``g`` and its two sides."""
+    states, w, delta = plan.states, plan.meshes.w, plan.meshes.delta
+    e0 = states.ensemble.e0
+    return [
+        _gfd.check_mesh_density(w, delta),
+        _gfd.check_integrated_weight(g_add, _own_columns(block, add), states.es, e0, states.tau, w, "add", delta=delta),
+        _gfd.check_integrated_weight(
+            g_rem, _own_columns(block, rem), states.es, e0, states.tau, -w, "rem", delta=delta
+        ),
+        _gfd.check_causality(g, "G"),
+    ]
 
 
 def get_Greens_function(
-    matsubara_mesh: np.ndarray,
-    omega_mesh: np.ndarray,
-    psis: list[ManyBodyState],
-    es: list[float],
-    tau: float,
-    basis: Basis,
-    hOp: ManyBodyOperator,
-    delta: float,
+    states: ThermalStates,
+    meshes: Meshes,
     blocks: list[list[int]],
-    verbose: bool,
-    verbose_extra: bool,
-    reort: Optional[bool],
-    dN: Optional[int],
-    occ_cutoff: float,
-    slaterWeightMin: float,
-    operator_families=None,
+    *,
+    dN: Optional[int] = None,
     gf_tol: Optional[float] = None,
     gf_real_tol: Optional[float] = None,
-    gf_pt2_tol: Optional[float] = None,
     gf_refine=None,
+    reort=None,
+    operator_families=None,
     finished_units=None,
+    verbose_extra: bool = False,
 ):
     """
-    Calculate interacting Greens function.
+    The interacting Green's function of every block of orbitals in ``blocks``, on ``meshes``. Collective.
+
+    ``dN`` limits how many electrons the impurity may gain or lose in the excited states (``None``: no limit);
+    ``verbose_extra`` prints each unit.
 
     Returns ``(gs_matsubara, gs_realaxis, report)`` on the root rank, where ``report`` is a
     :class:`gf_diagnostics.DiagnosticReport` of per-block convergence/consistency checks
@@ -854,11 +807,10 @@ def get_Greens_function(
 
     ``gf_tol`` / ``gf_real_tol`` are the block-Lanczos convergence tolerances (relative change of
     ``G``) on every axis / on the real axis only (``None``:
-    ``max(slaterWeightMin**2, 1e-6)`` on both axes; see :func:`gf_convergence._gf_axis_tols`).
+    ``max(states.slater_weight_min**2, 1e-6)`` on both axes; see :func:`gf_convergence._gf_axis_tols`).
 
     ``gf_refine`` (a :class:`gf_refinement.RefineSpec`, ``None``: off) swap-refines the units the cap froze.
-    ``gf_pt2_tol`` is the tolerance of the second-order growth rule (:class:`SolverOptions`); without it (``None``, 0) a
-    unit grows until it closes or hits the determinant cap.
+    Without ``states.gf_pt2_tol`` a unit grows until it closes or hits the determinant cap.
 
     ``finished_units`` (a :class:`~impurityModel.ed.restart.FinishedUnits`) holds the results of the units an earlier
     run of the same calculation finished; the others are solved and added to it one by one.
@@ -874,42 +826,16 @@ def get_Greens_function(
     ``len(block)`` wide.
     """
     plan = _gf_lanczos_plan(
-        psis,
-        es,
-        basis,
-        hOp,
-        delta,
-        blocks,
-        verbose,
-        dN,
-        occ_cutoff,
-        slaterWeightMin,
-        gf_tol,
-        gf_real_tol,
-        operator_families,
-        verbose_extra=verbose_extra,
+        states, meshes, blocks, dN, gf_tol, gf_real_tol, operator_families, verbose_extra=verbose_extra
     )
 
     def solve(subset=None, finished=None):
         return _gf_solve_units(
-            plan,
-            basis,
-            hOp,
-            matsubara_mesh,
-            omega_mesh,
-            es,
-            delta,
-            reort,
-            slaterWeightMin,
-            verbose_extra,
-            subset=subset,
-            gf_pt2_tol=gf_pt2_tol,
-            gf_refine=gf_refine,
-            finished=finished,
+            plan, subset=subset, reort=reort, refine=gf_refine, finished=finished, verbose_extra=verbose_extra
         )
 
     results = solve() if finished_units is None else finished_units.complete(_describe_units(plan), solve)
-    return _gf_assemble(plan, results, blocks, matsubara_mesh, omega_mesh, es, tau, delta)
+    return _gf_assemble(plan, results)
 
 
 def impurity_operator_family(block):
@@ -917,74 +843,41 @@ def impurity_operator_family(block):
     return tuple([ManyBodyOperator({((orb, op_char),): 1}) for orb in block] for op_char in ("c", "a"))
 
 
-def _build_excited_restrictions(
-    basis, hOp, psis, es, dN, occ_cutoff, dN_imp=None, dN_val=None, dN_con=None, slater_weight_min=None, zones_out=None
-):
-    """Build the excited-sector occupation restrictions for a Green's-function calculation.
+def _build_excited_restrictions(states, changes, zones_out=None):
+    """The occupation window of the excited states: ``(restrictions, weighted restrictions)``. Collective.
 
-    The window widens the ground-state impurity occupation by ``dN`` symmetrically (so it admits
-    both the addition ``c_j^\\dagger`` and removal ``c_j`` sectors) and is therefore *independent
-    of the orbital block and of the spectral side* -- it depends only on ``(hOp, psis, es, dN)``.
-    Shared by :func:`calc_Greens_function_with_offdiag` (per block) and :func:`get_Greens_function`
-    (computed once for all blocks).
-
-    Returns
-    -------
-    tuple
-        ``(excited_restrictions, excited_weighted_restrictions)``.
+    ``changes`` (:class:`~impurityModel.ed.basis_restrictions.ShellChanges`) widens the ground state's occupations. It
+    has to admit both the addition ``c_j^\\dagger`` and the removal ``c_j`` sectors where one window serves both, and
+    does not depend on the orbital block: the window is a property of the states alone.
     """
-    if dN_imp is None:
-        if dN is not None:
-            dN_imp = dict.fromkeys(basis.impurity_orbitals, (dN, dN))
-    else:
-        dN_imp = {i: dN_imp.get(i) for i in basis.impurity_orbitals}
-    if dN_val is None:
-        if dN is not None:
-            dN_val = dict.fromkeys(basis.impurity_orbitals, (dN, 0))
-    else:
-        dN_val = {i: dN_val.get(i) for i in basis.impurity_orbitals}
-    if dN_con is None:
-        if dN is not None:
-            dN_con = dict.fromkeys(basis.impurity_orbitals, (0, dN))
-    else:
-        dN_con = {i: dN_con.get(i) for i in basis.impurity_orbitals}
+    basis = states.basis
+    imp, val, con = (None if c is None else {i: c.get(i) for i in basis.impurity_orbitals} for c in changes)
     excited_restrictions = build_excited_restrictions(
         basis,
-        hOp,
-        psis,
-        es,
-        imp_change=dN_imp,
-        val_change=dN_val,
-        con_change=dN_con,
-        cutoff=occ_cutoff,
-        slater_weight_min=slater_weight_min,
+        states.hOp,
+        states.psis,
+        states.es,
+        imp_change=imp,
+        val_change=val,
+        con_change=con,
+        cutoff=states.occ_cutoff,
+        slater_weight_min=states.slater_weight_min,
         zones_out=zones_out,
     )
     # Weighted (e.g. S_z) restriction for the excited sector: widen the ground-state bounds by one
     # orbital weight so the addition / removal sectors q_psi ± w_j are admitted while still
     # confining the basis.
-    excited_weighted_restrictions = widen_weighted_restrictions(floor_weighted_restrictions(basis))
-    return excited_restrictions, excited_weighted_restrictions
+    return excited_restrictions, widen_weighted_restrictions(floor_weighted_restrictions(basis))
 
 
 def calc_Greens_function_with_offdiag(
-    hOp,
+    states,
     tOps,
-    psis,
-    es,
-    block_basis,
     delta,
-    reort: Optional[bool] = None,
-    dN: Optional[int] = None,
-    occ_cutoff: float = 1e-6,
-    slaterWeightMin: float = 0,
-    verbose: bool = True,
-    dN_imp=None,
-    dN_val=None,
-    dN_con=None,
+    changes=None,
+    *,
     extra_restrictions=None,
     unit_report_label=None,
-    gf_pt2_tol=None,
     eval_omega=None,
 ):
     r"""
@@ -1004,24 +897,15 @@ def calc_Greens_function_with_offdiag(
 
     Parameters
     ----------
-    hOp : ManyBodyOperator
-        The Hamiltonian operator.
+    states : ThermalStates
+        The eigenstates, their Hamiltonian and the accuracy.
     tOps : list of ManyBodyOperator
         Transition operators; together they form one Green's-function block of width
         ``len(tOps)``.
-    psis : list of ManyBodyState
-        Thermal eigenstates.
-    es : list of float
-        Total energies of the eigenstates.
-    block_basis : Basis
-        The basis container (carries the communicator).
     delta : float
         Deviation from the real axis (broadening/resolution parameter).
-    slaterWeightMin : float
-        Restrict the number of product states by looking at ``|amplitudes|^2``.
-    gf_pt2_tol : float, optional
-        The tolerance of the second-order growth rule (see :class:`SolverOptions`); without it a unit grows until it
-        closes or hits the determinant cap.
+    changes : ShellChanges, optional
+        How far the occupations may move in the excited states. ``None``: no limit.
     eval_omega : array, optional
         The real frequencies the caller will evaluate ``G`` at: the recurrence converges and its basis grows for them.
     unit_report_label : str, optional
@@ -1038,32 +922,19 @@ def calc_Greens_function_with_offdiag(
     -------
     tuple
         ``(excited_alphas, excited_betas, excited_r)`` -- per-eigenstate block-tridiagonal
-        coefficients and seed projections on rank 0 of ``block_basis.comm`` (and on every rank
+        coefficients and seed projections on rank 0 of ``states.comm`` (and on every rank
         in the serial path); ``(None, None, None)`` elsewhere.
     """
 
-    # Set limits for change occupation, if any. Limits are pairs of integers (max_holes, max_el),
-    # imposed on top of the (effective) ground-state limitations. The window is block- and
-    # side-independent (see _build_excited_restrictions).
-    excited_restrictions, excited_weighted_restrictions = _build_excited_restrictions(
-        block_basis,
-        hOp,
-        psis,
-        es,
-        dN,
-        occ_cutoff,
-        dN_imp=dN_imp,
-        dN_val=dN_val,
-        dN_con=dN_con,
-        slater_weight_min=slaterWeightMin,
-    )
+    basis, verbose = states.basis, states.verbose
+    excited_restrictions, excited_weighted_restrictions = _build_excited_restrictions(states, changes or ShellChanges())
     # Optional conserved-charge sector confinement (symmetries.transition_sector_restrictions):
     # pins the seed's charge sector on top of the per-shell occupation window, pruning
     # sector-violating determinants the window alone would admit. Intersected key-by-key so it
     # can only tighten the excited basis, never loosen it.
     if extra_restrictions:
         excited_restrictions = intersect_sector_window(excited_restrictions, extra_restrictions)
-    if verbose and excited_restrictions is not None and (block_basis.comm is None or block_basis.comm.rank == 0):
+    if verbose and excited_restrictions is not None and states.is_root:
         print("Excited state restrictions:")
         for indices, occupations in excited_restrictions.items():
             print(f"---> {sorted(indices)} : {occupations}")
@@ -1071,44 +942,44 @@ def calc_Greens_function_with_offdiag(
     # One operator group holding the whole tOps block.
     units, unit_seeds, unit_restrictions = enumerate_gf_units(
         [(tOps, delta)],
-        psis,
+        states.psis,
         [excited_restrictions],
         excited_weighted_restrictions,
-        slaterWeightMin,
-        basis=block_basis,
+        states.slater_weight_min,
+        basis=basis,
     )
-    unit_weights = unit_cost_weights(unit_seeds, block_basis.comm)
+    unit_weights = unit_cost_weights(unit_seeds, basis.comm)
 
     kernel = lanczos_unit_kernel(
         units,
-        hOp,
+        states.hOp,
         unit_restrictions,
         excited_weighted_restrictions,
-        reort=reort,
-        slaterWeightMin=slaterWeightMin,
+        reort=None,
+        slaterWeightMin=states.slater_weight_min,
         solver_verbose=verbose,
         print_size=verbose,
-        pt2_tol=gf_pt2_tol,
+        pt2_tol=states.gf_pt2_tol,
         eval_meshes_for=(
             None
             if eval_omega is None
-            else lambda unit: _gf_eval_meshes(None, eval_omega, 0, delta, [es[ei] for ei in unit.chunk])
+            else lambda unit: _gf_eval_meshes(None, eval_omega, 0, delta, [states.es[ei] for ei in unit.chunk])
         ),
     )
     results = run_units_distributed(
-        block_basis,
+        basis,
         unit_seeds,
         unit_weights,
         kernel,
         verbose=verbose,
         unit_windows=unit_restrictions,
-        hOp=hOp,
+        hOp=states.hOp,
     )
 
     excited_alphas = excited_betas = excited_r = None
     if results is not None:
         assert isinstance(results, list)  # this call passes no reduce_fn, so results is the gathered list
-        ((excited_alphas, excited_betas, excited_r),) = states_by_group(units, results, 1, len(psis))
+        ((excited_alphas, excited_betas, excited_r),) = states_by_group(units, results, 1, len(states.psis))
         # This function enumerates ONE operator group -- the whole `tOps` block shares a single
         # recurrence -- so the units are its eigenstate chunks and they collapse to one reported
         # row, the maximum over them.

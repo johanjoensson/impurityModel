@@ -5,6 +5,8 @@ import pytest
 from mpi4py import MPI
 
 from impurityModel.ed import product_state_representation as psr
+from impurityModel.ed.basis_restrictions import ShellChanges
+from impurityModel.ed.thermal_states import ThermalStates
 from impurityModel.test.support.ground_state import calc_gs
 
 from .test_excitation_budget import _siam_with_baths
@@ -73,7 +75,9 @@ def test_the_excited_window_inherits_the_bounds_plus_one():
     Hop, _imp, _bath, _bs = _siam_with_baths()
     psis, es, basis, _rho, _info = _run(None)
     b = basis.excitation_bounds
-    _res, excited = _build_excited_restrictions(basis, Hop, psis, es, dN=1, occ_cutoff=1e-6)
+    _res, excited = _build_excited_restrictions(
+        ThermalStates(Hop, psis, es, 1.0, basis, occ_cutoff=1e-6), ShellChanges.within(1, basis.impurity_orbitals)
+    )
     ground = basis.weighted_restrictions
     assert len(ground) == len(excited) == 3
     for (w0, (lo0, hi0), *_), (w1, (lo1, hi1), *_) in zip(ground, excited):

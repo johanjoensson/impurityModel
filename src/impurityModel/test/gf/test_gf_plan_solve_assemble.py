@@ -11,12 +11,14 @@ from mpi4py import MPI
 from impurityModel.ed import greens_function as gfm
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyState, SlaterDeterminant
+from impurityModel.ed.options import Meshes
+from impurityModel.ed.thermal_states import ThermalStates
 from impurityModel.test.support.gf_oracles import _hyb_hop
 
 MATSUBARA = 1j * np.pi * 0.5 * (2 * np.arange(12) + 1)
 OMEGA = np.linspace(-2.0, 2.0, 25)
 ES = [-0.2, 0.3]
-KW = dict(delta=0.1, blocks=[[0, 1]], dN=1, occ_cutoff=1e-6, slaterWeightMin=0.0)
+MESHES, BLOCKS = Meshes(MATSUBARA, OMEGA, 0.1), [[0, 1]]
 
 
 def _inputs():
@@ -28,25 +30,7 @@ def _inputs():
         comm=MPI.COMM_SELF,
     )
     psis = [ManyBodyState({SlaterDeterminant.from_bytes(b): 1.0}) for b in state_bytes]
-    return basis, psis
-
-
-def _plan(basis, psis):
-    return gfm._gf_lanczos_plan(
-        psis, ES, basis, _hyb_hop(), KW["delta"], KW["blocks"], False, KW["dN"], KW["occ_cutoff"],
-        KW["slaterWeightMin"], None, None, None,
-    )  # fmt: skip
-
-
-def _solve(plan, basis, subset=None):
-    return gfm._gf_solve_units(
-        plan, basis, _hyb_hop(), MATSUBARA, OMEGA, ES, KW["delta"], None, KW["slaterWeightMin"], False,
-        subset=subset,
-    )  # fmt: skip
-
-
-def _assemble(plan, results):
-    return gfm._gf_assemble(plan, results, KW["blocks"], MATSUBARA, OMEGA, ES, 1.0, KW["delta"])
+    return ThermalStates(_hyb_hop(), psis, ES, 1.0, basis, occ_cutoff=1e-6)
 
 
 def _same_unit(a, b):
@@ -57,37 +41,34 @@ def _same_unit(a, b):
 
 
 def test_the_pieces_in_sequence_are_get_greens_function():
-    basis, psis = _inputs()
-    gm, gr, _ = gfm.get_Greens_function(
-        MATSUBARA, OMEGA, psis, ES, 1.0, basis, _hyb_hop(), verbose=False, verbose_extra=False, reort=None,
-        **KW,
-    )  # fmt: skip
-    plan = _plan(basis, psis)
+    states = _inputs()
+    gm, gr, _ = gfm.get_Greens_function(states, MESHES, BLOCKS, dN=1)
+    plan = gfm._gf_lanczos_plan(states, MESHES, BLOCKS, 1)
     assert len(plan.units) == 4
-    pm, pr, _ = _assemble(plan, _solve(plan, basis))
+    pm, pr, _ = gfm._gf_assemble(plan, gfm._gf_solve_units(plan))
     np.testing.assert_array_equal(pm[0], gm[0])
     np.testing.assert_array_equal(pr[0], gr[0])
 
 
 def test_a_unit_subset_is_the_same_solve_and_splices_back():
-    basis, psis = _inputs()
-    plan = _plan(basis, psis)
-    full = _solve(plan, basis)
+    states = _inputs()
+    plan = gfm._gf_lanczos_plan(states, MESHES, BLOCKS, 1)
+    full = gfm._gf_solve_units(plan)
     subset = [3, 1]
-    again = _solve(plan, basis, subset=subset)
+    again = gfm._gf_solve_units(plan, subset=subset)
     assert len(again) == 2
     for pos, u in enumerate(subset):
         _same_unit(again[pos], full[u])
     spliced = list(full)
     for pos, u in enumerate(subset):
         spliced[u] = again[pos]
-    ref = _assemble(plan, full)
-    out = _assemble(plan, spliced)
+    ref = gfm._gf_assemble(plan, full)
+    out = gfm._gf_assemble(plan, spliced)
     np.testing.assert_array_equal(out[0][0], ref[0][0])
     np.testing.assert_array_equal(out[1][0], ref[1][0])
 
 
 def test_an_empty_subset_solves_nothing():
-    basis, psis = _inputs()
-    plan = _plan(basis, psis)
-    assert _solve(plan, basis, subset=[]) in ([], None)
+    states = _inputs()
+    plan = gfm._gf_lanczos_plan(states, MESHES, BLOCKS, 1)
+    assert gfm._gf_solve_units(plan, subset=[]) in ([], None)

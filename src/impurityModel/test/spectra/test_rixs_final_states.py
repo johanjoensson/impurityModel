@@ -12,6 +12,7 @@ from impurityModel.ed import rixs, spectra_techniques
 from impurityModel.ed.basis_transcription import build_dense_matrix
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState
 from impurityModel.ed.options import RIXSOptions
+from impurityModel.ed.thermal_states import ThermalStates
 from impurityModel.test.basis.test_sparse_matrix_build import _basis, _det
 from impurityModel.test.spectra.test_rixs_tensor import (
     D2,
@@ -59,7 +60,9 @@ def _solve(comm, seeds, pt2_tol=None, basis=None):
         states[0][_det([0, 1, 2, 3, 4, 5])] = 1.0 - 2.0 * rank
     states = [ManyBodyState(s, width=1) for s in states]
     stats = rixs._new_rixs_solver_stats()
-    g, size = rixs._final_state_green(OP, states, basis, W_LOSS, ENERGY, DELTA, 0.0, pt2_tol, stats)
+    g, size = rixs._final_state_green(
+        ThermalStates(OP, [], [], 1.0, None, gf_pt2_tol=pt2_tol), states, basis, W_LOSS, ENERGY, DELTA, stats
+    )
     return g, size, stats
 
 
@@ -132,7 +135,9 @@ def test_both_maps_grow_by_the_tolerance_they_are_given(run, monkeypatch):
 def test_the_technique_hands_the_tolerance_on(projectors, monkeypatch):
     given = {}
     for name in ("calc_map", "calc_tensor_map"):
-        monkeypatch.setattr(spectra_techniques, name, lambda *a, _name=name, **k: given.setdefault(_name, k) and None)
+        monkeypatch.setattr(
+            spectra_techniques, name, lambda states, *a, _name=name, **k: given.setdefault(_name, states) and None
+        )
     ops = SimpleNamespace(
         dipole=lambda *a, **k: [{((0, "a"),): 1}],
         daggered_dipole=lambda *a, **k: [{((0, "c"),): 1}],
@@ -145,4 +150,4 @@ def test_the_technique_hands_the_tolerance_on(projectors, monkeypatch):
         layout=spectra_techniques.ShellLayout(valence_key=2, core_key=1, operators=ops),
     )  # fmt: skip
     spectra_techniques.rixs_spectrum(target, RIXSOptions(projectors=projectors))
-    assert [k["gf_pt2_tol"] for k in given.values()] == [0.0123], given
+    assert [states.gf_pt2_tol for states in given.values()] == [0.0123], given

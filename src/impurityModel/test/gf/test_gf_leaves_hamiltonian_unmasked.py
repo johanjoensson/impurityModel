@@ -14,6 +14,8 @@ from mpi4py import MPI
 from impurityModel.ed.greens_function import get_Greens_function, get_greens_function_moments
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyState
+from impurityModel.ed.options import Meshes
+from impurityModel.ed.thermal_states import ThermalStates
 from impurityModel.test.support.gf_branch_oracle import _det, two_orbital_model
 
 
@@ -40,21 +42,10 @@ def test_moments_after_a_windowed_gf_equal_moments_before_it():
     before = _moments(hOp, basis, psis)
     with contextlib.redirect_stdout(io.StringIO()):
         get_Greens_function(
-            matsubara_mesh=1j * np.pi * (2 * np.arange(4) + 1),
-            omega_mesh=None,
-            psis=psis,
-            es=[0.0],
-            tau=1.0,
-            basis=basis,
-            hOp=hOp,
-            delta=0.1,
-            blocks=blocks,
-            verbose=False,
-            verbose_extra=False,
-            reort=None,
+            ThermalStates(hOp, psis, [0.0], 1.0, basis, occ_cutoff=1e-12),
+            Meshes(1j * np.pi * (2 * np.arange(4) + 1), None, 0.1),
+            blocks,
             dN=1,
-            occ_cutoff=1e-12,
-            slaterWeightMin=0.0,
         )
     after = _moments(hOp, basis, psis)
     np.testing.assert_allclose(after[1], before[1], atol=1e-12)  # one H application: unaffected

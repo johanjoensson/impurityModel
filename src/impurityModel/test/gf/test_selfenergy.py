@@ -481,7 +481,7 @@ def one_orbital_selfenergy(monkeypatch, tmp_path):
             # the components are read by the causality check, which localizes a violation against them
             return [np.array([[[value]]])], [(np.zeros((1, 1, 1), dtype=complex),) * 2]
 
-        def fake_green(*, operator_families, blocks, **_kwargs):
+        def fake_green(_states, _meshes, blocks, *, operator_families, **_kwargs):
             run.calls.append(len(operator_families(blocks[0])[1]))
             green = {"w": green_real, "iw": -1j}
             values = dict(zip(("w", "iw"), improved))
@@ -818,8 +818,8 @@ def test_calc_selfenergy_hands_the_default_pruning_and_refinement_to_the_green_f
     args = _selfenergy_args()
     args["solver"] = replace(args["solver"], **solver_kwargs)
     selfenergy.calc_selfenergy(**args, comm=None)
-    kwargs = mock_get_gf.call_args.kwargs
-    assert kwargs["gf_pt2_tol"] == pt2
+    (states, *_), kwargs = mock_get_gf.call_args
+    assert states.gf_pt2_tol == pt2
     assert (None if kwargs["gf_refine"] is None else kwargs["gf_refine"].rounds) == rounds
     if rounds is not None:
         # The acceptance test's check shifts reach the units: one table per block, on both axes.

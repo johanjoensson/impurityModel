@@ -398,7 +398,7 @@ class CIPSISolver:
         #: (collective; every rank calls it). ``True`` ends the expansion there, as converged would;
         #: rank 0's answer is broadcast, so the ranks cannot disagree. :attr:`stopped_early` records it.
         self.cycle_hook = None
-        #: Ranking mode (:func:`sector_solver._expand_job`): admit at most the room left under
+        #: Ranking mode (:func:`sector_certify._expand_job`): admit at most the room left under
         #: ``basis.truncation_threshold`` and never truncate, so a cycle hook can end the expansion when the
         #: cap is first reached, on a basis whose last selection round is a standard PT2 estimate.
         self.stop_at_cap = False

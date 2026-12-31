@@ -6,7 +6,9 @@ import pytest
 from mpi4py import MPI
 
 from impurityModel.ed import hamiltonian_io, spectra, spectra_techniques, transition_operators
+from impurityModel.ed.basis_restrictions import ShellChanges
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator
+from impurityModel.ed.thermal_states import ThermalStates
 
 # --- tests for spectra.py ---
 
@@ -113,20 +115,13 @@ def test_calc_spectra(mock_therm_G, mock_run, mock_weights, mock_enum, mock_buil
     basis.comm = None
 
     gs = spectra.calc_spectra(
-        MagicMock(spec=ManyBodyOperator),
+        ThermalStates(
+            MagicMock(spec=ManyBodyOperator), [MagicMock()], [0.0], 0.01, basis, slater_weight_min=1e-4, occ_cutoff=0
+        ),
         [MagicMock(spec=ManyBodyOperator)],
-        [MagicMock()],
-        [0.0],
-        0.01,
         np.linspace(-1, 1, 10),
-        basis,
         0.1,
-        1e-4,
-        False,
-        0,
-        {1: (0, 0)},
-        {1: (0, 0)},
-        {1: (0, 0)},
+        ShellChanges({1: (0, 0)}, {1: (0, 0)}, {1: (0, 0)}),
     )
     assert gs.shape == (10, 1)
 
@@ -380,22 +375,16 @@ def test_calc_spectra_extra_meshes_match_direct_calls():
     w = np.linspace(-4.0, 4.0, 21)
     w_matsubara = 1j * np.linspace(0.1, 3.0, 7)
     delta = 0.15
-    common = dict(
-        psis=[gs],
-        es=[float(eps_i)],
-        tau=0.01,
-        delta=delta,
-        slaterWeightMin=0.0,
-        verbose=False,
-        occ_cutoff=1e-12,
-        dN_imp={0: (1, 1)},
-        dN_val={0: (1, 1)},
-        dN_con={0: (0, 0)},
-    )
-    combined = spectra.calc_spectra(hOp, tOps, w=w, basis=fresh_basis(), extra_meshes=[(w_matsubara, 0.0)], **common)
+    changes = ShellChanges({0: (1, 1)}, {0: (1, 1)}, {0: (0, 0)})
+
+    def solve(mesh, broadening, **kwargs):
+        states = ThermalStates(hOp, [gs], [float(eps_i)], 0.01, fresh_basis())
+        return spectra.calc_spectra(states, tOps, mesh, broadening, changes, **kwargs)
+
+    combined = solve(w, delta, extra_meshes=[(w_matsubara, 0.0)])
     assert isinstance(combined, list) and len(combined) == 2
-    direct_w = spectra.calc_spectra(hOp, tOps, w=w, basis=fresh_basis(), **common)
-    direct_iw = spectra.calc_spectra(hOp, tOps, w=w_matsubara, basis=fresh_basis(), **{**common, "delta": 0.0})
+    direct_w = solve(w, delta)
+    direct_iw = solve(w_matsubara, 0.0)
     np.testing.assert_allclose(combined[0], direct_w, atol=1e-12)
     np.testing.assert_allclose(combined[1], direct_iw, atol=1e-12)
 

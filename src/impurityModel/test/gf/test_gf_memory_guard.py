@@ -18,6 +18,8 @@ from impurityModel.ed.greens_function import get_Greens_function
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant
 from impurityModel.ed.node_memory import MemoryLimit, reset_memory_warnings
+from impurityModel.ed.options import Meshes
+from impurityModel.ed.thermal_states import ThermalStates
 from impurityModel.test.support.memory import PretendProcess
 
 # Six impurity orbitals with nearest-neighbour hopping: the removal recurrence provably grows past
@@ -65,21 +67,10 @@ def _gf(comm, policy, split_threshold=None):
     rank0 = comm is None or comm.rank == 0
     psi = ManyBodyState({SlaterDeterminant.from_bytes(GROUND): 1.0} if rank0 else {}, width=1)
     return get_Greens_function(
-        matsubara_mesh=None,
-        omega_mesh=np.linspace(-3.0, 3.0, 21),
-        psis=[psi],
-        es=[0.0],
-        tau=1.0,
-        basis=_basis(comm, policy, split_threshold),
-        hOp=HOP,
-        delta=0.1,
-        blocks=BLOCKS,
-        verbose=False,
-        verbose_extra=False,
-        reort=None,
+        ThermalStates(HOP, [psi], [0.0], 1.0, _basis(comm, policy, split_threshold), occ_cutoff=1e-9),
+        Meshes(None, np.linspace(-3.0, 3.0, 21), 0.1),
+        BLOCKS,
         dN=3,
-        occ_cutoff=1e-9,
-        slaterWeightMin=0.0,
     )
 
 

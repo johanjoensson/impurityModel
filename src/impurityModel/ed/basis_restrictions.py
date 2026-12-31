@@ -12,7 +12,7 @@ of ``basis.comm``.
 import itertools
 from dataclasses import dataclass
 from math import ceil, comb
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import numpy as np
 import scipy as sp
@@ -497,6 +497,22 @@ def _record_chain_zones(zones_out, meta, emitted, dist_matrix, dist_cutoff, dist
                 graded=bool(graded),
             )
         )
+
+
+class ShellChanges(NamedTuple):
+    """How far the occupation of each impurity group and of its baths may move from the ground state's:
+    ``{group: (most electrons removed, most added)}``. ``None``, for a group or for all, is no limit."""
+
+    imp: Optional[dict] = None
+    val: Optional[dict] = None
+    con: Optional[dict] = None
+
+    @classmethod
+    def within(cls, dN, groups):
+        """``dN`` electrons on or off the impurity, out of the filled bath or into the empty one."""
+        if dN is None:
+            return cls()
+        return cls(dict.fromkeys(groups, (dN, dN)), dict.fromkeys(groups, (dN, 0)), dict.fromkeys(groups, (0, dN)))
 
 
 def build_excited_restrictions(

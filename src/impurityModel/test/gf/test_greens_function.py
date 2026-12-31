@@ -16,6 +16,8 @@ from impurityModel.ed.greens_function import (
 )
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant
+from impurityModel.ed.options import Meshes
+from impurityModel.ed.thermal_states import ThermalStates
 from impurityModel.test.support.gf_switches import gf_tuning
 
 
@@ -160,21 +162,10 @@ def test_get_Greens_function():
     es = [0.5]
 
     gs_mat, gs_real, _report = get_Greens_function(
-        matsubara_mesh=matsubara_mesh,
-        omega_mesh=omega_mesh,
-        psis=[psi],
-        es=es,
-        tau=tau,
-        basis=basis,
-        hOp=hOp,
-        delta=delta,
-        blocks=blocks,
-        verbose=False,
-        verbose_extra=False,
-        reort=None,
+        ThermalStates(hOp, [psi], es, tau, basis, occ_cutoff=1e-6),
+        Meshes(matsubara_mesh, omega_mesh, delta),
+        blocks,
         dN=1,
-        occ_cutoff=1e-6,
-        slaterWeightMin=0.0,
     )
 
     assert len(gs_mat) == 1
@@ -204,21 +195,10 @@ def test_get_Greens_function_matsubara_none():
     es = [0.5]
 
     gs_mat, _gs_real, _report = get_Greens_function(
-        matsubara_mesh=matsubara_mesh,
-        omega_mesh=omega_mesh,
-        psis=[psi],
-        es=es,
-        tau=tau,
-        basis=basis,
-        hOp=hOp,
-        delta=delta,
-        blocks=blocks,
-        verbose=True,
+        ThermalStates(hOp, [psi], es, tau, basis, verbose=True, occ_cutoff=1e-6),
+        Meshes(matsubara_mesh, omega_mesh, delta),
+        blocks,
         verbose_extra=True,
-        reort=None,
-        dN=None,
-        occ_cutoff=1e-6,
-        slaterWeightMin=0.0,
     )
 
     if gs_mat is not None and len(gs_mat) > 0:
@@ -266,21 +246,10 @@ def test_get_Greens_function_eigenstate_grouping():
         psis = [ManyBodyState({SlaterDeterminant.from_bytes(b): 1.0}) for b in state_bytes]
         with gf_tuning(eigenstate_group=group):
             _, gs_real, _ = get_Greens_function(
-                matsubara_mesh=None,
-                omega_mesh=omega_mesh,
-                psis=psis,
-                es=list(es),
-                tau=1.0,
-                basis=basis,
-                hOp=_hop(),
-                delta=0.1,
-                blocks=blocks,
-                verbose=False,
-                verbose_extra=False,
-                reort=None,
+                ThermalStates(_hop(), psis, list(es), 1.0, basis, occ_cutoff=1e-6),
+                Meshes(None, omega_mesh, 0.1),
+                blocks,
                 dN=1,
-                occ_cutoff=1e-6,
-                slaterWeightMin=0.0,
             )
         return gs_real[0]
 
@@ -326,21 +295,10 @@ def test_get_Greens_function_eigenstate_grouping_with_bath():
         psis = [ManyBodyState({SlaterDeterminant.from_bytes(b): 1.0}) for b in state_bytes]
         with gf_tuning(eigenstate_group=group):
             _, gs_real, _ = get_Greens_function(
-                matsubara_mesh=None,
-                omega_mesh=omega_mesh,
-                psis=psis,
-                es=list(es),
-                tau=1.0,
-                basis=basis,
-                hOp=_hop(),
-                delta=0.1,
-                blocks=blocks,
-                verbose=False,
-                verbose_extra=False,
-                reort=None,
+                ThermalStates(_hop(), psis, list(es), 1.0, basis, occ_cutoff=1e-6),
+                Meshes(None, omega_mesh, 0.1),
+                blocks,
                 dN=1,
-                occ_cutoff=1e-6,
-                slaterWeightMin=0.0,
             )
         return gs_real[0]
 
@@ -429,21 +387,10 @@ def test_get_Greens_function_per_state_restrict_matches_ensemble():
         psis = [ManyBodyState({SlaterDeterminant.from_bytes(b): 1.0}) for b in state_bytes]
         with gf_tuning(per_state_restrict=per_state):
             _, gs_real, _ = get_Greens_function(
-                matsubara_mesh=None,
-                omega_mesh=omega_mesh,
-                psis=psis,
-                es=list(es),
-                tau=1.0,
-                basis=basis,
-                hOp=_hop(),
-                delta=0.1,
-                blocks=blocks,
-                verbose=False,
-                verbose_extra=False,
-                reort=None,
+                ThermalStates(_hop(), psis, list(es), 1.0, basis, occ_cutoff=1e-6),
+                Meshes(None, omega_mesh, 0.1),
+                blocks,
                 dN=1,
-                occ_cutoff=1e-6,
-                slaterWeightMin=0.0,
             )
         return gs_real[0]
 
@@ -472,21 +419,7 @@ def test_get_Greens_function_mesh_is_none():
         )
         psi = ManyBodyState({SlaterDeterminant.from_bytes(states[0]): 1.0})
         return get_Greens_function(
-            matsubara_mesh=mmesh,
-            omega_mesh=omesh,
-            psis=[psi],
-            es=[0.5],
-            tau=1.0,
-            basis=basis,
-            hOp=hOp,
-            delta=0.1,
-            blocks=[[0]],
-            verbose=False,
-            verbose_extra=False,
-            reort=None,
-            dN=1,
-            occ_cutoff=1e-6,
-            slaterWeightMin=0.0,
+            ThermalStates(hOp, [psi], [0.5], 1.0, basis, occ_cutoff=1e-6), Meshes(mmesh, omesh, 0.1), [[0]], dN=1
         )
 
     # No Matsubara axis requested -> gs_matsubara is None, real axis still built.
@@ -540,21 +473,7 @@ def test_get_Greens_function_reports_solver_own_verdict(monkeypatch):
     psi = ManyBodyState({SlaterDeterminant.from_bytes(states[0]): 1.0})
 
     _gs_mat, _gs_real, report = get_Greens_function(
-        matsubara_mesh=None,
-        omega_mesh=omega_mesh,
-        psis=[psi],
-        es=[0.5],
-        tau=1.0,
-        basis=basis,
-        hOp=hOp,
-        delta=0.1,
-        blocks=[[0]],
-        verbose=False,
-        verbose_extra=False,
-        reort=None,
-        dN=1,
-        occ_cutoff=1e-6,
-        slaterWeightMin=0.0,
+        ThermalStates(hOp, [psi], [0.5], 1.0, basis, occ_cutoff=1e-6), Meshes(None, omega_mesh, 0.1), [[0]], dN=1
     )
 
     (lanczos,) = [d for d in report.diagnostics if d.name == "lanczos"]

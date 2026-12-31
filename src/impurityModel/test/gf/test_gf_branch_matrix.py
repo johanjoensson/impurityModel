@@ -28,10 +28,13 @@ import numpy as np
 import pytest
 from mpi4py import MPI
 
+from impurityModel.ed.basis_restrictions import ShellChanges
 from impurityModel.ed.greens_function import calc_Greens_function_with_offdiag, get_Greens_function
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator
+from impurityModel.ed.options import Meshes
 from impurityModel.ed.spectra import calc_spectra
+from impurityModel.ed.thermal_states import ThermalStates
 from impurityModel.test.support.gf_branch_oracle import cached_oracle, distribute
 from impurityModel.test.support.gf_switches import gf_tuning
 
@@ -125,21 +128,10 @@ def _run_cell(cell):
         contextlib.redirect_stdout(io.StringIO()),
     ):
         gs_iw, gs_w, report = get_Greens_function(
-            matsubara_mesh=iw,
-            omega_mesh=w,
-            psis=psis,
-            es=list(es),
-            tau=TAU,
-            basis=basis,
-            hOp=hOp,
-            delta=DELTA,
-            blocks=blocks,
-            verbose=False,
-            verbose_extra=False,
+            ThermalStates(hOp, psis, list(es), TAU, basis, occ_cutoff=1e-12),
+            Meshes(iw, w, DELTA),
+            blocks,
             reort=cell["reort"],
-            dN=None,
-            occ_cutoff=1e-12,
-            slaterWeightMin=0.0,
         )
 
     def check():
@@ -216,7 +208,11 @@ def test_calc_spectra_matches_oracle(side, comm_kind):
     sgn = 1 if side == "add" else -1
     with contextlib.redirect_stdout(io.StringIO()):
         gs = calc_spectra(
-            hOp, tOps, psis, np.asarray(es), TAU, sgn * W, basis, sgn * DELTA, 0.0, False, 1e-12, None, None, None
+            ThermalStates(hOp, psis, np.asarray(es), TAU, basis, occ_cutoff=1e-12),
+            tOps,
+            sgn * W,
+            sgn * DELTA,
+            ShellChanges(None, None, None),
         )
 
     def check():
@@ -240,7 +236,9 @@ def test_calc_greens_function_with_offdiag_matches_oracle(comm_kind):
         ManyBodyOperator({((3, "c"),): 0.7, ((0, "c"),): -0.2}),
     ]
     with contextlib.redirect_stdout(io.StringIO()):
-        alphas, betas, r = calc_Greens_function_with_offdiag(hOp, tOps, psis, list(es), basis, DELTA, verbose=False)
+        alphas, betas, r = calc_Greens_function_with_offdiag(
+            ThermalStates(hOp, psis, list(es), 1.0, basis, occ_cutoff=1e-6), tOps, DELTA
+        )
 
     def check():
         e0 = np.min(es)

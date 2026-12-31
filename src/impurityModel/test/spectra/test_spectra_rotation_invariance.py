@@ -17,9 +17,11 @@ import numpy as np
 from mpi4py import MPI
 
 from impurityModel.ed import spectra
+from impurityModel.ed.basis_restrictions import ShellChanges
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant, applyOp, inner
 from impurityModel.ed.symmetries import impurity_block_structure
+from impurityModel.ed.thermal_states import ThermalStates
 from impurityModel.test.support.basis_rotation import impurity_eigenbasis, rotate_operator
 
 N_ORB = 4  # 0,1 = core doublet; 2,3 = degenerate impurity doublet.
@@ -76,20 +78,11 @@ def _basis(dets):
 def _spectrum(hOp, tOps, gs, e0, dets):
     w = np.linspace(-5.0, 5.0, 51)
     return spectra.calc_spectra(
-        hOp,
+        ThermalStates(hOp, [gs], [e0], 0.01, _basis(dets), occ_cutoff=1e-12),
         tOps,
-        [gs],
-        [e0],
-        tau=0.01,
-        w=w,
-        basis=_basis(dets),
-        delta=0.2,
-        slaterWeightMin=0.0,
-        verbose=False,
-        occ_cutoff=1e-12,
-        dN_imp={0: (1, 1)},
-        dN_val={0: (1, 1)},
-        dN_con={0: (1, 1)},
+        w,
+        0.2,
+        ShellChanges({0: (1, 1)}, {0: (1, 1)}, {0: (1, 1)}),
     )
 
 
@@ -180,20 +173,11 @@ def test_equivalence_groups_dedup_matches_full():
         full = _spectrum(op, pes, gs, e0, dets)
         # 0 and 1 are symmetry-equivalent -> one class.
         deduped = spectra.calc_spectra(
-            op,
+            ThermalStates(op, [gs], [e0], 0.01, _basis(dets), occ_cutoff=1e-12),
             pes,
-            [gs],
-            [e0],
-            tau=0.01,
-            w=np.linspace(-5.0, 5.0, 51),
-            basis=_basis(dets),
-            delta=0.2,
-            slaterWeightMin=0.0,
-            verbose=False,
-            occ_cutoff=1e-12,
-            dN_imp={0: (1, 1)},
-            dN_val={0: (1, 1)},
-            dN_con={0: (1, 1)},
+            np.linspace(-5.0, 5.0, 51),
+            0.2,
+            ShellChanges({0: (1, 1)}, {0: (1, 1)}, {0: (1, 1)}),
             equivalence_groups=[0, 0],
         )
         # The two columns are genuinely equal (degeneracy), and dedup reproduces the full result.

@@ -32,7 +32,7 @@ def test_the_growth_tolerance_reaches_the_kernel(monkeypatch):
     _run_driver(None)
     assert set(seen) == {None}
     seen.clear()
-    _run_driver(None, extra={"gf_pt2_tol": 1e-4})
+    _run_driver(None, gf_pt2_tol=1e-4)
     assert set(seen) == {1e-4}
 
 

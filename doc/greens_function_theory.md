@@ -289,7 +289,7 @@ section 2.3 keeps: about +15 % per block on LMO, and it removes a real-axis floo
 ### 3.3 Stopping: the mesh-aware convergence monitor
 
 The recurrence stops when $G$ — evaluated **on the frequencies the caller will actually use**
-— stops changing: the monitor (`_make_gf_convergence_monitor`, fed by `_gf_eval_meshes`)
+— stops changing: the monitor (`ConvergenceMonitor`, fed by `_gf_eval_meshes`)
 compares the resolvent of successive blocks on a subsample of the caller's meshes, per
 axis, and requires the relative change to stay below `gf_tol` (`gf_real_tol` on the real axis;
 the default of both is $\max(\texttt{slaterWeightMin}^2, 10^{-6})$)

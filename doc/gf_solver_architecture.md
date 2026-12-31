@@ -117,7 +117,7 @@ What else shapes a unit:
 The Lanczos path does not run a fixed number of blocks; it watches the resolvent stop moving.
 `gf_convergence.py` owns this:
 
-- `_make_gf_convergence_monitor(...)` — the runtime gate. It rebuilds the block continued
+- `ConvergenceMonitor` — the runtime gate. It rebuilds the block continued
   fraction on a subsampled mesh and stops when the relative change stays below `gf_tol`
   (`gf_real_tol` on the real axis; default `max(slaterWeightMin², 1e-6)`) twice in a row. This rebuild was
   the single largest cost of the recurrence (~53%), so it is sampled every `gf_convergence._GF_CHECK_EVERY` blocks during the
