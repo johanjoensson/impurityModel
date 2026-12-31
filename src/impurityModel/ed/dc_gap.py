@@ -262,6 +262,202 @@ def _size_gap_tolerance(width, mu_tol, bandwidth, rank=0):
     return tol, "measured_gap" if scaled >= mu_tol else "mu_resolution"
 
 
+_GAP_UNREACHABLE = (
+    "The fixed-gap double counting could not centre the gap at {target}: (E[N+1] - E[N-1])/2 "
+    "reached {value:.4f} at mu = {mu:.3f}. The impurity may be full or empty over the "
+    "reachable range (one of the N +- 1 sectors then does not exist and the gap centre is "
+    "undefined), or the requested offset lies beyond it."
+)
+
+
+class _GapSearch:
+    """The gap at each shift of one :func:`fixed_gap_dc` search, and what the record says about it.
+
+    Every shift is solved once. All methods that solve are collective on the context's communicator, and what they
+    return is the same on every rank.
+    """
+
+    def __init__(self, ctx, offset, record):
+        self.ctx, self.offset, self.record = ctx, offset, record
+        self.prints = ctx.verbose and ctx.rank == 0
+        self.mu_tol = bracket_width_tol(ctx.tau)
+        #: How well the centre is to be placed (an energy); set by :meth:`size_tolerance`.
+        self.energy_tol = None
+        #: ``{mu: (charge state, E[N+1], E[N-1])}`` in the order the shifts were solved.
+        self.sectors_at = {}
+        self.width_at = {}
+
+    def sectors(self, mu):
+        """``(charge state, E[N+1], E[N-1])``, an energy ``None`` where the sector does not exist."""
+        if mu not in self.sectors_at:
+            h_op = self.ctx.shifted_h(mu)
+            n_center = self.ctx.centre_sector(h_op, mu)
+            # Both unconditionally, and only then tested for None: each is a collective solve.
+            e_add = self.ctx.sector_energy(h_op, mu, n_center + 1)
+            e_rem = self.ctx.sector_energy(h_op, mu, n_center - 1)
+            self.sectors_at[mu] = (n_center, e_add, e_rem)
+        return self.sectors_at[mu]
+
+    def centre(self, mu):
+        """The gap centre ``(E[N+1] - E[N-1]) / 2``; ``None`` at a full or an empty shell."""
+        n_center, e_add, e_rem = self.sectors(mu)
+        if e_add is None or e_rem is None:
+            if self.prints:
+                missing = "N+1" if e_add is None else "N-1"
+                print(f"mu={mu:.6f} n_center={n_center} {missing} sector unreachable: gap undefined here")
+            return None
+        centre = 0.5 * (e_add - e_rem)
+        if self.prints:
+            print(f"mu={mu:.6f} n_center={n_center} gap centre=(E[N+1] - E[N-1])/2={centre:.6f}")
+        return centre
+
+    def observable(self, mu):
+        """:meth:`centre`, as one evaluation of the search in the trace."""
+        with solver_trace.labelled(mu=mu), solver_trace.timed("dc_evaluation") as evaluation_fields:
+            evaluation_fields["gap_centre"] = centre = self.centre(mu)
+            return centre
+
+    def width(self, mu):
+        """``omega_+ - omega_- = E[N+1] + E[N-1] - 2 E[N]``: reported, never searched for.
+
+        The one place ``E[N]`` is needed. It comes from the solves the centre walk made, so at a shift the walk has
+        visited it costs nothing. It is not solved where the gap is undefined; that is the same on every rank,
+        because the energies are broadcast.
+        """
+        if mu not in self.width_at:
+            n_center, e_add, e_rem = self.sectors(mu)
+            e_centre = None
+            if e_add is not None and e_rem is not None:
+                e_centre = self.ctx.sector_energy(self.ctx.shifted_h(mu), mu, n_center)
+            self.width_at[mu] = None if e_centre is None else (e_add - e_centre) - (e_centre - e_rem)
+        return self.width_at[mu]
+
+    def _forget(self):
+        ctx = self.ctx
+        for cache in (ctx.sector_at, ctx.plan_store, ctx.n_center_at, self.sectors_at, self.width_at):
+            cache.clear()
+
+    def calibrate_cap(self):
+        """Choose the determinant cap by the tolerance, unless the caller gave one.
+
+        It comes before :meth:`size_tolerance`, because the cap decides every number that reads. So it aims at the
+        resolution in ``mu``, the smallest tolerance there can be: that errs towards a larger cap.
+        """
+        if not self.ctx.cap_from_memory:
+            return
+        cap, cached_cap = _calibrate_cap(
+            self.ctx,
+            lambda: self.centre(0.0),
+            self._forget,
+            self.mu_tol,
+            self.record,
+            verbose=self.ctx.verbose,
+            rank=self.ctx.rank,
+        )
+        # Keep what was solved at mu = 0 when it was solved at the accepted cap. It was not when a
+        # sector was stopped by the cap: half the cap was then evaluated last, and keeping those
+        # caches would run the rest of the search on another cap's energies.
+        if cached_cap != cap:
+            self._forget()
+
+    def size_tolerance(self):
+        """Scale the energy tolerance with the gap the model has, or with the resolution in ``mu`` where the gap is
+        undefined at the guess."""
+        self.energy_tol, self.record["tol_basis"] = _size_gap_tolerance(
+            self.width(0.0), self.mu_tol, self.ctx.bandwidth, rank=self.ctx.rank
+        )
+        self.record["tol"] = self.energy_tol
+
+    def solve(self, allow_charge_state_change):
+        """The shift that puts the gap centre at the offset. It is always a shift that has been evaluated."""
+        ctx = self.ctx
+        _refuse_an_ill_conditioned_gap(ctx, self.offset, self.energy_tol, self.centre, self.record, self.record.search)
+        return _solve_dc_shift(
+            self.observable,
+            self.offset,
+            tol=self.energy_tol,
+            width_tol=self.mu_tol,
+            initial_step=max(10 * ctx.tau, abs(self.offset)),
+            max_shift=max(ctx.bandwidth, 10 * abs(self.offset), 1.0),
+            # A gap centre that does not move with mu is an anomaly to surface, not a
+            # plateau to take the midpoint of: it means both sectors shift together, i.e.
+            # the impurity is decoupled and no uniform shift can place the gap.
+            plateau_ok=False,
+            unreachable_message=_GAP_UNREACHABLE,
+            rank=ctx.rank,
+            # Sector-first, for the same reason as the peak: this criterion is
+            # multivalued, so "which charge state" is decided before "which root".
+            sector_of=ctx.n_center_at.get,
+            nominal_sector=None if allow_charge_state_change else ctx.nominal_total,
+            # d(centre)/dmu = -(delta_+ + delta_-)/2, in [-1, -0.5]. The larger magnitude
+            # is the safe end: it makes the first step short, which the walk doubles out
+            # of, where an overshoot has to be walked back. It matters more here than for
+            # the peak because offset = 0 collapses initial_step to 10*tau, so the seed is
+            # doing all the work.
+            slope_sign=-1,
+            slope=-1.0,
+            report=self.record.search,
+            verbose=ctx.verbose,
+            comm=ctx.comm,
+        )
+
+    def record_edges(self, mu):
+        """Record how impurity-like the two gap edges are, also after a search that failed (``mu`` is ``None``): an
+        edge that belongs to the bath does not respond to ``mu``, which is a leading cause of a failure.
+
+        Then the last shift that was solved stands in for the answer."""
+        ctx, record = self.ctx, self.record
+        # Written on every path: the caller's report is updated with the record and never cleared.
+        record["de2_min"], record["e_pt2_tol"] = ctx.de2_min, ctx.e_pt2_tol
+        if mu is None:
+            mu = next(reversed(self.sectors_at), None)
+        if mu is None:
+            return
+        delta_plus, delta_minus = _measure_edge_character(ctx, mu, ctx.n_center_at[mu])
+        record["delta_plus"], record["delta_minus"] = delta_plus, delta_minus
+        _warn_if_a_gap_edge_is_not_impurity_like(delta_plus, delta_minus, ctx.rank)
+
+    def record_answer(self, mu):
+        """Record the gap at the shift found and how firmly it fixes that shift, from solves already made."""
+        ctx, record, width = self.ctx, self.record, self.width(mu)
+        centres = {
+            trial: 0.5 * (add - rem)
+            for trial, (_n, add, rem) in self.sectors_at.items()
+            if add is not None and rem is not None
+        }
+        n_center_at = ctx.n_center_at
+        chi, chi_span = _dc_chi(
+            centres, mu, width_tol=self.mu_tol, in_sector=lambda trial: n_center_at.get(trial) == n_center_at.get(mu)
+        )
+        half = None if width is None else 0.5 * width
+        record.update(
+            gap_center=centres.get(mu),
+            gap_width=width,
+            omega_plus=None if half is None else centres[mu] + half,
+            omega_minus=None if half is None else centres[mu] - half,
+            chi=chi,
+            chi_span=chi_span,
+        )
+        if half is not None:
+            distance = min(centres[mu] + half, half - centres[mu])
+            _warn_if_a_neighbour_sector_is_thermal(distance, ctx.tau, ctx.rank, "fixed-gap")
+        delta_plus, delta_minus = record.get("delta_plus"), record.get("delta_minus")
+        if delta_plus is not None and delta_minus is not None:
+            record["delta_sum"] = delta_plus + delta_minus
+            # Two estimates of one quantity with opposite errors: `delta_sum` comes from occupations, first order in
+            # the error of the wavefunction, `-2 chi` from energies, second order in it but with a finite difference
+            # and a new basis at each shift. That they agree is evidence that the sector solves are converged.
+            if chi is not None:
+                record["delta_sum_vs_chi"] = (delta_plus + delta_minus) - (-2.0 * chi)
+        elif chi is not None:
+            record["delta_sum"] = -2.0 * chi  # a sector at a shell edge: the secant is all there is
+        # The error of the answer in the units of the answer. From `delta_sum`, which exists also when the search
+        # converged in one evaluation and there is no secant. A measured slope of exactly 0 is a measurement
+        # (`_mu_tol_effective`), so this asks for `None` and not for a true value.
+        if record.get("delta_sum") is not None:
+            record["mu_tol_effective"] = _mu_tol_effective(self.energy_tol, 0.5 * record["delta_sum"])
+
+
 def fixed_gap_dc(
     model,
     basis,
@@ -482,267 +678,40 @@ def fixed_gap_dc(
             e_pt2_tol=e_pt2_tol,
             cap_ledger=cap_ledger,
         )
-        rank, verbose, tau = ctx.rank, ctx.verbose, ctx.tau
-
         # The residual *is* a sector energy difference, so it inherits the E_F = 0 convention every
         # sector comparison silently depends on -- and here the target of zero means nothing without
         # it, since "the Fermi level" is where the gap is being centred.
-        _warn_if_not_fermi_referenced(model.h0, model.n_spin_orbitals, rank=rank)
+        _warn_if_not_fermi_referenced(model.h0, model.n_spin_orbitals, rank=ctx.rank)
 
-        n_center_at = ctx.n_center_at
-        # mu -> (n_center, E[N+1], E[N-1]). _solve_dc_shift never re-evaluates the same mu, but the
-        # tolerance-sizing evaluation below happens *before* the search starts, so the seed point
-        # would otherwise be paid for twice. Keyed on the broadcast mu, so it is rank-identical.
-        sectors_at = {}
-        # Likewise for the width's extra E[N] solve: the tolerance is sized at mu = 0, and the search
-        # returns mu = 0 whenever the guess already satisfies the criterion -- the common case in a
-        # converged self-consistency loop, where paying for the same solve twice is pure waste.
-        width_at = {}
-
-        def _gap_sectors_at(mu):
-            if mu not in sectors_at:
-                h_op = ctx.shifted_h(mu)
-                n_center = ctx.centre_sector(h_op, mu)
-                # Both unconditionally, and only then tested for None: each is a collective solve, so
-                # an early return between them would move calc_energy off some ranks (CLAUDE.md's MPI
-                # rule). The gap needs *both* off-centre sectors, so unlike the peak it is undefined
-                # at either shell edge.
-                e_add = ctx.sector_energy(h_op, mu, n_center + 1)
-                e_rem = ctx.sector_energy(h_op, mu, n_center - 1)
-                sectors_at[mu] = (n_center, e_add, e_rem)
-            return sectors_at[mu]
-
-        def _gap_centre_at_mu(mu):
-            n_center, e_add, e_rem = _gap_sectors_at(mu)
-            if e_add is None or e_rem is None:
-                if verbose and rank == 0:
-                    missing = "N+1" if e_add is None else "N-1"
-                    print(f"mu={mu:.6f} n_center={n_center} {missing} sector unreachable: gap undefined here")
-                return None
-            centre = 0.5 * (e_add - e_rem)
-            if verbose and rank == 0:
-                print(f"mu={mu:.6f} n_center={n_center} gap centre=(E[N+1] - E[N-1])/2={centre:.6f}")
-            return centre
-
-        def _gap_width_at(mu):
-            """``omega_+ - omega_- = E[N+1] + E[N-1] - 2 E[N]``: reported, never root-found.
-
-            The one place ``E[N]`` is needed. It comes from :meth:`_SectorContext.sector_solve`, the
-            cache the centre walk fills, so at a shift the walk has visited it costs nothing.
-            """
-            if mu not in width_at:
-                n_center, e_add, e_rem = _gap_sectors_at(mu)
-                if e_add is None or e_rem is None:
-                    # The width is undefined whatever E[N] turns out to be, so the third solve is
-                    # skipped. Skipping a *collective* on a condition is only safe because
-                    # `sector_energy` broadcasts its result: the `is None` verdict is rank-
-                    # identical, so no rank is left waiting inside a solve the others skipped.
-                    # Before that broadcast this early return would have been the deadlock the
-                    # class docstring warns about, which is why it is written this way now and
-                    # was not before.
-                    width_at[mu] = None
-                else:
-                    e_centre = ctx.sector_energy(ctx.shifted_h(mu), mu, n_center)
-                    width_at[mu] = None if e_centre is None else (e_add - e_centre) - (e_centre - e_rem)
-            return width_at[mu]
-
-        def gap_observable(mu):
-            with solver_trace.labelled(mu=mu), solver_trace.timed("dc_evaluation") as evaluation_fields:
-                centre = _gap_centre_at_mu(mu)
-                evaluation_fields["gap_centre"] = centre
-                return centre
-
-        mu_tol = bracket_width_tol(tau)
-        unreachable = (
-            "The fixed-gap double counting could not centre the gap at {target}: (E[N+1] - E[N-1])/2 "
-            "reached {value:.4f} at mu = {mu:.3f}. The impurity may be full or empty over the "
-            "reachable range (one of the N +- 1 sectors then does not exist and the gap centre is "
-            "undefined), or the requested offset lies beyond it."
-        )
-        # Held by the record so the emit in its `finally` can read the search's own verdict even on
-        # the path where the raise skips past every line that would have projected it.
-        search_report = dc_rec.search = {}
+        search = _GapSearch(ctx, offset, dc_rec)
+        # Held by the record, so that its emit can read the search's own verdict after a failure too.
+        dc_rec.search = {}
         dc_rec.certification = ctx.plan_store
         dc_rec["target"] = offset
-        with _dc_search_trace("fixed-gap", comm, rank, width_tol=mu_tol, report=search_report):
-            # Inside the trace block, not before it. The tolerance-sizing evaluation costs three
-            # full sector solves, and `_report_dc_trace`'s cross-rank witness -- which allreduces
-            # the `sector_solve` count precisely to catch ranks walking different collective paths
-            # -- can only count what a trace is open for. Sizing the tolerance outside meant the
-            # one evaluation whose result gates every later branch was invisible to the check
-            # designed to notice it diverging.
-            #
-            # Calibrate the determinant cap against the tolerance BEFORE sizing that tolerance,
-            # because the cap decides every number the sizing reads. Only when the cap defaulted:
-            # an explicit `truncation_threshold` is the caller's instruction, not a candidate for
-            # recalibration.
-            #
-            # Targets `mu_tol`, not the gap-scaled tolerance -- that one needs a width, which
-            # needs a cap. `mu_tol` is `_size_gap_tolerance`'s own floor and, on both real
-            # workloads this was measured against (`doc/plans/dc_smo_performance.md`), is what
-            # the tolerance resolves to anyway (`tol_basis = "mu_resolution"`). Targeting the
-            # floor errs toward a *larger* cap, the safe direction.
-            if ctx.cap_from_memory:
-
-                def _clear_gap_caches():
-                    ctx.sector_at.clear()
-                    ctx.plan_store.clear()
-                    ctx.n_center_at.clear()
-                    sectors_at.clear()
-                    width_at.clear()
-
-                cap, cached_cap = _calibrate_cap(
-                    ctx,
-                    lambda: _gap_centre_at_mu(0.0),
-                    _clear_gap_caches,
-                    mu_tol,
-                    dc_rec,
-                    verbose=verbose,
-                    rank=rank,
-                )
-                # Keep what was solved at mu = 0 when it was solved at the accepted cap. It was not when a
-                # sector was stopped by the cap: half the cap was then evaluated last, and keeping those
-                # caches would run the rest of the search on another cap's energies.
-                if cached_cap != cap:
-                    _clear_gap_caches()
-
-            # Size the energy tolerance against the gap the model actually has. Falls back to the
-            # mu resolution when the width is undefined at the guess (a shell edge, or a sector
-            # the restrictions admit no determinants for) -- the search's own undefined-start
-            # handling then takes over.
-            width_at_guess = _gap_width_at(0.0)
-            energy_tol, dc_rec["tol_basis"] = _size_gap_tolerance(width_at_guess, mu_tol, ctx.bandwidth, rank=rank)
-            dc_rec["tol"] = energy_tol
-
+        # Everything that solves is inside the trace: its witness compares the number of sector solves between the
+        # ranks, to catch ranks that walk different collective paths.
+        with _dc_search_trace("fixed-gap", comm, ctx.rank, width_tol=search.mu_tol, report=dc_rec.search):
+            search.calibrate_cap()
+            search.size_tolerance()
             mu = None
+            with collective_finally(comm, lambda: search.record_edges(mu)):
+                mu = search.solve(allow_charge_state_change)
 
-            def record_edges():
-                # Also after a search that failed: DoubleCountingUnreachable skips every line below, and a bath-like
-                # edge that does not respond to `mu` is a leading cause of it. And inside the trace, whose cross-rank
-                # witness counts sector solves: the centre sector is solved lazily (see `_gap_width_at`), so this
-                # *can* miss the cache and solve, collectively.
-                #
-                # `sectors_at` is insertion-ordered by evaluation, so its last key is the last
-                # shift actually evaluated -- the best available stand-in for `mu` when the search
-                # never returned one.
-                mu_seen = mu if mu is not None else (next(reversed(sectors_at)) if sectors_at else None)
-                # Unconditional, unlike the measurements below: a property of how the search *ran*, not of
-                # whether a diagnostic could be taken at some `mu`. A record key written on some paths only
-                # inherits stale values (`dc_record.recording` does `report.update(record)` and never clears).
-                dc_rec["de2_min"] = ctx.de2_min
-                dc_rec["e_pt2_tol"] = ctx.e_pt2_tol
-                if mu_seen is not None:
-                    delta_plus, delta_minus = _measure_edge_character(ctx, mu_seen, n_center_at[mu_seen])
-                    dc_rec["delta_plus"], dc_rec["delta_minus"] = delta_plus, delta_minus
-                    _warn_if_a_gap_edge_is_not_impurity_like(delta_plus, delta_minus, rank)
-
-            with collective_finally(comm, record_edges):
-                _refuse_an_ill_conditioned_gap(ctx, offset, energy_tol, _gap_centre_at_mu, dc_rec, search_report)
-                mu = _solve_dc_shift(
-                    gap_observable,
-                    offset,
-                    # The two tolerances are genuinely different quantities here: how well the gap
-                    # centre is placed (an energy, scaled by the gap it sits in) and how finely mu
-                    # is resolved.
-                    tol=energy_tol,
-                    width_tol=mu_tol,
-                    initial_step=max(10 * tau, abs(offset)),
-                    max_shift=max(ctx.bandwidth, 10 * abs(offset), 1.0),
-                    # A gap centre that does not move with mu is an anomaly to surface, not a
-                    # plateau to take the midpoint of: it means both sectors shift together, i.e.
-                    # the impurity is decoupled and no uniform shift can place the gap.
-                    plateau_ok=False,
-                    unreachable_message=unreachable,
-                    rank=rank,
-                    # Sector-first, for the same reason as the peak: this criterion is
-                    # multivalued, so "which charge state" is decided before "which root".
-                    sector_of=n_center_at.get,
-                    nominal_sector=ctx.nominal_total if not allow_charge_state_change else None,
-                    # d(centre)/dmu = -(delta_+ + delta_-)/2, in [-1, -0.5]. The larger magnitude
-                    # is the safe end: it makes the first step short, which the walk doubles out
-                    # of, where an overshoot has to be walked back. It matters more here than for
-                    # the peak because offset = 0 collapses initial_step to 10*tau, so the seed is
-                    # doing all the work.
-                    slope_sign=-1,
-                    slope=-1.0,
-                    report=search_report,
-                    verbose=verbose,
-                    # The communicator the observable's collectives run on, so the residual is
-                    # broadcast where the branch decisions are taken.
-                    comm=comm,
-                )
-
-        # mu is always a point _solve_dc_shift actually evaluated, so sectors_at holds it.
-        n_center, _e_add, _e_rem = _gap_sectors_at(mu)
-        nominal_total = ctx.nominal_total
-        gap_width = _gap_width_at(mu)
+        n_center, _e_add, _e_rem = search.sectors(mu)
+        search.record_answer(mu)
         dc = ctx.dc(mu)
-        # The evaluated gap centres, from the solves the search already paid for. `sectors_at` is
-        # the cache those two sector energies live in, so no third dict has to be kept in step
-        # with it.
-        centre_at = {
-            trial: 0.5 * (add - rem)
-            for trial, (_n, add, rem) in sectors_at.items()
-            if add is not None and rem is not None
-        }
-        chi, chi_span = _dc_chi(
-            centre_at, mu, width_tol=mu_tol, in_sector=lambda trial: n_center_at.get(trial) == n_center_at.get(mu)
-        )
-        dc_rec.update(
-            gap_center=centre_at.get(mu),
-            gap_width=gap_width,
-            omega_plus=None if gap_width is None else centre_at[mu] + 0.5 * gap_width,
-            omega_minus=None if gap_width is None else centre_at[mu] - 0.5 * gap_width,
-            chi=chi,
-            chi_span=chi_span,
-        )
-        if gap_width is not None:
-            _warn_if_a_neighbour_sector_is_thermal(
-                min(centre_at[mu] + 0.5 * gap_width, 0.5 * gap_width - centre_at[mu]), ctx.tau, rank, "fixed-gap"
-            )
-        # `delta_plus` / `delta_minus` were measured and recorded inside the search block above,
-        # from the eigenvectors of the solves the search had already paid for. All that is left
-        # here is the sum, which needs `chi` for its fallback and so cannot be done up there.
-        delta_plus, delta_minus = dc_rec.get("delta_plus"), dc_rec.get("delta_minus")
-        if delta_plus is not None and delta_minus is not None:
-            dc_rec["delta_sum"] = delta_plus + delta_minus
-            # Two estimators of the same quantity, with opposite error structure: `delta_sum` is
-            # built from occupations, first-order in the wavefunction error, while `-2 chi` is a
-            # secant of energies, second-order in it but carrying a finite-difference and a
-            # basis-reselection term instead. Agreement is real evidence that the sector solves
-            # are converged; disagreement localizes which. Recorded rather than silently resolved
-            # in favour of one -- the criterion previously kept both and compared neither.
-            if chi is not None:
-                dc_rec["delta_sum_vs_chi"] = (delta_plus + delta_minus) - (-2.0 * chi)
-        elif chi is not None:
-            # Fall back to the secant only where the direct measurement is undefined (a sector at
-            # a shell edge), so the field is never silently absent when something can be said.
-            dc_rec["delta_sum"] = -2.0 * chi
-        # What the answer is actually pinned to, in the units of the answer. `chi` already carries
-        # this conversion in its own annotation, but `chi` is a *secant* and is `None` on any
-        # search that converged in one evaluation -- the common case in a converged CSC loop, and
-        # exactly where a reader is most likely to take `mu` at face value. `delta_sum` is measured
-        # from eigenvectors and is therefore available on every run that measured it, so the error
-        # bar can be too.
-        #
-        # `is not None`, not truthiness: `delta_sum` is a real charge-transfer level crossing away
-        # from landing on exactly `0.0` (`delta_minus`'s own docstring: it can go negative), and
-        # that is a measured zero slope, not a missing measurement -- see `_mu_tol_effective`.
-        delta_sum = dc_rec.get("delta_sum")
-        if delta_sum is not None:
-            dc_rec["mu_tol_effective"] = _mu_tol_effective(energy_tol, 0.5 * delta_sum)
         dc_rec["dc_trace"], dc_rec["dc_level"] = dc_record.dc_levels(dc)
         dc_rec["dc_spread"] = dc_record.dc_spread(dc)
-        _dump_dc_matrices(ctx.dc_guess, dc, rank)
-        if n_center != nominal_total and not allow_charge_state_change:
+        _dump_dc_matrices(ctx.dc_guess, dc, ctx.rank)
+        if n_center != ctx.nominal_total and not allow_charge_state_change:
             raise RuntimeError(
                 f"fixed_gap_dc found mu = {mu:.6f} (dc = dc_guess + mu), but the centre charge state "
-                f"there is n_center = {n_center}, not the nominal total {nominal_total}. Like the "
+                f"there is n_center = {n_center}, not the nominal total {ctx.nominal_total}. Like the "
                 "fixed-peak criterion this one is multivalued -- the gap of a different charge state "
                 "can be centred on the same offset, several eV away in dc. Pass "
                 "allow_charge_state_change=True to accept this result anyway, or adjust "
                 "dc_guess/offset to land nearer the nominal sector."
             )
 
-        _reject_if_memory_bound(ctx, dc_rec, rank=rank, allow_memory_bound=allow_memory_bound)
+        _reject_if_memory_bound(ctx, dc_rec, rank=ctx.rank, allow_memory_bound=allow_memory_bound)
         return (dc, n_center) if return_sector else dc
