@@ -283,12 +283,16 @@ def write_selfenergy_result(path, cluster_label, result, meshes, *, ground_state
     out. ``ground_state`` (a :meth:`~impurityModel.ed.gs_stage.GroundStateResult.summary`) becomes the attribute
     ``"ground state"`` of the group ``cluster_label``, as JSON. The attribute ``"improved estimator"`` lists the
     inequivalent blocks of orbitals whose self-energy was computed with it. Results that did not pass their check carry
-    its message in the dataset ``"failed check"``. The file appears under its name only when it is complete.
+    its message in the dataset ``"failed check"``. ``"Green's function units"`` tells, as JSON, how large each
+    Green's-function calculation was and what stopped it; like the ground state's sizes it is there to be read, no
+    calculation starts from it. The file appears under its name only when it is complete.
     """
     import h5py
 
+    units = result.get("gf_units")
     datasets = {
         "failed check": failed_check,
+        "Green's function units": json.dumps(units) if units else None,
         "Sigma Static": result.get("sigma_static"),
         # High-frequency self-energy moments: Sigma(z) = Sigma_Static + Moment1/z + Moment2/z^2 + ...
         "Sigma Moment 1": result.get("sigma_moment_1"),

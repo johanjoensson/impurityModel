@@ -3,14 +3,17 @@
 The minimal three-member SIAM of ``test_selfenergy_ensemble`` (``tau = 0.2``: N = 0, 1, 2 inside the window).
 """
 
+import json
 import os
 from dataclasses import replace
 
+import h5py
 import numpy as np
 import pytest
 from mpi4py import MPI
 
 from impurityModel.ed import atomic_physics, selfenergy, sigma_estimators
+from impurityModel.ed.archive import selfenergy_filename, write_selfenergy_result
 from impurityModel.ed.gs_problem import solve_valence_ground_state
 from impurityModel.ed.gs_stage import ReleasedMemberError
 from impurityModel.ed.model import BasisOptions, SolverOptions
@@ -204,3 +207,32 @@ def test_one_block_of_a_charge_sector_ensemble_is_repaired(block, damaged, capsy
     differences = comm.bcast(differences, root=0)
     assert max(differences[:4]) < 1e-10 and max(differences[4:]) == 0.0, differences
     assert comm.bcast(repaired["improved_blocks"], root=0) == [[block]]
+
+
+@pytest.mark.mpi
+@pytest.mark.parametrize("method", ["dyson", "improved"])
+def test_the_output_file_tells_the_size_of_every_calculation(tmp_path, method):
+    comm = MPI.COMM_WORLD
+    folder = comm.bcast(str(tmp_path), root=0)
+    gs, solver = _ground_state(comm, folder), replace(_options()[1], sigma_method=method)
+    summary = gs.summary()
+    result = selfenergy.selfenergy_from_ground_state(gs, _meshes(), solver, release=True)
+    if comm.rank != 0:
+        assert result["gf_units"] == []
+        return
+    path = selfenergy_filename("sizes", folder)
+    write_selfenergy_result(path, "sizes", result, _meshes(), ground_state=summary)
+    with h5py.File(path) as f:
+        units = json.loads(f["sizes/Green's function units"][()])
+        members = json.loads(f["sizes"].attrs["ground state"])["members"]
+    assert units == result["gf_units"]
+    assert {u["sigma_method"] for u in units} == {method} and {u["n_imp"] for u in units} == {0, 1, 2}
+    of_one = [u for u in units if u["n_imp"] == 1]
+    (one,) = [m for m in members if m["n_imp"] == 1]
+    assert {u["side"] for u in of_one} == {"addition", "removal"}
+    assert sorted({s for u in of_one for s in u["states"]}) == list(range(one["n_states"]))
+    # The model has one impurity orbital of each spin and is small enough that nothing stops a unit.
+    assert {o for u in units for o in u["orbitals"]} <= {0, 1}
+    assert all(u["converged"] and u["stopped_by"] is None for u in units)
+    grown = [u for u in units if u["n_determinants"]]
+    assert grown and all(0 < u["n_seeds"] <= u["n_determinants"] for u in grown)

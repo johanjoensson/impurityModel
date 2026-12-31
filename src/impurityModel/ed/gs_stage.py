@@ -23,10 +23,12 @@ from impurityModel.ed.groundstate import GS_DE2_MIN, GS_E_PT2_TOL
 from impurityModel.ed.gs_ensemble import solve_charge_sector_ensemble
 from impurityModel.ed.gs_report import (
     finalize_members,
+    limited_by_words,
     measure_member,
     sharpen_for_report,
 )
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState
+from impurityModel.ed.memory_estimate import CapPolicy
 from impurityModel.ed.node_memory import release_freed_heap
 from impurityModel.ed.sector_ensemble import (
     resolve_mixed_valence,
@@ -282,6 +284,12 @@ class GroundStateMember:
     _states: Optional[list] = field(default=None, repr=False)
     _basis: object = field(default=None, repr=False)
     _released_by: Optional[str] = field(default=None, repr=False)
+    _size: Optional[int] = field(default=None, repr=False)
+
+    @property
+    def n_determinants(self):
+        """The size of the member's basis, also after it was released (``None`` when it never had one)."""
+        return self._size if self._basis is None else int(self._basis.size)
 
     @property
     def total(self):
@@ -353,6 +361,7 @@ class GroundStateResult:
         raises on every rank alike. ``by`` names who released it, for that error.
         """
         if member._released_by is None:
+            member._size = member.n_determinants
             member._states = None
             member._basis = None
             member._released_by = by
@@ -364,16 +373,32 @@ class GroundStateResult:
             self.release(member, by=by)
 
     def summary(self):
-        """A JSON-ready summary: per member its ``N_imp``, weight, lowest energy and state count; ``e0`` and ``tau``."""
+        """A JSON-ready summary: ``e0``, ``tau``, the determinant cap (``None``: there was none) and who set it; per
+        member its ``N_imp``, weight, lowest energy, state count, the size of its basis, how much energy that is
+        estimated to leave out and, if it stopped before that was within the tolerance, what stopped it."""
         ens = self.ensemble
+        cap = CapPolicy.coerce(None if self.problem is None else self.problem.spec.truncation_threshold)
+
+        def solve(member):
+            found = member.convergence or {}
+            residual, limit = found.get("residual_pt2"), found.get("limited_by")
+            return {
+                "n_determinants": member.n_determinants,
+                "residual_pt2": None if residual is None else float(residual),
+                "converged": found.get("converged"),
+                "stopped_by": None if limit is None else limited_by_words(limit),
+            }
+
         return {
             "e0": float(ens["e0"]),
             "tau": float(ens["tau"]),
             "mixed_valence": bool(self.mixed_valence),
             "refused_reason": ens.get("refused_reason"),
             "n_imp_interval": ens.get("n_imp_interval"),
+            "determinant_cap": None if cap.source == "unlimited" or cap.gs is None else int(cap.gs),
+            "cap_set_by": {"auto": "the free memory", "user": "you"}.get(cap.source),
             "members": [
-                {"n_imp": int(m.total), "weight": float(m.c_s), "e0": float(m.e0), "n_states": len(m.es)}
+                {"n_imp": int(m.total), "weight": float(m.c_s), "e0": float(m.e0), "n_states": len(m.es), **solve(m)}
                 for m in self.members
             ],
         }

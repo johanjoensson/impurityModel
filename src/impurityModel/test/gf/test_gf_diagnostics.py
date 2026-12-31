@@ -7,6 +7,9 @@ causality check, the per-frequency BiCGSTAB/GMRES-fallback surface, plus the rep
 and the deferred peak-check placeholder.
 """
 
+import json
+from dataclasses import replace
+
 import numpy as np
 import pytest
 
@@ -298,6 +301,25 @@ def test_a_unit_record_names_the_unit_in_words():
         retained=1_014, n_blocks=48, cap_hit=False, memory_frozen=False,
     )  # fmt: skip
     assert record.describe() == "unit 4, removal, state 1 (E-E0 0.000, weight 0.33, seed 0.22 e)"
+
+
+def test_what_the_output_file_says_about_a_unit():
+    record = gd.UnitRecord(
+        unit=4, block=1, side="removal", states=(np.int64(1), 2), e_minus_e0=(0.0, 0.1), boltzmann=(0.5, 0.25),
+        seed_weight=0.22, retained=np.int64(1_014), n_blocks=48, cap_hit=False, memory_frozen=False, seeds=300,
+    )  # fmt: skip
+    said = record.summary([[0], np.array([3, 4])])
+    assert json.loads(json.dumps(said)) == said
+    assert said == {
+        "orbitals": [3, 4], "side": "removal", "states": [1, 2], "weight": 0.75, "n_seeds": 300,
+        "n_determinants": 1_014, "converged": True, "stopped_by": None,
+    }  # fmt: skip
+    capped = replace(record, cap_hit=True, converged=False).summary([[0], [3, 4]])
+    assert "determinant cap" in capped["stopped_by"] and capped["converged"] is False
+    # A unit that the memory stopped is marked as capped too: the memory was the cap.
+    assert "memory" in replace(record, cap_hit=True, memory_frozen=True).summary([[0], [3, 4]])["stopped_by"]
+    untracked = replace(record, retained=None, seeds=None).summary([[0], [3, 4]])
+    assert untracked["n_determinants"] is None and untracked["n_seeds"] is None
 
 
 def test_a_blocks_convergence_numbers_come_from_its_unconverged_units():

@@ -427,7 +427,8 @@ class UnitRecord:
     ``side`` is ``"addition"`` or ``"removal"``; ``states`` the thermal-state indices the unit stacks;
     ``e_minus_e0`` / ``boltzmann`` their energies above the ground state and normalised weights;
     ``seed_weight`` the summed ``|r|^2`` of its seeds (electrons added or removed, weighted); ``retained`` the
-    unit's final support (``None`` when untracked); ``n_blocks`` the unit's block count.
+    unit's final support (``None`` when untracked); ``n_blocks`` the unit's block count; ``seeds`` how many
+    determinants it started from; ``converged`` whether its Green's function is, on the basis it had.
     ``cap_hit`` / ``memory_frozen`` mark the lossy freezes; ``closed`` a support that is the whole space ``H``
     reaches (final, and lossless)."""
 
@@ -443,6 +444,28 @@ class UnitRecord:
     cap_hit: bool
     memory_frozen: bool
     closed: bool = False
+    seeds: Optional[int] = None
+    converged: bool = True
+
+    @property
+    def stopped_by(self) -> Optional[str]:
+        """The limit that kept the unit's basis from growing further, in words; ``None`` when there was none."""
+        if self.memory_frozen:
+            return "the memory limit"
+        return "the determinant cap (truncation_threshold)" if self.cap_hit else None
+
+    def summary(self, blocks) -> dict:
+        """What the output file says about the unit, ready for JSON. ``blocks`` are the orbitals of each block."""
+        return {
+            "orbitals": [int(orbital) for orbital in blocks[self.block]],
+            "side": self.side,
+            "states": [int(state) for state in self.states],
+            "weight": float(sum(self.boltzmann)),
+            "n_seeds": None if self.seeds is None else int(self.seeds),
+            "n_determinants": None if self.retained is None else int(self.retained),
+            "converged": self.converged,
+            "stopped_by": self.stopped_by,
+        }
 
     def describe(self) -> str:
         """``unit 4, removal, state 1 (E-E0 0.000, weight 0.33, seed 0.22 e)``: what a reader needs to find it."""

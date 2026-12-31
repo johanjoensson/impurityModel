@@ -1,3 +1,4 @@
+import json
 from dataclasses import replace
 from functools import partial
 from types import SimpleNamespace
@@ -492,7 +493,13 @@ def one_orbital_selfenergy(monkeypatch, tmp_path):
                 diagonal = [green[axis], values[axis]][: run.calls[-1]]
                 return np.diag(diagonal)[np.newaxis]
 
-            return _solved(function("iw"), function("w"))
+            solved = _solved(function("iw"), function("w"))
+            solved[2].units = [
+                gd.UnitRecord(
+                    0, 0, "removal", (0,), (0.0,), (1.0,), 1.0, 7, 3, cap_hit=True, memory_frozen=True, seeds=2
+                )
+            ]
+            return solved
 
         args = _selfenergy_args(**dict.fromkeys({"w", "iw"} - set(meshes)))
         args["solver"] = replace(args["solver"], **solver)
@@ -584,6 +591,10 @@ def test_an_improved_self_energy_that_is_acausal_is_saved_before_it_raises(bad, 
             saved["Sigma real"][0, 0, 0] == -1 + values["w"] and saved["Sigma Matsubara"][0, 0, 0] == -1 + values["iw"]
         )
         assert saved["Gimp real"][0, 0, 0] == saved["Gimp Matsubara"][0, 0, 0] == -1j
+        # How large both calculations were, and what stopped them, is what one wants to know now.
+        units = json.loads(saved["Green's function units"][()])
+    assert [u["sigma_method"] for u in units] == ["dyson", "improved"]
+    assert {(u["n_seeds"], u["n_determinants"], u["stopped_by"]) for u in units} == {(2, 7, "the memory limit")}
 
 
 def test_both_meshes_are_named_when_both_are_acausal(one_orbital_selfenergy):
@@ -631,6 +642,7 @@ def test_an_unphysical_green_function_is_saved_before_it_raises(one_orbital_self
         assert b"positive imaginary part" in saved["failed check"][()]
         assert saved["Gimp real"][0, 0, 0] == 1j and saved["Gimp Matsubara"][0, 0, 0] == -1j
         assert not [name for name in saved if name.startswith("Sigma")]
+        assert json.loads(saved["Green's function units"][()])[0]["stopped_by"] == "the memory limit"
 
 
 @pytest.mark.mpi

@@ -709,6 +709,8 @@ def _gf_assemble(plan, results, blocks, matsubara_mesh, omega_mesh, es, tau, del
                     cap_hit=bool(cap_stats.get("cap_hit", False)),
                     memory_frozen=bool(cap_stats.get("memory_frozen", False)),
                     closed=bool(cap_stats.get("closed", False)),
+                    seeds=cap_stats.get("seed_size"),
+                    converged=bool(conv_stats.get("converged", True)),
                 )
             )
             _merge_unit_basis(max_basis, (block_i, unit_side_i), cap_stats.get("retained_size"), cap_stats["cap_hit"])

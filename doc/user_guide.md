@@ -217,6 +217,21 @@ file, and a per-cluster HDF5 archive, `selfenergy-<cluster>.h5`. `--from-archive
 reproduces a recorded DFT-embedded run (model, meshes and solver options all come from the
 archive).
 
+The archive also says how large the calculation was, for you to read (no calculation starts from it). The attribute
+`ground state` has, as JSON, the determinant cap and who set it and, for each charge sector, the number of determinants,
+the energy they are estimated to leave out (`residual_pt2`) and what stopped the basis if that is more than `e_pt2_tol`.
+The dataset `Green's function units` is a list with, for each part of the Green's functions that was computed by itself,
+its orbitals, the side (addition or removal), the thermal states and their weight, how many determinants it started from
+and ended with, whether the function converged on these, and the limit that kept it from taking in more, if there was
+one.
+
+```python
+import h5py, json
+with h5py.File("selfenergy-cluster.h5") as f:
+    print(json.loads(f["cluster"].attrs["ground state"]))
+    print(json.loads(f["cluster/Green's function units"][()]))
+```
+
 The self-energy is `G0^-1 - G^-1`. That can have a positive imaginary part, which no self-energy has, because
 determinants are left out. If it is larger than `sigma_causality_tol` allows, the run computes the orbitals concerned
 again with the improved estimator, whose self-energy is causal by construction, and says how much the result changed.

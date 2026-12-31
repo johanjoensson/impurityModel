@@ -2,6 +2,7 @@
 
 import dataclasses
 import gc
+import json
 import weakref
 
 import numpy as np
@@ -17,6 +18,7 @@ from impurityModel.ed.gs_stage import (
     ReleasedMemberError,
     solve_ground_state_stage,
 )
+from impurityModel.ed.memory_estimate import CapPolicy
 from impurityModel.test.support.comms import COMMS
 from impurityModel.test.support.ground_state import calc_gs
 from impurityModel.test.support.gs_oracle import pinned_model
@@ -123,7 +125,7 @@ def test_every_member_is_held_in_realised_order_with_the_states_a_driver_would_g
 def test_release_drops_the_member_and_a_later_read_says_who_released_it(comm, tmp_path):
     result = _stage(_problem(3, comm, "on"), tmp_path)
     member = result.members[-1]
-    basis_ref = weakref.ref(member.basis)
+    basis_ref, size = weakref.ref(member.basis), member.basis.size
     result.release(member, by="the test")
     result.release(member, by="someone else")  # idempotent; the first releaser is the one named
     gc.collect()
@@ -135,9 +137,10 @@ def test_release_drops_the_member_and_a_later_read_says_who_released_it(comm, tm
     # The other members are untouched, and the replicated data stays.
     assert all(not m.released for m in result.members[:-1])
     assert result.thermal_rho is not None and result.summary()["members"][-1]["n_imp"] == member.total
-    import json
-
     assert json.loads(json.dumps(result.summary()))["members"][-1]["n_imp"] == member.total  # what RSPt records
+    # The released one's too: the archive is written when the states are gone.
+    sizes = [m["n_determinants"] for m in result.summary()["members"]]
+    assert sizes[:-1] == [m.basis.size for m in result.members[:-1]] and sizes[-1] == size
     # Every basis goes with its member -- the first-visited one too, which the report was read from.
     refs = [weakref.ref(m.basis) for m in result.members if not m.released]
     assert any(m.visit_index == 0 for m in result.members if not m.released)
@@ -154,3 +157,21 @@ def test_the_result_is_replicated_where_it_must_be(tmp_path):
     result = _stage(_problem(3, comm, "on"), tmp_path)
     mine = [(m.total, m.visit_index, m.e0, m.c_s, tuple(m.es_ref)) for m in result.members]
     assert comm.allgather(mine) == [mine] * comm.size
+
+
+@pytest.mark.parametrize(
+    "cap, said", [(np.inf, (None, None)), (4000, (4000, "you")), (CapPolicy(gs=5000), (5000, "the free memory"))]
+)
+def test_the_summary_says_what_capped_the_ground_state(tmp_path, cap, said):
+    problem = _problem(3, None, "on")
+    problem = dataclasses.replace(problem, spec=dataclasses.replace(problem.spec, truncation_threshold=cap))
+    result = _stage(problem, tmp_path)
+    summary = result.summary()
+    assert (summary["determinant_cap"], summary["cap_set_by"]) == said
+    assert len(summary["members"]) == len(result.members) > 1
+    result.members[1].convergence.update(converged=False, residual_pt2=np.float64(2e-3), limited_by="memory")
+    members = json.loads(json.dumps(result.summary()))["members"]
+    assert (members[1]["converged"], members[1]["residual_pt2"]) == (False, 2e-3)
+    assert members[1]["stopped_by"] == "the memory limit" and members[0]["stopped_by"] is None
+    result.members[1].convergence = None  # a member that was not expanded has no record
+    assert result.summary()["members"][1]["converged"] is None

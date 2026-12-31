@@ -321,6 +321,8 @@ def selfenergy_from_ground_state(gs, meshes, solver, *, verbosity=0, release=Fal
         "gs_ensemble": ensemble,
         # Rank 0: the inequivalent blocks of orbitals whose self-energy is the improved estimator's.
         "improved_blocks": [block.orbitals for block in solved if block.estimator == ImprovedEstimator.name],
+        # Rank 0: the size of each Green's-function calculation and what stopped it (UnitRecord.summary).
+        "gf_units": calculation.units,
     }
     for axis in axes(meshes) if solved else ():
         result[_SIGMA_KEYS[axis]] = calculation.on_all_orbitals([block.sigma[axis] for block in solved])
@@ -454,6 +456,8 @@ class _Calculation:
             check_tables=check_tables,
         )
         self.members = _kept_members(gs, solver.gf_min_weight, self.report)
+        #: On rank 0, what the output file says about each Green's-function calculation there was.
+        self.units: list[dict] = []
         self.moments = self._moments()
 
     def _moments(self):
@@ -579,6 +583,8 @@ class _Calculation:
         # Always shown (this is the diagnostics report itself, not detail): only
         # problem rows at the terse default, the full table from -v.
         report(gf_report.render(only_problems=not report.enabled(V_SUMMARY)), level=V_RESULT)
+        which = {"sigma_method": estimator.name, "n_imp": int(m.member.total)}
+        self.units += [{**which, **unit.summary(blocks)} for unit in gf_report.units]
         return [gs_matsubara, gs_realaxis, gf_report.weights]
 
     def _check_green(self, estimator, families, numbers):
@@ -658,6 +664,11 @@ class _Calculation:
         path = selfenergy_filename(f"{ctx.cluster_label}-acausal", ctx.report_dir)
         summary = self.gs.summary()
         write_selfenergy_result(
-            path, ctx.cluster_label, result, self.meshes, ground_state=summary, failed_check=message
+            path,
+            ctx.cluster_label,
+            {**result, "gf_units": self.units},
+            self.meshes,
+            ground_state=summary,
+            failed_check=message,
         )
         return path
