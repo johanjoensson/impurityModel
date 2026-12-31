@@ -43,16 +43,13 @@ def _hamiltonian():
 
 def _expand(comm=None, **kwargs):
     """``(e0, basis size, solver)`` of one expansion from the narrow seed basis."""
-    basis = Basis(
+    basis = Basis.from_occupation(
         {0: [[0, 1]]},
         ({0: [VALENCE]}, {0: [CONDUCTION]}),
         nominal_impurity_occ={0: 1},
         tau=0.001,
         comm=comm,
         verbose=False,
-        delta_impurity_occ={0: 1},
-        delta_valence_occ={0: 1},
-        delta_conduction_occ={0: 1},
     )
     solver = CIPSISolver(basis)
     solver.expand(_hamiltonian(), Within.thermal(solver.basis.tau), dense_cutoff=1000, **kwargs)
@@ -145,7 +142,7 @@ def test_an_uncapped_report_describes_the_returned_basis():
 
 
 def _capped_solver(cap):
-    basis = Basis(
+    basis = Basis.from_occupation(
         {0: [[0, 1]]},
         ({0: [VALENCE]}, {0: [CONDUCTION]}),
         nominal_impurity_occ={0: 1},
@@ -153,9 +150,6 @@ def _capped_solver(cap):
         comm=None,
         verbose=False,
         truncation_threshold=cap,
-        delta_impurity_occ={0: 1},
-        delta_valence_occ={0: 1},
-        delta_conduction_occ={0: 1},
     )
     solver = CIPSISolver(basis)
     solver.expand(_hamiltonian(), Within.thermal(solver.basis.tau), dense_cutoff=1000, e_pt2_tol=TIGHT)

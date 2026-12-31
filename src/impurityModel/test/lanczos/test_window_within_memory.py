@@ -179,7 +179,9 @@ def _expand(comm, monkeypatch, room, cap=np.inf, enforced=True, window=0.02, exp
     """An expansion for a thermal window whose solves take nothing but their vectors, and the size, the limit and the
     result of every solve."""
     _h, h_op, impurity, baths = cubic_d_shell(n_bath_sets=1)
-    basis = Basis(impurity, baths, nominal_impurity_occ={0: 7}, comm=comm, verbose=False, truncation_threshold=cap)
+    basis = Basis.from_occupation(
+        impurity, baths, nominal_impurity_occ={0: 7}, comm=comm, verbose=False, truncation_threshold=cap
+    )
     basis.add_states([_det(set(range(20)) - set(empty)) for empty in itertools.combinations(range(20), 3)])
     solver, real, solves = CIPSISolver(basis), cipsi_solver.solve_window, []
     solver.expect_window(*expected)

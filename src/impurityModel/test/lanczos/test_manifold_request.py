@@ -98,7 +98,7 @@ def test_the_request_beats_the_old_doubling_on_a_settled_manifold():
 
 def _solver_with_windows(monkeypatch, *windows):
     """A solver whose window solves "find" these energies, and the list of what each was asked to retain."""
-    basis = Basis(IMPURITY_ORBITALS, BATH_STATES, nominal_impurity_occ={0: 1}, comm=None, verbose=False)
+    basis = Basis.from_occupation(IMPURITY_ORBITALS, BATH_STATES, nominal_impurity_occ={0: 1}, comm=None, verbose=False)
     basis.add_states([_det(occ) for occ in itertools.combinations(range(N_SPIN_ORBITALS), N_OCCUPIED)])
     solver, windows, asked = CIPSISolver(basis), list(windows), []
 
@@ -152,7 +152,7 @@ def test_the_last_window_is_used_again_only_where_it_holds_the_answer(monkeypatc
 
 def _run_expand(comm, request_rule, tau):
     """One full ``expand`` under a given request rule; return (kept energies, basis size)."""
-    basis = Basis(
+    basis = Basis.from_occupation(
         IMPURITY_ORBITALS,
         BATH_STATES,
         nominal_impurity_occ={0: 1},

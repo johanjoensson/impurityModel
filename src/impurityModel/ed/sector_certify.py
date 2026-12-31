@@ -314,7 +314,7 @@ def certification_plan(h_op, basis, *, max_seed=1000, spin_layout=None):
         # Collective: every rank builds the label's seed and its class plan, whatever its share.
         sub = basis.clone(
             initial_basis=_label_keys(labels, lab, basis),
-            weighted_restrictions=_label_window(basis, sz_weights, lab[0]),
+            window=basis.window.with_weighted(_label_window(basis, sz_weights, lab[0])),
         )
         plan = seed_sectors.seed_class_plan(h_op, sub, max_seed=max_seed)
         class_plans[lab] = plan
@@ -474,8 +474,8 @@ def _expand_job(
     """
     class_basis = basis.clone(
         initial_basis=_job_keys(plan, job, basis) if keys is None else keys,
-        weighted_restrictions=_label_window(
-            basis, plan.sz_weights if plan.sz_weights is not None else plan.pairs, job.two_sz
+        window=basis.window.with_weighted(
+            _label_window(basis, plan.sz_weights if plan.sz_weights is not None else plan.pairs, job.two_sz)
         ),
     )
     # A seed already at the ranking cap is ranked like any other: the cap would truncate it at once.

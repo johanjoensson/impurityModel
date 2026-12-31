@@ -46,7 +46,7 @@ def _det(occupied):
 
 
 def _make_solver(comm, truncation_threshold=None):
-    basis = Basis(
+    basis = Basis.from_occupation(
         IMPURITY_ORBITALS,
         BATH_STATES,
         nominal_impurity_occ={0: 1},
@@ -272,7 +272,7 @@ def test_only_a_round_that_admits_nothing_has_withheld_something(monkeypatch):
 def test_a_window_solve_takes_the_krylov_bytes_it_is_priced_at(monkeypatch):
     """What a solve has held is known from the columns it reports. The next one, with as many states, takes as much."""
     _h, h_op, impurity, baths = cubic_d_shell(n_bath_sets=1)
-    basis = Basis(impurity, baths, nominal_impurity_occ={0: 7}, comm=None, verbose=False)
+    basis = Basis.from_occupation(impurity, baths, nominal_impurity_occ={0: 7}, comm=None, verbose=False)
     basis.add_states([_det(set(range(20)) - set(empty)) for empty in itertools.combinations(range(20), 3)])
     solver, real, peaks = CIPSISolver(basis), cipsi_solver.solve_window, []
 
@@ -319,7 +319,7 @@ def test_a_round_is_asked_about_the_solve_that_comes_next(monkeypatch):
 def test_a_window_solve_starts_without_the_states_of_the_one_before(monkeypatch, capped):
     """With hundreds of states in the window they take as much memory as the vectors of the solve."""
     layout = {0: [list(range(4))]}, ({0: [list(range(4, 11))]}, {0: [list(range(11, 18))]})
-    basis = Basis(*layout, nominal_impurity_occ={0: 2}, comm=None, verbose=False)
+    basis = Basis.from_occupation(*layout, nominal_impurity_occ={0: 2}, comm=None, verbose=False)
     basis.add_states([_det(occ) for occ in itertools.combinations(range(18), 8)])
     n, width = basis.size, 24
     others = [_det(occ) for occ in itertools.islice(itertools.combinations(range(18), 9), 8)]
@@ -354,7 +354,7 @@ def test_a_window_solve_starts_without_the_states_of_the_one_before(monkeypatch,
 
 def test_a_truncation_makes_no_copy_of_the_states():
     """It runs where the basis is largest, and with many states a copy takes more than the solve did."""
-    basis = Basis(
+    basis = Basis.from_occupation(
         {0: [list(range(4))]},
         ({0: [list(range(4, 11))]}, {0: [list(range(11, 18))]}),
         nominal_impurity_occ={0: 2},

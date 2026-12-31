@@ -2,9 +2,9 @@
 
 import pytest
 
-from impurityModel.ed.basis_generation import DEEP_SEED_WIDTH, SeedWindow, generate_initial_basis
+from impurityModel.ed.basis_generation import DEEP_SEED_WIDTH, SeedWindow, SpinOrbitals, generate_initial_basis
 from impurityModel.ed.gs_report import ReportFiles
-from impurityModel.test.basis.test_sector_key import N_ORB, _model
+from impurityModel.test.basis.test_sector_key import _model
 from impurityModel.test.support.ground_state import calc_gs
 
 NOMINAL = {0: 2, 1: 2}
@@ -12,15 +12,9 @@ NOMINAL = {0: 2, 1: 2}
 
 def _seed(frozen, nominal=NOMINAL):
     _h, impurity_orbitals, bath_states = _model()
-    states, _n = generate_initial_basis(
-        impurity_orbitals=impurity_orbitals,
-        bath_states=bath_states,
-        delta_valence_occ=dict.fromkeys(nominal, 0),
-        delta_conduction_occ=dict.fromkeys(nominal, 0),
-        delta_impurity_occ=dict.fromkeys(nominal, 0),
+    states = generate_initial_basis(
+        SpinOrbitals(impurity_orbitals, bath_states),
         nominal_impurity_occ=nominal,
-        n_bytes=(N_ORB + 7) // 8,
-        verbose=False,
         frozen_occupations=frozen,
     )
     return {bytes(s.to_bytearray()) for s in states}
@@ -105,15 +99,9 @@ def test_seed_window_bounds_the_seed_of_the_deep_shell():
     sb = _deep_p_plus_d_sb()
 
     def seed(frozen):
-        states, _ = generate_initial_basis(
-            sb.impurity_orbitals,
-            sb.bath_states,
-            dict.fromkeys(sb.impurity_orbitals, 0),
-            dict.fromkeys(sb.impurity_orbitals, 0),
-            dict.fromkeys(sb.impurity_orbitals, 0),
+        states = generate_initial_basis(
+            SpinOrbitals(sb.impurity_orbitals, sb.bath_states),
             sb.nominal_occ,
-            (20 + 7) // 8,
-            False,
             frozen_occupations=frozen,
         )
         return states

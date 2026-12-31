@@ -146,7 +146,7 @@ At `-vv` each row is preceded by the basis actually generated for that sector:
 
 ```text
     seed basis: 120 determinants, 17 electrons, impurity occupation 7
-      per group -- 0: imp 0-6, val 4, con 0 (7 cfg); 1: imp 0-4, val 6, con 0 (5 cfg)
+      per group -- 0: imp 0-6, val 4, con 0; 1: imp 0-4, val 6, con 0
 ```
 
 — the determinant count and conserved electron number of the seed, the total impurity

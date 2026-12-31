@@ -60,16 +60,8 @@ def measure_gs_connectivity(
 
 def _probe(h_op, impurity_orbitals, bath_states, nominal_occ, target, frozen_occupations=None, blocks=None):
     start = time.perf_counter()
-    unmoved = dict.fromkeys(nominal_occ, 0)
-    basis = Basis(
-        impurity_orbitals,
-        bath_states,
-        nominal_impurity_occ=nominal_occ,
-        delta_impurity_occ=unmoved,
-        delta_valence_occ=unmoved,
-        delta_conduction_occ=unmoved,
-        frozen_occupations=frozen_occupations,
-        chain_restrict=True,
+    basis = Basis.from_occupation(
+        impurity_orbitals, bath_states, nominal_occ, frozen_occupations=frozen_occupations, chain_restrict=True
     )
     basis.window = reachable = OccupationWindow(
         build_excited_restrictions(basis, h_op, psis=None, es=None, slater_weight_min=0)

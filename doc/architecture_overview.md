@@ -196,7 +196,7 @@ and is what both the CLIs and embedded callers (the RSPt interface) build to pas
 
 ### The many-body basis (Layer 4)
 - **`manybody_basis.py`** — the `Basis` class: the distributed set of Slater determinants and its MPI bookkeeping. Storage/lookup (rank-local sorted determinant list, state → global-index dict, hash-routed distributed lookups), `redistribute_psis`, operator-driven `expand`, and lifecycle (`clone`, `copy`, `clear`, `free_comm`).
-- **`basis_generation.py`** — pure enumeration of the initial determinant basis from occupation windows. No MPI.
+- **`basis_generation.py`** — `SpinOrbitals` (which orbitals are impurity, valence and conduction bath) and the enumeration of the seed determinants of an impurity occupation. No MPI.
 - **`basis_restrictions.py`** — occupation-restriction construction: effective (observed) restrictions of the current basis, chain-window ground-state restrictions and the effective excitation bounds observed on a converged ground state, and widened restrictions for excited/spectral sectors (the chain windows, reported as `ChainZone` records through `format_chain_zones`). Contains collectives; call from all ranks.
 - **`basis_transcription.py`** — transcription between the distributed basis and dense/sparse linear algebra: wavefunction vectors (`build_vector`, `build_state`, …), operator matrices (`build_sparse_matrix`, `build_dense_matrix`). Also the determinant-key Bloom filters an apply can take as `keep=` when its output is read only on a known set (`comm_support_filter`/`support_filter` over states' supports, `basis_filter` over a whole basis; collective on a distributed basis, no false negatives).
 - **`density_matrices.py`** — single-particle density matrices of many-body states. `build_density_matrices` routes `(d-k, k, amplitude)` entries to the owner of the (N-1)-determinant in hash-bucket rounds and forms `rho = A^T conj(A)` from a sparse matrix per state (nothing dense over a union support); `occupations` is the communication-free diagonal `<n_i>`, used by the DC search and the restriction updates.
@@ -278,7 +278,7 @@ callers) invoke with an `ImpurityModel` + option groups.
 
 ## Execution Flow
 1. **Define model:** the non-interacting Hamiltonian is read/built (`hamiltonian_io`), Coulomb/SOC/field terms added (`atomic_physics`, `operator_algebra`).
-2. **Construct basis:** `Basis` enumerates determinants from the occupation windows (`basis_generation`), optionally seeded by Hartree–Fock occupations and grown by CIPSI.
+2. **Construct basis:** `Basis.from_occupation` enumerates the determinants of an impurity occupation (`basis_generation`), optionally seeded by Hartree–Fock occupations and grown by CIPSI.
 3. **Diagonalize:** iterative solvers repeatedly apply the Hamiltonian (`ManyBodyOperator` on `ManyBodyState`) through the Lanczos kernels to find the low-energy states.
 4. **Observables:** density matrices, occupations, and angular-momentum/Casimir expectation values are computed (`observables`) and reported.
 5. **Ground-state stage ends:** `gs_stage.solve_ground_state_stage` prints the report and writes `ground_state-<label>.{txt,json}`, then returns a `GroundStateResult` holding every charge-sector member's thermal states on its own basis.

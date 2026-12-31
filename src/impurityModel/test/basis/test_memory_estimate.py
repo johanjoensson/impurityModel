@@ -247,7 +247,7 @@ def _siam_6_pieces():
 
 def test_basis_normalizes_none_threshold_to_inf():
     _, impurity_orbitals, bath_states = _siam_6_pieces()
-    basis = Basis(
+    basis = Basis.from_occupation(
         impurity_orbitals,
         bath_states,
         nominal_impurity_occ={0: 2},

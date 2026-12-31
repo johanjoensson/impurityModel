@@ -50,18 +50,15 @@ def test_generation_frozen_shell_pinned():
     kwargs = dict(
         impurity_orbitals={1: [shells[1]], 2: [shells[2]]},
         bath_states=({1: [[]], 2: [list(range(6, 10))]}, {1: [[]], 2: [[]]}),
-        delta_valence_occ={1: 0, 2: 0},
-        delta_conduction_occ={1: 0, 2: 0},
-        delta_impurity_occ={1: 0, 2: 0},
         nominal_impurity_occ={1: 2, 2: 2},
         verbose=False,
     )
-    unpinned = Basis(**kwargs)
+    unpinned = Basis.from_occupation(**kwargs)
     assert any(_shell_counts(state, shells)[1] < 2 for state in unpinned), (
         "expected the unpinned multi-group generation to admit core-drained configurations; "
         "if this no longer holds, the frozen_occupations pin may be redundant"
     )
-    pinned = Basis(**kwargs, frozen_occupations={1})
+    pinned = Basis.from_occupation(**kwargs, frozen_occupations={1})
     assert len(pinned) > 0
     for state in pinned:
         counts = _shell_counts(state, shells)
@@ -72,15 +69,12 @@ def test_generation_frozen_shell_pinned():
 def test_generation_frozen_shell_keeps_active_redistribution():
     """Pinning a frozen shell must not pin the remaining active shells against each other."""
     shells = {0: list(range(2)), 1: list(range(2, 4)), 2: list(range(4, 8))}
-    basis = Basis(
+    basis = Basis.from_occupation(
         impurity_orbitals={i: [shells[i]] for i in shells},
         bath_states=(
             {0: [[]], 1: [list(range(8, 10))], 2: [list(range(10, 14))]},
             {0: [[]], 1: [[]], 2: [[]]},
         ),
-        delta_valence_occ={0: 0, 1: 0, 2: 0},
-        delta_conduction_occ={0: 0, 1: 0, 2: 0},
-        delta_impurity_occ={0: 0, 1: 0, 2: 0},
         nominal_impurity_occ={0: 2, 1: 1, 2: 2},
         verbose=False,
         frozen_occupations={0},
@@ -94,15 +88,12 @@ def test_generation_frozen_shell_keeps_active_redistribution():
 def test_Basis_states():
     # 10000000  01000000 00100000 00010000 00001000
     exact = build_states([b"\x80", b"\x40", b"\x20", b"\x10", b"\x08"])
-    basis = Basis(
+    basis = Basis.from_occupation(
         impurity_orbitals={0: [list(range(5))]},
         bath_states=(
             {0: [[]]},
             {0: [[]]},
         ),
-        delta_valence_occ={0: 0},
-        delta_conduction_occ={0: 0},
-        delta_impurity_occ={0: 0},
         nominal_impurity_occ={0: 1},
         verbose=True,
     )
@@ -113,15 +104,12 @@ def test_Basis_states():
 def test_Basis_states_val():
     # 1000 0111 1100 0000  0100 0111 1100 0000  0010 0111 1100 0000  0001 0111 1100 0000  0000 1111 1100 0000
     exact = build_states([b"\x87\xc0", b"\x47\xc0", b"\x27\xc0", b"\x17\xc0", b"\x0f\xc0"])
-    basis = Basis(
+    basis = Basis.from_occupation(
         impurity_orbitals={0: [list(range(5))]},
         bath_states=(
             {0: [list(range(5, 10))]},
             {0: [[]]},
         ),
-        delta_valence_occ={0: 0},
-        delta_conduction_occ={0: 0},
-        delta_impurity_occ={0: 0},
         nominal_impurity_occ={0: 1},
         verbose=True,
     )
@@ -131,33 +119,26 @@ def test_Basis_states_val():
 
 @pytest.mark.parametrize("comm", COMMS)
 @pytest.mark.parametrize(
-    "valence_baths, conduction_baths, delta_valence_occ, delta_conduction_occ, "
-    "delta_impurity_occ, nominal_impurity_occ, expected",
+    "valence_baths, conduction_baths, nominal_impurity_occ, expected",
     [
-        (0, 0, 0, 0, 0, 9, 10),
-        (10, 0, 2, 0, 3, 8, 190),
-        (10, 10, 2, 1, 3, 8, 10390),
+        (0, 0, 9, 10),
+        (10, 0, 8, 45),
+        (10, 10, 8, 45),
     ],
 )
 def test_Basis_len(
     comm,
     valence_baths,
     conduction_baths,
-    delta_valence_occ,
-    delta_conduction_occ,
-    delta_impurity_occ,
     nominal_impurity_occ,
     expected,
 ):
-    basis = Basis(
+    basis = Basis.from_occupation(
         impurity_orbitals={0: [list(range(10))]},
         bath_states=(
             {0: [list(range(10, 10 + valence_baths))]},
             {0: [list(range(10 + valence_baths, 10 + valence_baths + conduction_baths))]},
         ),
-        delta_valence_occ={0: delta_valence_occ},
-        delta_conduction_occ={0: delta_conduction_occ},
-        delta_impurity_occ={0: delta_impurity_occ},
         nominal_impurity_occ={0: nominal_impurity_occ},
         verbose=True,
         comm=comm,
@@ -167,32 +148,25 @@ def test_Basis_len(
 
 @pytest.mark.parametrize("comm", COMMS)
 @pytest.mark.parametrize(
-    "valence_baths, conduction_baths, delta_valence_occ, delta_conduction_occ, "
-    "delta_impurity_occ, nominal_impurity_occ",
+    "valence_baths, conduction_baths, nominal_impurity_occ",
     [
-        (0, 0, 0, 0, 0, 9),
-        (10, 0, 2, 0, 3, 8),
-        (10, 10, 2, 1, 3, 8),
+        (0, 0, 9),
+        (10, 0, 8),
+        (10, 10, 8),
     ],
 )
 def test_Basis_in(
     comm,
     valence_baths,
     conduction_baths,
-    delta_valence_occ,
-    delta_conduction_occ,
-    delta_impurity_occ,
     nominal_impurity_occ,
 ):
-    basis = Basis(
+    basis = Basis.from_occupation(
         impurity_orbitals={0: [list(range(10))]},
         bath_states=(
             {0: [list(range(10, 10 + valence_baths))]},
             {0: [list(range(10 + valence_baths, 10 + valence_baths + conduction_baths))]},
         ),
-        delta_valence_occ={0: delta_valence_occ},
-        delta_conduction_occ={0: delta_conduction_occ},
-        delta_impurity_occ={0: delta_impurity_occ},
         nominal_impurity_occ={0: nominal_impurity_occ},
         verbose=True,
         comm=comm,
@@ -203,32 +177,25 @@ def test_Basis_in(
 
 @pytest.mark.parametrize("comm", COMMS)
 @pytest.mark.parametrize(
-    "valence_baths, conduction_baths, delta_valence_occ, delta_conduction_occ, "
-    "delta_impurity_occ, nominal_impurity_occ",
+    "valence_baths, conduction_baths, nominal_impurity_occ",
     [
-        (0, 0, 0, 0, 0, 9),
-        (10, 0, 2, 0, 3, 8),
-        (10, 10, 2, 1, 3, 8),
+        (0, 0, 9),
+        (10, 0, 8),
+        (10, 10, 8),
     ],
 )
 def test_Basis_list(
     comm,
     valence_baths,
     conduction_baths,
-    delta_valence_occ,
-    delta_conduction_occ,
-    delta_impurity_occ,
     nominal_impurity_occ,
 ):
-    basis = Basis(
+    basis = Basis.from_occupation(
         impurity_orbitals={0: [list(range(10))]},
         bath_states=(
             {0: [list(range(10, 10 + valence_baths))]},
             {0: [list(range(10 + valence_baths, 10 + valence_baths + conduction_baths))]},
         ),
-        delta_valence_occ={0: delta_valence_occ},
-        delta_conduction_occ={0: delta_conduction_occ},
-        delta_impurity_occ={0: delta_impurity_occ},
         nominal_impurity_occ={0: nominal_impurity_occ},
         verbose=True,
         comm=comm,
@@ -1248,25 +1215,19 @@ def test_distributed_vector_mpi():
 def test_two_sets_of_imp_orbs():
     # Several impurity groups form one correlated shell: only the *total* impurity
     # occupation (3 + 4 = 7) is pinned, and charge redistributes freely between the
-    # manifolds (a per-group pin would fix the eg/t2g ratio or S_z). With zero slack
-    # the valence baths stay full and the conduction baths empty, so the seed holds
+    # manifolds (a per-group pin would fix the eg/t2g ratio or S_z).
+    # The valence baths stay full and the conduction baths empty, so the seed holds
     # every arrangement of 7 electrons over the manifolds of sizes 3 and 5:
     # (n0, n1) = (2, 5) -> C(3,2) * C(5,5) = 3 and (3, 4) -> C(3,3) * C(5,4) = 5.
     comm = MPI.COMM_WORLD
     impurity_orbitals = {0: [list(range(3))], 1: [list(range(3, 8))]}
     bath_states = ({0: [[]], 1: [list(range(8, 13))]}, {0: [[]], 1: [list(range(13, 15))]})
     nominal_impurity_occ = {0: 3, 1: 4}
-    delta_impurity_occ = {0: 0, 1: 0}
-    delta_valence_occ = {0: 0, 1: 0}
-    delta_conduction_occ = {0: 0, 1: 0}
 
-    basis = Basis(
+    basis = Basis.from_occupation(
         impurity_orbitals=impurity_orbitals,
         bath_states=bath_states,
         nominal_impurity_occ=nominal_impurity_occ,
-        delta_valence_occ=delta_valence_occ,
-        delta_conduction_occ=delta_conduction_occ,
-        delta_impurity_occ=delta_impurity_occ,
         verbose=True,
         comm=comm,
     )

@@ -55,7 +55,7 @@ def expanded():
     rank builds it, collectively, at first use -- the same call the tests would make themselves.
     """
     _h_op, h_full, impurity_orbitals, bath_states = cubic_d_shell(n_bath_sets=1)
-    basis = Basis(
+    basis = Basis.from_occupation(
         impurity_orbitals,
         bath_states,
         nominal_impurity_occ={0: 2},

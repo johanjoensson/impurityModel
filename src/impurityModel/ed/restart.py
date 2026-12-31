@@ -311,7 +311,7 @@ class RestartFolder:
     def _stored_member(self, saved, problem, files):
         """One member: its determinants and states read from ``files`` and sent to the ranks that own them."""
         policy = problem.spec.truncation_threshold
-        settings = {**saved["basis"], "truncation_threshold": policy.gs}  # what fits now, not what fitted then
+        settings = {**saved["basis"], "truncation_threshold": policy.gs, "cap_policy": policy}  # what fits now
         empty = Basis(initial_basis=[], comm=self.comm, **settings)
         words = empty.chunks_per_state
 
@@ -336,7 +336,6 @@ class RestartFolder:
         basis = empty.clone_from_keys(ManyBodyState.from_packed_keys(owned, words)[0])
         if basis.size != saved["size"]:
             raise _Unreadable(f"{basis.size} determinants instead of {saved['size']}")
-        basis.cap_policy = policy
         basis.ground_state_occupation = saved["ground_state_occupation"]
         basis.excitation_bounds = saved["excitation_bounds"]
         states = [empty.redistribute_block(self._readable(state)) for _ in saved["fields"]["es"]]

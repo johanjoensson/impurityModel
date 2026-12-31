@@ -17,13 +17,14 @@ document explains the pieces and the failure modes they guard against.
 - **Lifecycle** — `clone`, `copy`, `clear`, and the collective `free_comm`.
 
 Determinant storage lives directly in `Basis` (the old container indirection was dissolved).
-The `Basis` is created around an **occupation window**: a nominal impurity occupation plus the
-per-group and per-bath tolerances that bound how far the occupation may deviate.
+A `Basis` holds three separate things: the determinants, the orbital layout (`basis.orbitals`, a
+`SpinOrbitals`) and the window an operator may reach from it (`basis.window`, an
+`OccupationWindow`). `Basis.from_occupation(...)` seeds one from an impurity occupation.
 
 ## Enumeration and seeding
 
-- `basis_generation.generate_initial_basis(...)` — pure enumeration of the initial determinant
-  set from the occupation windows. No MPI.
+- `basis_generation.generate_initial_basis(...)` — every arrangement of the nominal number of
+  electrons on the impurity, with full valence and empty conduction baths. No MPI.
 - **Hartree–Fock seeding** — `groundstate.find_ground_state_sector(use_hf_seed=True)` picks the
   nominal occupation `N0` via a cheap memory-bounded UHF (`hartree_fock.py`) before enumeration.
   It chooses `N0`; it does **not** search — and it must never accept an occupation it could not

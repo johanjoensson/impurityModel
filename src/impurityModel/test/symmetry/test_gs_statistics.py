@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 from mpi4py import MPI
 
+from impurityModel.ed.basis_generation import SpinOrbitals
 from impurityModel.ed.gs_statistics import (
     _det_participation,
     _marginal,
@@ -38,9 +39,7 @@ class _FakeBasis:
     """Minimal stand-in for Basis exposing only what the statistics need."""
 
     num_spin_orbitals = N_ORBS
-    impurity_spin_orbital_indices = IMPURITY
-    valence_spin_orbital_indices = VALENCE
-    conduction_spin_orbital_indices = CONDUCTION
+    orbitals = SpinOrbitals({0: [IMPURITY]}, ({0: [VALENCE]}, {0: [CONDUCTION]}))
     is_distributed = False
     comm: MPI.Comm | None = None
 
@@ -422,7 +421,7 @@ _RDM_IMP = [0, 1, 2, 3]
 
 class _RdmBasis:
     num_spin_orbitals = _RDM_N_ORB
-    impurity_spin_orbital_indices = _RDM_IMP
+    orbitals = SpinOrbitals({0: [_RDM_IMP]}, ({0: []}, {0: []}))
     is_distributed = False
     comm: MPI.Comm | None = None
 
@@ -562,7 +561,7 @@ def test_statistics_match_a_count_of_every_determinant(rows_at_once, monkeypatch
     psis, comm = _build_rdm_state(3, seed=9), MPI.COMM_WORLD
     valence, conduction = list(range(4, 18)), list(range(18, _RDM_N_ORB))
     basis = _SpreadRdmBasis()
-    basis.valence_spin_orbital_indices, basis.conduction_spin_orbital_indices = valence, conduction
+    basis.orbitals = SpinOrbitals({0: [_RDM_IMP]}, ({0: [valence]}, {0: [conduction]}))
     es, tau, top_k = np.array([0.0, 0.1, 0.3]), 0.2, 5
     boltzmann = np.exp(-es / tau) / np.exp(-es / tau).sum()
     states, thermal, dets = [{}, {}, {}], {}, []

@@ -511,7 +511,7 @@ def window_diff(archive, iterations, swms=(1e-8, 1e-10), cluster=None):
             rot_to_spherical=wl["rot_to_spherical"],
             verbosity=0,
         )
-        basis = Basis(
+        basis = Basis.from_occupation(
             sb.impurity_orbitals,
             sb.bath_states,
             nominal_impurity_occ=sb.nominal_occ,

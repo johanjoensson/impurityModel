@@ -21,6 +21,7 @@ import numpy as np
 from mpi4py import MPI
 
 from impurityModel.ed.gf_recurrence import block_Green
+from impurityModel.ed.ManyBodyUtils import OccupationWindow
 from impurityModel.ed.node_memory import format_bytes, peak_rss_bytes, reset_peak_rss
 from impurityModel.ed.solver_trace import note as _trace_note
 from impurityModel.ed.symmetries import weighted_parts
@@ -89,8 +90,7 @@ def _block_green_group(
     t_start = time.perf_counter()
     excited_basis = split_basis.clone(
         initial_basis={state for p in group_seed_states for state in p},
-        restrictions=excited_restrictions,
-        weighted_restrictions=excited_weighted_restrictions,
+        window=OccupationWindow(excited_restrictions, excited_weighted_restrictions),
         verbose=False,
     )
     cap = getattr(excited_basis, "truncation_threshold", np.inf)

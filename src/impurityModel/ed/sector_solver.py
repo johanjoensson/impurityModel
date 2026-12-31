@@ -483,7 +483,7 @@ def _solve_window_per_label(
         own = basis.packed_keys()
         union = basis.clone(
             initial_basis=own.take([n in block for n in nodes_of(_bits(own, n_orb))]),
-            weighted_restrictions=restrictions,
+            window=basis.window.with_weighted(restrictions),
         )
         block_orbits = None
         if orbits is not None:

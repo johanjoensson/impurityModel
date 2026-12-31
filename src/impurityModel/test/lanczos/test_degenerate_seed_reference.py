@@ -33,7 +33,7 @@ def _det(occupied):
 
 
 def _make_solver():
-    basis = Basis(
+    basis = Basis.from_occupation(
         IMPURITY_ORBITALS,
         BATH_STATES,
         nominal_impurity_occ={0: 2},

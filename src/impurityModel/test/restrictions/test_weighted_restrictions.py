@@ -142,7 +142,7 @@ def test_weighted_restriction_in_basis_expand():
     def two_sz(occ):
         return len(occ & {2, 3}) - len(occ & {0, 1})
 
-    restricted = Basis(initial_basis=list(seed), weighted_restrictions=[sz], **kw)
+    restricted = Basis(initial_basis=list(seed), window=OccupationWindow(None, [sz]), **kw)
     restricted.expand(op)
     assert all(two_sz(_occset(d)) == 0 for d in restricted.local_basis)
 
@@ -231,7 +231,7 @@ def test_greens_function_weighted_restriction_unchanged():
             bath_states=({0: [[]]}, {0: [[]]}),
             initial_basis=[bytes(_sd([0, 3]).to_bytearray())],
             comm=MPI.COMM_SELF,
-            weighted_restrictions=weighted,
+            window=OccupationWindow(None, weighted),
         )
         return calc_Greens_function_with_offdiag(
             hOp=hOp,

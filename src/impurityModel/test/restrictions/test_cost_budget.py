@@ -75,7 +75,7 @@ from mpi4py import MPI  # noqa: E402
 
 from impurityModel.ed.basis_restrictions import floor_weighted_restrictions, get_effective_weighted_bounds  # noqa: E402
 from impurityModel.ed.manybody_basis import Basis  # noqa: E402
-from impurityModel.ed.ManyBodyUtils import SlaterDeterminant  # noqa: E402
+from impurityModel.ed.ManyBodyUtils import OccupationWindow, SlaterDeterminant  # noqa: E402
 
 
 def _det(occupied, n_bytes=1):
@@ -88,7 +88,9 @@ def _det(occupied, n_bytes=1):
 def _floor_basis(dets, entries, comm):
     imp = {0: [[0, 1]]}
     baths = ({0: [[2, 3]]}, {0: [[4, 5]]})
-    return Basis(imp, baths, initial_basis=sorted(dets), comm=comm, verbose=False, weighted_restrictions=entries)
+    return Basis(
+        imp, baths, initial_basis=sorted(dets), comm=comm, verbose=False, window=OccupationWindow(None, entries)
+    )
 
 
 # weight 1 on orbitals 2..5: q = number of electrons in the bath

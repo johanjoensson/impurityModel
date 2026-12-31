@@ -393,7 +393,7 @@ class ChainZone:
     """The zones of one chain's filled or empty far sites, read off the windows :func:`build_excited_restrictions`
     emitted for them.
 
-    ``block`` is the impurity block the chain hangs from (every block, with ``collapse_chains``); ``kind`` is
+    ``block`` is the impurity block the chain hangs from; ``kind`` is
     ``"filled"`` (sites at the reference occupation 1, windowed on holes) or ``"empty"`` (occupation 0, windowed on
     electrons). ``head`` are the chain's sites near the impurity (no window), ``intermediate`` and ``deep`` the sites
     of the emitted windows (capped at ``CHAIN_INTERMEDIATE_MAX_EXCITATIONS`` / ``CHAIN_DEEP_MAX_EXCITATIONS``
@@ -680,20 +680,6 @@ def build_excited_restrictions(
                 empty_states = frozenset(sorted(empty_valence_states + empty_conduction_states))
                 filled_bath_states.append(filled_states)
                 empty_bath_states.append(empty_states)
-
-            if basis.collapse_chains:
-                chain_meta = [
-                    (
-                        tuple(o for m in chain_meta for o in m[0]),
-                        tuple(o for m in chain_meta for o in m[1]),
-                        tuple(o for m in chain_meta for o in m[2]),
-                        {o: n for m in chain_meta for o, n in m[3].items()},
-                    )
-                ]
-                filled_bath_states = [
-                    frozenset(sorted(orbs for filled_orbs in filled_bath_states for orbs in filled_orbs))
-                ]
-                empty_bath_states = [frozenset(sorted(orbs for empty_orbs in empty_bath_states for orbs in empty_orbs))]
         else:
             empty_bath_states = [frozenset()]
             filled_bath_states = [frozenset()]

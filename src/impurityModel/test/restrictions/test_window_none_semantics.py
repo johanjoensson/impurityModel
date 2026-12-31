@@ -36,7 +36,7 @@ def test_a_union_over_disjoint_keys_is_unrestricted():
 def test_an_unrestricted_unit_window_is_not_replaced_by_the_ground_state_window():
     """What _block_green_group does with that None: clone(restrictions=None) inherits."""
     union = union_windows([{frozenset({2}): (1, 1)}, {frozenset({3}): (1, 1)}])
-    excited = _gs_basis().clone(initial_basis=[_det((0, 1, 2), 4)], restrictions=union)
+    excited = _gs_basis().clone(initial_basis=[_det((0, 1, 2), 4)], window=OccupationWindow(union))
     assert not excited.restrictions, f"unit meant to be unrestricted runs under {excited.restrictions}"
 
 

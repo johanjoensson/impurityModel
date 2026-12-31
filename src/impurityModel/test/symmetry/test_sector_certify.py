@@ -12,7 +12,7 @@ from mpi4py import MPI
 from impurityModel.ed.cipsi_solver import CIPSISolver
 from impurityModel.ed.eigensolvers import Lowest
 from impurityModel.ed.groundstate import build_basis_and_solver
-from impurityModel.ed.ManyBodyUtils import ManyBodyOperator
+from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, OccupationWindow
 from impurityModel.ed.sector_certify import certification_plan, certify_sector
 from impurityModel.test.support.comms import COMMS
 from impurityModel.test.symmetry.test_seed_sectors import (
@@ -153,7 +153,7 @@ def test_a_restriction_on_one_orbital_of_a_spin_pair_leaves_no_total_spin_to_cer
     seed = _seed(h_op, comm)
     basis = seed.clone(
         initial_basis=[det for det in seed.local_basis if not det.to_bytearray()[0] >> (7 - empty) & 1],
-        weighted_restrictions=window,
+        window=OccupationWindow(None, window),
     )
     plan = certification_plan(h_op, basis)
     assert not plan.su2 and len({job.two_sz for job in plan.jobs}) > 1
@@ -162,7 +162,7 @@ def test_a_restriction_on_one_orbital_of_a_spin_pair_leaves_no_total_spin_to_cer
     assert abs(e0 - _exact_spectrum(_hamiltonian(mu=mu), empty=empty)[0]) < 1e-8
     # One that treats both orbitals of the pair alike leaves total spin a symmetry.
     pair = next(pair for pair in impurity_spin_pairs(IMPURITY_ORBITALS) if empty in pair)
-    alike = seed.clone(weighted_restrictions=[(dict.fromkeys(pair, 1), (0, 2))])
+    alike = seed.clone(window=OccupationWindow(None, [(dict.fromkeys(pair, 1), (0, 2))]))
     assert certification_plan(h_op, alike).su2
 
 

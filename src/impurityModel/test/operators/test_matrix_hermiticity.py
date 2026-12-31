@@ -33,7 +33,7 @@ from mpi4py import MPI
 
 from impurityModel.ed.basis_transcription import build_sparse_matrix
 from impurityModel.ed.manybody_basis import Basis
-from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant, applyOp
+from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, OccupationWindow, SlaterDeterminant, applyOp
 
 # 6 spin-orbitals: 0,1 = impurity (dn, up); 2,3 = bath site 1; 4,5 = bath site 2.
 N_ORB = 6
@@ -86,8 +86,7 @@ def _basis(dets, restrictions=None, weighted_restrictions=None, comm=MPI.COMM_SE
         impurity_orbitals={0: [list(range(N_ORB))]},
         bath_states=({0: []}, {0: []}),
         initial_basis=dets,
-        restrictions=restrictions,
-        weighted_restrictions=weighted_restrictions,
+        window=OccupationWindow(restrictions, weighted_restrictions),
         comm=comm,
         verbose=False,
     )

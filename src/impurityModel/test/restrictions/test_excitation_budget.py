@@ -119,7 +119,7 @@ def test_budget_composes_in_basis_expand():
         impurity_orbitals=imp,
         bath_states=_BATHS,
         initial_basis=list(seed),
-        weighted_restrictions=[budget1],
+        window=OccupationWindow(None, [budget1]),
         verbose=False,
     )
     restricted.expand(op)

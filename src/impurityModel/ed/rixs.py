@@ -30,7 +30,7 @@ from impurityModel.ed.basis_restrictions import (
 )
 from impurityModel.ed.gf_convergence import _gf_eval_meshes
 from impurityModel.ed.gf_solvers import _freeze_bicgstab_support, solve_shifted_block
-from impurityModel.ed.ManyBodyUtils import ManyBodyState, applyOp
+from impurityModel.ed.ManyBodyUtils import ManyBodyState, OccupationWindow, applyOp
 from impurityModel.ed.mpi_root import collective_finally
 from impurityModel.ed.rational_sampling import barycentric_eval, greedy_next_samples, set_valued_aaa
 from impurityModel.ed.symmetries import (
@@ -619,7 +619,7 @@ def _rixs_map_flat(
     # Weighted restrictions (e.g. the excitation bounds) for the core-excited / final bases:
     # widen the ground-state bounds by one orbital weight so a single transition operator stays
     # in-bounds, mirroring greens_function._build_excited_restrictions. None when the GS basis
-    # carries none (the clones below then get None explicitly: ``clone(weighted_restrictions=None)`` is unrestricted).
+    # carries none (the windows below then have none either).
     excited_weighted_restrictions = widen_weighted_restrictions(floor_weighted_restrictions(basis))
 
     thermal = ThermalEnsemble(Es, tau)
@@ -679,8 +679,7 @@ def _rixs_map_flat(
         if green_basis is None:
             green_basis = split_basis.clone(
                 initial_basis=[],
-                restrictions=excited_restrictions,
-                weighted_restrictions=excited_weighted_restrictions,
+                window=OccupationWindow(excited_restrictions, excited_weighted_restrictions),
                 verbose=False,
                 comm=sub_comm.Clone() if sub_comm is not None else None,
             )
@@ -689,8 +688,7 @@ def _rixs_map_flat(
             green_basis.clear()
         tmp_basis = split_basis.clone(
             initial_basis=[],
-            restrictions=tmp_restrictions_per_e[e],
-            weighted_restrictions=excited_weighted_restrictions,
+            window=OccupationWindow(tmp_restrictions_per_e[e], excited_weighted_restrictions),
             verbose=False,
             comm=sub_comm.Clone() if sub_comm is not None else None,
         )

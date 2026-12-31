@@ -342,20 +342,7 @@ def split_basis_and_redistribute_psi(
         new_states.update(basis.type.from_bytes(received[j].tobytes()) for j in range(received.shape[0]))
     del det_send
 
-    split_basis = Basis(
-        basis.impurity_orbitals,
-        basis.bath_states,
-        initial_basis=list(new_states),
-        restrictions=basis.restrictions,
-        weighted_restrictions=basis.weighted_restrictions,
-        split_threshold=basis.split_threshold,
-        chain_restrict=basis.chain_restrict,
-        collapse_chains=basis.collapse_chains,
-        comm=split_comm,
-        verbose=basis.verbose,
-        truncation_threshold=basis.truncation_threshold,
-        tau=basis.tau,
-    )
+    split_basis = basis.clone(initial_basis=list(new_states), comm=split_comm)
 
     if psis is not None:
         # The color each psi goes to: its item's (`subgroups` is the replicated packing), or

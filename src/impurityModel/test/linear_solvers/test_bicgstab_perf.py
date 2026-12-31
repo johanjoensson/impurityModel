@@ -49,7 +49,7 @@ from mpi4py import MPI
 from impurityModel.ed.BiCGSTAB import block_bicgstab
 from impurityModel.ed.eigensolvers import Lowest
 from impurityModel.ed.greens_function import _build_excited_restrictions
-from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, applyOp, inner
+from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, OccupationWindow, applyOp, inner
 from impurityModel.test.support.bench_opts import bench_opt
 
 pytestmark = [
@@ -224,8 +224,7 @@ def _solve(workload, width, z, sample_rss=True):
 
     excited_basis = basis.clone(
         initial_basis={state for p in seeds for state in p},
-        restrictions=workload["excited_restrictions"],
-        weighted_restrictions=workload["excited_weighted"],
+        window=OccupationWindow(workload["excited_restrictions"], workload["excited_weighted"]),
         verbose=False,
     )
 

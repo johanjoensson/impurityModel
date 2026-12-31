@@ -53,7 +53,7 @@ def _redistribute_single_as_width1(basis, psi):
 
 
 def _make_basis(comm, truncation_threshold=np.inf):
-    return Basis(
+    return Basis.from_occupation(
         IMPURITY_ORBITALS,
         BATH_STATES,
         nominal_impurity_occ={0: 2},
@@ -416,7 +416,7 @@ def _siam_operator():
 
 def _expanded_e0(threshold, comm=None):
     """(E0, basis size, truncation_report) of a capped CIPSI expansion on the SIAM."""
-    basis = Basis(
+    basis = Basis.from_occupation(
         IMPURITY_ORBITALS,
         BATH_STATES,
         nominal_impurity_occ={0: 2},
@@ -424,9 +424,6 @@ def _expanded_e0(threshold, comm=None):
         tau=0.01,
         comm=comm,
         verbose=False,
-        delta_impurity_occ={0: 2},
-        delta_valence_occ={0: 2},
-        delta_conduction_occ={0: 2},
     )
     solver = CIPSISolver(basis)
     solver.expand(_siam_operator(), Within.thermal(solver.basis.tau), de2_min=1e-8, dense_cutoff=1000)
@@ -435,17 +432,15 @@ def _expanded_e0(threshold, comm=None):
 
 
 def test_capped_expand_monotone_and_variational():
-    thresholds = [2, 3, 4, 6, 8, 12]
     e0_ref, natural_size, report_ref = _expanded_e0(np.inf)
     assert report_ref is None
     prev_e0 = np.inf
-    for threshold in thresholds:
+    for threshold in range(2, natural_size):
         e0, size, report = _expanded_e0(threshold)
         # The capped solve is variational and the cap is a hard bound that is filled (a near-tie
         # group straddling it is filled in determinant-key order, collective_top_k_bounds).
         assert e0 >= e0_ref - 1e-9
-        assert size <= threshold
-        assert size == min(threshold, natural_size)
+        assert size == threshold
         # Growing the budget never hurts (fixed-budget refinement keeps the best basis).
         assert e0 <= prev_e0 + 1e-9
         assert report is not None and report["cap_hit"]
@@ -728,6 +723,7 @@ def test_selection_cuts_the_summed_amplitude_not_each_chunks_partial(monkeypatch
 
     class _Serial:
         window = None
+
         def redistribute_block(self, block):
             return block
 

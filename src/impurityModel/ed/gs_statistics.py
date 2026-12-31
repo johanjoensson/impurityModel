@@ -137,9 +137,9 @@ def _local_partials(basis, psis, weights, top_k):
     channels = [
         np.asarray(indices, dtype=np.int64)
         for indices in (
-            basis.impurity_spin_orbital_indices,
-            basis.valence_spin_orbital_indices,
-            basis.conduction_spin_orbital_indices,
+            basis.orbitals.impurity_indices,
+            basis.orbitals.valence_indices,
+            basis.orbitals.conduction_indices,
         )
     ]
     words, amps = key_words(psis, n_orb), amplitudes(psis)
@@ -226,9 +226,9 @@ def gs_statistics_partials(basis, psis, es, tau, top_k=10):
 def channel_indices_of(basis):
     """The impurity / valence / conduction spin-orbital index lists a statistics dict records."""
     return {
-        "impurity": [int(i) for i in basis.impurity_spin_orbital_indices],
-        "valence": [int(i) for i in basis.valence_spin_orbital_indices],
-        "conduction": [int(i) for i in basis.conduction_spin_orbital_indices],
+        "impurity": [int(i) for i in basis.orbitals.impurity_indices],
+        "valence": [int(i) for i in basis.orbitals.valence_indices],
+        "conduction": [int(i) for i in basis.orbitals.conduction_indices],
     }
 
 
@@ -476,7 +476,7 @@ def compute_impurity_rdm(basis, psis, max_bytes=256 * 1024**2, states_at_once=No
     Parameters
     ----------
     basis : Basis
-        Provides ``num_spin_orbitals``, ``impurity_spin_orbital_indices``, ``comm``,
+        Provides ``num_spin_orbitals``, ``orbitals``, ``comm``,
         ``is_distributed``. The ``psis`` must be redistributed onto this basis (each
         determinant owned by exactly one rank).
     psis : ManyBodyState or list of ManyBodyState
@@ -497,7 +497,7 @@ def compute_impurity_rdm(basis, psis, max_bytes=256 * 1024**2, states_at_once=No
         psis = ManyBodyState.from_states(list(psis))
     width = psis.width
     n_orb = basis.num_spin_orbitals
-    imp_idx = sorted(basis.impurity_spin_orbital_indices)
+    imp_idx = sorted(basis.orbitals.impurity_indices)
     n_imp = len(imp_idx)
     comm = basis.comm if basis.is_distributed and basis.comm.size > 1 else None
 

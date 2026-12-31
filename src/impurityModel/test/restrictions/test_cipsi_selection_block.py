@@ -80,7 +80,7 @@ def _make_solver(comm):
     off-diagonal Hamiltonian -- real enough that `apply_block` both stays in-basis (diagonal
     on-site terms) and leaves it (the hoppings), which is what exercises the candidate-block
     machinery under test."""
-    basis = Basis(IMPURITY_ORBITALS, BATH_STATES, nominal_impurity_occ={0: 1}, comm=comm, verbose=False)
+    basis = Basis.from_occupation(IMPURITY_ORBITALS, BATH_STATES, nominal_impurity_occ={0: 1}, comm=comm, verbose=False)
     all_dets = [_det(occ) for occ in itertools.combinations(range(N_SPIN_ORBITALS), N_ELECTRONS)]
     basis.add_states(all_dets[:4])
     return CIPSISolver(basis), all_dets[:4]

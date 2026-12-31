@@ -55,7 +55,7 @@ enumerates its own units, (eigenstate x chunk of incoming energies), and uses it
 **Occupation windows.** Each unit runs under an excited-sector occupation window, built by
 `basis_restrictions.build_excited_restrictions` and combined with
 `union_windows`/`intersect_windows`. `None` means unrestricted everywhere, and
-`Basis.clone(restrictions=...)` inherits the parent's window only on its explicit `INHERIT`
+`Basis.clone(window=...)` inherits the parent's window only on its explicit `INHERIT`
 default. The window belongs to the basis (`basis.window`) and is an argument of every operator
 application; the operator itself holds none. The moments are applied without one.
 

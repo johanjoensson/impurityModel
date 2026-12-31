@@ -83,7 +83,7 @@ def _grouped_star():
     hop = {(imp, b): 0.1 for imp, baths in spokes.items() for b in baths}
     onsite = {b: -0.3 for baths in spokes.values() for b in baths}
     op = _chain_op(hop, onsite)
-    basis = Basis(
+    basis = Basis.from_occupation(
         impurity_orbitals={0: [[0, 2]], 1: [[1, 3]]},
         bath_states=({0: [spokes[0] + spokes[2]], 1: [spokes[1] + spokes[3]]}, {0: [[]], 1: [[]]}),
         nominal_impurity_occ={0: 1, 1: 1},

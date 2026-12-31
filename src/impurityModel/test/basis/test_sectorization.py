@@ -5,7 +5,14 @@ from itertools import combinations
 import numpy as np
 import pytest
 
-from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant, applyOp, inner
+from impurityModel.ed.ManyBodyUtils import (
+    ManyBodyOperator,
+    ManyBodyState,
+    OccupationWindow,
+    SlaterDeterminant,
+    applyOp,
+    inner,
+)
 from impurityModel.ed.symmetries import (
     conserved_subset_charges,
     restrictions_from_charges,
@@ -188,7 +195,7 @@ def test_automatic_restrictions():
 
     restrictions = restrictions_from_charges(charges, gs_occ)
     sector_dets = [d for d in all_dets if all(lo <= len(s & _occset(d)) <= hi for s, (lo, hi) in restrictions.items())]
-    restricted = Basis(initial_basis=sector_dets, restrictions=restrictions, **_BASIS_KW)
+    restricted = Basis(initial_basis=sector_dets, window=OccupationWindow(restrictions), **_BASIS_KW)
     e0_restricted = np.linalg.eigvalsh(np.asarray(build_dense_matrix(restricted, op)))[0]
 
     assert np.isclose(e0, e0_restricted, atol=1e-10)  # same ground-state energy
@@ -215,11 +222,11 @@ def test_restrictions_refuse_out_of_sector_in_expand():
     )
     seed = [_bytes((0, 1))]  # N_up=1, N_dn=1
 
-    restricted = Basis(initial_basis=list(seed), restrictions=restrictions, **_BASIS_KW)
+    restricted = Basis(initial_basis=list(seed), window=OccupationWindow(restrictions), **_BASIS_KW)
     restricted.expand(cross)
     assert all(in_sector(bytes(d.to_bytearray())) for d in restricted.local_basis)
 
-    free = Basis(initial_basis=list(seed), restrictions=None, **_BASIS_KW)
+    free = Basis(initial_basis=list(seed), window=OccupationWindow(None), **_BASIS_KW)
     free.expand(cross)
     assert any(not in_sector(bytes(d.to_bytearray())) for d in free.local_basis)
 

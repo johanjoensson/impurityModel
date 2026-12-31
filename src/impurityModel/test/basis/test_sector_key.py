@@ -16,7 +16,7 @@ key with a valid one).
 import numpy as np
 import pytest
 
-from impurityModel.ed.basis_generation import generate_initial_basis
+from impurityModel.ed.basis_generation import SpinOrbitals, generate_initial_basis
 from impurityModel.ed.eigensolvers import Lowest
 from impurityModel.ed.groundstate import sector_key, solve_sector
 from impurityModel.ed.lie_algebra import tensors_to_operator
@@ -50,15 +50,9 @@ def _model():
 def _seed(nominal, frozen=None):
     """The determinant set ``generate_initial_basis`` produces for one trial occupation."""
     _h_op, impurity_orbitals, bath_states = _model()
-    states, _n = generate_initial_basis(
-        impurity_orbitals=impurity_orbitals,
-        bath_states=bath_states,
-        delta_valence_occ=dict.fromkeys(nominal, 0),
-        delta_conduction_occ=dict.fromkeys(nominal, 0),
-        delta_impurity_occ=dict.fromkeys(nominal, 0),
+    states = generate_initial_basis(
+        SpinOrbitals(impurity_orbitals, bath_states),
         nominal_impurity_occ=nominal,
-        n_bytes=(N_ORB + 7) // 8,
-        verbose=False,
         frozen_occupations=frozen,
     )
     return {bytes(state.to_bytearray()) for state in states}

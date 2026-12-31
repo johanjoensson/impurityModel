@@ -671,7 +671,7 @@ def _evaluate(
             es,
             tau,
             thermal_rho,
-            ground_state_basis.impurity_spin_orbital_indices,
+            ground_state_basis.orbitals.impurity_indices,
             channel_indices_of(ground_state_basis),
             order=src.order,
         )

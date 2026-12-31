@@ -1,13 +1,12 @@
 import heapq
 import itertools
 from collections.abc import Iterable, Iterator, Sequence
-from math import ceil
 from typing import overload
 
 import numpy as np
 from mpi4py import MPI
 
-from impurityModel.ed.basis_generation import generate_initial_basis
+from impurityModel.ed.basis_generation import SpinOrbitals, generate_initial_basis
 from impurityModel.ed.ManyBodyUtils import (
     ManyBodyOperator,
     ManyBodyState,
@@ -323,8 +322,7 @@ class _Inherit:
         return "INHERIT"
 
 
-#: :meth:`Basis.clone` default for ``restrictions`` / ``weighted_restrictions``: keep the parent's
-#: window. Distinct from ``None``, which means unrestricted.
+#: :meth:`Basis.clone` default for ``window``: keep the parent's. Distinct from ``None``, which means unrestricted.
 INHERIT = _Inherit()
 
 
@@ -339,130 +337,68 @@ class Basis:
         self,
         impurity_orbitals,
         bath_states,
-        nominal_impurity_occ=None,
-        total_charge_slack=0,
-        initial_basis=None,
-        restrictions=None,
-        weighted_restrictions=None,
-        split_threshold=1.0,
-        delta_valence_occ=None,
-        delta_conduction_occ=None,
-        delta_impurity_occ=None,
-        frozen_occupations=None,
+        initial_basis,
+        *,
+        window=None,
         truncation_threshold=np.inf,
+        cap_policy=None,
+        memory_limit=None,
         tau=0,
         chain_restrict=False,
-        collapse_chains=False,
+        split_threshold=1.0,
         comm=None,
         verbose=False,
-        debug=False,
     ):
-        """Initialize the Basis class.
+        """The basis of the given determinants; :meth:`from_occupation` makes one from an impurity occupation.
 
         Parameters
         ----------
         impurity_orbitals : dict
-            Impurity orbitals.
+            ``{group: blocks of spin orbitals}`` of the impurity.
         bath_states : tuple of dict
-            Valence and conduction bath states.
-        nominal_impurity_occ : dict, optional
-            Nominal impurity occupations.
-        total_charge_slack : int, optional
-            Half-width of the *total charge* window; ``0`` (the default) keeps the basis a
-            single charge sector. See
-            :func:`impurityModel.ed.basis_generation.generate_initial_basis`.
-        initial_basis : list of SlaterDeterminant or bytes, optional
-            Predefined initial states.
-        restrictions : dict, optional
-            Initial occupation restrictions.
-        delta_valence_occ : dict, optional
-            Allowed valence occupation variations.
-        delta_conduction_occ : dict, optional
-            Allowed conduction occupation variations.
-        delta_impurity_occ : dict, optional
-            Allowed impurity occupation variations.
-        frozen_occupations : set, optional
-            Orbital-set keys whose impurity occupation is pinned at exactly
-            ``nominal_impurity_occ[i]`` during basis generation (e.g. a bath-less core
-            shell); see :func:`impurityModel.ed.basis_generation.generate_initial_basis`.
+            The same for the valence and for the conduction baths.
+        initial_basis : iterable of SlaterDeterminant or bytes, or PackedKeys
+            The determinants. They may come from any rank and in any number of copies.
+        window : OccupationWindow, optional
+            Which determinants an operator may reach from this basis; ``None``: all.
         truncation_threshold : float, default np.inf
-            Global cap on the number of Slater determinants (``np.inf`` = uncapped). The
-            container itself only *stops growing* at the cap (``expand`` rejects a batch
-            that would overflow); importance-based truncation is the solvers' job (CIPSI
-            for the ground state, the capped GF drivers for spectra). ``None`` is
-            normalized to ``np.inf``; drivers derive RAM-fitted values via
-            :mod:`impurityModel.ed.cap_policy`.
+            Global cap on the number of determinants (``None`` is the same as ``np.inf``: no cap). The basis itself
+            only *stops growing* at the cap (:meth:`expand` rejects a batch that would overflow); which determinants
+            are the important ones is decided by the solvers.
+        cap_policy : CapPolicy, optional
+            The caps of the calculation this basis belongs to, and who has set them.
+        memory_limit : MemoryLimit, optional
+            What solves that grow a copy of this basis keep to; ``None``: they check nothing.
         tau : float, default 0
-            Tau parameter.
+            The temperature, in the unit of the energies.
         chain_restrict : bool, default False
-            Whether to restrict chain states.
-        collapse_chains : bool, default False
-            Whether to collapse chains.
+            Whether excited bases are restricted along the bath chains.
+        split_threshold : float, default 1.0
+            How eagerly work on this basis is given to groups of ranks: the number of groups is held near the
+            participation ratio of the costs times this. ``0``: never split.
         comm : MPI.Comm, optional
-            MPI communicator.
+            The communicator the determinants are spread over by their hash; ``None``: serial.
         verbose : bool, default False
-            Whether to print info.
-        debug : bool, default False
-            Debug flag.
+            Whether solves in this basis print.
         """
-        assert (
-            impurity_orbitals is not None
-        ), "You need to supply the number of impurity orbitals in each set in impurity_orbitals"
-        assert bath_states is not None, "You need to supply the number of bath states for each l quantum number"
-
-        self.num_spin_orbitals = sum(
-            sum(len(orbs) for orbs in impurity_orbitals[i])
-            + sum(len(orbs) for orbs in bath_states[0][i])
-            + sum(len(orbs) for orbs in bath_states[1][i])
-            for i in bath_states[0]
-        )
-        slater_det = SlaterDeterminant.from_bytes(b"\x00")
-        self.type = type(slater_det)
-        self.n_bytes = int(ceil(ceil(self.num_spin_orbitals / 8) / len(slater_det)) * len(slater_det))
-
+        #: The impurity and bath orbitals (:class:`~impurityModel.ed.basis_generation.SpinOrbitals`).
+        self.orbitals = SpinOrbitals(impurity_orbitals, bath_states)
+        self.num_spin_orbitals = self.orbitals.total
+        self.n_bytes = self.orbitals.n_bytes
+        self.type = SlaterDeterminant
+        #: Everything that works in the basis applies operators inside this window. Replace it as a whole to change
+        #: it. A thermal ground-state solve (``groundstate.solve_member``) adds the bath-excitation bounds it
+        #: observed, and the excited bases widen it.
+        self.window = OccupationWindow() if window is None else window
         self.truncation_threshold = np.inf if truncation_threshold is None else truncation_threshold
-        self.is_distributed = comm is not None and comm.size > 1
+        self.cap_policy = cap_policy
+        self.memory_limit = memory_limit
         self.tau = tau
-
-        if initial_basis is not None:
-            assert nominal_impurity_occ is None
-            assert delta_valence_occ is None
-            assert delta_conduction_occ is None
-            assert delta_impurity_occ is None
-            if not isinstance(initial_basis, PackedKeys):
-                initial_basis = [self._as_determinant(state) for state in initial_basis]
-        else:
-            assert nominal_impurity_occ is not None
-            initial_basis, _num_spin_orbitals = generate_initial_basis(
-                impurity_orbitals=impurity_orbitals,
-                bath_states=bath_states,
-                delta_valence_occ=delta_valence_occ,
-                delta_conduction_occ=delta_conduction_occ,
-                delta_impurity_occ=delta_impurity_occ,
-                nominal_impurity_occ=nominal_impurity_occ,
-                n_bytes=self.n_bytes,
-                # generate_initial_basis is deliberately comm-free (pure, rank-deterministic);
-                # gate the rank here so its prints don't fire nranks times.
-                verbose=verbose and (comm is None or comm.rank == 0),
-                frozen_occupations=frozen_occupations,
-                total_charge_slack=total_charge_slack,
-            )
-        self.impurity_orbitals = impurity_orbitals
-        self.bath_states = bath_states
         self.chain_restrict = chain_restrict
-        self.collapse_chains = collapse_chains
-        self.verbose = verbose
-        self.debug = debug
-        self.comm = comm
-        #: Which determinants an operator may reach from this basis (an ``OccupationWindow``); everything that works
-        #: in the basis applies operators inside it. Replace it as a whole to change it. A thermal ground-state solve
-        #: (``groundstate.solve_member``) adds the bath-excitation bounds it observed, and the excited bases widen it.
-        self.window = OccupationWindow(restrictions, weighted_restrictions)
-        # Adaptive MPI split policy (Phase 7): cap the number of split colors near the
-        # participation ratio of the block costs, scaled by split_threshold. Larger =>
-        # split more aggressively; 0 => never split (unified communicator). 1.0 keeps the
-        # legacy max-split behaviour for equally-weighted blocks.
         self.split_threshold = split_threshold
+        self.verbose = verbose
+        self.comm = comm
+        self.is_distributed = comm is not None and comm.size > 1
 
         # Distributed determinant storage:
         # the rank-local sorted determinant list, its state -> global-index dict, and the
@@ -477,6 +413,32 @@ class Basis:
         self.index_bounds = [None] * comm.size if self.is_distributed else [None]
         self.add_states(initial_basis)
 
+    @classmethod
+    def from_occupation(
+        cls, impurity_orbitals, bath_states, nominal_impurity_occ, *, frozen_occupations=None, **settings
+    ):
+        """The seed basis of an impurity occupation: every arrangement of ``nominal_impurity_occ`` electrons, with
+        full valence and empty conduction baths (:func:`~impurityModel.ed.basis_generation.generate_initial_basis`).
+        ``settings`` are those of the constructor."""
+        comm = settings.get("comm")
+        determinants = generate_initial_basis(
+            SpinOrbitals(impurity_orbitals, bath_states),
+            nominal_impurity_occ,
+            frozen_occupations=frozen_occupations,
+            verbose=settings.get("verbose", False) and (comm is None or comm.rank == 0),
+        )
+        return cls(impurity_orbitals, bath_states, determinants, **settings)
+
+    @property
+    def impurity_orbitals(self):
+        """``{group: blocks of spin orbitals}`` of the impurity."""
+        return self.orbitals.impurity
+
+    @property
+    def bath_states(self):
+        """The same as :attr:`impurity_orbitals` for the ``(valence, conduction)`` baths."""
+        return self.orbitals.bath
+
     @property
     def restrictions(self):
         """The window's plain bounds, ``{orbitals: (min, max)}`` or ``None``."""
@@ -487,30 +449,22 @@ class Basis:
         """The window's weighted bounds, ``[({orbital: weight}, (min, max)), ...]`` or ``None``."""
         return self.window.weighted_restrictions
 
-    def clone(self, initial_basis=None, restrictions=INHERIT, weighted_restrictions=INHERIT, verbose=None, comm=None):
-        """Create a new Basis instance, optionally overriding initial_basis and restrictions.
+    def clone(self, initial_basis=None, *, window=INHERIT, verbose=None, comm=None):
+        """A new basis with the settings of this one.
 
-        If initial_basis is None, the new basis holds the same determinants.
-        ``restrictions`` / ``weighted_restrictions``: :data:`INHERIT` (the default) keeps this
-        basis's window; ``None`` means **unrestricted** -- the meaning every window helper
-        (:func:`basis_restrictions.union_windows` and friends) gives it. ``None`` used to mean
-        "inherit", so a Green's-function unit whose excited window had nothing to confine ran
-        under the (unwidened) ground-state window instead (review ledger C4).
-        If comm is None, the new basis will inherit self.comm.
+        ``initial_basis`` ``None``: it holds the same determinants. ``window``: :data:`INHERIT` (the default) keeps
+        this basis's window, while ``None`` means **unrestricted**, as everywhere else. ``verbose`` and ``comm``
+        ``None``: this basis's own.
         """
         settings = self.settings()
-        if restrictions is not INHERIT:
-            settings["restrictions"] = restrictions
-        if weighted_restrictions is not INHERIT:
-            settings["weighted_restrictions"] = weighted_restrictions
+        if window is not INHERIT:
+            settings["window"] = window
         if verbose is not None:
             settings["verbose"] = verbose
-        new = self._carry_cap_settings(
-            Basis(
-                initial_basis=initial_basis if initial_basis is not None else [],
-                comm=comm if comm is not None else self.comm,
-                **settings,
-            )
+        new = Basis(
+            initial_basis=initial_basis if initial_basis is not None else [],
+            comm=comm if comm is not None else self.comm,
+            **settings,
         )
         if initial_basis is None and (comm is None or comm is self.comm):  # each is with its owner already
             new._keys = self._keys.copy()
@@ -522,17 +476,19 @@ class Basis:
     def settings(self):
         """The constructor arguments of this basis except its determinants and its communicator."""
         return {
-            "impurity_orbitals": self.impurity_orbitals,
-            "bath_states": self.bath_states,
-            "restrictions": self.restrictions,
-            "weighted_restrictions": self.weighted_restrictions,
-            "split_threshold": self.split_threshold,
-            "truncation_threshold": self.truncation_threshold,
-            "tau": self.tau,
-            "chain_restrict": self.chain_restrict,
-            "collapse_chains": self.collapse_chains,
-            "verbose": self.verbose,
-            "debug": self.debug,
+            name: getattr(self, name)
+            for name in (
+                "impurity_orbitals",
+                "bath_states",
+                "window",
+                "truncation_threshold",
+                "cap_policy",
+                "memory_limit",
+                "tau",
+                "chain_restrict",
+                "split_threshold",
+                "verbose",
+            )
         }
 
     def clone_from_keys(self, keys):
@@ -547,21 +503,6 @@ class Basis:
         new = self.clone(initial_basis=[])
         new._keys = keys.copy()
         new._refresh_partition()
-        return new
-
-    #: The :class:`~impurityModel.ed.cap_policy.CapPolicy` of the ground state this basis came from, which says who
-    #: has set the cap. ``None`` for a basis built directly.
-    cap_policy = None
-    #: The :class:`~impurityModel.ed.node_memory.MemoryLimit` that solves which grow a copy of this basis keep to;
-    #: ``None``: they check nothing.
-    memory_limit = None
-    #: What a clone or a copy takes over, so that a kernel sees it whichever basis it was handed.
-    _CAP_SETTINGS = ("cap_policy", "memory_limit")
-
-    def _carry_cap_settings(self, new):
-        for name in self._CAP_SETTINGS:
-            if name in self.__dict__:
-                setattr(new, name, self.__dict__[name])
         return new
 
     def free_comm(self):
@@ -1119,20 +1060,3 @@ class Basis:
         self.local_indices = range(0, 0)
         self.index_bounds = [None] * self.comm.size if self.is_distributed else [None]
         self.add_states([])
-
-    @property
-    def impurity_spin_orbital_indices(self):
-        """Flat list of all impurity spin-orbital indices in *group order* (not globally sorted)."""
-        return [orb for blocks in self.impurity_orbitals.values() for block in blocks for orb in block]
-
-    @property
-    def valence_spin_orbital_indices(self):
-        """Flat list of all valence-bath spin-orbital indices."""
-        valence_baths, _conduction_baths = self.bath_states
-        return [orb for blocks in valence_baths.values() for block in blocks for orb in block]
-
-    @property
-    def conduction_spin_orbital_indices(self):
-        """Flat list of all conduction-bath spin-orbital indices."""
-        _valence_baths, conduction_baths = self.bath_states
-        return [orb for blocks in conduction_baths.values() for block in blocks for orb in block]

@@ -33,7 +33,7 @@ def test_the_ground_state_is_a_spin_eigenstate():
     pairs = impurity_spin_pairs(impurity_orbitals) + bath_spin_pairs(bath_states)
     s_plus, s_minus, s_z = make_spin_operators(pairs)
 
-    basis = Basis(
+    basis = Basis.from_occupation(
         impurity_orbitals,
         bath_states,
         nominal_impurity_occ={0: 2},

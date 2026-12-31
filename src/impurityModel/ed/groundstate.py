@@ -4,7 +4,7 @@ from typing import NamedTuple
 import numpy as np
 
 from impurityModel.ed import cap_policy, config, solver_trace
-from impurityModel.ed.basis_generation import SeedWindow
+from impurityModel.ed.basis_generation import SeedWindow, SpinOrbitals
 from impurityModel.ed.basis_restrictions import (
     build_excited_restrictions,
     excitation_bound_restrictions,
@@ -99,26 +99,21 @@ def build_basis_and_solver(
     frozen_occupations,
     weighted_restrictions,
     slaterWeightMin,
-    total_charge_slack=0,
     manifold,
     dense_cutoff=config.GS_DENSE_CUTOFF,
     spin_layout=None,
 ):
-    basis = Basis(
+    basis = Basis.from_occupation(
         impurity_indices,
         bath_states,
-        delta_impurity_occ=dict.fromkeys(N0, 0),
-        delta_valence_occ=dict.fromkeys(N0, 0),
-        delta_conduction_occ=dict.fromkeys(N0, 0),
+        N0,
         frozen_occupations=frozen_occupations,
-        nominal_impurity_occ=N0,
-        total_charge_slack=total_charge_slack,
         tau=tau,
         chain_restrict=chain_restrict,
         truncation_threshold=cap_value(truncation_threshold),
         verbose=verbose,
         comm=comm,
-        weighted_restrictions=weighted_restrictions,
+        window=OccupationWindow(None, weighted_restrictions),
     )
     solver = CIPSISolver(basis)
     if basis.size > basis.truncation_threshold:
@@ -922,16 +917,9 @@ def find_ground_state_sector(
     # re-resolving it would reprint the cap line and restart the warning counts on every trial of
     # a double-counting search.
     if not isinstance(truncation_threshold, CapPolicy) or truncation_threshold.gs is None:
-        # Same spin-orbital count formula as Basis.__init__ (blocked orbital lists).
-        num_spin_orbitals = sum(
-            sum(len(orbs) for orbs in impurity_orbitals[i])
-            + sum(len(orbs) for orbs in bath_states[0][i])
-            + sum(len(orbs) for orbs in bath_states[1][i])
-            for i in bath_states[0]
-        )
         truncation_threshold, _ = resolve_cap_policy(
             truncation_threshold,
-            num_spin_orbitals,
+            SpinOrbitals(impurity_orbitals, bath_states).total,
             comm=comm,
             verbose=verbose,
             label="ground-state basis",

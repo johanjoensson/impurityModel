@@ -15,7 +15,7 @@ from mpi4py import MPI
 from impurityModel.ed import greens_function, gs_problem, restart, sigma_estimators
 from impurityModel.ed.cap_policy import CapPolicy
 from impurityModel.ed.manybody_basis import Basis
-from impurityModel.ed.ManyBodyUtils import ManyBodyState, SlaterDeterminant
+from impurityModel.ed.ManyBodyUtils import ManyBodyState, OccupationWindow, SlaterDeterminant
 from impurityModel.ed.node_memory import settle_memory_limit
 from impurityModel.ed.restart import FinishedUnits, RestartFolder
 from impurityModel.ed.selfenergy import selfenergy_from_ground_state
@@ -168,7 +168,9 @@ def test_states_and_determinants_survive_the_files_exactly(folder, n_writing, n_
     orbitals = ({0: [list(range(n_orbitals))]}, ({0: [[]]}, {0: [[]]}))
     random = np.random.default_rng(1)
     dets = [SlaterDeterminant(tuple(int(x) for x in random.integers(1, 2**62, 2))) for _ in range(60)]
-    basis = Basis(*orbitals, initial_basis=dets, comm=writers, tau=0.3, weighted_restrictions=[({0: 1}, (0, 1))])
+    basis = Basis(
+        *orbitals, initial_basis=dets, comm=writers, tau=0.3, window=OccupationWindow(None, [({0: 1}, (0, 1))])
+    )
     basis.excitation_bounds, basis.ground_state_occupation = "bounds", {0: 5}
     amplitudes = random.normal(size=(n_states, len(dets), 2)) @ [1, 1j]
     columns = [{dets[k]: complex(amplitudes[i, k]) for k in range(1 + 15 * i)} for i in range(n_states)]
