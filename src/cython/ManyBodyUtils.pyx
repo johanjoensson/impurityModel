@@ -39,14 +39,6 @@ from copy import copy, deepcopy
 import numpy as np
 
 
-# Krylov-store element type. The store may hold its basis in complex64 (see
-# SparseKrylovDense.dtype); the scatter loop is compiled for both widths rather than
-# duplicated, and every *arithmetic* consumer (combine / reort) promotes to complex128
-# through numpy, so only the storage narrows.
-ctypedef fused krylov_t:
-    float complex
-    double complex
-
 cdef extern from "<utility>" namespace "std" nogil:
     SlaterDeterminant_cpp& move(SlaterDeterminant_cpp)
     vector[SlaterDeterminant_cpp[uint64_t]]& move(vector[SlaterDeterminant_cpp[uint64_t]])

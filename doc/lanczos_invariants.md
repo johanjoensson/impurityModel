@@ -85,15 +85,12 @@ block of one column and one of seven returned the same three-fold ground level. 
 
 ## Warm-start / resume protocol
 
-`block_lanczos` continues from block `len(alphas_init)` when `alphas_init`, `betas_init` and `Q_init` are all given.
+With `ManyBodyState` blocks, `block_lanczos` continues from block `len(alphas_init)` when `alphas_init`, `betas_init` and `Q_init` are all given.
 
 - `block_widths_init` carries the true widths. The coefficients are padded to `p`, so without it a deflated run is
   continued with the wrong slices.
 - The divergence guard replays the coefficients it is handed. Otherwise the first step of every continued call is
   unguarded and sets the scale anew.
-- `store_krylov=False` (needs `reort=False` and no `locked` vectors) keeps the last two blocks instead of the basis:
-  they are all a continuation needs. `ManyBodyState` blocks get them back as `Q_init`, arrays as `tail=(q_prev, q_curr)`
-  from `return_tail=True`. The coefficients are the same to the last bit as with the basis stored.
 - The returned `alphas` and `betas` are views into buffers allocated once, not copies.
 
 ## Krylov store
@@ -104,9 +101,6 @@ of the second, which changes its size without ever holding the basis twice. A re
 its result takes it over.
 `reort()` is **collective**: one `Allreduce` of the `(columns, p)` overlaps per pass, on every rank, also on one without
 rows (`test_krylov_store.py::test_store_reort_mpi_matches_serial_and_handles_empty_rank`).
-
-`krylov_dtype="complex64"` halves the store. Orthogonality is then 6e-8 instead of 1e-15, which is enough to project
-against, not to rebuild eigenvectors from.
 
 ## Local orthogonality of the block recurrence
 
@@ -137,8 +131,7 @@ then reaches 8e-10 at block 569 and 3e-13 by ~1,200. Mechanics that matter:
   blocks are never stacked (no `(rows, n_prev + p)` copy; `x_prev` may have fewer rows than `w` on the discovered
   path, rows admitted during the apply coming last).
 - `X_{i-1}` takes part when the step's **absolute** index is `> 0` (`x_prev is None` in the Python step): a fresh
-  start's `q_prev` is a zero placeholder, an array warm start's at step 0 a copy of `q_curr`, and a tail resume's
-  first step needs its genuine `q_prev`.
+  start's `q_prev` is a zero placeholder, and a resumed run's first step needs its genuine `q_prev`.
 - On a truncating `ManyBodyState` step the discarded coefficients are O(truncated mass), not O(eps) (the truncation
   after the TSQR re-introduces overlap); discarding measured as good as folding them into `alpha`.
 - Rank-count invariance of the coefficients holds only until a block direction is nearly exhausted (a converged

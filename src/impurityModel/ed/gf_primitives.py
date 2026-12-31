@@ -432,10 +432,6 @@ class SupportPolicy:
     #: Capability flags, read instead of the class (``doc/gf_support_pipeline.md``): this basis counts the
     #: support (``retained_size``, ``cap_hit``), and whether it admits by importance and bans the rest.
     tracks_support = True
-    #: Ask ``block_lanczos`` to stop with status ``"frozen"`` at the end of the step that
-    #: froze the support (see :func:`gf_recurrence.block_Green`'s frozen-basis CSR
-    #: fallback). Off by default: every other user of the proxy runs on through the freeze.
-    stop_on_freeze = False
     #: A :class:`KeyFilter` of the frozen retained set (built by :meth:`begin_step`), or None; the matvec
     #: applies through it so rows the projection would drop are never generated.
     apply_filter = None

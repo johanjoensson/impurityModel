@@ -226,18 +226,9 @@ cdef class DenseKrylovStore:
     cdef np.ndarray _buf
     cdef Py_ssize_t _cols
 
-    def __cinit__(self, Py_ssize_t rows=0, np.ndarray initial=None, Py_ssize_t capacity=0):
-        if initial is not None:
-            self._buf = initial
-            self._cols = initial.shape[1]
-        else:
-            self._buf = paged_zeros((rows, capacity))
-            self._cols = 0
-
-    @staticmethod
-    def from_array(np.ndarray Q):
-        """A store of the columns of ``Q``, which is never written to: the first append copies them."""
-        return DenseKrylovStore(Q.shape[0], Q)
+    def __cinit__(self, Py_ssize_t rows=0, Py_ssize_t capacity=0):
+        self._buf = paged_zeros((rows, capacity))
+        self._cols = 0
 
     def rotate(self, S, check=None):
         """Replace the first ``len(S)`` columns ``Q`` by ``Q S``, in place; the columns after them are dropped.
@@ -343,126 +334,32 @@ cdef class DenseKrylovStore:
 
 
 def _block_lanczos_array(
-    np.ndarray psi0,
-    h_op,
-    converged,
-    verbose=False,
-    reort=False,
-    alphas=None,
-    betas=None,
-    Q=None,
-    comm=None,
-    return_widths=False,
-    return_status=False,
-    build_krylov_basis=None,
-    deflate_tol=-1.0,
-    max_iter=None,
-    block_widths_init=None,
-    locked=None,
-    tail=None,
-    return_tail=False,
-    local_reort=None,
-    krylov_store=None,
+    np.ndarray psi0, h_op, converged, bint verbose, bint reort, comm, bint return_widths, bint return_status,
+    double deflate_tol, max_iter, locked, local_reort, krylov_store,
 ):
     """The array setup of :func:`block_lanczos`: ``h_op`` (a :class:`DistributedSparseMatrix`) applied to
     ``(N_local, p)`` blocks. The array front end of :func:`_lanczos_loop`: this function only builds
-    the starting blocks and the dense Krylov store and packs the result.
-
-    ``krylov_store``: an empty :class:`DenseKrylovStore` with room for the run, which collects the Krylov basis; the
-    basis is then returned as a view of it. ``None``: the run has a store of its own and returns an array.
-
-    ``tail=(q_prev, q_curr)`` resumes a non-reorthogonalized recurrence from its last two blocks -- the local
-    rows of the block before the current one and of the current one, each at its own width -- with
-    ``alphas``/``betas`` the coefficients so far (padded to the seed width) and ``block_widths_init``
-    their widths. It is how a sparse recurrence whose support froze carries on as the CSR recurrence of
-    ``P H P`` (gf_solvers.block_Green_sparse), and how a tail-only run continues after its budget ran
-    out. ``return_tail=True`` appends the ``(q_prev, q_curr)`` a ``"max_iter"`` stop can be resumed
-    from (``None`` after any other stop).
+    the starting block and the dense Krylov store and packs the result.
     """
-    reort = bool(reort)
+    if not isinstance(h_op, DistributedSparseMatrix):
+        raise TypeError(f"h_op must be a sparse matrix, got {type(h_op).__name__}")
+    cdef int N = psi0.shape[0]
+    cdef int n = psi0.shape[1] if psi0.ndim == 2 else 1
+    if h_op.shape[1] != N:
+        raise ValueError(f"h_op owns {h_op.shape[1]} columns but the block has {N} local rows")
+    if (comm is not None and comm.size > 1) != h_op.is_distributed:
+        raise ValueError("h_op is distributed over a different communicator than the one the kernel reduces over")
+    if krylov_store is not None and len(krylov_store):
+        raise ValueError("krylov_store must be empty")
 
-    # Whether to retain the accumulated Krylov basis. The default is True: TRLM and direct
-    # callers read the returned Q whatever the reort mode. A caller that needs only the last
-    # blocks (the GF continued fraction without full reorthogonalization) opts out, which drops
-    # the O(N * n * k) growth. Full reorthogonalization projects against the basis and a resume
-    # from Q slices its blocks, so opting out requires reort=False and no Q (resume from `tail`).
-    cdef bint keep_krylov
-    if tail is not None:
-        if reort or Q is not None or psi0 is not None or build_krylov_basis:
-            raise ValueError("a tail resume needs reort=False, no psi0, no Q and no Krylov basis")
-        if alphas is None or betas is None or np.ndim(alphas) != 3:
-            raise ValueError("a tail resume needs the (n_blocks, p, p) alphas and betas so far")
-        if len(alphas) > 0 and (block_widths_init is None or len(block_widths_init) != len(alphas)):
-            raise ValueError("a tail resume needs block_widths_init, one width per block so far")
-        build_krylov_basis = False
-    if build_krylov_basis is None:
-        keep_krylov = True
-    else:
-        keep_krylov = bool(build_krylov_basis)
-        if not keep_krylov and (reort or Q is not None):
-            raise ValueError("build_krylov_basis=False requires reort=False and no warm-start Q")
-    if krylov_store is not None and (not keep_krylov or Q is not None or len(krylov_store)):
-        raise ValueError("krylov_store must be empty, for a run that starts afresh and keeps its Krylov basis")
-    cdef int N
-    cdef int n
-    if tail is not None:
-        N = tail[1].shape[0]
-        n = alphas.shape[1]
-    else:
-        N = psi0.shape[0] if psi0 is not None else Q.shape[0]
-        n = (psi0.shape[1] if psi0.ndim == 2 else 1) if psi0 is not None else alphas[0].shape[0]
-
-    cdef int start_it = 0
-    store = None
-    resuming = alphas is not None and betas is not None
-    if tail is not None:
-        start_it = len(alphas)
-        q_prev = np.ascontiguousarray(tail[0], dtype=complex)
-        q_curr = np.ascontiguousarray(tail[1], dtype=complex)
-    elif resuming and Q is not None:
-        start_it = len(alphas)
-        q0_fallback = psi0.copy() if psi0 is not None else Q[:, :n]
-        q_prev = Q[:, (start_it - 1) * n : start_it * n] if start_it > 0 else q0_fallback
-        q_curr = Q[:, start_it * n : (start_it + 1) * n] if start_it > 0 else q0_fallback
-        store = DenseKrylovStore.from_array(Q)
-    else:
-        q_prev = np.zeros((N, n), dtype=complex, order='C')
-        q_curr = np.ascontiguousarray(psi0 if psi0.ndim == 2 else psi0.reshape(-1, 1))
-        if keep_krylov:
-            store = DenseKrylovStore(N) if krylov_store is None else krylov_store
-            store.append_block(q_curr)
-
+    q_curr = np.ascontiguousarray(psi0 if psi0.ndim == 2 else psi0.reshape(-1, 1))
+    store = DenseKrylovStore(N) if krylov_store is None else krylov_store
+    store.append_block(q_curr)
     if max_iter is None:
         max_iter = int(np.ceil(h_op.shape[0] / n))
     cdef int budget = int(max_iter)
-    cdef int buf_size = start_it + budget
-    alphas_buf = np.zeros((buf_size, n, n), dtype=complex)
-    betas_buf = np.zeros((buf_size, n, n), dtype=complex)
-    if start_it > 0:
-        alphas_buf[:start_it] = alphas
-        betas_buf[:start_it] = betas
-
-    if not isinstance(h_op, DistributedSparseMatrix):
-        raise TypeError(f"h_op must be a sparse matrix, got {type(h_op).__name__}")
-    if h_op.shape[1] != N:
-        raise ValueError(f"h_op owns {h_op.shape[1]} columns but the block has {N} local rows")
-    cdef bint mpi = comm is not None
-    if (comm is not None and comm.size > 1) != h_op.is_distributed:
-        raise ValueError("h_op is distributed over a different communicator than the one the kernel reduces over")
-
-    # The divergence guard of a resumed call keeps the scale the earlier steps established (and the
-    # TSQR breakdown reference built from it), exactly as the ManyBodyState driver's resume does;
-    # otherwise its first step would re-seed the scale unguarded.
-    cdef double t_norm_max = 0.0
-    cdef double h_norm_est = 0.0
-    cdef bint guard_seeded = False
-    cdef int k
-    if tail is not None:
-        for k in range(start_it):
-            _, t_norm_max, h_norm_est = divergence_guard(
-                spectral_norm(betas[k]), spectral_norm(alphas[k]), k == 0, t_norm_max, h_norm_est
-            )
-            guard_seeded = True
+    alphas_buf = np.zeros((budget, n, n), dtype=complex)
+    betas_buf = np.zeros((budget, n, n), dtype=complex)
 
     # One exchange plan per call (three tiny collectives; `n` is the widest block this call will see
     # -- the active width only ever shrinks, so every round fits the plan's buffers). None on one rank.
@@ -478,76 +375,44 @@ def _block_lanczos_array(
     # `locked` is column-distributed exactly like the Krylov vectors (local rows).
     locked_arr = None if locked is None else np.ascontiguousarray(locked, dtype=complex)
 
-    cdef list block_widths = list(block_widths_init) if block_widths_init is not None else [n] * start_it
-    it, termination, q_prev, q_curr, q_next, deflated_tail = _lanczos_loop(
-        matvec, q_prev, q_curr, store, alphas_buf, betas_buf, start_it, budget, block_widths, converged, reort,
-        mpi, comm, None, 0.0, 0.0, locked_arr, deflate_tol, verbose, t_norm_max, h_norm_est, guard_seeded,
-        append_before_check=False, keep_deflated=not keep_krylov, local_reort=local_reort,
+    cdef list block_widths = []
+    it, termination = _lanczos_loop(
+        matvec, np.zeros((N, n), dtype=complex, order='C'), q_curr, store, alphas_buf, betas_buf, 0, budget,
+        block_widths, converged, reort, comm is not None, comm, 0.0, 0, locked_arr, deflate_tol, verbose, 0.0, 0.0,
+        False, append_before_check=False, local_reort=local_reort,
     )
-    # The loop's step counter is relative to start_it.
-    it += start_it
-
-    if verbose and (not mpi or comm.rank == 0):
+    if verbose and (comm is None or comm.rank == 0):
         print(f"Block Lanczos terminated ({termination}) at iteration {it}", flush=True)
-
-    # Tail-only mode: q_curr is the last block ever appended in stored mode (the roll runs before
-    # the append, and every break happens before the append), so callers slicing the final residual
-    # columns see identical data. The blocks recorded before each narrowing (deflated_tail) come
-    # first, so those trailing columns are unchanged.
-    if keep_krylov:
-        res_Q = store.array() if krylov_store is None else store.columns
-    elif deflated_tail:
-        res_Q = np.ascontiguousarray(np.hstack(deflated_tail + [q_curr]))
-    else:
-        res_Q = q_curr
-    res = pack_lanczos_result(alphas_buf[:it], betas_buf[:it], res_Q, block_widths, termination,
-                              return_widths, return_status)
-    if return_tail:
-        # Only a budget stop has rolled q onto the next step's (previous, current) pair; every other stop
-        # ends the recurrence (or, "converged", breaks before the roll).
-        res = tuple(res) + (((q_prev, q_curr) if termination == "max_iter" else None),)
-    return res
+    return pack_lanczos_result(
+        alphas_buf[:it], betas_buf[:it], store.array() if krylov_store is None else store.columns, block_widths,
+        termination, return_widths, return_status,
+    )
 
 
 def _lanczos_loop(
     matvec, q_prev, q_curr, store, alphas_buf, betas_buf, int start_it, int budget, list block_widths,
-    converged_fn, reort, bint mpi, comm, basis, double slaterWeightMin, truncation_threshold, locked,
+    converged_fn, reort, bint mpi, comm, double slaterWeightMin, truncation_threshold, locked,
     double deflate_tol, bint verbose, double t_norm_max, double h_norm_est, bint guard_seeded,
-    bint append_before_check, bint keep_deflated, local_reort=None,
+    bint append_before_check, local_reort=None,
 ):
     """The recurrence loop -- the one driver of :func:`lanczos_step`, for every block representation.
 
     Runs at most ``budget`` further steps from blocks ``q_prev``/``q_curr`` (steps ``start_it``
-    onward), appending each accepted block to ``store`` (``None``: nothing is retained, the tail-only
-    mode of a non-reorthogonalized run), guarding divergence and asking ``converged_fn(alphas, betas,
+    onward), appending each accepted block to ``store``, guarding divergence and asking ``converged_fn(alphas, betas,
     verbose=, block_widths=)`` after each step. ``block_widths`` is extended in place with the width of
     every block a step was taken from. ``append_before_check`` orders the append of the new block
     against the convergence test (the ManyBodyState driver retains the residual block of a converged
-    stop, the array driver does not); ``keep_deflated`` collects, in ``deflated_tail``, each block whose
-    successor came out narrower (tail-only array runs).
+    stop, the array driver does not).
 
-    Returns ``(steps_taken, termination, q_prev, q_curr, q_next, deflated_tail)`` with the blocks as
-    the loop left them: after a ``"max_iter"`` or ``"frozen"`` stop the ``q_prev``/``q_curr`` roll has
-    run (the state a resume continues from), after ``"converged"`` it has not (``q_next`` is the
-    residual), after a breakdown ``q_next`` is ``None``.
-
-    ``termination`` is one of ``"converged"``, ``"invariant_subspace"`` (the block-Krylov space is
-    closed under the operator within the active restrictions: the result is *exact*), ``"diverged"``
-    (the divergence guard truncated a corrupted tail: NOT exact), ``"max_iter"`` or ``"frozen"`` (the
-    basis proxy froze during the last step).
+    Returns ``(steps_taken, termination)``, with ``termination`` one of ``"converged"``, ``"invariant_subspace"`` (the
+    block-Krylov space is closed under the operator within the active restrictions: the result is *exact*),
+    ``"diverged"`` (the divergence guard truncated a corrupted tail: NOT exact) or ``"max_iter"``.
     """
     cdef int it = 0
     cdef int it_abs, n_curr, active_k
     cdef double beta_norm, alpha_norm
     cdef bint breakdown, diverged
-    cdef list deflated_tail = []
     termination = "max_iter"
-    q_next = None
-    # A growth-capping proxy whose caller asked to be handed control at the freeze (the GF
-    # frozen-basis CSR fallback, gf_solvers.block_Green_sparse). Its `frozen` flag derives only
-    # from allreduced data, so every rank of the communicator stops on the same step.
-    stop_on_freeze = basis is not None and bool(getattr(basis, "stop_on_freeze", False))
-
     while it < budget:
         it_abs = start_it + it
         n_curr = block_cols(q_curr)
@@ -614,7 +479,7 @@ def _lanczos_loop(
 
         # Retain q_next (last block = residual direction). The locking deflation is applied inside
         # lanczos_step (before beta), so q_next is orthogonal to the locked set.
-        if append_before_check and store is not None:
+        if append_before_check:
             # append_block copies the coefficients into the store straight from the block rows -- no
             # per-state materialization, no defensive copies.
             store.append_block(q_next)
@@ -642,49 +507,14 @@ def _lanczos_loop(
             it += 1
             break
 
-        if not append_before_check and store is not None:
+        if not append_before_check:
             store.append_block(q_next)
-        if keep_deflated and block_cols(q_next) < n_curr:
-            # The last vectors of the columns that deflated here: a basis-growing caller
-            # (gf_solvers.block_Green) must probe from them too -- a column whose chain closes only
-            # because the still-incomplete basis truncates H deflates, and probing from the final
-            # block alone never reaches the determinants that chain was missing (review ledger C12).
-            deflated_tail.append(q_curr.copy())
         q_prev = q_curr
         q_curr = q_next
         block_widths.append(n_curr)
         it += 1
 
-        # After the roll, so the returned state is exactly a "max_iter" stop's: a caller that
-        # declines the hand-off resumes from it with the usual *_init protocol.
-        if stop_on_freeze and basis.frozen:
-            termination = "frozen"
-            break
-
-    return it, termination, q_prev, q_curr, q_next, deflated_tail
-
-
-def _pack_result(
-    alphas_buf, betas_buf, start_it, it, store_krylov, termination,
-    q_prev, q_curr, q_next, Q_basis, block_widths, return_widths, return_status,
-):
-    """Build block_lanczos's return tuple: the finished alphas/betas views, the
-    Krylov basis (or, with store_krylov=False, its two-block tail), and the
-    return_widths/return_status opt-in appends. Reads only finished loop state --
-    nothing here feeds back into the recurrence."""
-    alphas_out = alphas_buf[:start_it + it]
-    betas_out = betas_buf[:start_it + it]
-    if not store_krylov:
-        # Return the two-block tail [last accepted block, residual block], mirroring the
-        # last two blocks of the full Q_basis: on a "converged" break the q_prev/q_curr
-        # roll has not run yet (tail = q_curr + q_next); on breakdown/divergence q_next
-        # was never appended, and on budget exhaustion the roll has run (both: tail =
-        # q_prev + q_curr).
-        if termination == "converged":
-            Q_basis = q_curr.to_states() + q_next.to_states()
-        else:
-            Q_basis = q_prev.to_states() + q_curr.to_states()
-    return pack_lanczos_result(alphas_out, betas_out, Q_basis, block_widths, termination, return_widths, return_status)
+    return it, termination
 
 
 def _block_lanczos_mbs(
@@ -705,8 +535,6 @@ def _block_lanczos_mbs(
     return_status=False,
     block_widths_init=None,
     locked=None,
-    store_krylov=True,
-    krylov_dtype=None,
     deflate_tol=-1.0,
     local_reort=None,
 ):
@@ -782,17 +610,8 @@ def _block_lanczos_mbs(
             resumes from block ``k0``.  Default ``None``.
         betas_init: Warm-start off-diagonal block array of shape ``(k0, p, p)``.
             Default ``None``.
-        Q_init: Warm-start Krylov basis: the ``SparseKrylovDense`` store returned
-            by a previous run (adopted as-is, zero-copy resume), or one
-            ``ManyBodyState`` block or a flat list of ``ManyBodyState`` with the same
-            columns (copied into a fresh store).  With ``store_krylov=False`` the
-            two-block tail such a run returned.  Default ``None``.
-        store_krylov: When ``False`` (requires ``reort=False`` and no
-            ``locked`` set) the accumulated Krylov basis is *not* retained; see
-            "Krylov store" in doc/lanczos_invariants.md.  Default ``True``.
-        krylov_dtype: Storage dtype of the retained Krylov basis --
-            ``complex128`` (default) or ``complex64``.  Default
-            ``None`` (complex128).
+        Q_init: Warm-start Krylov basis: the ``SparseKrylovDense`` store returned by a previous run
+            (it is taken over and grows on).  Default ``None``.
 
     Returns:
         tuple[numpy.ndarray, numpy.ndarray, list]: A 3-tuple
@@ -805,18 +624,15 @@ def _block_lanczos_mbs(
         * ``Q_basis`` – the Krylov basis as a ``SparseKrylovDense`` column store
           of ``(k + 1) * p`` columns (a sequence of ``ManyBodyState``: ``len``,
           indexing, slicing and iteration materialize columns on demand); the
-          last ``p`` columns form the residual.  With ``store_krylov=False`` a
-          plain two-block tail list instead (see below).
+          last ``p`` columns form the residual.
 
         ``return_widths=True`` appends ``block_widths`` (the per-block true widths)
         and ``return_status=True`` appends a ``termination`` string -- one of
         ``"converged"`` (``converged_fn`` satisfied), ``"invariant_subspace"`` (the
         block-Krylov space is closed under H within the active restrictions, so the
         result is *exact*), ``"diverged"`` (the divergence guard truncated a corrupted
-        tail; NOT exact), ``"max_iter"`` (the ``max_iter`` budget was exhausted before
-        the recurrence terminated naturally) or ``"frozen"`` (``basis`` is a growth-capping
-        proxy with ``stop_on_freeze`` set and froze during the last step; the state is a
-        ``"max_iter"`` stop's, so the recurrence can be resumed). Both flags are independent and opt-in, so
+        tail; NOT exact) or ``"max_iter"`` (the ``max_iter`` budget was exhausted before
+        the recurrence terminated naturally). Both flags are independent and opt-in, so
         call sites that pass neither get the 3-tuple.
     """
     from impurityModel.ed.ManyBodyUtils import ManyBodyOperator
@@ -831,72 +647,27 @@ def _block_lanczos_mbs(
 
     reort = bool(reort)
 
-    # Tail-only mode: with reort off (and no locked set) nothing in the recurrence
-    # ever projects against the accumulated Krylov basis, and the warm-start protocol
-    # reads only the last two blocks -- so retaining the full O(N_det * p * k) basis is
-    # pure dead memory (the dominant avoidable allocation in a Green's-function run).
-    #
-    # `locked` gates this the same way as the width test below (nlock, hoisted here so
-    # both this check and the width test share one rank-invariant value):
-    # `if locked` on a ManyBodyState reads its LOCAL ROW count, which can disagree
-    # across ranks and turn this `raise` into a rank-divergent collective itself.
-    nlock = 0 if locked is None else block_cols(locked)
-    if not store_krylov and (reort or nlock > 0):
-        raise ValueError("store_krylov=False requires reort=False and no locked vectors")
-
     # --- Resume or start fresh? -----------------------------------------
     resuming = alphas_init is not None and betas_init is not None and Q_init is not None
 
     cdef list block_widths = list(block_widths_init) if block_widths_init is not None else []
     if resuming:
         start_it = len(alphas_init)
-        p = alphas_init[0].shape[0] if len(alphas_init) > 0 else len(Q_init[0] if Q_init else psi0)
+        p = alphas_init[0].shape[0]
         if len(block_widths) == 0:
             block_widths = [p] * start_it
 
-        if not store_krylov:
-            # Q_init is the two-block tail [prev block, residual block] returned by the
-            # previous tail-only run; split it by the true width of the last accepted
-            # block (deflation-safe: block_widths is authoritative, the tail may be
-            # narrower than p).
-            Q_basis = []
-            if start_it == 0:
-                q_prev = ManyBodyState(width=p)
-                q_curr = ManyBodyState.from_states(list(Q_init))
-            else:
-                q_prev_len = block_widths[start_it - 1]
-                q_prev = ManyBodyState.from_states(list(Q_init[:q_prev_len]))
-                q_curr = ManyBodyState.from_states(list(Q_init[q_prev_len:]))
+        # The store is the only copy of the Krylov basis (shared determinant->row support + dense coefficient chunks).
+        Q_basis = Q_init
+        if start_it == 0 or len(Q_basis) < p:
+            q_prev = ManyBodyState(width=p)
+            q_curr = Q_basis.slice_block(0, p)
         else:
-            # Columnar retention: the store is the ONLY copy of the Krylov basis (shared
-            # determinant->row support + one dense coefficient buffer, 16 B/coeff). A store
-            # from a previous run is adopted as-is; a block or a list of states is copied in.
-            if isinstance(Q_init, SparseKrylovDense):
-                Q_basis = Q_init
-            else:
-                Q_basis = SparseKrylovDense(krylov_dtype)
-                # Row hint = the local basis size (an upper bound on the support after
-                # redistribution): chunks are sized so row growth never forces a new one.
-                _local_basis = getattr(basis, "local_basis", None)
-                if _local_basis is not None:
-                    Q_basis.reserve_rows(len(_local_basis))
-                if isinstance(Q_init, ManyBodyState):
-                    # The basis as one block. Not list(Q_init): iterating a ManyBodyState
-                    # yields its determinant KEYS, not states, and append would silently
-                    # corrupt the store.
-                    if Q_init.width > 0:
-                        Q_basis.append_block(Q_init)
-                elif len(Q_init) > 0:
-                    Q_basis.append(list(Q_init))
-            if start_it == 0 or len(Q_basis) < p:
-                q_prev = ManyBodyState(width=p)
-                q_curr = Q_basis.slice_block(0, p)
-            else:
-                q_prev_start = sum(block_widths[:start_it - 1])
-                q_prev_len = block_widths[start_it - 1]
-                q_curr_start = sum(block_widths[:start_it])
-                q_prev = Q_basis.slice_block(q_prev_start, q_prev_start + q_prev_len)
-                q_curr = Q_basis.slice_block(q_curr_start, len(Q_basis))
+            q_prev_start = sum(block_widths[:start_it - 1])
+            q_prev_len = block_widths[start_it - 1]
+            q_curr_start = sum(block_widths[:start_it])
+            q_prev = Q_basis.slice_block(q_prev_start, q_prev_start + q_prev_len)
+            q_curr = Q_basis.slice_block(q_curr_start, len(Q_basis))
     else:
         start_it = 0
 
@@ -911,14 +682,13 @@ def _block_lanczos_mbs(
             p = len(psi0)
             q_curr = ManyBodyState.from_states(basis.redistribute_psis(*psi0))
         q_prev = ManyBodyState(width=p)
-        if store_krylov:
-            Q_basis = SparseKrylovDense(krylov_dtype)
-            _local_basis = getattr(basis, "local_basis", None)
-            if _local_basis is not None:
-                Q_basis.reserve_rows(len(_local_basis))
-            Q_basis.append_block(q_curr)
-        else:
-            Q_basis = []
+        Q_basis = SparseKrylovDense()
+        # Row hint = the local basis size (an upper bound on the support after redistribution): chunks are sized so row
+        # growth never forces a new one.
+        _local_basis = getattr(basis, "local_basis", None)
+        if _local_basis is not None:
+            Q_basis.reserve_rows(len(_local_basis))
+        Q_basis.append_block(q_curr)
 
     # --- Determine max_iter ---------------------------------------------
     if max_iter is None:
@@ -938,8 +708,8 @@ def _block_lanczos_mbs(
     # --- Main Lanczos loop ----------------------------------------------
     # Largest healthy block-norm seen so far (proxy for ||H|| on the subspace), and the spectral-scale
     # estimate (seeded from beta_0 ~ ||H||, grown only by ||alpha_i||, which is bounded by ||H|| and
-    # never runs away): the divergence guard's state. A resumed call (a doubled budget, a declined
-    # freeze) replays the guard over the blocks it was handed, so it keeps the scale the earlier calls
+    # never runs away): the divergence guard's state. A resumed call (a doubled budget)
+    # replays the guard over the blocks it was handed, so it keeps the scale the earlier calls
     # built: starting both trackers from 0 left every resumed call's first step unguarded and let that
     # step re-seed the scale -- every 16 blocks while capped GF units ran a window at a time.
     t_norm_max = 0.0
@@ -964,16 +734,14 @@ def _block_lanczos_mbs(
     def matvec(q):
         return apply_and_redistribute(h_op, q, basis, slaterWeightMin, _needs_redistribute, _n_chunks)
 
-    it, termination, q_prev, q_curr, q_next, _ = _lanczos_loop(
-        matvec, q_prev, q_curr, Q_basis if store_krylov else None, alphas_buf, betas_buf, start_it, _buf_size,
-        block_widths, converged_fn, reort, mpi, comm, basis, slaterWeightMin, truncation_threshold, locked,
-        deflate_tol, verbose, t_norm_max, h_norm_est, guard_seeded,
-        append_before_check=True, keep_deflated=False, local_reort=local_reort,
+    it, termination = _lanczos_loop(
+        matvec, q_prev, q_curr, Q_basis, alphas_buf, betas_buf, start_it, _buf_size, block_widths, converged_fn, reort,
+        mpi, comm, slaterWeightMin, truncation_threshold, locked, deflate_tol, verbose, t_norm_max, h_norm_est,
+        guard_seeded, append_before_check=True, local_reort=local_reort,
     )
-
-    return _pack_result(
-        alphas_buf, betas_buf, start_it, it, store_krylov, termination,
-        q_prev, q_curr, q_next, Q_basis, block_widths, return_widths, return_status,
+    return pack_lanczos_result(
+        alphas_buf[: start_it + it], betas_buf[: start_it + it], Q_basis, block_widths, termination, return_widths,
+        return_status,
     )
 
 
@@ -993,21 +761,17 @@ def block_lanczos(
     Q_init=None,
     block_widths_init=None,
     locked=None,
-    store_krylov=None,
-    krylov_dtype=None,
     deflate_tol=-1.0,
-    tail=None,
     return_widths=False,
     return_status=False,
-    return_tail=False,
     local_reort=None,
     krylov_store=None,
 ):
-    """Block Lanczos: the one entry point, for either block representation.
+    """Block Lanczos with a stored Krylov basis: the one entry point, for either block representation.
 
     The recurrence is :func:`lanczos_step` driven by :func:`_lanczos_loop` whatever the blocks are;
-    this function only picks the representation's setup. An ``ndarray`` start block (or ``Q_init`` /
-    ``tail``) means the array representation, with ``h_op`` a :class:`DistributedSparseMatrix` (a scipy
+    this function only picks the representation's setup. An ``ndarray`` start block means the array
+    representation, with ``h_op`` a :class:`DistributedSparseMatrix` (a scipy
     or dense local matrix is converted once). Anything else is a ``ManyBodyState`` block (or a list of
     them) with ``h_op`` a ``ManyBodyOperator`` and ``basis`` the distributed basis.
 
@@ -1015,45 +779,35 @@ def block_lanczos(
     accepted step; ``reort=True`` projects each new block against the stored Krylov basis (two
     passes); ``False`` projects it against the previous two blocks only, when ``local_reort`` (``None``:
     :data:`LOCAL_REORT`) is on, which keeps the consecutive blocks orthogonal that the block recurrence
-    alone does not. ``alphas_init``/``betas_init``/``Q_init``/``block_widths_init`` resume
-    a previous run (see "Warm-start / resume protocol" in doc/lanczos_invariants.md);
-    ``store_krylov=False`` (needs ``reort=False`` and no ``locked`` set) keeps only the last two blocks; such
-    a run is resumed from them, through ``tail`` for arrays and ``Q_init`` for ``ManyBodyState`` blocks. The return is ``(alphas, betas, Q)`` plus ``block_widths`` (``return_widths``),
+    alone does not. The return is ``(alphas, betas, Q)`` plus ``block_widths`` (``return_widths``) and
     the termination string (``return_status``: ``"converged"``, ``"invariant_subspace"``,
-    ``"diverged"``, ``"max_iter"`` or ``"frozen"``) and, for arrays, the resumable ``(q_prev, q_curr)``
-    tail (``return_tail``).
+    ``"diverged"`` or ``"max_iter"``).
 
-    Array-only: ``tail`` (resume a non-reorthogonalized recurrence from its last two blocks),
-    ``return_tail``, and ``krylov_store`` (an empty :class:`DenseKrylovStore` the run fills, so that whoever
-    knows the size of the Krylov space allocates it once; ``Q`` is then a view of it). ManyBodyState-only: ``basis``, ``slaterWeightMin``, ``truncation_threshold`` and
-    ``krylov_dtype``; passing them with array blocks raises instead of being silently ignored.
+    Array-only: ``krylov_store`` (an empty :class:`DenseKrylovStore` the run fills, so that whoever
+    knows the size of the Krylov space allocates it once; ``Q`` is then a view of it).
+    ManyBodyState-only: ``basis``, ``slaterWeightMin``, ``truncation_threshold`` and
+    ``alphas_init``/``betas_init``/``Q_init``/``block_widths_init``, which resume a previous run (see
+    "Warm-start / resume protocol" in doc/lanczos_invariants.md). An option of the other representation raises.
     """
-    is_array_run = (
-        tail is not None
-        or isinstance(psi0, np.ndarray)
-        or (psi0 is None and isinstance(Q_init, np.ndarray))
-    )
     if converged is None:
         raise TypeError("block_lanczos needs a `converged` callable")
-    if is_array_run:
-        if slaterWeightMin or truncation_threshold or krylov_dtype is not None:
-            raise ValueError("slaterWeightMin, truncation_threshold and krylov_dtype apply to ManyBodyState blocks only")
+    if isinstance(psi0, np.ndarray):
+        if slaterWeightMin or truncation_threshold or alphas_init is not None or Q_init is not None:
+            raise ValueError(
+                "slaterWeightMin, truncation_threshold and the resume arguments apply to ManyBodyState blocks only"
+            )
         if comm is None:
             comm = getattr(basis, "comm", None)
-        h_op = DistributedSparseMatrix.coerce(h_op, comm)
         return _block_lanczos_array(
-            psi0, h_op, converged, verbose=verbose, reort=reort, alphas=alphas_init, betas=betas_init, Q=Q_init,
-            comm=comm, return_widths=return_widths, return_status=return_status, build_krylov_basis=store_krylov,
-            deflate_tol=deflate_tol, max_iter=max_iter, block_widths_init=block_widths_init, locked=locked,
-            tail=tail, return_tail=return_tail, local_reort=local_reort, krylov_store=krylov_store,
+            psi0, DistributedSparseMatrix.coerce(h_op, comm), converged, verbose, bool(reort), comm, return_widths,
+            return_status, deflate_tol, max_iter, locked, local_reort, krylov_store,
         )
-    if tail is not None or return_tail or krylov_store is not None:
-        raise ValueError("tail / return_tail / krylov_store apply to array blocks only")
+    if krylov_store is not None:
+        raise ValueError("krylov_store applies to array blocks only")
     return _block_lanczos_mbs(
         psi0, h_op, basis, converged, verbose=verbose, reort=reort, max_iter=max_iter,
         slaterWeightMin=slaterWeightMin, truncation_threshold=truncation_threshold, comm=comm,
         alphas_init=alphas_init, betas_init=betas_init, Q_init=Q_init, return_widths=return_widths,
         return_status=return_status, block_widths_init=block_widths_init, locked=locked,
-        store_krylov=True if store_krylov is None else store_krylov, krylov_dtype=krylov_dtype,
         deflate_tol=deflate_tol, local_reort=local_reort,
     )

@@ -211,13 +211,9 @@ def test_a_run_fills_the_store_it_is_given():
     np.testing.assert_array_equal(alphas_s, alphas)
     np.testing.assert_array_equal(betas_s, betas)
 
-    # Only an empty store, and only a run that keeps the basis it starts afresh.
+    # Only an empty store.
     with pytest.raises(ValueError, match="krylov_store"):
         block_lanczos(psi0, h, converged=never, reort=True, max_iter=m, krylov_store=store)
-    with pytest.raises(ValueError, match="krylov_store"):
-        block_lanczos(
-            psi0, h, converged=never, reort=False, store_krylov=False, max_iter=m, krylov_store=DenseKrylovStore(n)
-        )
 
 
 def test_a_restarted_solve_allocates_its_krylov_space_once(monkeypatch):

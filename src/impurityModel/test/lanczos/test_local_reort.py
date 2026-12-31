@@ -281,7 +281,6 @@ def _diag_kernel(comm, local_reort):
         converged=lambda a, b, **_: False,
         max_iter=STEPS,
         reort=False,
-        store_krylov=False,
         deflate_tol=DEFLATE_TOL_SEEDS,
         comm=comm,
         local_reort=local_reort,
@@ -304,32 +303,32 @@ def test_the_array_kernel_pass_removes_the_floor_on_ranks_one_of_which_is_empty(
     assert _g_error(ev, q0, alphas, betas) <= ON_G_MAX
 
 
-@pytest.mark.parametrize("k", [0, 1, 4, 9])
-def test_a_tail_resume_with_the_pass_is_the_uninterrupted_run(k):
+@pytest.mark.parametrize("k", [1, 2, 4])
+@pytest.mark.parametrize("reort", [False, True])
+def test_a_resumed_run_with_the_pass_is_the_uninterrupted_run(k, reort):
     """The pass's ``q_prev`` gate is the step's absolute index: a resume continues exactly (a gate on the steps taken
     by this call would drop ``q_prev`` on the first resumed step)."""
-    from impurityModel.test.lanczos import test_block_lanczos_array_tail_resume as tr
+    from impurityModel.ed.BlockLanczosCore import block_lanczos
+    from impurityModel.ed.ManyBodyUtils import ManyBodyState
+    from impurityModel.test.support.lanczos_fixtures import MockBasis, get_test_system
 
-    h_local, psi0 = tr._pieces()
-    whole = tr._run(h_local, None, tr.STEPS, psi0=psi0, local_reort=True)
-    if k == 0:
-        width = psi0.shape[1]
-        alphas = np.empty((0, width, width), dtype=complex)
-        betas = np.empty((0, width, width), dtype=complex)
-        tail, widths = (np.zeros_like(psi0), psi0), []
-    else:
-        alphas, betas, _, widths, _, tail = tr._run(h_local, None, k, psi0=psi0, local_reort=True)
-        alphas, betas = alphas.copy(), betas.copy()
-    resumed = tr._run(
-        h_local,
+    h_op, n, _ev, basis_states = get_test_system()
+    q = _orthonormal(np.random.default_rng(11), n, P_SMALL)
+    columns = [sum((b * q[i, c] for i, b in enumerate(basis_states)), ManyBodyState()) for c in range(P_SMALL)]
+    steps = 6
+    kw = dict(h_op=h_op, basis=MockBasis(n), converged=lambda a, b, **_: False, reort=reort, return_widths=True)
+    whole = block_lanczos(ManyBodyState.from_states(columns), max_iter=steps, local_reort=True, **kw)
+    assert len(whole[0]) == steps, "premise: the space does not close before the last step"
+    alphas, betas, store, widths = block_lanczos(ManyBodyState.from_states(columns), max_iter=k, local_reort=True, **kw)
+    resumed = block_lanczos(
         None,
-        tr.STEPS - k,
-        psi0=None,
         alphas_init=alphas,
         betas_init=betas,
-        tail=tail,
+        Q_init=store,
         block_widths_init=widths,
+        max_iter=steps - k,
         local_reort=True,
+        **kw,
     )
-    np.testing.assert_array_equal(resumed[0], whole[0])
-    np.testing.assert_array_equal(resumed[1], whole[1])
+    np.testing.assert_allclose(resumed[0], whole[0], rtol=0, atol=1e-13)
+    np.testing.assert_allclose(resumed[1], whole[1], rtol=0, atol=1e-13)

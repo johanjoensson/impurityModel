@@ -625,8 +625,7 @@ class KrylovShiftedResolvent:
     basis it is exact in the same sense as the other capped Lanczos paths: post-freeze,
     the converged solutions are those of the frozen ``P H P``.
 
-    Memory: the solutions are RECONSTRUCTED from the retained Krylov store, so
-    tail-only retention and complex64 storage are both off the table. A resume round for whose
+    Memory: the solutions are RECONSTRUCTED from the retained Krylov store. A resume round for whose
     vectors there is no room (``basis.memory_limit``, or a lower bound that the user has set:
     :data:`config.GF_KRYLOV_RECYCLE_MAX_BYTES`) declines the whole solve
     (``solve`` returns ``None``, the caller falls back to its per-point solver).
@@ -636,7 +635,7 @@ class KrylovShiftedResolvent:
     convergence gate trusts the projected residual ``||beta_m y_m||`` -- both are only
     faithful while ``Q`` is orthonormal, i.e. while ``T`` really is ``Q^H H Q``. FULL
     reorthogonalizes each new block against the whole store, which this recycler keeps in
-    memory anyway (``store_krylov=True``), so it costs no extra storage and keeps the
+    memory anyway, so it costs no extra storage and keeps the
     residual estimate honest (see the regression test
     ``test_krylov_shifted_resolvent_long_recurrence``).
     """
@@ -725,7 +724,6 @@ class KrylovShiftedResolvent:
                 betas_init=betas,
                 Q_init=Q,
                 block_widths_init=widths,
-                store_krylov=True,
                 # The recycled right-hand side is the RIXS Cartesian polarization block;
                 # its dependent components must deflate. See DEFLATE_TOL_SEEDS in TSQR.pyx.
                 deflate_tol=DEFLATE_TOL_SEEDS,

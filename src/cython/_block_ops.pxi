@@ -362,8 +362,6 @@ cpdef object block_combine(object Q, object Y, double slaterWeightMin=0.0):
             out = ManyBodyState.from_states(pruned)
         return out
     else:
-        # Defensive only: the store_krylov=False Q_basis shape (list[ManyBodyState]) never
-        # reaches block_combine.
         raise TypeError(f"block_combine: unsupported Q type {type(Q)!r}")
 
 cpdef tuple block_orthogonalize(object wp, object Q, object overlaps=None, bint mpi=False, object comm=None):
@@ -572,9 +570,7 @@ def factor_residual(object wp, bint mpi, object comm, double h_scale, double def
 def pack_lanczos_result(alphas_out, betas_out, Q_basis, block_widths, termination,
                         bint return_widths, bint return_status):
     """The return_widths/return_status opt-in arity ladder, shared by both kernels'
-    return-tuple assembly. Each caller finishes its own basis representation first (MBS
-    substitutes the store_krylov=False two-block tail; the array kernel trims its growth
-    buffer) before calling this."""
+    return-tuple assembly."""
     if return_widths:
         if return_status:
             return alphas_out, betas_out, Q_basis, block_widths, termination

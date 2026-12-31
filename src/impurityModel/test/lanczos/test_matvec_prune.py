@@ -344,7 +344,7 @@ def _block_green(comm, cutoff):
 def test_the_green_function_does_not_depend_on_the_rank_count(cutoff):
     g, size = _block_green(MPI.COMM_WORLD, cutoff)
     g_serial, size_serial = _block_green(None, cutoff)
-    assert size == size_serial
+    assert size == size_serial < 924, "premise: the cutoff keeps the recurrence from reaching the whole sector"
     np.testing.assert_allclose(g, g_serial, rtol=1e-10, atol=1e-12)
 
 
