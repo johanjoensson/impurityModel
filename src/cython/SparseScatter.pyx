@@ -10,12 +10,22 @@ layout); only the per-entry loop, which must not hold the GIL, is compiled here.
 """
 
 import numpy as np
+from libc.stdint cimport uint16_t, uint32_t
 from libc.stdlib cimport malloc, free
 
 
+# How a stored element's row is kept: ``owner << shift | slot``.
 ctypedef fused row_index_t:
     int
     long
+
+# How the number of its value is kept.
+ctypedef fused number_t:
+    uint16_t
+    uint32_t
+
+#: Different values a matrix may have for their numbers to take 2 bytes.
+MOST_SHORT_NUMBERS = 1 << 16
 
 ctypedef float complex c64_t
 ctypedef double complex c128_t
@@ -35,7 +45,8 @@ cdef void scatter_discovered_nogil(
     long col_begin,
     long[:] indptr,
     row_index_t[:] packed,
-    double complex[:] data,
+    number_t[:] numbers,
+    const double complex[:] values,
     char[:] alive,
     int p,
     int c0,
@@ -50,7 +61,7 @@ cdef void scatter_discovered_nogil(
     double complex[:, ::1] Y
 ) noexcept nogil:
     """Scatter one column block of a discovered-key matrix: entry ``packed = owner << shift | slot`` of
-    local column ``col_begin + jj`` adds ``value * X[col, c0:c0+p]`` to row ``base[owner] + slot`` of
+    local column ``col_begin + jj`` adds ``values[numbers[e]] * X[col, c0:c0+p]`` to row ``base[owner] + slot`` of
     the exchange buffers (send buffer ``S`` below ``send_rows``, self buffer ``Y`` from there on).
     With ``use_ptab`` the slot is first translated through ``ptab[goff[owner] + slot]`` (the K row's
     P slot, negative for a row outside P, which is skipped). Dead columns are skipped."""
@@ -71,7 +82,7 @@ cdef void scatter_discovered_nogil(
                 continue
             for e in range(indptr[jj], indptr[jj + 1]):
                 t = base0 + (packed[e] & mask)
-                val = data[e]
+                val = values[numbers[e]]
                 if t < send_rows:
                     for k in range(p):
                         S[t, k] = S[t, k] + val * X[col, c0 + k]
@@ -88,7 +99,7 @@ cdef void scatter_discovered_nogil(
             for e in range(indptr[jj], indptr[jj + 1]):
                 entry = packed[e]
                 t = base[entry >> shift] + (entry & mask)
-                val = data[e]
+                val = values[numbers[e]]
                 if t < send_rows:
                     for k in range(p):
                         S[t, k] = S[t, k] + val * X[col, c0 + k]
@@ -108,7 +119,7 @@ cdef void scatter_discovered_nogil(
             if slot < 0:
                 continue
             t = base[owner] + slot
-            val = data[e]
+            val = values[numbers[e]]
             if t < send_rows:
                 for k in range(p):
                     S[t, k] = S[t, k] + val * X[col, c0 + k]
@@ -118,42 +129,130 @@ cdef void scatter_discovered_nogil(
                     Y[t, k] = Y[t, k] + val * X[col, c0 + k]
 
 
-def scatter_discovered(segments, char[:] alive, double complex[:, ::1] X, int c0, int p, long[:] base,
-                       long[:] goff, long[:] ptab, bint use_ptab, long send_rows,
-                       double complex[:, ::1] S, double complex[:, ::1] Y, long slot_bits=31):
-    """Every column block of a discovered-key matrix through :func:`scatter_discovered_nogil`.
-    ``S`` and ``Y`` must be zeroed by the caller. Segments are ``(col_begin, indptr, packed, data)``
-    with int64 ``indptr`` and complex128 ``data``; ``packed`` is int64 (``owner << 32 | slot``) or int32
-    (``owner << slot_bits | slot``)."""
-    cdef long[:] indptr
-    cdef int[:] packed32
-    cdef long[:] packed64
-    cdef double complex[:] data
-    cdef long col_begin
-    for col_begin_obj, indptr_obj, packed_obj, data_obj in segments:
-        col_begin = col_begin_obj
-        indptr = indptr_obj
-        data = data_obj
-        if packed_obj.dtype == np.int32:
-            packed32 = packed_obj
-            with nogil:
-                scatter_discovered_nogil(col_begin, indptr, packed32, data, alive, p, c0, X, base, goff, ptab,
-                                         use_ptab, send_rows, slot_bits, S, Y)
+def scatter_discovered(segments, const double complex[:] values, diagonal, const long[:] own, char[:] alive,
+                       double complex[:, ::1] X, int c0, int p, long[:] base, long[:] goff, long[:] ptab,
+                       bint use_ptab, long send_rows, double complex[:, ::1] S, double complex[:, ::1] Y,
+                       long slot_bits=31):
+    """Every column of a discovered-key matrix through :func:`scatter_discovered_nogil`.
+
+    ``S`` and ``Y`` must be zeroed by the caller. Segments are ``(col_begin, indptr, packed, numbers)`` with int64
+    ``indptr``; ``packed`` is int64 (``owner << 32 | slot``) or int32 (``owner << slot_bits | slot``), and
+    ``numbers`` (uint16 or uint32) says which of ``values`` each entry has. The element of column ``j`` in its own row,
+    which is row ``own[j]`` of ``Y``, is ``diagonal[j]``."""
+    cdef const double complex[:] diag = diagonal
+    cdef Py_ssize_t j
+    cdef int k
+    for col_begin, indptr, packed, numbers in segments:
+        shift = slot_bits if packed.dtype == np.int32 else 32
+        if packed.dtype == np.int32:
+            if numbers.dtype == np.uint16:
+                _scatter[int, uint16_t](col_begin, indptr, packed, numbers, values, alive, p, c0, X, base, goff, ptab,
+                                        use_ptab, send_rows, shift, S, Y)
+            else:
+                _scatter[int, uint32_t](col_begin, indptr, packed, numbers, values, alive, p, c0, X, base, goff, ptab,
+                                        use_ptab, send_rows, shift, S, Y)
+        elif numbers.dtype == np.uint16:
+            _scatter[long, uint16_t](col_begin, indptr, packed, numbers, values, alive, p, c0, X, base, goff, ptab,
+                                     use_ptab, send_rows, shift, S, Y)
         else:
-            packed64 = packed_obj
-            with nogil:
-                scatter_discovered_nogil(col_begin, indptr, packed64, data, alive, p, c0, X, base, goff, ptab,
-                                         use_ptab, send_rows, 32, S, Y)
+            _scatter[long, uint32_t](col_begin, indptr, packed, numbers, values, alive, p, c0, X, base, goff, ptab,
+                                     use_ptab, send_rows, shift, S, Y)
+    with nogil:
+        for j in range(diag.shape[0]):
+            if alive[j]:
+                for k in range(p):
+                    Y[own[j], k] = Y[own[j], k] + diag[j] * X[j, c0 + k]
+
+
+cdef _scatter(long col_begin, long[:] indptr, row_index_t[:] packed, number_t[:] numbers,
+              const double complex[:] values, char[:] alive, int p, int c0, double complex[:, ::1] X, long[:] base,
+              long[:] goff, long[:] ptab, bint use_ptab, long send_rows, long shift, double complex[:, ::1] S,
+              double complex[:, ::1] Y):
+    with nogil:
+        scatter_discovered_nogil(col_begin, indptr, packed, numbers, values, alive, p, c0, X, base, goff, ptab,
+                                 use_ptab, send_rows, shift, S, Y)
+
+
+cdef extern from "ValueTable.h" nogil:
+    cdef cppclass _ValueTable "ValueTable":
+        _ValueTable() except +
+        uint32_t number(const double complex&) except +
+        size_t size()
+        const double complex* data()
+        size_t bytes()
+
+
+cdef class ValueTable:
+    """The different values of the elements of a matrix, each kept once and numbered from 0 as they come. Two values are
+    the same when all their bits are."""
+
+    cdef _ValueTable _table
+
+    def __len__(self):
+        return self._table.size()
+
+    @property
+    def nbytes(self):
+        return self._table.bytes()
+
+    def values(self):
+        """A copy of the values, in the order of their numbers."""
+        cdef Py_ssize_t i, n = self._table.size()
+        cdef double complex[::1] out = np.empty(n, dtype=complex)
+        for i in range(n):
+            out[i] = self._table.data()[i]
+        return np.asarray(out)
+
+    def split_off(self, const long[:] indptr, const long[:] rows, const double complex[:] elements, const long[:] own):
+        """Take columns apart: ``(indptr, rows, numbers, diagonal)``.
+
+        Column ``j`` has the ``rows`` and ``elements`` from ``indptr[j]`` to ``indptr[j + 1]``. Those in the row
+        ``own[j]`` add up to ``diagonal[j]`` (0 when there is none); of all others the result has the row and the number
+        of the value, which is new to the table if need be."""
+        cdef Py_ssize_t n = indptr.shape[0] - 1, j, e, kept = 0
+        if own.shape[0] != n or rows.shape[0] != elements.shape[0] or indptr[n] != rows.shape[0]:
+            raise ValueError("columns, rows and elements do not belong together")
+        out_ptr = np.zeros(n + 1, dtype=np.int64)
+        out_rows = np.empty(rows.shape[0], dtype=np.int64)
+        out_numbers = np.empty(rows.shape[0], dtype=np.uint32)
+        diagonal = np.zeros(n, dtype=complex)
+        cdef long[:] ptr = out_ptr
+        cdef long[:] new_rows = out_rows
+        cdef uint32_t[:] numbers = out_numbers
+        cdef double complex[:] diag = diagonal
+        for j in range(n):
+            for e in range(indptr[j], indptr[j + 1]):
+                if rows[e] == own[j]:
+                    diag[j] = diag[j] + elements[e]
+                else:
+                    new_rows[kept] = rows[e]
+                    numbers[kept] = self._table.number(elements[e])
+                    kept += 1
+            ptr[j + 1] = kept
+        return out_ptr, out_rows[:kept], out_numbers[:kept], diagonal
+
+
+def place_columns(const long[:] indptr, const row_index_t[:] rows, const number_t[:] numbers, const long[:] first,
+                  row_index_t[:] out_rows, number_t[:] out_numbers):
+    """Copy the entries of column ``j``, for every ``j``, to ``out_rows`` and ``out_numbers`` from ``first[j]`` on."""
+    cdef Py_ssize_t j, e, to
+    with nogil:
+        for j in range(indptr.shape[0] - 1):
+            to = first[j]
+            for e in range(indptr[j], indptr[j + 1]):
+                out_rows[to] = rows[e]
+                out_numbers[to] = numbers[e]
+                to += 1
 
 
 cdef extern from "SparseGather.h" namespace "sparse_gather" nogil:
-    void _gather "sparse_gather::gather"[R](
-        const long* row_ptr, const long* value_ptr, long n_columns, const R* rows, const double complex* data,
-        const char* alive, const long* start, long shift, const double complex* x, double complex* y, size_t width,
-        size_t stride)
-    long _split "sparse_gather::split"[R](
-        const long* indptr, long n_columns, R* rows, double complex* data, const long* start, const long* goff,
-        const long* column_of, long shift, long* row_ptr, int* where, R* spare_rows, double complex* spare_data)
+    void _gather "sparse_gather::gather"[R, N](
+        const long* row_ptr, const long* number_ptr, long n_columns, const R* rows, const N* numbers,
+        const double complex* values, const double complex* diagonal, const char* alive, const long* start, long shift,
+        const double complex* x, long own, double complex* y, size_t width, size_t stride)
+    long _split "sparse_gather::split"[R, N](
+        const long* indptr, long n_columns, R* rows, N* numbers, const long* start, const long* goff,
+        const long* column_of, long shift, long* row_ptr, int* where, R* spare_rows, N* spare_numbers)
     void _fence "sparse_gather::fence"()
 
 
@@ -162,109 +261,114 @@ def memory_fence():
     _fence()
 
 
+cdef long _split_segment(const long[:] indptr, row_index_t[:] rows, number_t[:] numbers, row_index_t[:] spare_rows,
+                         number_t[:] spare_numbers, const long[:] start, const long[:] goff, const long[:] ptab,
+                         long shift, long[:] row_ptr, int[:] where):
+    cdef long found
+    with nogil:
+        found = _split(
+            &indptr[0], indptr.shape[0] - 1, &rows[0], &numbers[0], &start[0], &goff[0], &ptab[0], shift, &row_ptr[0],
+            &where[0], &spare_rows[0], &spare_numbers[0])
+    return found
+
+
 def split_discovered(segments, const long[:] start, const long[:] goff, const long[:] ptab, long slot_bits=31):
     """Put the entries whose row is in ``P`` first in every stored column, and say where those rows are.
 
     ``segments``, ``goff``, ``ptab`` and ``slot_bits`` are :func:`scatter_discovered`'s; rank ``r``'s rows of the
-    vector begin at ``start[r]``. The stored rows and values are reordered **in place**, both groups keeping their
+    vector begin at ``start[r]``. The stored rows and numbers are reordered **in place**, both groups keeping their
     order. Returns ``(row_ptr, where)`` per segment, for :func:`gather_discovered`: the rows of column ``j`` that are
-    in ``P`` are ``where[row_ptr[j]:row_ptr[j + 1]]``, and their values are the first of the column's. ``where`` is
+    in ``P`` are ``where[row_ptr[j]:row_ptr[j + 1]]``, and their numbers are the first of the column's. ``where`` is
     int32, so the vector may have at most ``2**31`` rows. A segment is reordered after all its memory is there: a
     ``MemoryError`` leaves the matrix as valid as it was."""
-    cdef const long[:] indptr
-    cdef long[:] row_ptr
-    cdef int[:] where
-    cdef int[:] rows32, spare32
-    cdef long[:] rows64, spare64
-    cdef double complex[:] data, spare_data
-    cdef long n_columns, longest, found
+    cdef long found
     out = []
-    for _col_begin, indptr_obj, packed_obj, data_obj in segments:
-        n_columns = indptr_obj.shape[0] - 1
-        row_ptr_obj = np.zeros(n_columns + 1, dtype=np.int64)
-        where_obj = np.empty(packed_obj.shape[0], dtype=np.int32)
-        if where_obj.shape[0] > 0:
-            longest = np.diff(indptr_obj).max()
-            spare_obj = np.empty(longest, dtype=packed_obj.dtype)
-            spare_data = np.empty(longest, dtype=complex)
-            indptr = indptr_obj
-            row_ptr = row_ptr_obj
-            where = where_obj
-            data = data_obj
-            if packed_obj.dtype == np.int32:
-                rows32 = packed_obj
-                spare32 = spare_obj
-                with nogil:
-                    found = _split[int](&indptr[0], n_columns, &rows32[0], &data[0], &start[0], &goff[0], &ptab[0],
-                                        slot_bits, &row_ptr[0], &where[0], &spare32[0], &spare_data[0])
+    for _col_begin, indptr, packed, numbers in segments:
+        row_ptr = np.zeros(indptr.shape[0], dtype=np.int64)
+        where = np.empty(packed.shape[0], dtype=np.int32)
+        if where.shape[0] > 0:
+            longest = np.diff(indptr).max()
+            spare_rows = np.empty(longest, dtype=packed.dtype)
+            spare_numbers = np.empty(longest, dtype=numbers.dtype)
+            if packed.dtype == np.int32:
+                if numbers.dtype == np.uint16:
+                    found = _split_segment[int, uint16_t](indptr, packed, numbers, spare_rows, spare_numbers, start,
+                                                          goff, ptab, slot_bits, row_ptr, where)
+                else:
+                    found = _split_segment[int, uint32_t](indptr, packed, numbers, spare_rows, spare_numbers, start,
+                                                          goff, ptab, slot_bits, row_ptr, where)
+            elif numbers.dtype == np.uint16:
+                found = _split_segment[long, uint16_t](indptr, packed, numbers, spare_rows, spare_numbers, start, goff,
+                                                       ptab, 32, row_ptr, where)
             else:
-                rows64 = packed_obj
-                spare64 = spare_obj
-                with nogil:
-                    found = _split[long](&indptr[0], n_columns, &rows64[0], &data[0], &start[0], &goff[0], &ptab[0],
-                                         32, &row_ptr[0], &where[0], &spare64[0], &spare_data[0])
-            where = None
-            where_obj.resize(found, refcheck=False)  # in place: the room no entry needed was never touched
-        out.append((row_ptr_obj, where_obj))
+                found = _split_segment[long, uint32_t](indptr, packed, numbers, spare_rows, spare_numbers, start, goff,
+                                                       ptab, 32, row_ptr, where)
+            where.resize(found, refcheck=False)  # in place: the room no entry needed was never touched
+        out.append((row_ptr, where))
     return out
 
 
-def gather_discovered(segments, inside, const char[:] alive, const double complex[:, ::1] x, const long[:] start,
+cdef _gather_segment(const long[:] row_ptr, const long[:] indptr, const row_index_t[:] rows, const number_t[:] numbers,
+                     const double complex[:] values, const double complex[:] diagonal, const char[:] alive,
+                     const long[:] start, long shift, const double complex[:, ::1] x, long own,
+                     double complex[:, ::1] Y, int c0):
+    cdef long n_columns = indptr.shape[0] - 1
+    # A segment without entries still has its diagonal.
+    cdef const row_index_t* prow = &rows[0] if rows.shape[0] > 0 else NULL
+    cdef const number_t* pnumber = &numbers[0] if numbers.shape[0] > 0 else NULL
+    cdef const double complex* pvalue = &values[0] if values.shape[0] > 0 else NULL
+    cdef const double complex* px = &x[0, 0] if x.shape[0] > 0 else NULL
+    with nogil:
+        _gather(
+            &row_ptr[0], &indptr[0], n_columns, prow, pnumber, pvalue, &diagonal[0], &alive[0], &start[0], shift, px,
+            own, &Y[0, c0], x.shape[1], Y.shape[1])
+
+
+def gather_discovered(segments, const double complex[:] values, const double complex[:] diagonal, inside,
+                      const char[:] alive, const double complex[:, ::1] x, const long[:] start, long own,
                       double complex[:, ::1] Y, int c0, long slot_bits=31):
     """The rows of ``M x`` this rank owns, for a **Hermitian** discovered-key matrix ``M``, by reading ``x``.
 
-    Column ``j`` of :func:`scatter_discovered`'s ``segments`` gives row ``j``: ``Y[j, c0:c0+w] = sum_e
-    conj(value_e) x[row_e]``, with ``w`` the width of ``x``, which holds every rank's rows, those of rank ``r`` from
-    row ``start[r]`` on. ``inside`` is ``None`` when every stored row is in ``P`` with its slot as its number, else
-    :func:`split_discovered`'s list, and only the entries it names are read. A dead column gives a zero row.
-    Rank-local."""
-    cdef const long[:] indptr, row_ptr
-    cdef const int[:] rows32
-    cdef const long[:] rows64
-    cdef const double complex[:] data
-    cdef const double complex* px = NULL
-    cdef long col_begin, n_columns
-    cdef long zero = 0
-    cdef Py_ssize_t col, k, i
-    cdef size_t width = x.shape[1]
-    cdef size_t stride = Y.shape[1]
-    if c0 < 0 or c0 + <Py_ssize_t>width > Y.shape[1]:
+    Column ``j`` of :func:`scatter_discovered`'s ``segments`` gives row ``j``: ``Y[j, c0:c0+w] = conj(diagonal_j)
+    x[own + j] + sum_e conj(value_e) x[row_e]``, with ``w`` the width of ``x``, which holds every rank's rows, those of
+    rank ``r`` from row ``start[r]`` on; ``own`` is where this rank's begin. ``inside`` is ``None`` when every stored
+    row is in ``P`` with its slot as its number, else :func:`split_discovered`'s list, and only the entries it names are
+    read. A dead column gives a zero row. Rank-local."""
+    cdef long c, n
+    cdef long[:] rows_begin = np.zeros(1, dtype=np.int64)
+    cdef Py_ssize_t width = x.shape[1]
+    if c0 < 0 or c0 + width > Y.shape[1]:
         raise ValueError(f"columns {c0}:{c0 + width} do not fit a block of {Y.shape[1]}")
-    if alive.shape[0] < Y.shape[0]:
-        raise ValueError(f"{Y.shape[0]} rows wanted, but only {alive.shape[0]} columns are described")
+    if alive.shape[0] < Y.shape[0] or diagonal.shape[0] < Y.shape[0]:
+        raise ValueError(f"{Y.shape[0]} rows wanted, but fewer columns are described")
+    if x.shape[0] < own + Y.shape[0]:
+        raise ValueError(f"the vector has {x.shape[0]} rows, this rank's end at {own + Y.shape[0]}")
     if width == 0:
         return
-    if x.shape[0] > 0:
-        px = &x[0, 0]
-    i = 0
-    for col_begin_obj, indptr_obj, packed_obj, data_obj in segments:
-        col_begin = col_begin_obj
-        indptr = indptr_obj
-        data = data_obj
-        n_columns = indptr.shape[0] - 1
-        row_ptr_obj, rows_obj = (indptr_obj, packed_obj) if inside is None else inside[i]
-        i += 1
-        if n_columns == 0:
+    for i, (col_begin, indptr, packed, numbers) in enumerate(segments):
+        c, n = col_begin, indptr.shape[0] - 1
+        if n == 0:
             continue
-        if col_begin < 0 or col_begin + n_columns > Y.shape[0]:
-            raise ValueError(f"a segment of columns {col_begin}:{col_begin + n_columns} in a block of {Y.shape[0]}")
-        if rows_obj.shape[0] == 0:
-            for col in range(col_begin, col_begin + n_columns):
-                for k in range(c0, c0 + <Py_ssize_t>width):
-                    Y[col, k] = 0.0
-            continue
-        row_ptr = row_ptr_obj
-        if rows_obj.dtype == np.int32:
-            rows32 = rows_obj
-            with nogil:
-                _gather[int](&row_ptr[0], &indptr[0], n_columns, &rows32[0], &data[0], &alive[col_begin],
-                             &start[0] if inside is None else &zero, slot_bits if inside is None else 31, px,
-                             &Y[col_begin, c0], width, stride)
+        if c < 0 or c + n > Y.shape[0]:
+            raise ValueError(f"a segment of columns {c}:{c + n} in a block of {Y.shape[0]}")
+        if inside is None:
+            row_ptr, rows, begin, shift = indptr, packed, start, slot_bits if packed.dtype == np.int32 else 32
         else:
-            rows64 = rows_obj
-            with nogil:
-                _gather[long](&row_ptr[0], &indptr[0], n_columns, &rows64[0], &data[0], &alive[col_begin], &start[0],
-                              32, px, &Y[col_begin, c0], width, stride)
+            row_ptr, rows = inside[i]
+            begin, shift = rows_begin, 31
+        if rows.dtype == np.int32:
+            if numbers.dtype == np.uint16:
+                _gather_segment[int, uint16_t](row_ptr, indptr, rows, numbers, values, diagonal[c:c + n],
+                                               alive[c:c + n], begin, shift, x, own + c, Y[c:c + n], c0)
+            else:
+                _gather_segment[int, uint32_t](row_ptr, indptr, rows, numbers, values, diagonal[c:c + n],
+                                               alive[c:c + n], begin, shift, x, own + c, Y[c:c + n], c0)
+        elif numbers.dtype == np.uint16:
+            _gather_segment[long, uint16_t](row_ptr, indptr, rows, numbers, values, diagonal[c:c + n], alive[c:c + n],
+                                            begin, shift, x, own + c, Y[c:c + n], c0)
+        else:
+            _gather_segment[long, uint32_t](row_ptr, indptr, rows, numbers, values, diagonal[c:c + n], alive[c:c + n],
+                                            begin, shift, x, own + c, Y[c:c + n], c0)
 
 
 cdef inline void _fold_scalar(acc_real_t* p, acc_real_t* x, double vr, double vi, double br, double bi, bint first,

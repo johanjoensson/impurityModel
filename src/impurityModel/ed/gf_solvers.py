@@ -45,6 +45,7 @@ from impurityModel.ed.gf_primitives import (
 )
 from impurityModel.ed.GMRES import block_gmres
 from impurityModel.ed.ManyBodyUtils import ManyBodyState
+from impurityModel.ed.memory_estimate import MATRIX_BATCH_ELEMENT_BYTES, stored_columns_bytes
 from impurityModel.ed.mpi_comm import matvec_column_chunk_width
 from impurityModel.ed.TSQR import DEFLATE_TOL_SEEDS
 
@@ -294,9 +295,8 @@ def _array_operator(basis, hOp, dense):
     # "could not broadcast (970,9) into (273,9)" on every colour spanning two or more ranks
     # (review ledger M1; RIXS R3 at 128 ranks on the cluster).
     # Only this rank's columns are ever built, and kept as the build's column blocks
-    # (DistributedSparseMatrix): ~20 B per element instead of a CSR's ~50 at its peak, and no N + 1
-    # row pointer on every rank. The kernel multiplies by scattering columns (see
-    # DistributedSparseMatrix.py); _frozen_matrix_need budgets exactly this.
+    # (DistributedSparseMatrix), without the N + 1 row pointer of a CSR on every rank;
+    # _frozen_matrix_need budgets exactly this.
     return build_sparse_matrix(basis, hOp), basis.comm
 
 
@@ -446,13 +446,6 @@ def _expansion_probe_columns(Q, widths, *, tail_only):
 
 #: Local determinants whose ``H`` images estimate the frozen CSR's fan-out for the memory check.
 _CSR_FANOUT_SAMPLE = 256
-#: Upper bound on the bytes one stored matrix element of the frozen ``P H P`` costs, held as the
-#: build's column blocks (``DistributedSparseMatrix``: a 16 B value and a 4 B row). Measured 20.5 B
-#: resident and 22.3 at the serial build's peak; a CSR cost ~50 at its peak.
-_CSR_BYTES_PER_ELEMENT = 24
-#: Upper bound on the bytes one element of a build batch holds before its lookup: the bra's key
-#: object plus its column and value. Measured ~104 on the distributed build.
-_CSR_BATCH_BYTES_PER_ELEMENT = 160
 #: Lanczos blocks of ``N_local x width`` the array kernel holds at once at reort off (the
 #: current and previous block, the product, the next block).
 _CSR_KERNEL_VECTORS = 4
@@ -464,8 +457,8 @@ _CSR_INITIAL_BLOCKS = 256
 def _frozen_matrix_need(n_local, fanout, n_global, n_ranks, width, work_blocks=_CSR_KERNEL_VECTORS):
     """Upper bound on the bytes this rank needs for the frozen ``P H P`` recurrence.
 
-    The matrix (:data:`_CSR_BYTES_PER_ELEMENT` per element, ``n_local * fanout`` elements, plus its
-    int64 column pointers), and on top of it the larger of the two phases that follow each other:
+    The matrix (:func:`~impurityModel.ed.memory_estimate.stored_columns_bytes` of ``n_local * fanout`` elements), and on
+    top of it the larger of the two phases that follow each other:
     the build's batch transient, or the solver's working set -- ``work_blocks`` dense blocks
     (:data:`_CSR_KERNEL_VECTORS` for the Lanczos recurrence; :func:`_bicgstab_work_blocks` for the
     frozen BiCGSTAB/GMRES solves) and, on more than one rank, the graph exchange's send, receive and self buffers.
@@ -476,8 +469,8 @@ def _frozen_matrix_need(n_local, fanout, n_global, n_ranks, width, work_blocks=_
     than the matrix's row pointer the column blocks removed.
     """
     elements = n_local * fanout
-    matrix = elements * _CSR_BYTES_PER_ELEMENT + 8 * (n_local + 1)
-    batch = min(basis_transcription._SPARSE_BUILD_BATCH, elements) * _CSR_BATCH_BYTES_PER_ELEMENT
+    matrix = stored_columns_bytes(n_local, elements)
+    batch = min(basis_transcription._SPARSE_BUILD_BATCH, elements) * MATRIX_BATCH_ELEMENT_BYTES
     working = work_blocks * 16 * n_local * width
     if n_ranks > 1:
         send_rows = max(n_global - n_local, 0)

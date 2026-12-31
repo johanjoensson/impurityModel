@@ -491,12 +491,13 @@ def test_the_dropped_frontier_restart_is_bitwise_unchanged_on_every_rank(tau, mo
 def test_a_unit_with_plans_stores_no_columns_while_it_grows(comm, cap, rule, monkeypatch):
     """``MATVEC_APPLY_PLAN``: the matrix stays without columns until the growth is over, whichever rule it grows by, and
     whoever asks for memory is told how much will come. Rows and G are those of a unit that stores them."""
-    from impurityModel.ed import DistributedSparseMatrix as dsm
-    from impurityModel.ed import gf_recurrence
+    from impurityModel.ed import gf_recurrence, memory_estimate
 
     comm = comm if comm is not None and comm.size > 1 else None
     tolerances = dict(pt2_tol=None, prune_tol=1e-3) if rule == "amplitude" else dict(pt2_tol=1e-3)
-    monkeypatch.setattr(dsm, "_ELEMENT_BYTES", 10**4)  # columns so small take no more than the plan they replace
+    monkeypatch.setattr(
+        memory_estimate, "MATRIX_ELEMENT_BYTES", 10**4
+    )  # columns so small take no more than the plan they replace
     seen, to_come = [], []
     real = gf_recurrence._Admission.decide
 

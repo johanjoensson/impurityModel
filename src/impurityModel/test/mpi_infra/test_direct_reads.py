@@ -79,7 +79,7 @@ def test_reading_gives_the_scattered_product(comm, wide_rows, form, monkeypatch)
     if form == "no frontier":
         assert matrix.drop_frontier()
         if wide_rows:  # drop_frontier picks the narrow format again
-            matrix._segments = [(c0, ip, matrix._as_width(pk, True), d) for c0, ip, pk, d in matrix._segments]
+            matrix._segments = [(c0, ip, matrix._as_width(pk, True), nr) for c0, ip, pk, nr in matrix._segments]
     elif form == "dead columns":
         matrix.drop_columns(np.arange(matrix.rank, matrix.n_p_local, 4))
     for width in (1, 2, 3, 4, 5, 6, 7, 8, 11):
@@ -108,10 +108,10 @@ def test_reading_only_reorders_the_stored_columns(comm, wide_rows, monkeypatch):
     assert plan.reads and plan.inside is not None
     moved = any(not np.array_equal(old, new[2]) for old, new in zip(order, matrix._segments))
     assert moved if comm is None else comm.allreduce(moved, op=MPI.LOR)
-    inside = sum(len(where) for _, where in plan.inside)
-    assert inside == matrix.p_nnz()
+    in_places = sum(len(where) for _, where in plan.inside)
+    assert in_places + np.count_nonzero(matrix.diagonal()) == matrix.p_nnz()
     n_bytes, matrix._inside = matrix.nbytes, None
-    assert n_bytes - matrix.nbytes == 4 * inside + 8 * (matrix.n_p_local + len(matrix._segments))
+    assert n_bytes - matrix.nbytes == 4 * in_places + 8 * (matrix.n_p_local + len(matrix._segments))
     monkeypatch.setenv("MATVEC_DIRECT_READS", "0")
     for rows, product in before.items():
         np.testing.assert_array_equal(matrix.matvec(x, rows=rows), product)
@@ -147,7 +147,7 @@ def test_columns_that_are_not_stored_give_zero_rows(comm, columns, monkeypatch):
     monkeypatch.setenv("MATVEC_DIRECT_READS", "1")
     if columns == "in no segment":
         matrix = _matrix(comm, _admitted(150))
-        matrix._segments = []
+        matrix._segments, matrix._diag = [], np.zeros(matrix.n_p_local, dtype=complex)
     else:
         matrix = DistributedSparseMatrix(_operator(), 1, comm, keep_frontier=False)
         matrix.admit_keys(_owned(_admitted(150), comm))
@@ -242,13 +242,16 @@ def test_one_small_asymmetric_element_is_noticed(comm, monkeypatch):
     monkeypatch.setenv("MATVEC_DIRECT_READS", "1")
     assert matrix.exchange_plan(2).reads
     if matrix.rank == 0:  # one element of a column of rank 0, in a row that is another column
-        for _, indptr, packed, data in matrix._segments:
+        for i, (first, indptr, packed, numbers) in enumerate(matrix._segments):
             owner, slot = matrix._decode(packed)
-            column = np.repeat(np.arange(len(indptr) - 1), np.diff(indptr))
+            column = np.repeat(np.arange(first, first + len(indptr) - 1), np.diff(indptr))
             other = np.flatnonzero((owner == 0) & (slot != matrix._p_kslot[column]) & (slot < matrix.n_k_local))
             other = other[matrix._k_pslot[slot[other]] >= 0]
             if len(other):
-                data[other[0]] += 1e-6j
+                one = np.array([0, 1]), np.array([-1]), matrix._values_now()[numbers[other[:1]]] + 1e-6j
+                changed = numbers.copy()
+                changed[other[0]] = matrix._table.split_off(*one, np.array([0]))[2][0]
+                matrix._segments[i] = first, indptr, packed, changed
                 break
         else:
             pytest.fail("rank 0 stores no element between two of its own columns")

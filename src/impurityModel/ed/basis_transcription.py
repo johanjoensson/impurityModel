@@ -15,6 +15,7 @@ from mpi4py import MPI
 
 from impurityModel.ed.DistributedSparseMatrix import DistributedSparseMatrix
 from impurityModel.ed.ManyBodyUtils import KeyFilter, ManyBodyOperator, ManyBodyState, Row, applyOp
+from impurityModel.ed.memory_estimate import MATRIX_BATCH_ELEMENTS
 
 
 def build_vector(
@@ -262,7 +263,7 @@ def build_dense_matrix(basis, op):
 #: collectives. 2**19 (80 MiB budgeted) rather than 2**21 (320 MiB): the batch is part of the
 #: frozen-basis matrix's memory need, and it decided several of the CrI3 units the 2026-10 runs
 #: declined; an SrMnO3 auto-cap unit (~87M raw elements per rank) then does ~166 lookups, not ~41.
-_SPARSE_BUILD_BATCH = 1 << 19
+_SPARSE_BUILD_BATCH = MATRIX_BATCH_ELEMENTS
 
 
 def build_sparse_matrix(basis, op: ManyBodyOperator):

@@ -43,7 +43,7 @@ def _column_operator(h_local_csc, columns_per_segment, row_dtype=np.int32, comm=
     )
     if not mat._segments:
         return mat
-    _c0, indptr, packed, data = mat._segments[0]
+    _c0, indptr, packed, numbers = mat._segments[0]
     if row_dtype == np.int64 and packed.dtype != np.int64:  # the wide packed-row layout
         owner, slot = mat._decode(packed)
         packed = (owner << 32) | slot
@@ -52,7 +52,7 @@ def _column_operator(h_local_csc, columns_per_segment, row_dtype=np.int32, comm=
     for c0 in range(0, n_cols, columns_per_segment):
         c1 = min(c0 + columns_per_segment, n_cols)
         lo, hi = int(indptr[c0]), int(indptr[c1])
-        segments.append((c0, (indptr[c0 : c1 + 1] - lo).astype(np.int64), packed[lo:hi].copy(), data[lo:hi].copy()))
+        segments.append((c0, (indptr[c0 : c1 + 1] - lo).astype(np.int64), packed[lo:hi].copy(), numbers[lo:hi].copy()))
     mat._segments = segments
     return mat
 

@@ -176,13 +176,15 @@ def test_the_number_of_words_per_determinant_changes_nothing_but_the_keys(monkey
         (one._p_kslot, three._p_kslot),
     ):
         np.testing.assert_array_equal(a, b)
-    for (c0, indptr, packed, data), (c1, indptr_3, packed_3, data_3) in zip(
+    np.testing.assert_array_equal(one.diagonal(), three.diagonal())
+    np.testing.assert_array_equal(one._table.values(), three._table.values())
+    for (c0, indptr, packed, numbers), (c1, indptr_3, packed_3, numbers_3) in zip(
         one._segments, three._segments, strict=True
     ):
         assert c0 == c1
         np.testing.assert_array_equal(indptr, indptr_3)
         np.testing.assert_array_equal(packed, packed_3)
-        np.testing.assert_array_equal(data, data_3)
+        np.testing.assert_array_equal(numbers, numbers_3)
 
 
 @pytest.mark.mpi

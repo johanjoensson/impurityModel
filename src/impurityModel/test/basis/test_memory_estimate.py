@@ -53,9 +53,9 @@ def test_the_buffers_of_the_matrix_product_are_bounded(monkeypatch):
     """One to send and one to receive, both alive at once, each with a block per neighbour up to the bound."""
     monkeypatch.delenv("GS_MATVEC_EXCHANGE_BYTES", raising=False)
     # 37 neighbours x 78,125 determinants x 4 columns x 16 B = 176 MiB per buffer, above the default of 64 MiB.
-    big = me.estimate_gs_peak_bytes(20_000_000, 100, ranks=256, window_states=50)
+    big = me.estimate_gs_peak_bytes(20_000_000, 100, 256, 5.0, selection_fanout=1.0, window_states=50)
     monkeypatch.setenv("GS_MATVEC_EXCHANGE_BYTES", "16")
-    capped = me.estimate_gs_peak_bytes(20_000_000, 100, ranks=256, window_states=50)
+    capped = me.estimate_gs_peak_bytes(20_000_000, 100, 256, 5.0, selection_fanout=1.0, window_states=50)
     assert big - capped == 2 * me.config.GS_MATVEC_EXCHANGE_BYTES.default - 2 * 16
     # Below the bound: two ranks have one neighbour each, and a class expansion multiplies two columns.
     tiny = me.estimate_gs_peak_bytes(1000, 100, 2, 5.0, selection_fanout=1.0)
@@ -126,12 +126,13 @@ def test_a_ground_state_needs_what_its_dearest_step_needs(monkeypatch):
     def price(nnz, fanout):
         return me.estimate_gs_peak_bytes(n, 100, 1, nnz, selection_fanout=fanout, window_states=3)
 
-    solve, build, select = price(5.0, 1.0), price(500.0, 1.0), price(5.0, 100.0)
+    solve, build, select = price(5.0, 1.0), price(500.0, 1.0), price(5.0, 60.0)
     basis = n * me.basis_bytes_per_determinant(100)
-    assert build == basis + n * 500 * 24 * me._MATRIX_BUILD_FACTOR
-    assert select == basis + n * (100 * 3 * me._SELECTION_BYTES_PER_PAIR + 3 * 16)
-    assert solve < min(build, select) and price(500.0, 100.0) == build
-    assert price(6.0, 1.0) - solve == n * 24, "the matrix is there while the solve runs"
+    batch = me.MATRIX_BATCH_ELEMENTS * me._GS_BATCH_ELEMENT_BYTES
+    assert build == basis + 2 * me.stored_columns_bytes(n, n * 500) + batch
+    assert select == basis + n * (60 * 3 * me._SELECTION_BYTES_PER_PAIR + 3 * 16)
+    assert solve < min(build, select) and price(500.0, 60.0) == build
+    assert price(6.0, 1.0) - solve == n * me.MATRIX_ELEMENT_BYTES, "the matrix is there while the solve runs"
 
 
 def test_without_a_room_the_cap_is_sized_to_what_is_free_now(monkeypatch):

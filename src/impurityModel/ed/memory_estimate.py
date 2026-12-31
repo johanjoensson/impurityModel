@@ -52,8 +52,16 @@ _COMPLEX_BYTES = 16
 #: basis size, and saturates at ``ranks - 1`` on small communicators. The ``matvec_exchange``
 #: trace note reports the real degree of every run; replace this when a workload measures larger.
 _MATVEC_EXCHANGE_DEGREE_DEFAULT = 37
-# scipy CSC complex128: 16 B value + index/indptr (int32 or int64) per stored element.
-_CSR_BYTES_PER_NNZ = 24
+#: The most a stored element of a matrix takes (``DistributedSparseMatrix``): its row, the number of its value, and
+#: where a product reads the vector for it, 4 B each. A matrix with at most 65,536 different values takes 2 B less, one
+#: whose rows are all in its basis 4 B less.
+MATRIX_ELEMENT_BYTES = 12
+#: What it takes for every column: the diagonal element and where the others begin.
+_MATRIX_COLUMN_BYTES = 32
+#: What an element takes while a batch of them is built: the determinant and its place, looked up on its owner.
+MATRIX_BATCH_ELEMENT_BYTES = 160
+#: How many are built at once (30-50 MiB of transient).
+MATRIX_BATCH_ELEMENTS = 1 << 19
 # Default candidate fan-out per basis determinant during a CIPSI selection round
 # (`CIPSISolver.determine_new_Dj`'s `H|psi_ref>` block) -- a *different*, larger quantity than
 # `nnz_per_state` above: this is the raw H-connectivity a selection round explores, before the
@@ -73,9 +81,11 @@ _UNMEASURED_NNZ_PER_STATE = 100
 #: (``cipsi_solver._STATES_AT_ONCE``, :data:`_SELECTION_STATES`): couplings, energies, the scores before and after.
 _SELECTION_BYTES_PER_PAIR = 50
 _SELECTION_STATES = 4
-#: A CSR matrix is built from pieces, which are there beside it: so many times what it takes in the end. Measured on NiO
-#: and SrMnO3 from 4,000 to 200,000 determinants: 1.5 to 2.9.
-_MATRIX_BUILD_FACTOR = 2.5
+#: Putting the columns of a matrix in order holds them twice, and while they are built a batch of elements takes this much
+#: each on top. Measured on NiO and SrMnO3 from 4,000 to 100,000 determinants: 140 to 390 and 420 to 2,300 B per
+#: determinant in all, of 10 and 15 to 27 elements.
+_MATRIX_BUILD_FACTOR = 2
+_GS_BATCH_ELEMENT_BYTES = 40
 
 #: Certify every sector solve (:mod:`impurityModel.ed.sector_solver`): split the seed by the hard
 #: symmetry labels ``H`` conserves, expand every symmetry class inside the seed window, keep the lowest.
@@ -220,10 +230,13 @@ def basis_bytes_per_determinant(n_spin_orbitals):
 
 #: ``|K_local|`` as a multiple of ``|P_local|`` before the unit has measured it (the NiO estimate: 2.3-2.5).
 K_OVER_P_ESTIMATE = 2.5
-#: Bytes per stored element (a 16 B value and an 8 B packed row) and per K row (the determinant, its place in the
-#: index, the ``K -> P`` map and slack).
-_ELEMENT_BYTES = 24
+#: Bytes per K row: the determinant, its place in the index, the ``K -> P`` map and slack.
 _K_ROW_BYTES = 36
+
+
+def stored_columns_bytes(n_columns, n_elements):
+    """Upper bound on what the stored columns of a matrix take."""
+    return n_columns * _MATRIX_COLUMN_BYTES + n_elements * MATRIX_ELEMENT_BYTES
 
 
 def _most_neighbours(ranks):
@@ -239,11 +252,10 @@ def matrix_need_bytes(n_p_local, n_k_local, fanout, n_global_k, n_ranks, width):
     next block over ``P`` and the product over ``K``), the exchange buffers, the replicated K -> P table (multi-rank)
     and one ``grow`` batch."""
     # Lazily: this module is below them.
-    from impurityModel.ed.DistributedSparseMatrix import _GROW_BATCH
     from impurityModel.ed.mpi_comm import matvec_column_chunk_width
 
     elements = n_p_local * fanout
-    matrix = elements * _ELEMENT_BYTES + n_k_local * _K_ROW_BYTES
+    matrix = stored_columns_bytes(n_p_local, elements) + n_k_local * _K_ROW_BYTES
     working = (3 * n_p_local + n_k_local) * width * 16
     if n_ranks > 1:
         neighbours = _most_neighbours(n_ranks)
@@ -254,7 +266,7 @@ def matrix_need_bytes(n_p_local, n_k_local, fanout, n_global_k, n_ranks, width):
     # The K -> P table of every ``rows="P"`` plan (the frozen phase, a refinement's scoring runs) is gathered whole
     # on every rank (int64 per K row of every rank). There is none where K is P.
     ptab = 8 * n_global_k if n_ranks > 1 and n_k_local > n_p_local else 0
-    return matrix + working + ptab + min(_GROW_BATCH, elements) * 160
+    return matrix + working + ptab + min(MATRIX_BATCH_ELEMENTS, elements) * MATRIX_BATCH_ELEMENT_BYTES
 
 
 #: Krylov depth, in blocks of two vectors, of a solve for the lowest state alone (``eigensolvers.solve_lowest``).
@@ -385,7 +397,8 @@ def estimate_gs_peak_bytes(
     """
     local = ceil(n_dets / max(1, ranks))
     basis = local * basis_bytes_per_determinant(n_spin_orbitals)
-    matrix = local * nnz_per_state * _CSR_BYTES_PER_NNZ
+    elements = local * nnz_per_state
+    matrix = stored_columns_bytes(local, elements)
     degree = _most_neighbours(ranks)
 
     def phase(width, vectors, states):
@@ -393,7 +406,7 @@ def estimate_gs_peak_bytes(
         exchange = 2 * min(config.GS_MATVEC_EXCHANGE_BYTES.get(), degree * product)
         selection = local * selection_fanout * min(states, _SELECTION_STATES) * _SELECTION_BYTES_PER_PAIR
         return basis + max(
-            _MATRIX_BUILD_FACTOR * matrix,
+            _MATRIX_BUILD_FACTOR * matrix + min(MATRIX_BATCH_ELEMENTS, elements) * _GS_BATCH_ELEMENT_BYTES,
             matrix + product + exchange + vectors,
             selection + local * states * _COMPLEX_BYTES,
         )

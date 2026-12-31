@@ -541,7 +541,8 @@ A unit has no determinant cap unless you set one. It asks for memory before ever
 determinant that its earlier steps have measured, and stops where the memory its ranks may take
 (`node_memory.settle_memory_limit`) is used up. What a determinant takes on each rank is, for seeds $w$ wide,
 
-- the matrix: 24 B for each of its stored elements (10 to 80, the number of determinants $H$ reaches from one),
+- the matrix: 6 B for each of its stored elements (10 to 80, the number of determinants $H$ reaches from one), or 8 B
+  if they have more than 65,536 different values,
 - the determinants reached outside the basis (1.5 to 4 for each inside), and
 - the scores of the second-order growth rule: $16\,w$ B for each of these and each frequency of the scoring mesh (31, or
   16 where the memory is short).

@@ -18,7 +18,7 @@ import pytest
 from mpi4py import MPI
 
 from impurityModel.ed import DistributedSparseMatrix as matrix_module
-from impurityModel.ed import split_product
+from impurityModel.ed import memory_estimate, split_product
 from impurityModel.ed.DistributedSparseMatrix import DistributedSparseMatrix
 from impurityModel.ed.ManyBodyUtils import SlaterDeterminant
 from impurityModel.test.basis.test_discovered_matrix import _admitted, _owned
@@ -74,13 +74,18 @@ def _columns(matrix):
     own = [tuple(map(int, det)) for det in matrix.keys_of(np.arange(matrix.n_k_local))]
     everywhere = [own] if matrix.comm is None else matrix.comm.allgather(own)
     columns = {}
-    for first, indptr, packed, values in matrix._segments:
+    values, diagonal = matrix._values_now(), matrix.diagonal()
+    for first, indptr, packed, numbers in matrix._segments:
         owner, slot = matrix._decode(packed)
         rows = [everywhere[r][s] for r, s in zip(owner.tolist(), slot.tolist(), strict=True)]
         for i, (a, b) in enumerate(pairwise(indptr.tolist())):
-            column = dict(zip(rows[a:b], values[a:b].tolist(), strict=True))
+            column = dict(zip(rows[a:b], values[numbers[a:b]].tolist(), strict=True))
             assert len(column) == b - a, "a row comes twice"
-            columns[own[matrix.p_to_k_slot()[first + i]]] = column
+            det = own[matrix.p_to_k_slot()[first + i]]
+            assert det not in column, "the diagonal is not among the others"
+            if diagonal[first + i]:
+                column[det] = complex(diagonal[first + i])
+            columns[det] = column
     assert len(columns) == matrix.n_p_local
     return columns
 
@@ -348,7 +353,7 @@ def test_a_matrix_can_grow_without_its_columns(comm, words, limits, monkeypatch)
         assert bare.columns_pending, "a product over all of K needs no column"
         assert stored.pending_bytes == 0
         with monkeypatch.context() as patch:
-            patch.setattr(matrix_module, "_ELEMENT_BYTES", 10**6)  # the plan is larger than so few columns are
+            patch.setattr(memory_estimate, "MATRIX_ELEMENT_BYTES", 10**6)  # the plan is larger than so few columns are
             to_come = 10**6 * stored.nnz - bare._split.nbytes - bare._buffers.nbytes
             assert bare.pending_bytes >= max(0, to_come), "the memory guard has to see the columns coming"
 

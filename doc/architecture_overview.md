@@ -64,7 +64,9 @@ itself. What the kernels guarantee is collected in `doc/lanczos_invariants.md`.
 sparse-matrix type of the codebase: this rank's columns of an operator `H` over a hash-distributed determinant set.
 `K` is every determinant any admitted column's image has reached (hash-owned, append-only slots), `P ⊆ K` the admitted
 set whose columns are stored; rows are packed `owner << bits | slot`, so the row partition need not equal the column
-partition and nothing is renumbered when `K` grows. The Lanczos/eigensolver contract is `shape`, `nnz`,
+partition and nothing is renumbered when `K` grows. An element is its row and the number of its value in a table of the
+different ones (`SparseScatter.ValueTable`; 2 bytes, or 4 beyond 65,536 values); the diagonal is an array of its own.
+The Lanczos/eigensolver contract is `shape`, `nnz`,
 `apply`/`exchange_plan` (the `P` rows), `diagonal`, `to_scipy`, `toarray`, `from_scipy`/`from_dense`/`coerce`
 (keyless: `K = P`, rank-contiguous rows); `build_sparse_matrix(basis, op)` is the `keep_frontier=False` constructor
 (`P H P`, P slots in the basis's key order). CIPSI keeps one `keep_frontier` matrix per `(H, restrictions)` across its
