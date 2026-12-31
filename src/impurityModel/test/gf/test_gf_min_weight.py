@@ -123,16 +123,11 @@ def test_solver_options_validate_the_cutoff():
             SolverOptions(gf_min_weight=bad)
 
 
-def test_the_toml_and_cli_take_the_cutoff(tmp_path):
+def test_the_toml_takes_the_cutoff(tmp_path):
     from impurityModel.inputformat.build import build
     from impurityModel.inputformat.reader import load_input
-    from impurityModel.scripts import selfenergy as cli
     from impurityModel.test.inputformat.test_build import GOLDEN_H0, SELFENERGY
-    from impurityModel.test.misc.test_cli import _parse
 
     path = tmp_path / "in.toml"
     path.write_text(SELFENERGY.format(h0=GOLDEN_H0) + "\n[solver]\ngf_min_weight = 1e-3\n")
     assert build(load_input(path)).solver.gf_min_weight == 1e-3
-
-    args = _parse(cli.add_arguments, ["h0.pickle", "--gf-min-weight", "1e-3"])
-    assert cli.apply_solver_overrides(SolverOptions(), args).gf_min_weight == 1e-3

@@ -654,10 +654,8 @@ _DC_APPLICABILITY = {
     "susceptibility": tuple(s for s in schema.DC_SCHEMES if s != "mlft"),
 }
 
-#: Tables an archive supplies itself. Writing one alongside ``[hamiltonian.archive]`` would
-#: be silently ignored: the loader restores the recorded model, meshes and options and the
-#: driver honours only the Green's-function kernel on top.
-_ARCHIVE_SUPPLIES = ("many_body_basis", "temperature", "shell", "interaction", "double_counting")
+#: Tables an archive supplies itself: with ``[hamiltonian.archive]`` they would be silently ignored.
+_ARCHIVE_SUPPLIES = ("temperature", "shell", "interaction", "double_counting")
 
 
 def _resolve_tau(resolved, raw):
@@ -715,6 +713,9 @@ def _cross_check(resolved, raw):
                 f"so {sorted(clashing)} would be read from the archive and this file's values "
                 "ignored. Remove them, or use a different Hamiltonian source."
             )
+        if resolved.calculation == "spectroscopy":
+            raise InputError("[hamiltonian.archive] records no core shell and cannot start a [spectroscopy] run.")
+        return resolved
 
     roles = [shell["role"] for shell in resolved.shells]
     if roles.count("valence") != 1:

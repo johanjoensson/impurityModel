@@ -34,12 +34,8 @@ low energy scale, next to an orbital response screened at a much higher scale an
 suppressed charge response.
 
 This module is a *driver* on top of ``groundstate`` and ``spectra`` (see the layering rule in
-``doc/architecture_overview.md``); the command-line interface lives in
-:mod:`impurityModel.scripts.susceptibility`. Run it as
-
-.. code-block:: bash
-
-    impurityModel susceptibility h0_and_two_body.h5 ...
+``doc/architecture_overview.md``). An input file with a ``[susceptibility]`` table runs it
+(``impurityModel run input.toml``).
 
 The results are written to a ``chi.h5`` file (one group per operator with ``realaxis`` /
 ``matsubara`` datasets, the Curie coefficient and the meshes).

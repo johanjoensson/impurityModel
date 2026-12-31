@@ -160,7 +160,9 @@ def test_shared_memory_is_charged_to_a_nodes_ranks_in_equal_parts(monkeypatch):
     assert (MemoryLimit(1, node_ranks=128).held(), MemoryLimit(1, node_ranks=128).peak()) == (2300 * MIB, 1700 * MIB)
 
 
-def test_what_is_allocated_is_missing_from_the_room():
+def test_what_is_allocated_is_missing_from_the_room(monkeypatch):
+    # What other programs on the machine take meanwhile is not this rank's.
+    monkeypatch.setattr(node_memory, "node_available_bytes", lambda: 64 * GIB)
     memory = settle_memory_limit()
     before = memory.room(None)
     block = mmap.mmap(-1, 256 * MIB)

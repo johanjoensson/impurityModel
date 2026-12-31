@@ -116,7 +116,7 @@ def test_per_calculation_basis_defaults_are_not_shared(write_input):
     selfenergy = load_input(write_input(MINIMAL_SELFENERGY, "b.toml"))
     assert spectroscopy.tables["many_body_basis"]["occ_cutoff"] == 1e-6
     assert spectroscopy.tables["many_body_basis"]["dN"] == 2
-    assert selfenergy.tables["many_body_basis"]["occ_cutoff"] is None
+    assert selfenergy.tables["many_body_basis"]["occ_cutoff"] == 1e-12
     assert selfenergy.tables["many_body_basis"]["dN"] is None
 
 

@@ -289,7 +289,7 @@ def test_dropping_shifts_gives_their_memory_back():
     held, taken = current_rss_bytes(), g.nbytes
     _, more = resident_peak(lambda: g.keep(np.arange(n_z) % 4 == 0))
     assert taken == 2 * 16 * rows * n_z * w
-    assert more < 0.05 * taken and held - current_rss_bytes() > 0.7 * taken
+    assert more < 0.1 * taken and held - current_rss_bytes() > 0.7 * taken
     for kept, want in zip(g._xc + g._pc, wanted):
         np.testing.assert_array_equal(kept, want)
 

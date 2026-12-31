@@ -5,10 +5,12 @@ read: every key carries a value kind, every default is self-consistent, and no d
 copied constant that can drift from its source.
 """
 
-import numpy as np
+import dataclasses
+
 import pytest
 
 from impurityModel.ed import config, h0_format
+from impurityModel.ed.model import BasisOptions, SolverOptions
 from impurityModel.inputformat import schema
 from impurityModel.inputformat.schema import UNSET, Kind
 
@@ -62,23 +64,13 @@ def test_energy_unit_choices_track_the_conversion_table():
             assert set(key.choices) <= set(h0_format.ENERGY_UNITS)
 
 
-def test_no_default_duplicates_a_constant_defined_in_ed():
-    """N3: a schema default must never be a copied literal of a constant that lives elsewhere.
-
-    The first draft wrote ``slater_weight_min = 1.49011612e-8``, a *truncated* copy of
-    ``sqrt(finfo.eps)``. It must be reached by
-    omission instead, so the single source of truth stays single.
-    """
-    forbidden = {
-        float(np.sqrt(np.finfo(float).eps)): "sqrt(finfo.eps) (model.BasisOptions.slater_weight_min)",
-        h0_format.RY_TO_EV: "h0_format.RY_TO_EV",
-    }
-    for path, key in _all_keys():
-        if isinstance(key.default, float):
-            for value, source in forbidden.items():
-                assert key.default != pytest.approx(
-                    value, rel=1e-6
-                ), f"[{path}].{key.name} duplicates {source}; reach it by omission instead"
+def test_the_defaults_of_the_options_are_those_of_the_option_classes():
+    """The input file, the archive and a caller of the library get the same value for an option that is left out."""
+    for table, cls in (("many_body_basis", BasisOptions), ("solver", SolverOptions)):
+        defaults = {f.name: f.default for f in dataclasses.fields(cls)}
+        keys = {key.name: key.default for key in schema.TABLES[table].keys if key.name in defaults}
+        assert keys.pop("truncation_threshold", "auto") == "auto"  # the file's word for None
+        assert len(keys) > 5 and keys == {name: defaults[name] for name in keys}
 
 
 def test_truncation_threshold_keeps_auto_and_unlimited_distinct():
@@ -233,23 +225,6 @@ def test_dump_renders_every_table():
     text = schema.dump()
     for path in schema.TABLES:
         assert f"`[{path}]`" in text or f"`[[{path}]]`" in text
-
-
-def test_the_cli_cap_option_tells_not_given_from_auto():
-    """Under --from-archive only a cap actually passed overrides the archived one, so `auto`
-    (which parses to None) must be distinguishable from not passing the flag at all."""
-    import argparse
-
-    from impurityModel.scripts._cap import CAP_NOT_GIVEN, add_cap_argument, requested_cap
-
-    parser = argparse.ArgumentParser()
-    add_cap_argument(parser)
-    assert parser.parse_args([]).truncation_threshold is CAP_NOT_GIVEN
-    assert requested_cap(parser.parse_args([])) is None
-    assert parser.parse_args(["--truncation_threshold", "auto"]).truncation_threshold is None
-    assert parser.parse_args(["--truncation_threshold", "2e6"]).truncation_threshold == 2_000_000
-    with pytest.raises(SystemExit):
-        parser.parse_args(["--truncation_threshold", "0"])
 
 
 @pytest.mark.parametrize(

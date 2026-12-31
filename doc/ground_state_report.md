@@ -383,7 +383,7 @@ $\tau$ is a Curie term only when the operator commutes with $H$ inside the manif
 which holds for $S_z$ under an SU(2)/collinear layout but not for $L_z$ on a cubic
 orbital singlet; the charge variance stays available as the impurity-occupation variance
 in the marginals. For the full frequency-resolved response use
-`impurityModel susceptibility`.
+a `[susceptibility]` run.
 
 ```{note}
 The `<E>` row is the **absolute** thermal energy

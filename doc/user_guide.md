@@ -30,8 +30,8 @@ Everything is driven by one umbrella command with sub-commands:
 impurityModel run             input.toml    [--check]   # any calculation, from one input file
 impurityModel init            [--calculation ...]       # print a commented starter input file
 impurityModel schema          [table]                   # the input-file key reference
-impurityModel selfenergy      <h0>          [options]   # Sigma(w)/Sigma(i nu), G_imp
-impurityModel susceptibility  <h0>          [options]   # chi(w)/chi(i nu) -> chi.h5
+impurityModel selfenergy      <h0>          [options]   # print the input file for a former command line
+impurityModel susceptibility  <h0>          [options]   # likewise
 impurityModel plot-spectra    spectra.h5    [options]   # plot from spectra.h5 (no re-solve)
 impurityModel plot-rixs       spectra.h5    [options]
 ```
@@ -57,10 +57,9 @@ the scripts in
 [`input_format.md`](input_format.md), and `impurityModel schema <table>` prints any part of it
 without leaving the terminal.
 
-The per-calculation sub-commands below remain exactly as they were. They are the older
-interface, and they cannot reach everything an input file can -- the double-counting schemes,
-the NIXS momentum transfer, the per-spectrum switches and the `ed/config.py` tuning knobs are
-all input-file-only.
+`impurityModel selfenergy` and `impurityModel susceptibility` used to start these calculations from a line of flags.
+They now print the input file for such a line and calculate nothing (exit status 2, so that a job script notices).
+Save what they print and start it with `run`; `--emit-toml` prints it without the message and with exit status 0.
 
 `python -m impurityModel <subcommand> ...` is an equivalent entry point when the console script
 is not on `PATH`. Every sub-command runs identically under MPI (`mpiexec -n N ...`). See
@@ -132,9 +131,22 @@ Runs started from RSPt keep nothing yet: they are not continued.
    orbitals, used by the NIXS excitation. Omit it and NIXS is skipped; every other spectrum is
    independent of it.
 
-Alternatively, `selfenergy`/`susceptibility` can take `--from-archive impurityModel_data.h5`
-(the file the RSPt interface writes) instead of an `h0` file — the whole model comes from the
-archive.
+Instead of an `h0` file, a self-energy or susceptibility run can start from an `impurityModel_data.h5` archive, the
+file the RSPt interface writes:
+
+```toml
+[hamiltonian.archive]
+path = "impurityModel_data.h5"
+# cluster = "Ni 1"      # default: the first
+# iteration = 3         # default: the last
+
+[many_body_basis]
+truncation_threshold = 200000   # replaces what was recorded
+```
+
+The model, the temperature, the frequency meshes and all options come from the archive. What the file writes in
+`[many_body_basis]`, `[solver]` and the frequency tables replaces the recorded value. A susceptibility run always takes
+its frequencies from the file.
 
 ## Running a spectra calculation
 
@@ -209,13 +221,11 @@ export `.dat` on request. See `--help` on each for the full option set.
 
 ## Self-energy (DMFT workflows)
 
-`impurityModel selfenergy <h0>` computes the impurity self-energy for DMFT-style workflows. It
-shares the ground-state and Green's-function machinery with `spectra`. Choose the frequency axes
-with `--w_min/--w_max/--w_n/--delta` (real) and `--n_matsubara` (fermionic Matsubara); the run
-writes the frequency-dependent Σ and impurity G in RSPt `.dat` format, the static Σ to a `.dat`
-file, and a per-cluster HDF5 archive, `selfenergy-<cluster>.h5`. `--from-archive impurityModel_data.h5 [--cluster L]`
-reproduces a recorded DFT-embedded run (model, meshes and solver options all come from the
-archive).
+An input file with a `[selfenergy]` table computes the impurity self-energy for DMFT-style workflows. It shares the
+ground-state and Green's-function machinery with the spectra. `[selfenergy.real_axis]` and `[selfenergy.matsubara]`
+(fermionic) choose the frequencies; the run writes the frequency-dependent Σ and impurity G in RSPt `.dat` format, the
+static Σ to a `.dat` file, and a per-cluster HDF5 archive, `selfenergy-<cluster>.h5`. Started from an archive (see
+above) it reproduces a recorded DFT-embedded run.
 
 The archive also says how large the calculation was, for you to read (no calculation starts from it). The attribute
 `ground state` has, as JSON, the determinant cap and who set it and, for each charge sector, the number of determinants,
@@ -236,7 +246,7 @@ The self-energy is `G0^-1 - G^-1`. That can have a positive imaginary part, whic
 determinants are left out. If it is larger than `sigma_causality_tol` allows, the run computes the orbitals concerned
 again with the improved estimator, whose self-energy is causal by construction, and says how much the result changed.
 Take it as a sign that the rest is less accurate than it could be, too: [known issues](known_issues.md) says what to
-change. `--sigma-method improved` uses this estimator for all orbitals, for a few times the work.
+change. `sigma_method = "improved"` in `[solver]` uses this estimator for all orbitals, for a few times the work.
 
 A run whose results are not causal even then ends with an error: that is a numerical failure. What was computed is in
 `selfenergy-<cluster>-acausal.h5`, with the same datasets and the message in `failed check`. The usual files are not
@@ -247,10 +257,9 @@ occupation (`dc_peak.py`, `dc_gap.py`, `dc_occupation.py`; the closed-form FLL/A
 
 ## Susceptibilities
 
-`impurityModel susceptibility <h0>` computes the dynamical impurity susceptibilities
-(spin / orbital / charge / transverse) on a real mesh and the bosonic Matsubara mesh, writing
-`chi.h5` and a Curie/Van-Vleck/screening-scale summary (the Hund's-metal diagnostic). It also
-accepts `--from-archive`.
+An input file with a `[susceptibility]` table computes the dynamical impurity susceptibilities (spin / orbital / charge
+/ transverse) on a real mesh and the bosonic Matsubara mesh, writing `chi.h5` and a Curie/Van-Vleck/screening-scale
+summary (the Hund's-metal diagnostic). It can start from an archive, too.
 
 ## Mixed valence: the charge-sector ensemble
 

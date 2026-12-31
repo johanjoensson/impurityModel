@@ -466,8 +466,8 @@ def test_the_stage_hands_every_setting_to_the_ground_state_solve(monkeypatch):
 
 
 def test_every_dense_cutoff_default_has_one_owner():
-    """P6: four places used to hold a literal. The user-facing default is ``config.DEFAULT_DENSE_CUTOFF`` (the
-    input schema mirrors it as a leaf module), the library fallback is ``config.GS_DENSE_CUTOFF``."""
+    """The default a user sees is ``config.DEFAULT_DENSE_CUTOFF`` (the keys of the input file take it from
+    :class:`SolverOptions`), the library's fallback is ``config.GS_DENSE_CUTOFF``."""
     from impurityModel.ed import config, groundstate
     from impurityModel.ed.model import SolverOptions
 
@@ -475,8 +475,6 @@ def test_every_dense_cutoff_default_has_one_owner():
     assert config.GS_DENSE_CUTOFF == 1000
     assert gs_stage.GroundStateSpec(tau=0.01).dense_cutoff == config.GS_DENSE_CUTOFF
     assert groundstate.SectorModel(None, {}, ({}, {})).dense_cutoff == config.GS_DENSE_CUTOFF
-    text = inspect.getsource(__import__("impurityModel.inputformat.schema", fromlist=["x"]))
-    assert f'Key("dense_cutoff", Kind.COUNT, {config.DEFAULT_DENSE_CUTOFF},' in text
 
 
 def test_a_double_counting_search_solves_with_the_settings_of_its_context():

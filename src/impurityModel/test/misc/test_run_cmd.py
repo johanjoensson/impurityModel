@@ -184,39 +184,6 @@ def test_a_written_value_is_not_reported_as_a_default(tmp_path, capsys):
     assert lines and all("from the file" in line for line in lines)
 
 
-# ------------------------------------------------------------------- emit-toml
-
-
-@pytest.mark.parametrize("command", ["selfenergy", "susceptibility"])
-def test_emit_toml_covers_the_other_sub_commands(command, tmp_path):
-    from impurityModel.scripts import selfenergy as selfenergy_cmd
-    from impurityModel.scripts import susceptibility as susceptibility_cmd
-
-    module = {"selfenergy": selfenergy_cmd, "susceptibility": susceptibility_cmd}[command]
-    parser = argparse.ArgumentParser()
-    module.add_arguments(parser)
-    args = parser.parse_args(["h0.h0"])
-
-    path = tmp_path / f"{command}.toml"
-    path.write_text(run_cmd.emit_toml(command, args))
-    resolved = load_input(path)
-    assert resolved.calculation == command
-    # The two Matsubara meshes differ in statistics and convention, so each sub-command must
-    # emit its own table rather than a shared key.
-    assert f"{command}.matsubara" in resolved.tables
-
-
-@pytest.mark.parametrize("module_name", ["selfenergy", "susceptibility"])
-def test_every_sub_command_offers_the_flag(module_name):
-    import importlib
-
-    module = importlib.import_module(f"impurityModel.scripts.{module_name}")
-    parser = argparse.ArgumentParser()
-    module.add_arguments(parser)
-    assert parser.parse_args(["h0.h0", "--emit-toml"]).emit_toml is True
-    assert parser.parse_args(["h0.h0"]).emit_toml is False
-
-
 # ------------------------------------------------------------------------ outdir
 
 

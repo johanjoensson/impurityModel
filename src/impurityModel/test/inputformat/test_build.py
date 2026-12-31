@@ -6,12 +6,14 @@ the file be short -- and, just as importantly, that a deduction which disagrees 
 user wrote is an error rather than a quiet override.
 """
 
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
 import pytest
 from mpi4py import MPI
 
+from impurityModel.ed.h0_format import RY_TO_EV
 from impurityModel.ed.spectroscopy import build_spectra_model
 from impurityModel.inputformat.build import NO_ZEEMAN, build
 from impurityModel.inputformat.reader import InputError, load_input
@@ -632,3 +634,73 @@ def test_a_finished_search_is_not_repeated_when_the_run_is_started_again(tmp_pat
     first, again = run(table), run(table)
     assert len(calls) == 1 and again.notes == first.notes
     np.testing.assert_allclose(_dense_impurity_dc(again.model), 0.3 * np.eye(2))
+
+
+# ------------------------------------------------------------------------- a start from an archive
+
+ARCHIVE = """
+[format]
+version = [1, 0]
+[units]
+energy = "Ry"
+[hamiltonian.archive]
+path = "{h0}"
+[selfenergy]
+"""
+
+
+@pytest.fixture
+def archive(tmp_path):
+    from impurityModel.test.misc.test_model import _write_synthetic_archive
+
+    path = tmp_path / "impurityModel_data.h5"
+    _write_synthetic_archive(path, {"truncation_threshold": 500, "e_pt2_tol": 1e-7}, {"gf_tol": 1e-8})
+    return path
+
+
+def _same(a, b):
+    return (a is None and b is None) or np.array_equal(a, b)
+
+
+def test_an_archive_starts_a_run_with_what_it_recorded(written, archive):
+    from impurityModel.ed.archive import load_selfenergy_archive
+
+    model, meshes, basis, solver, cluster = load_selfenergy_archive(archive)
+    built = build(load_input(written(ARCHIVE, archive)))
+    assert (built.basis, built.solver, built.extra["cluster_label"]) == (basis, solver, cluster)
+    assert basis.truncation_threshold == 500 and solver.gf_tol == 1e-8
+    assert _same(built.meshes.w, meshes.w) and _same(built.meshes.iw, meshes.iw) and built.meshes.delta == meshes.delta
+    assert built.model.h0 == model.h0
+
+
+def test_what_the_file_writes_replaces_what_the_archive_recorded(written, archive):
+    recorded = build(load_input(written(ARCHIVE, archive)))
+    text = ARCHIVE + "cluster = 'mine'\n[selfenergy.real_axis]\nbroadening = 0.01\n"
+    text += "[selfenergy.matsubara]\nenabled = true\nn_points = 3\n"
+    text += "[many_body_basis]\ntruncation_threshold = 'auto'\ne_pt2_tol = 1e-6\n[solver]\ngf_real_tol = 1e-4\n"
+    built = build(load_input(written(text, archive)))
+    assert built.basis == replace(recorded.basis, truncation_threshold=None, e_pt2_tol=built.basis.e_pt2_tol)
+    assert built.basis.e_pt2_tol == pytest.approx(1e-6 * RY_TO_EV)
+    assert built.solver == replace(recorded.solver, gf_real_tol=1e-4)
+    assert built.extra["cluster_label"] == "mine"
+    assert _same(built.meshes.w, recorded.meshes.w), "the mesh was not written, so it stays"
+    assert built.meshes.delta == pytest.approx(0.01 * RY_TO_EV)
+    assert built.meshes.iw == pytest.approx(1j * np.pi * built.basis.tau * np.array([1, 3, 5]))
+
+
+def test_an_option_that_contradicts_the_archive_is_an_input_error(written, archive):
+    text = ARCHIVE + "[solver]\ngf_refine_rounds = 0\ngf_refine_tol = 1e-3\n"
+    with pytest.raises(InputError, match="gf_refine_rounds"):
+        build(load_input(written(text, archive)))
+
+
+def test_a_susceptibility_starts_from_an_archive_with_its_own_meshes(written, archive):
+    text = ARCHIVE.replace("[selfenergy]", "[susceptibility.real_axis]\nmesh = {{ min = -1.0, max = 1.0, n = 3 }}")
+    built = build(load_input(written(text, archive)))
+    assert built.meshes.w == pytest.approx(RY_TO_EV * np.array([-1, 0, 1]))
+    assert built.meshes.iw is None and built.extra["n_matsubara"] == 64
+
+
+def test_an_archive_cannot_start_a_spectroscopy_run(written, archive):
+    with pytest.raises(InputError, match="no core shell"):
+        load_input(written(ARCHIVE.replace("[selfenergy]", "[spectroscopy]"), archive))

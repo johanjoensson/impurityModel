@@ -85,22 +85,19 @@ def test_describe_uses_the_words_of_the_grammar():
     assert rows["GF swap refinement rounds"] == rows["GF second-order growth tolerance"] == "off"
 
 
-def test_every_solver_option_is_a_toml_key():
+def test_an_input_file_has_exactly_the_registered_options():
+    """The two tables come from the registry: same names, same descriptions, and the defaults of the dataclasses."""
     from impurityModel.inputformat.schema import TABLES
 
-    keys = {key.name for key in TABLES["solver"].keys}
-    assert {s.name for s in OPTION_SPECS if s.group == "solver"} <= keys
-
-
-def test_every_flag_is_a_selfenergy_argument():
-    import argparse
-
-    from impurityModel.scripts import selfenergy
-
-    parser = argparse.ArgumentParser()
-    selfenergy.add_arguments(parser)
-    flags = {flag for action in parser._actions for flag in action.option_strings}
-    assert {s.cli for s in OPTION_SPECS if s.cli} <= flags
+    for table, group, cls in (("many_body_basis", "basis", BasisOptions), ("solver", "solver", SolverOptions)):
+        keys = {key.name: key for key in TABLES[table].keys}
+        specs = {s.name: s for s in OPTION_SPECS if s.group == group and s.in_input}
+        assert set(keys) - {"auto_block_structure"} == set(specs)
+        for name, spec in specs.items():
+            assert keys[name].doc == spec.help != ""
+            assert f"``{name}``: {spec.help}" in cls.__doc__
+            if spec.kind != "cap":  # None there, the word "auto" in a file
+                assert keys[name].default == getattr(cls, name)
 
 
 @pytest.mark.parametrize("word", ["dense_cutoff", "dn", "gf_refine_rounds"])

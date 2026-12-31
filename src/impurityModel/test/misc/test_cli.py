@@ -4,100 +4,81 @@ No solver is invoked -- these only exercise argument parsing and sub-command dis
 ``--help``/flag regression is cheap to catch.
 """
 
-import argparse
 import sys
 
 import pytest
+from mpi4py import MPI
 
-from impurityModel.scripts import cli, selfenergy, susceptibility
-from impurityModel.scripts._units import convert_energy_args
-
-
-def _parse(add_arguments, argv):
-    parser = argparse.ArgumentParser()
-    add_arguments(parser)
-    return parser.parse_args(argv)
+from impurityModel.ed.h0_format import RY_TO_EV
+from impurityModel.inputformat.reader import load_input
+from impurityModel.scripts import cli
 
 
-def test_convert_energy_args_scalar_and_list():
-    """The shared helper: eV is a no-op, Ry scales scalars and lists uniformly, None passes
-    through untouched (an unset optional argument, e.g. selfenergy's --hField default).
-    """
-    args = argparse.Namespace(xi=0.5, Fdd=[1.0, 2.0, 3.0], hField=None)
-
-    convert_energy_args(args, ["xi", "Fdd", "hField"], "eV")
-    assert args.xi == 0.5
-    assert args.Fdd == [1.0, 2.0, 3.0]
-    assert args.hField is None
-
-    convert_energy_args(args, ["xi", "Fdd", "hField"], "Ry")
-    assert args.xi == pytest.approx(0.5 * 13.605693122994232)
-    assert args.Fdd == pytest.approx([v * 13.605693122994232 for v in [1.0, 2.0, 3.0]])
-    assert args.hField is None
+def _converted(command, argv, tmp_path, capsys):
+    """The resolved input file that the former ``command`` prints for ``argv``."""
+    assert cli.main([command, *argv, "--emit-toml"]) == 0
+    text = MPI.COMM_WORLD.bcast(capsys.readouterr().out)  # rank 0 prints it
+    path = tmp_path / "in.toml"
+    path.write_text(text)
+    return load_input(path), text
 
 
-@pytest.mark.parametrize("mod", [selfenergy, susceptibility])
-def test_selfenergy_and_susceptibility_unit_ry_converts_xi(mod):
-    args = _parse(mod.add_arguments, ["h0.h0", "--unit", "Ry", "--xi", "0.05"])
-    convert_energy_args(args, mod._ENERGY_FIELDS, args.unit)
-    assert args.xi == pytest.approx(0.05 * 13.605693122994232)
+@pytest.mark.parametrize("command, mesh_max, n_points", [("selfenergy", 10.0, 0), ("susceptibility", 5.0, 64)])
+@pytest.mark.parametrize("unit, in_eV", [("eV", 1.0), ("Ry", RY_TO_EV)])
+def test_a_former_command_line_becomes_an_input_file(command, mesh_max, n_points, unit, in_eV, tmp_path, capsys):
+    argv = ["h0.h0", "--unit", unit, "--xi", "0.05", "--tau", "0.001", "--ls", "1", "--n0imps", "3", "--hField", "0"]
+    argv += ["0", "0.5", "--Fdd", "1", "0", "2", "--clustername", "Ni", "-v"]
+    resolved, _ = _converted(command, argv, tmp_path, capsys)
+    assert resolved.calculation == command
+    assert resolved.tables["temperature"]["tau"] == pytest.approx(0.001 * in_eV)
+    (shell,) = resolved.shells
+    assert (shell["l"], shell["nominal_occupation"], shell.get("n_bath")) == (1, 3, None)  # the .h0 file has the bath
+    assert shell["soc"] == pytest.approx(0.05 * in_eV)
+    assert shell["zeeman_splitting"] == pytest.approx([0, 0, 0.5 * in_eV])
+    assert resolved.tables["interaction.slater"]["F_vv"] == pytest.approx([in_eV, 0, 2 * in_eV])
+    real_axis, matsubara = resolved.tables[f"{command}.real_axis"], resolved.tables[f"{command}.matsubara"]
+    assert real_axis["mesh"]["max"] == pytest.approx(mesh_max * in_eV), "the commands read their defaults in --unit"
+    assert (matsubara["enabled"], matsubara["n_points"]) == (n_points > 0, n_points)
+    assert (resolved.tables[command]["cluster"], resolved.tables["run"]["verbosity"]) == ("Ni", 1)
 
 
-@pytest.mark.parametrize("mod", [selfenergy, susceptibility])
-def test_unit_defaults_to_eV_and_is_a_noop(mod):
-    args = _parse(mod.add_arguments, ["h0.h0"])
-    assert args.unit == "eV"
-    before = dict(vars(args))
-    convert_energy_args(args, mod._ENERGY_FIELDS, args.unit)
-    assert vars(args) == before
+def test_the_options_of_a_former_command_line_reach_the_input_file(tmp_path, capsys):
+    argv = ["--from-archive", "a.h5", "--cluster", "Ni", "--iteration", "3", "--no-chain-restrict", "--dN", "2"]
+    argv += [
+        "--truncation_threshold",
+        "2e3",
+        "--mixed_valence",
+        "off",
+        "--gf-tol",
+        "1e-8",
+        "--sigma-method",
+        "improved",
+    ]
+    resolved, text = _converted("selfenergy", argv, tmp_path, capsys)
+    archive = resolved.tables["hamiltonian.archive"]
+    assert (archive["path"].endswith("a.h5"), archive["cluster"], archive["iteration"]) == (True, "Ni", 3)
+    basis, solver = resolved.tables["many_body_basis"], resolved.tables["solver"]
+    assert resolved.provided["many_body_basis"] == {"chain_restrict", "dN", "truncation_threshold", "mixed_valence"}
+    assert (basis["chain_restrict"], basis["dN"], basis["truncation_threshold"]) == (False, 2, 2000)
+    assert resolved.provided["solver"] == {"gf_tol", "sigma_method"}
+    assert (solver["gf_tol"], solver["sigma_method"]) == (1e-8, "improved")
+    assert "real_axis" not in text, "the archive has the meshes"
 
 
-@pytest.mark.parametrize("mod", [selfenergy, susceptibility])
-def test_unit_rejects_unknown_values(mod):
-    with pytest.raises(SystemExit):
-        _parse(mod.add_arguments, ["h0.h0", "--unit", "kelvin"])
+def test_what_a_file_without_a_bath_layout_needs_is_pointed_out(tmp_path, capsys):
+    resolved, text = _converted("selfenergy", ["h0.pickle"], tmp_path, capsys)
+    assert "# n_valence_bath =    # FILL IN" in text
+    # The command applied a small field to such a file by itself.
+    assert resolved.shells[0]["zeeman_splitting"] == [0.0, 0.0, 1e-4]
 
 
-def test_selfenergy_mesh_and_solver_flags():
-    args = _parse(selfenergy.add_arguments, ["h0.pickle"])
-    assert args.realaxis is True
-    assert args.n_matsubara == 0
-
-    args = _parse(
-        selfenergy.add_arguments,
-        ["h0.pickle", "--no-realaxis", "--n_matsubara", "16"],
-    )
-    assert args.realaxis is False
-    assert args.n_matsubara == 16
-
-
-def test_selfenergy_refuses_the_retired_kernel_flags():
-    for flag, value in (("--gf-method", "lanczos"), ("--gf-admission", "outer"), ("--gf-admit-tol", "1e-5")):
-        with pytest.raises(SystemExit):
-            _parse(selfenergy.add_arguments, ["h0.pickle", flag, value])
-
-
-def test_susceptibility_defaults():
-    args = _parse(susceptibility.add_arguments, ["h0.pickle"])
-    assert args.ls == 2
-    assert args.nBaths == 10
-    assert args.n_matsubara == 64
-    assert args.output == "chi.h5"
-
-
-def test_selfenergy_from_archive_makes_h0_optional():
-    # --from-archive replaces the positional h0 file, which becomes optional.
-    args = _parse(selfenergy.add_arguments, ["--from-archive", "arch.h5", "--cluster", "Ni", "--iteration", "3"])
-    assert args.h0_filename is None
-    assert args.from_archive == "arch.h5"
-    assert args.cluster == "Ni"
-    assert args.iteration == 3
-
-
-def test_susceptibility_from_archive_makes_h0_optional():
-    args = _parse(susceptibility.add_arguments, ["--from-archive", "arch.h5"])
-    assert args.h0_filename is None
-    assert args.from_archive == "arch.h5"
+@pytest.mark.parametrize("command", ["selfenergy", "susceptibility"])
+def test_a_former_command_says_that_it_calculated_nothing(command, capsys):
+    assert cli.main([command, "h0.h0"]) == 2, "a job script must notice"
+    out, err = MPI.COMM_WORLD.bcast(tuple(capsys.readouterr()))  # rank 0 prints them
+    assert "Nothing was calculated" in err and "impurityModel run" in err and f"[{command}]" in out
+    with pytest.raises(SystemExit, match="h0 file"):
+        cli.main([command])
 
 
 def test_cli_dispatches_to_subcommand(monkeypatch):
@@ -137,55 +118,3 @@ def test_cli_requires_a_subcommand():
 def test_cli_rejects_unknown_subcommand():
     with pytest.raises(SystemExit):
         cli.main(["does-not-exist"])
-
-
-def test_selfenergy_gf_tolerance_flags_reach_the_options_and_override_an_archive():
-    from impurityModel.ed.model import SolverOptions
-
-    args = _parse(selfenergy.add_arguments, ["h0.pickle", "--gf-tol", "1e-8", "--gf-real-tol", "1e-5"])
-    assert (args.gf_tol, args.gf_real_tol) == (1e-8, 1e-5)
-    recorded = SolverOptions(gf_tol=1e-9)
-    looser = selfenergy.apply_solver_overrides(
-        recorded, _parse(selfenergy.add_arguments, ["h0.pickle", "--gf-real-tol", "1e-4"])
-    )
-    assert (looser.gf_tol, looser.gf_real_tol) == (1e-9, 1e-4)
-
-
-def test_the_growth_flag_overrides_the_archive_record():
-    from impurityModel.ed.model import SolverOptions
-
-    args = _parse(selfenergy.add_arguments, ["h0.pickle", "--gf-pt2-tol", "1e-4"])
-    assert args.gf_pt2_tol == 1e-4
-    recorded = SolverOptions()
-    pruned = selfenergy.apply_solver_overrides(recorded, args)
-    assert pruned.gf_pt2_tol == 1e-4
-    untouched = selfenergy.apply_solver_overrides(pruned, _parse(selfenergy.add_arguments, ["h0.pickle"]))
-    assert untouched == pruned
-
-
-def test_the_cost_budget_flag_is_parsed_by_the_selfenergy_cli():
-    assert _parse(selfenergy.add_arguments, ["h0.pickle"]).cost_budget is None
-    assert _parse(selfenergy.add_arguments, ["h0.pickle", "--cost_budget", "1.5"]).cost_budget == 1.5
-
-
-def test_the_refine_flags_override_the_archive_record():
-    from impurityModel.ed.model import SolverOptions
-
-    args = _parse(
-        selfenergy.add_arguments,
-        ["h0.pickle", "--gf-refine-rounds", "3", "--gf-refine-tol", "1e-4", "--gf-refine-swap", "0.2"],
-    )
-    assert (args.gf_refine_rounds, args.gf_refine_tol, args.gf_refine_swap) == (3, 1e-4, 0.2)
-    refined = selfenergy.apply_solver_overrides(SolverOptions(), args)
-    assert (refined.gf_refine_rounds, refined.gf_refine_tol, refined.gf_refine_swap) == (3, 1e-4, 0.2)
-    untouched = selfenergy.apply_solver_overrides(refined, _parse(selfenergy.add_arguments, ["h0.pickle"]))
-    assert untouched == refined
-
-
-@pytest.mark.parametrize("mod", [selfenergy, susceptibility])
-def test_legacy_scripts_take_the_charge_sector_mode_and_default_to_on(mod):
-    assert _parse(mod.add_arguments, ["h0.pickle"]).mixed_valence == "on"
-    for mode in ("auto", "on", "off"):
-        assert _parse(mod.add_arguments, ["h0.pickle", "--mixed_valence", mode]).mixed_valence == mode
-    with pytest.raises(SystemExit):
-        _parse(mod.add_arguments, ["h0.pickle", "--mixed_valence", "maybe"])

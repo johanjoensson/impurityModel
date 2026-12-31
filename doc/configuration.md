@@ -6,7 +6,7 @@ before launching a calculation:
 
 ```bash
 APPLY_ROW_CHUNKS=4 GF_SECTOR_CACHE_DIR=/scratch/sectors \
-    mpiexec -n 16 impurityModel selfenergy ...
+    mpiexec -n 16 impurityModel run input.toml
 ```
 
 Knobs are read **lazily** on every access, so a variable set at any point takes effect on
@@ -17,7 +17,7 @@ available per-rank memory or the communicator size) unless the variable override
 > `impurityModel/ed/config.py`, not this file. Regenerate with
 > `python -m impurityModel.ed.config > doc/configuration.md` (then re-add this header).
 
-Output verbosity (`-v`/`-vv`/`-vvv` on `spectra`/`selfenergy`/`susceptibility`) is deliberately
+Output verbosity (`-v`/`-vv`/`-vvv` on `run`) is deliberately
 **not** one of these knobs: it is a per-invocation CLI concern, not a run parameter that should
 persist across a shell session the way a memory budget or a solver tolerance does. See
 `impurityModel.ed.utils.Reporter` and the `--help` text of each sub-command.
