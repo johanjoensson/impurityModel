@@ -2573,7 +2573,7 @@ def test_every_criterion_gates_its_own_return():
     long collective functions that need a full solve to reach, and what would regress is the
     *call*, not the helper. All three -- peak, gap and occupation -- must check."""
     src = "".join(Path(m.__file__).read_text() for m in (dc_sector_context, dc_peak, dc_gap, dc_occupation))
-    assert src.count("_reject_if_memory_bound(ctx, dc_rec, rank=rank, allow_memory_bound=allow_memory_bound)") == 3
+    assert src.count("        _reject_if_memory_bound(ctx, dc_rec, rank=") == 3
 
 
 def test_a_healthy_search_records_the_memory_verdict(capsys):

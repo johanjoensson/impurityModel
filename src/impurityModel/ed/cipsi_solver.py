@@ -11,7 +11,8 @@ from impurityModel.ed.basis_transcription import (
     build_state,
     iter_local_operator_images,
 )
-from impurityModel.ed.cipsi_budget import CapRefiner, MemoryGuard, window_cap
+from impurityModel.ed.cipsi_budget import MemoryGuard, window_cap
+from impurityModel.ed.cipsi_expansion import Expansion, WindowNeedsMoreMemory, _psi_ref_width
 from impurityModel.ed.degeneracy import absorb_degenerate_tail, degenerate_groups
 from impurityModel.ed.DistributedSparseMatrix import DistributedSparseMatrix
 from impurityModel.ed.eigensolvers import (
@@ -30,19 +31,11 @@ from impurityModel.ed.manybody_basis import (
     collective_top_k_mask,
 )
 from impurityModel.ed.ManyBodyUtils import KeyIndex, ManyBodyOperator, ManyBodyState, split_diagonal
-from impurityModel.ed.memory_estimate import gs_krylov_bytes, krylov_bytes, krylov_columns_within
-from impurityModel.ed.node_memory import (
-    emit_memory_warning,
-    format_bytes,
-    memory_warnings_quiet,
-    peak_rss_bytes,
-    rss_breakdown,
-)
+from impurityModel.ed.memory_estimate import krylov_bytes, krylov_columns_within
 from impurityModel.ed.packed_keys import PackedKeys
 from impurityModel.ed.solver_trace import note as _trace_note
 from impurityModel.ed.solver_trace import timed as _trace_timed
 from impurityModel.ed.split_product import rows_reached
-from impurityModel.ed.utils import Heartbeat
 
 #: Headroom, in states, on the number of eigenstates one CIPSI cycle asks the eigensolver to retain
 #: initially (:func:`_manifold_request`). The window solve grows its retention past it on demand.
@@ -125,15 +118,6 @@ def _eigen_tol(slaterWeightMin):
     if not slaterWeightMin or slaterWeightMin <= 0:
         return _EIGEN_TOL_MAX
     return max(min(float(slaterWeightMin), _EIGEN_TOL_MAX), _EIGEN_TOL_FLOOR)
-
-
-def _discard_weight_tol(slaterWeightMin):
-    """Relative eigenvector weight a truncation may discard before the basis counts as cap-bound.
-
-    The eigenvectors were built at amplitude cutoff ``slaterWeightMin``, so weight below its square is below
-    what they resolve; a floor keeps a zero cutoff from turning roundoff into a "cut".
-    """
-    return max(float(slaterWeightMin) ** 2, 1e-12)
 
 
 def _degeneracy_tol(e_ref, slaterWeightMin):
@@ -271,19 +255,6 @@ class _Candidates(NamedTuple):
     n_rows: int  #: how many determinants ``H`` reaches, those of the basis included
 
 
-def _psi_ref_width(psi_refs):
-    """Number of reference columns, whether ``psi_refs`` is a block or a legacy list.
-
-    ``len()`` on a :class:`ManyBodyState` is its **rank-local row count**, not its width, so
-    every ``len(psi_refs)`` that meant "how many reference states" has to come through here.
-    One of them sizes an MPI collective (the memory guard -> ``max_new`` -> ``_admit_top``'s
-    rank-dependent branch), and a rank-local value there is the deadlock class this repo has hit
-    twice. ``.width`` is rank-invariant by construction: ``build_state`` takes it from the dense
-    array's row count, which is replicated, and it survives a rank owning zero determinants.
-    """
-    return psi_refs.width if isinstance(psi_refs, ManyBodyState) else len(psi_refs)
-
-
 def _manifold_request(n_kept, prev_kept):
     """How many eigenstates one CIPSI cycle should ask the eigensolver to retain initially.
 
@@ -392,15 +363,6 @@ CLASS_DENSE_MAX = 128
 #: at 1e4-3e4 nonzeros, 110 against 147 ms at 3e4-1e5 -- and the two tie at 1e5-3e5. Rank 0 holds
 #: about 32 bytes per nonzero while it solves, 3 MB at the bound.
 LOWEST_SERIAL_NNZ = 100_000
-
-
-class WindowNeedsMoreMemory(Exception):
-    """A window solve found more states than there is memory to solve for on this basis; ``eig`` is what it had by then.
-    Every rank raises it."""
-
-    def __init__(self, eig):
-        super().__init__(f"the thermal window holds more than the {eig.n_in} states there was memory for")
-        self.eig = eig
 
 
 class CIPSISolver:
@@ -937,11 +899,6 @@ class CIPSISolver:
         """
         if isinstance(H, dict):
             H = ManyBodyOperator(H)
-        lowest = isinstance(manifold, Lowest)
-        # The next solve starts from these; a window solve starts from none, and has better use for the memory.
-        psi_refs = self.psi_refs if lowest else None
-        self.psi_refs = None
-
         if self.basis.is_distributed:
             # Whether there is a limit decides which collectives every rank runs below (`measuring`, the
             # frontier-fit test). Ranks that differ in it would wait for each other; make it an error on every rank.
@@ -954,411 +911,28 @@ class CIPSISolver:
         guard = MemoryGuard(
             self.basis, memory, memory_cap, step_prices, dense_cutoff=dense_cutoff, swaps=not self.stop_at_cap
         )
-        discarded_total = 0.0
-        orbit_stalled = False
-        self.stopped_early = False
-        #: The cap refiner (not the cycle hook) ended the last expansion: a class ranked under a smaller cap than
-        #: the full one still has to be ranked, since the hook never voted on it.
-        self.refiner_stopped = False
+        expansion = Expansion(
+            self,
+            H,
+            manifold,
+            guard,
+            de2_min=de2_min,
+            e_pt2_tol=e_pt2_tol,
+            dense_cutoff=dense_cutoff,
+            slater_weight_min=slaterWeightMin,
+            cap_e_tol=cap_e_tol,
+            max_cap_cycles=max_cap_cycles,
+        )
+        # What an earlier expansion left behind must not be read as this one's.
+        self.psi_refs = self.last_selection = None
+        self.stopped_early = self.refiner_stopped = False
+        self.truncation_report = self.convergence_report = self.memory_warning = None
         # The matrix is kept from cycle to cycle only while this call runs (see `_build_h_matrix`).
-        self._keeps_matrix = True
-        self._memory = memory
-        self._guard = guard
-        self._h_matrix = None
-        # A cycle at the cap must gain the accuracy asked for to count as progress; below it, one is enough to stop.
-        settle_tol = max(float(cap_e_tol), float(e_pt2_tol or 0.0))
-        refiner = CapRefiner(settle_tol, max_cap_cycles, patience=1 if settle_tol > float(cap_e_tol) else 2)
-        measuring = memory is not None
-        cap_cycles = 0
-        e0 = np.inf
-        self.truncation_report = None
-        self.convergence_report = None
-        self.memory_warning = None
-        # Per-call: a `last_selection` left over from an earlier `expand` must not be read as this call's.
-        self.last_selection = None
-        # Whether `last_selection["residual_pt2"]` describes the basis as it now stands: true only after a
-        # round that neither grew the basis nor was followed by a truncation (a capped cycle scores
-        # candidates, then `truncate` drops determinants, so its residual belongs to a basis that is gone).
-        residual_current = False
-        # Whether the basis as it now stands is cap-bound (final state, see `truncation_flags`): the last cycle
-        # truncated away weight above tolerance, or its selection left out PT2 mass above `e_pt2_tol`, or
-        # memory limited it. Describes the basis the cycle PRODUCED, so a snapshot taken at the next loop head
-        # carries the flag of the basis it stores.
-        basis_cap_bound = False
-        cycle = 0
-        _heartbeat = Heartbeat()
-        while True:
-            cycle_start = guard.start_cycle()
-            too_wide = None
-            try:
-                e_ref, psi_refs = self.get_eigenvectors(
-                    H,
-                    manifold,
-                    dense_cutoff=dense_cutoff,
-                    slaterWeightMin=slaterWeightMin,
-                    psi_refs=psi_refs,
-                )
-            except WindowNeedsMoreMemory as error:  # on every rank
-                too_wide = error.eig
-            if too_wide is not None:
-                self._cut_basis_for_window(too_wide, slaterWeightMin)
-                too_wide = None
-                refiner.forget()
-                residual_current = False
-                continue
-            if len(e_ref) == 0:
-                break
-            guard.solved(self._krylov_held)
-            e0 = float(np.min(e_ref))
-            if self.basis.is_distributed:
-                # Rank 0's value on every rank: the refiner's snapshot and its restore (collectives) decide on it,
-                # and `e_ref` is bitwise replicated only in the `safe` build.
-                e0 = float(self.basis.comm.bcast(e0, root=0))
-            _trace_note(
-                "cipsi_energy",
-                cycle=cycle,
-                e0=e0,
-                n=int(self.basis.size),
-                residual_pt2=(self.last_selection or {}).get("residual_pt2"),
-                cap_cycles=cap_cycles,
-            )
-            if cap_cycles > 0:
-                kept = psi_refs if lowest else None
-                refined = bool(refiner.observe(self.basis, e0, kept, e_ref, cap_cycles, cap_bound=basis_cap_bound))
-                # Rank 0's verdict, broadcast on every rank that gets here (`cap_cycles` is replicated): the
-                # break was per rank before, replicated bitwise only in the `safe` build.
-                if self.basis.is_distributed:
-                    refined = bool(self.basis.comm.bcast(refined, root=0))
-                if refined:
-                    self.refiner_stopped = True  # the cycle hook never voted on this cycle
-                    break
-            if self.cycle_hook is not None:
-                stop = bool(self.cycle_hook(self, e_ref, psi_refs))
-                if self.basis.is_distributed:
-                    stop = self.basis.comm.bcast(stop, root=0)
-                if stop:
-                    self.stopped_early = True
-                    break
-
-            admit_target = guard.admission_target()
-            old_size, old_cap = self.basis.size, guard.threshold
-            states_to_come, vectors_to_come = 1, self._krylov_held
-            if not lowest:
-                states_to_come = self._window_request()
-                vectors_to_come = gs_krylov_bytes(
-                    old_size, self._n_local_mean, self.n_random, states_to_come, fewest=True
-                )
-            with _trace_timed("cipsi_selection", cycle=cycle) as _sel_event:
-                new_Dj = self.determine_new_Dj(
-                    e_ref,
-                    psi_refs,
-                    H,
-                    de2_min,
-                    slater_cutoff=slaterWeightMin,
-                    max_new=admit_target,
-                    e_pt2_tol=e_pt2_tol,
-                    guard=guard if measuring else None,
-                    states_to_come=states_to_come,
-                    vectors_to_come=vectors_to_come,
-                )
-                n_new = self._allreduce_sum(len(new_Dj))
-                sel = self.last_selection or {}
-                if (
-                    self.orbits is not None
-                    and n_new == 0
-                    and admit_target is not None
-                    and sel.get("n_candidates", 0) > 0
-                ):
-                    # No orbit fits the admission budget although candidates remain: the cap stopped the
-                    # expansion, which must not read as converged.
-                    orbit_stalled = True
-                guard.after_selection(sel, admit_target)
-                discarded_total += float(sel.get("discarded_de2_mass", 0.0))
-                _sel_event.update(
-                    basis_size=int(old_size),
-                    p=_psi_ref_width(psi_refs),
-                    hpsi_rows=int(sel.get("hpsi_rows", 0)),
-                    n_candidates=int(sel.get("n_candidates", 0)),
-                    n_admitted=int(sel.get("n_admitted", 0)),
-                    n_new=int(n_new),
-                    subthreshold_de2_mass=float(sel.get("subthreshold_de2_mass", 0.0)),
-                    residual_pt2=float(sel.get("residual_pt2", 0.0)),
-                )
-            peak_room, peak_rss, anon_rss, shmem_rss, local_min, local_max = self._cycle_memory(cycle_start, cycle)
-            if self.basis.comm is None or self.basis.comm.rank == 0:
-                _heartbeat.beat(
-                    f"GS expansion cycle {cycle}: {old_size:,} -> {old_size + n_new:,} determinants, "
-                    f"residual_pt2={sel.get('residual_pt2', 0.0):.2e}"
-                )
-            if self.basis.verbose and (self.basis.comm is None or self.basis.comm.rank == 0):
-                print(
-                    f"  cycle {cycle}: basis={old_size:,} p={_psi_ref_width(psi_refs):,} "
-                    f"Hpsi_rows={sel.get('hpsi_rows', 0):,} candidates={sel.get('n_candidates', 0):,} "
-                    f"admitted={sel.get('n_admitted', 0):,} new={n_new:,} "
-                    f"subthreshold_de2_mass={sel.get('subthreshold_de2_mass', 0.0):.3e} "
-                    f"residual_pt2={sel.get('residual_pt2', 0.0):.3e} "
-                    f"local[min,max]=[{local_min:,},{local_max:,}] VmHWM={format_bytes(peak_rss)} "
-                    f"(anon={format_bytes(anon_rss)} shm={format_bytes(shmem_rss)})",
-                    flush=True,
-                )
-            cycle += 1
-            guard.after_cycle(peak_room)
-            if guard.threshold < old_cap:
-                refiner.forget()
-
-            if self.stop_at_cap and guard.tightened and self.basis.size + n_new > guard.threshold:
-                # Memory holds this class below its ranking cap. Nothing is swapped at a cap while a class is only
-                # ranked, so this is as far as it gets, and what the round has just picked stays out.
-                discarded_total += self._refuse_admission()
-                guard.note_truncation()
-                residual_current = True
-                break
-
-            truncated = False
-            if guard.capped and not self.stop_at_cap and self.basis.size + n_new > guard.threshold:
-                # Fixed-budget cycle: make room by dropping the currently least important determinants
-                # (by eigenvector amplitude), then admit the de2-ranked candidates; the loop head
-                # re-diagonalizes and the cycle repeats until the energy stabilizes.
-                cap_cycles += 1
-                truncated = True
-                guard.note_truncation()
-                keep = max(int(guard.threshold) - n_new, int(guard.threshold) // 2, 1)
-                psi_refs = self.truncate(
-                    psi_refs, e_ref, target=keep, slaterWeightMin=slaterWeightMin, return_states=lowest
-                )
-                if self.basis.verbose and (self.basis.comm is None or self.basis.comm.rank == 0):
-                    print(
-                        f"------> Basis truncated! (cycle {cap_cycles}: kept "
-                        f"{self.last_truncation['retained']:,} determinants, admitting {n_new:,} candidates)"
-                    )
-            cycle_discarded_weight = self.last_truncation["discarded_weight"] if truncated else 0.0
-            # What this cycle's selection says about the basis it was run ON (the one the refiner may have just
-            # snapshotted), separately from the truncation that produces the NEXT basis.
-            selection_refused = bool(
-                float(sel.get("discarded_de2_mass", 0.0)) > (e_pt2_tol or 0.0)
-                or (
-                    self.orbits is not None
-                    and n_new == 0
-                    and admit_target is not None
-                    and sel.get("n_candidates", 0) > 0
-                )
-            )
-            refiner.note_selection_on_snapshot(selection_refused)
-            basis_cap_bound = bool(
-                cycle_discarded_weight > _discard_weight_tol(slaterWeightMin) or selection_refused or guard.limited
-            )
-            self.basis.add_states(new_Dj)
-            residual_current = not truncated and self.basis.size == old_size
-            if cap_cycles == 0 and self.basis.size == old_size:
-                break
-            e0 = np.inf  # the basis was mutated; e0 no longer describes it
-            if not lowest:
-                psi_refs = None
-
-        restored = refiner.restore_if_worse(self.basis, e0)
-        if restored is not None:
-            psi_refs, e_ref = restored
-            residual_current = False
-            basis_cap_bound = refiner.restored_cap_bound
-        self.psi_refs = psi_refs
-        self.memory_warning = guard.warning
-        if guard.capped and not self.stop_at_cap and self.basis.size > guard.threshold and self.psi_refs is not None:
-            # Enforce the hard threshold on exit. `e_ref` must describe the *current* `psi_refs`: after a
-            # restore that is the best cycle's, not the last one's.
-            guard.note_truncation()
-            self.psi_refs = self.truncate(self.psi_refs, e_ref, slaterWeightMin=slaterWeightMin, return_states=lowest)
-            residual_current = False
-            basis_cap_bound = basis_cap_bound or self.last_truncation["discarded_weight"] > _discard_weight_tol(
-                slaterWeightMin
-            )
-        # One replicated decision: every input is already allreduced, but the flag steers a verdict, so rank 0's
-        # value is broadcast unconditionally (never inside the branch below).
-        basis_cap_bound = bool(basis_cap_bound or guard.limited)
-        if self.basis.is_distributed:
-            basis_cap_bound = bool(self.basis.comm.bcast(basis_cap_bound, root=0))
-        if cap_cycles > 0 or guard.limited or orbit_stalled:
-            self._record_truncation(cap_cycles, guard, discarded_total, cap_bound=basis_cap_bound)
-
-        # An expansion its cycle hook ended on purpose is not "not converged": say nothing about it.
-        self._report_convergence(
-            e_pt2_tol,
-            de2_min,
-            basis_cap_bound,
-            guard.limited,
-            residual_current,
-            quiet=self.stopped_early,
-        )
-        self._h_matrix = None
-        self._keeps_matrix = False
+        self._keeps_matrix, self._h_matrix = True, None
+        self._memory, self._guard = memory, guard
+        expansion.run()
+        self._keeps_matrix, self._h_matrix = False, None
         self._guard = None
-
-        if self.basis.verbose and (self.basis.comm is None or self.basis.comm.rank == 0):
-            print(f"After expansion, the basis contains {self.basis.size} elements.", flush=True)
-
-    def _cut_basis_for_window(self, eig, slaterWeightMin):
-        """Drop determinants until a window solve fits the memory. ``eig`` is what the one that did not has found: not
-        converged, but good enough to say which determinants matter least."""
-        found = max(1, len(eig.e))
-        cap = self._guard.cut_for_window(self._n_local_mean, self.n_random, found)
-        states = build_state(self.basis, eig.vecs.T, slaterWeightMin=slaterWeightMin)
-        eig.vecs = None
-        self._h_matrix = None  # of a basis that is gone; what it takes is needed now
-        self._guard.note_truncation()
-        self._window_sizes = []
-        self._expected_states = found
-        self.truncate(states, eig.e, target=cap, slaterWeightMin=slaterWeightMin)
-
-    def _refuse_admission(self):
-        """The last round's admission does not take place after all: correct its record, and return the importance of
-        what now stays out as well."""
-        sel = self.last_selection
-        refused = sel["scored_pt2"] - sel["residual_pt2"]
-        sel.update(n_admitted=0, discarded_de2_mass=sel["discarded_de2_mass"] + refused, residual_pt2=sel["scored_pt2"])
-        return refused
-
-    def _cycle_memory(self, cycle_start, cycle):
-        """``(peak_room, peak_rss, anon_rss, shmem_rss, local_min, local_max)`` for the cycle just run, and its
-        trace note. ``cycle_start`` is what the reset of the high-water mark at the cycle's start returned.
-
-        ``peak_room`` is what the cycle's peak left of the limit (:class:`~impurityModel.ed.node_memory.Room`), which
-        the guard goes by; ``None`` without a limit. The others are for the report: ``VmHWM`` alone cannot be
-        attributed -- under an MPI that uses shared memory the ``shmem`` part is a node-wide pool every rank
-        counts -- so ``anon``, the part a code change can move, is reported beside it. Collective on every rank,
-        whatever its verbosity.
-        """
-        local_count = len(self.basis.local_basis)
-        peak_room = None
-        if self._memory is not None:
-            peak_room = self._memory.room_beside(self._comm, self._memory.peak(cycle_start))
-        peak_rss = peak_rss_bytes(cycle_start)
-        rss_parts = rss_breakdown()
-        anon_rss, shmem_rss = rss_parts["anon"], rss_parts["shmem"]
-        if self.basis.is_distributed:
-            comm = self.basis.comm
-            local_max = comm.allreduce(local_count, op=MPI.MAX)
-            local_min = comm.allreduce(local_count, op=MPI.MIN)
-            peak_rss = comm.allreduce(peak_rss, op=MPI.MAX)
-            anon_rss = comm.allreduce(anon_rss, op=MPI.MAX)
-            shmem_rss = comm.allreduce(shmem_rss, op=MPI.MAX)
-        else:
-            local_max = local_min = local_count
-        _trace_note(
-            "cipsi_cycle",
-            cycle=cycle,
-            local_max=int(local_max),
-            local_min=int(local_min),
-            vm_hwm_bytes=int(peak_rss),
-            charged_peak_bytes=None if peak_room is None else int(peak_room.held),
-            anon_rss_bytes=int(anon_rss),
-            shmem_rss_bytes=int(shmem_rss),
-        )
-        return peak_room, peak_rss, anon_rss, shmem_rss, local_min, local_max
-
-    def _record_truncation(self, cap_cycles, guard, discarded_total=0.0, cap_bound=True):
-        """Write ``truncation_report`` (and warn): a cap or the memory guard limited this expansion.
-
-        Written when a refinement cycle ran or memory limited the expansion even without one, so a
-        memory-limited expansion never reads as converged. The report's existence is the *history* flag
-        (:func:`~impurityModel.ed.truncation_flags.cap_ever_hit`, which ``dc_search.resolve_cap_at_max`` takes);
-        its ``cap_bound`` key is the final state (:func:`~impurityModel.ed.truncation_flags.is_cap_bound`).
-        """
-        sel = self.last_selection or {}
-        threshold = guard.threshold
-        self.truncation_report = {
-            "cap_hit": True,
-            # Final state (see `truncation_flags`): False for a transient that re-admitted everything it cut.
-            "cap_bound": bool(cap_bound),
-            "cycles": cap_cycles,
-            "retained": int(self.basis.size),
-            # Still `inf` when only an observed round limited the expansion; report where it stopped.
-            "threshold": int(threshold) if np.isfinite(threshold) else int(self.basis.size),
-            "discarded_de2_mass": float(sel.get("discarded_de2_mass", 0.0)),
-            # Summed over every selection round: a cap that binds in several rounds hides more than the last.
-            "discarded_de2_mass_total": float(discarded_total),
-            "n_candidates_last": int(sel.get("n_candidates", 0)),
-            "memory_bound": bool(guard.limited),
-            "residual_pt2": float(sel.get("residual_pt2", 0.0)),
-        }
-        rank = self.basis.comm.rank if self.basis.is_distributed else 0
-        rep = self.truncation_report
-        # discarded_de2_mass bounds the ground-state error, so this is said at any verbosity: once per
-        # calculation (a double-counting search runs dozens of expansions), every time at -vv.
-        why = "the memory limit" if rep["memory_bound"] else f"the cap of {rep['threshold']:,}"
-        if rep["cap_bound"]:
-            emit_memory_warning(
-                f"WARNING determinant cap: GS basis stopped at {rep['retained']:,} determinants "
-                f"({why}); discarded candidates carry {rep['discarded_de2_mass']:.3e} of PT2 importance.",
-                root=rank == 0,
-                kind="gs-cap",
-                force=self.basis.verbose,
-            )
-        elif rank == 0 and self.basis.verbose:
-            print(
-                f"  (the cap of {rep['threshold']:,} was reached and the last cycle re-admitted what it cut; "
-                "the final basis is not cap-bound, but its residual was not re-measured on the kept basis)",
-                flush=True,
-            )
-        if rank == 0 and self.basis.verbose:
-            print(
-                f"  ({rep['cycles']} refinement cycle(s); {rep['n_candidates_last']:,} "
-                "candidates considered in the last cycle)",
-                flush=True,
-            )
-
-    def _report_convergence(self, e_pt2_tol, de2_min, cap_bound, memory_bound, residual_current, quiet=False):
-        """Record (and warn about) how far the expansion is from PT2 convergence.
-
-        ``residual_pt2`` is the last selection round's. When that round left the basis as it is
-        (``residual_current``) it is exactly the PT2 correction of the final references. Otherwise
-        -- a capped cycle truncated after scoring, or the best capped basis was restored -- it
-        describes an earlier basis, ``residual_is_current`` is False, and the expansion is not
-        reported converged whatever the number says. ``None`` when no round ran at all.
-        Every input is replicated (allreduced selection stats, replicated arguments and flags),
-        so every rank records the same report; only the print is rank-0.
-        """
-        selection = self.last_selection
-        residual = None if selection is None else float(selection.get("residual_pt2", 0.0))
-        converged = None if e_pt2_tol is None or residual is None else residual_current and residual <= e_pt2_tol
-        limited_by = None
-        if converged is False:
-            if memory_bound:
-                limited_by = "memory"
-            elif cap_bound:
-                limited_by = "cap"
-            elif de2_min > 0:
-                limited_by = "de2_min"
-        self.convergence_report = {
-            "residual_pt2": residual,
-            "residual_is_current": bool(residual_current),
-            "e_pt2_tol": e_pt2_tol,
-            "converged": converged,
-            "limited_by": limited_by,
-        }
-        rank = self.basis.comm.rank if self.basis.is_distributed else 0
-        if converged is False and rank == 0 and not quiet and not memory_warnings_quiet():
-            reason = {
-                "memory": "the memory limit held the basis",
-                "cap": "the truncation_threshold cap held the basis",
-                "de2_min": f"the de2_min={de2_min:.1e} floor refused the remaining candidates",
-            }.get(limited_by, "the expansion stopped")
-            if not residual_current and residual <= e_pt2_tol:
-                # Below tolerance, but on a basis the final truncation has since changed: unverified, not
-                # large. Saying "not converged ... 3e-9 against 1e-8" read as a contradiction.
-                print(
-                    f"WARNING: CIPSI ground state not certified converged: {reason}; its residual PT2 energy "
-                    f"{residual:.3e} was within e_pt2_tol={e_pt2_tol:.1e} before the final truncation, but the "
-                    f"kept basis was not re-measured and may carry more.",
-                    flush=True,
-                )
-                return
-            when = "" if residual_current else " (measured before the last truncation; the kept basis may carry more)"
-            print(
-                f"WARNING: CIPSI ground state not converged: {reason} with a residual PT2 energy of "
-                f"{residual:.3e}{when} against e_pt2_tol={e_pt2_tol:.1e}. The reference energies are "
-                f"variational upper bounds; the residual estimates how far above the converged "
-                f"energies they lie.",
-                flush=True,
-            )
 
     def _build_h_matrix(self, H):
         """:meth:`_build_h_matrix_untimed`, timed as ``h_matrix_build`` inside a trace."""

@@ -152,7 +152,7 @@ def test_a_basis_above_a_cap_lowered_since_is_not_put_back(comm):
 
 @pytest.mark.parametrize("comm", COMMS)
 def test_the_refiner_settles_at_e_pt2_tol_when_it_is_the_larger(comm, monkeypatch):
-    from impurityModel.ed import cipsi_solver
+    from impurityModel.ed import cipsi_expansion
     from impurityModel.ed.cipsi_budget import CapRefiner
 
     seen = []
@@ -162,7 +162,7 @@ def test_the_refiner_settles_at_e_pt2_tol_when_it_is_the_larger(comm, monkeypatc
             seen.append((e_tol, patience))
             super().__init__(e_tol, max_cycles, patience)
 
-    monkeypatch.setattr(cipsi_solver, "CapRefiner", Recording)
+    monkeypatch.setattr(cipsi_expansion, "CapRefiner", Recording)
     for e_pt2_tol, expected in ((None, (1e-8, 2)), (1e-12, (1e-8, 2)), (1e-5, (1e-5, 1))):
         solver = _make_solver(comm, truncation_threshold=6)
         solver.basis.verbose = False
