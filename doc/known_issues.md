@@ -101,7 +101,7 @@ the interaction, grew 60 times when the excited states were restricted further, 
 
 When the in-window union of a sector's symmetry classes exceeds `truncation_threshold`, the thermal window is
 solved block by block (a block is the set of hard-label nodes one symmetry orbit touches), each under the full cap,
-and the states are merged (`sector_solver._solve_window_per_label`; a WARNING of kind `union-split` says so). A
+and the states are merged (`sector_solver._ThermalWindow._solve_by_blocks`; a WARNING of kind `union-split` says so). A
 level whose members live in different blocks is then degenerate to each solve's convergence, not split by one
 common cut. Limits:
 

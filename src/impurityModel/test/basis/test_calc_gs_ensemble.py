@@ -150,16 +150,15 @@ def test_a_member_whose_thermal_solve_is_held_by_the_memory_guard_is_not_merged(
     verdict is forced cap-bound here, since what is under test is the ensemble's refusal of such a member."""
     from impurityModel.ed import sector_solver
 
-    real = sector_solver._solve_window_per_label
+    real = sector_solver._ThermalWindow._merge_blocks
 
-    def cap_bound_blocks(*args, **kwargs):
-        merged, solver, es, psis, info = real(*args, **kwargs)
-        solver.truncation_report = dict(
-            solver.truncation_report or {"cap_hit": True}, cap_bound=True, memory_bound=True
+    def cap_bound_blocks(window, blocks):
+        real(window, blocks)
+        window.solver.truncation_report = dict(
+            window.solver.truncation_report or {"cap_hit": True}, cap_bound=True, memory_bound=True
         )
-        return merged, solver, es, psis, info
 
-    monkeypatch.setattr(sector_solver, "_solve_window_per_label", cap_bound_blocks)
+    monkeypatch.setattr(sector_solver._ThermalWindow, "_merge_blocks", cap_bound_blocks)
     h_op, setup, bs, rot, _, _ = _setup(3, comm, True)
     setup["truncation_threshold"] = 10
     measured = _measured(monkeypatch)

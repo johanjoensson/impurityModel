@@ -133,7 +133,7 @@ class Orbits:
         self.weighted_restrictions = list(weighted_restrictions or [])
         self.notes = list(notes)
         #: Optional ``bits -> bool mask``: a generated member that fails it is not a member. Restricts the orbits to
-        #: one hard label's block (`sector_solver._solve_window_per_label`), where the group maps it onto others.
+        #: one hard label's block (`sector_solver._ThermalWindow`), where the group maps it onto others.
         self.det_filter = None
         self.n_cols = self.group.shape[1]
         if self.n_cols > len(_HASH_WEIGHTS):
