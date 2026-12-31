@@ -11,8 +11,9 @@ import numpy as np
 import pytest
 from mpi4py import MPI
 
-from impurityModel.ed.manybody_basis import Basis, PackedKeys
+from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import SlaterDeterminant
+from impurityModel.ed.packed_keys import PackedKeys
 
 N_BYTES = 8
 N_SPIN_ORBITALS = 8 * N_BYTES
@@ -366,35 +367,49 @@ def _wide_basis(n_dets=64, n_orb=128, seed=5):
 
 
 def test_a_packed_key_snapshot_restores_the_identical_basis():
-    """``CIPSISolver`` keeps the best capped basis as packed keys and restores it later.
-
-    The snapshot is retained across every subsequent refinement cycle, alongside the live
-    basis it is a copy of, so it is stored as an ``(n, n_bytes)`` byte array rather than a
-    list of determinants -- 9.8 B/det against 80.2 measured on a 400k-determinant basis.
-    What that buys is only worth having if the restore is exact, including the ORDER, since
-    a rank's global indices are ``offset + position``.
-    """
-    import numpy as np
-
+    """The refinement at the cap keeps the best basis packed and restores it later: exactly, and in the same order,
+    since a rank's global indices are ``offset + position``."""
     basis = _wide_basis()
     assert any(
         bytes(d.to_bytearray())[8:16] != b"\x00" * 8 for d in basis.local_basis
     ), "fixture does not occupy the second chunk, so it cannot catch a short pack"
     before = list(basis.local_basis)
-
-    snapshot = np.empty((len(basis.local_basis), basis.n_bytes), dtype=np.uint8)
-    for row, state in enumerate(basis.local_basis):
-        snapshot[row] = np.frombuffer(bytes(state.to_bytearray()[: basis.n_bytes]), dtype=np.uint8)
-
+    snapshot = basis.packed_keys()
     basis.clear()
     assert len(basis.local_basis) == 0
-    basis.add_states(snapshot[row].tobytes() for row in range(snapshot.shape[0]))
-
+    basis.add_states(snapshot)
     after = list(basis.local_basis)
-    assert after == before
+    assert after == before == list(snapshot)
     assert len(basis) == len(before)
     for i, state in enumerate(after):
         assert basis._local_index(state) == i
+
+
+def test_packed_determinants_have_the_hashes_of_the_objects():
+    basis = _wide_basis()
+    keys = basis.packed_keys()
+    assert keys.hashes().tolist() == [det.get_hash() for det in basis.local_basis]
+    assert keys[5:9].hashes().tolist() == [det.get_hash() for det in list(basis.local_basis)[5:9]]
+    assert keys[:0].hashes().shape == (0,)
+    again = PackedKeys.of(list(keys), basis.chunks_per_state)
+    np.testing.assert_array_equal(again.words, keys.words)
+    assert PackedKeys.of(keys, basis.chunks_per_state) is keys
+    assert PackedKeys.of([], 2).words.shape == (0, 2)
+
+
+@pytest.mark.mpi
+@pytest.mark.parametrize("other_comm", [False, True], ids=["same communicator", "copied communicator"])
+def test_a_clone_holds_the_same_determinants_and_is_another_basis(other_comm):
+    comm = MPI.COMM_WORLD
+    basis = _make_basis([_sd(i) for i in range(1, 60)], comm=comm)
+    twin_comm = comm.Clone() if other_comm else None
+    twin = basis.clone(comm=twin_comm)
+    assert list(twin.local_basis) == list(basis.local_basis)
+    assert (twin.size, twin.offset, twin.local_indices) == (basis.size, basis.offset, basis.local_indices)
+    twin.add_states([_sd(200)])
+    assert twin.size == basis.size + 1 and _sd(200) not in basis.local_basis
+    if other_comm:
+        twin.free_comm()
 
 
 def test_a_short_key_snapshot_loses_orbitals():

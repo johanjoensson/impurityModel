@@ -10,8 +10,8 @@ from mpi4py import MPI
 
 from impurityModel.ed import cipsi_solver, sector_certify
 from impurityModel.ed.cipsi_solver import CIPSISolver
-from impurityModel.ed.manybody_basis import PackedKeys
 from impurityModel.ed.node_memory import MemoryLimit
+from impurityModel.ed.packed_keys import PackedKeys
 from impurityModel.ed.sector_certify import (
     RANK_FLOOR,
     CertificationJob,

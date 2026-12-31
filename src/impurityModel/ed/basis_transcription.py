@@ -264,9 +264,6 @@ def build_dense_matrix(basis, op):
 #: declined; an SrMnO3 auto-cap unit (~87M raw elements per rank) then does ~166 lookups, not ~41.
 _SPARSE_BUILD_BATCH = 1 << 19
 
-#: Determinant keys materialised at once while the build admits the basis (~100 B each as Python objects).
-_ADMIT_CHUNK = 1 << 16
-
 
 def build_sparse_matrix(basis, op: ManyBodyOperator):
     """``op`` on ``basis`` as this rank's columns of the sparse operator: a
@@ -289,8 +286,6 @@ def build_sparse_matrix(basis, op: ManyBodyOperator):
         keep_frontier=False,
         keep=basis_filter(basis),
     )
-    local = basis.local_basis
-    for start in range(0, len(local), _ADMIT_CHUNK):  # a chunk of key objects at a time, not every key at once
-        matrix.admit_keys(list(local[start : start + _ADMIT_CHUNK]))
+    matrix.admit_keys(basis.packed_keys())
     matrix.build_columns()
     return matrix

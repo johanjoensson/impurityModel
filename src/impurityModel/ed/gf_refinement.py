@@ -27,6 +27,8 @@ from typing import Optional
 import numpy as np
 from mpi4py import MPI
 
+from impurityModel.ed.packed_keys import PackedKeys
+
 
 @dataclass
 class ImportanceScores:
@@ -97,14 +99,6 @@ def importance_scores(matrix, seeds, zs, xs, ys=None, first_order=True, weights=
         s_ret = np.maximum(s_ret, np.where(alive, wz * ax * ay * denom[p_kslot], -np.inf))
     out.s_ret, out.s_cand = s_ret, s_cand
     return out
-
-
-def _pslots_of(matrix, keys):
-    """The P slot of each key, ``-1`` for a key that is not in K or not in P (a ``-1`` K slot would wrap to the
-    last entry of ``k_to_p_slot``)."""
-    slots = np.asarray(matrix.key_slots(keys))
-    k_to_p = matrix.k_to_p_slot()
-    return np.where(slots >= 0, k_to_p[np.maximum(slots, 0)], -1)
 
 
 # --- swap refinement of a capped unit ------------------------------------------------------------------------
@@ -365,7 +359,7 @@ def _exempt_pslots(matrix, seed_keys, seed_block, extra_keys):
     exempt = np.zeros(n_p, dtype=bool)
     for keys in (seed_keys, extra_keys):
         if len(keys):
-            pslots = _pslots_of(matrix, keys)
+            pslots = matrix.p_slots(keys)
             exempt[pslots[pslots >= 0]] = True
     flow = matrix.matvec(seed_block, rows="P", plan=matrix.exchange_plan(seed_block.shape[1], "refine_shell", rows="P"))
     weight = (np.abs(flow) ** 2).max(axis=1)
@@ -635,7 +629,7 @@ def refine_frozen_unit(
     scale_gain = float(np.abs(g_cf(first, zs, framed=False)).max())
     record["scale"], record["scale_gain"] = scale, scale_gain
     g0_hold = g_cf(first, z_hold) if z_hold else None
-    keys0 = [key for key, a in zip(matrix.p_keys(), matrix.alive()) if a]
+    keys0 = matrix.p_keys().take(matrix.alive().astype(bool))
     n_alive = int(_allreduce(comm, float(matrix.n_alive_local), MPI.SUM))
     k_max = max(1, int(spec.swap * n_alive))
     grow_only = room is not None
@@ -695,10 +689,9 @@ def refine_frozen_unit(
         keep = np.ones(matrix.n_p_local, dtype=bool)
         keep[retire] = False
         keep &= matrix.alive().astype(bool)
-        keys_prev = [key for key, a in zip(matrix.p_keys(), matrix.alive()) if a]
-        keys = [key for key, k_ in zip(matrix.p_keys(), keep) if k_] + list(admit)
-        matrix.set_p_keys(keys)
-        extra = list(admit)
+        keys_prev = matrix.p_keys().take(matrix.alive().astype(bool))
+        extra = PackedKeys.of(admit, matrix.cps)
+        matrix.set_p_keys(PackedKeys(np.concatenate((matrix.p_keys().words[keep], extra.words))))
         swapped_total += n_swap
         record["rounds"] = round_ + 1
         acc = ShiftedGalerkin(plan.accumulator_shifts, matrix.n_p_local)

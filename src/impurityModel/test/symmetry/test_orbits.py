@@ -200,7 +200,7 @@ def _cut(comm, target, weights):
     carries it, so that most members of a kept orbit have none of their own."""
     every = _keys_of(_two_electron_dets(), 1)
     basis = _basis(comm, [bytes(d.to_bytearray())[:1] for d in every])
-    orbits, mine = _orbits4(), basis.as_packed(basis.packed_keys())
+    orbits, mine = _orbits4(), basis.packed_keys()
     bits = _bits(mine, N_ORB)
     importance = np.array(weights)[(orbits.pattern(bits) == 2).sum(axis=1)] * bits[:, 0]
     kept = orbits.retain(basis, mine, importance, target)

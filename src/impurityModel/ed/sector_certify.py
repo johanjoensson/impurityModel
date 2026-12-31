@@ -15,10 +15,10 @@ from impurityModel.ed.cipsi_solver import (
 )
 from impurityModel.ed.density_matrices import occupations as state_occupations
 from impurityModel.ed.eigensolvers import Lowest, Within
-from impurityModel.ed.manybody_basis import PackedKeys
 from impurityModel.ed.ManyBodyUtils import ManyBodyState, SlaterDeterminant
 from impurityModel.ed.mpi_root import from_root
 from impurityModel.ed.orbits import _bits, _keys_of
+from impurityModel.ed.packed_keys import PackedKeys
 from impurityModel.ed.sector_truncation import _aligned_weights
 from impurityModel.ed.spin_pairs import _spin_symmetric, bath_spin_pairs, impurity_spin_pairs
 from impurityModel.ed.spin_pairs import spin_layout as resolve_spin_layout

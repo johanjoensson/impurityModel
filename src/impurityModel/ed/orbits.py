@@ -30,10 +30,10 @@ import numpy as np
 from mpi4py import MPI
 
 from impurityModel.ed import label_symmetries
-from impurityModel.ed.manybody_basis import PackedKeys
 from impurityModel.ed.ManyBodyUtils import KeyIndex, ManyBodyState
 from impurityModel.ed.mpi_comm import routed_index_lookup
 from impurityModel.ed.mpi_root import from_root
+from impurityModel.ed.packed_keys import PackedKeys
 from impurityModel.ed.spin_pairs import _spin_symmetric, bath_spin_pairs, impurity_spin_pairs
 from impurityModel.ed.spin_pairs import spin_layout as resolve_spin_layout
 from impurityModel.ed.symmetries import PARITY_TERM_TOL, conserves_sz, weighted_parts
@@ -343,7 +343,7 @@ class Orbits:
         room = int(target) - _allreduce(comm, int(present[selected].sum()))
         if room > 0:
             filler = ~selected & (total <= 0.0)
-            hashed = np.array([d.get_hash() / 2.0**64 + 2.0**-64 for d in self.representative_det(rep)], dtype=float)
+            hashed = self.representative_det(rep).hashes() / 2.0**64 + 2.0**-64
             selected = selected | _select_by_budget(hashed, present, filler, room, comm)
         # The owner of its representative says for each orbit here whether it is kept.
         kept = np.append(selected, False)  # the last one for a representative that is not found
@@ -471,7 +471,7 @@ def build_orbits(h_op, basis, *, spin_layout=None, comm=None):
     two_sz_max = 0
     if pair_array is not None:
         # The largest |2 S_z| of the seed bounds the 2 S of every multiplet the solve holds.
-        sz = _bits(basis.as_packed(basis.packed_keys()), n_orb).astype(np.int64)
+        sz = _bits(basis.packed_keys(), n_orb).astype(np.int64)
         local = int(np.max(np.abs((sz[:, pair_array[:, 1]] - sz[:, pair_array[:, 0]]).sum(axis=1)))) if len(sz) else 0
         two_sz_max = local if comm is None else int(comm.allreduce(local, op=MPI.MAX))
     orbits = Orbits(

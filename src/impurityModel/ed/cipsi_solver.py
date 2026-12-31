@@ -26,7 +26,6 @@ from impurityModel.ed.eigensolvers import (
 )
 from impurityModel.ed.manybody_basis import (
     Basis,
-    PackedKeys,
     collective_mass_cutoff,
     collective_top_k_mask,
 )
@@ -44,6 +43,7 @@ from impurityModel.ed.node_memory import (
     reset_peak_rss,
     rss_breakdown,
 )
+from impurityModel.ed.packed_keys import PackedKeys
 from impurityModel.ed.solver_trace import note as _trace_note
 from impurityModel.ed.solver_trace import timed as _trace_timed
 from impurityModel.ed.split_product import rows_reached
@@ -614,7 +614,7 @@ class CIPSISolver:
             # (measured: 118 missing members at the default slaterWeightMin on the capped cubic d-shell,
             # 0 at slaterWeightMin=0). Unsupported members carry importance 0, so they never change which
             # orbits are ranked in, only that a kept orbit is kept whole.
-            keys = PackedKeys(self.basis.packed_keys().reshape(-1, words))
+            keys = self.basis.packed_keys()
             importance = np.append(importance, 0.0)[blk.find_rows_packed(keys.flat, words)]
             kept = self.orbits.retain(self.basis, keys, importance, int(target))
         else:
@@ -732,7 +732,7 @@ class CIPSISolver:
         words = self.basis.chunks_per_state
         keys = block.packed_keys(words)
         known = KeyIndex(words)
-        known.add(self.basis.packed_keys())
+        known.add(self.basis.packed_keys().flat)
         rows = np.flatnonzero(known.find(keys) < 0)
         scores = np.zeros(len(rows))
         _raise_scores(scores, np.asarray(block), rows, e_ref, np.real(H.diagonal(block))[rows], groups)
@@ -751,7 +751,7 @@ class CIPSISolver:
         block = psi_ref if isinstance(psi_ref, ManyBodyState) else ManyBodyState.from_states(psi_ref)
         batches = _batches(groups, _STATES_AT_ONCE)
         width = max(sum(len(level) for level in batch) for batch in batches)
-        found = rows_reached(H, block.packed_keys(words), words, self._comm, width, first=basis.packed_keys())
+        found = rows_reached(H, block.packed_keys(words), words, self._comm, width, first=basis.packed_keys().flat)
         if found is None:
             return None
         index, product = found
@@ -1524,7 +1524,7 @@ class CIPSISolver:
             fresh = H_mat is not None and not reuse
             del held
             if H_mat is not None:
-                H_mat.set_p_keys(list(self.basis.local_basis))
+                H_mat.set_p_keys(self.basis.packed_keys())
                 n_local = len(self.basis.local_basis)
                 if fresh and n_local and self._frontier_fanout > 0:
                     # What the price check should have charged: the next check of this solver uses it. Rank-local,
@@ -1747,7 +1747,7 @@ class CIPSISolver:
         group = degenerate_groups(e_all, tol=_degeneracy_tol(e_all, slaterWeightMin))[0]
         if len(group) < 2:
             return psi_dense
-        hashes = np.fromiter((state.get_hash() for state in self.basis.local_basis), dtype=np.uint64)
+        hashes = self.basis.packed_keys().hashes()
         level = psi_dense[:, group]
         overlaps = level[np.asarray(self.basis.local_indices, dtype=np.intp)].conj().T @ cold_vector(hashes)[:, 0]
         if self.basis.is_distributed:
@@ -1766,7 +1766,7 @@ class CIPSISolver:
         H_mat = h_matrix if h_matrix is not None else self._build_h_matrix(H)
         # Collective, and first so that `or` never skips it: every rank reaches this solve.
         serial = self._allreduce_sum(int(getattr(H_mat, "p_nnz", lambda: H_mat.nnz)())) <= LOWEST_SERIAL_NNZ or serial
-        hashes = np.fromiter((state.get_hash() for state in self.basis.local_basis), dtype=np.uint64)
+        hashes = self.basis.packed_keys().hashes()
         warm = self._warm_columns(psi_refs, width=1)
         _trace_note("eigensolve_block_width", p=int(warm.shape[1] + 1), num_wanted=1)
         with _trace_timed("eigensolve", n=len(self.basis), window=0.0):
@@ -1791,7 +1791,7 @@ class CIPSISolver:
         """One certified window solve on the current basis; records it as ``self.eig``."""
         max_energy = float(manifold.max_energy)
         H_mat = h_matrix if h_matrix is not None else self._build_h_matrix(H)
-        hashes = np.fromiter((state.get_hash() for state in self.basis.local_basis), dtype=np.uint64)
+        hashes = self.basis.packed_keys().hashes()
         warm = self._warm_columns(psi_refs)
         tol = _eigen_tol(slaterWeightMin)
         # The degeneracy tolerance is a function of the eigenvalues, which the solve is about to find:

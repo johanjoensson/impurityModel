@@ -99,7 +99,7 @@ def _unit_groups(dets, rows_of, comm):
 
 def _grow_with(merged, groups):
     """A copy of ``merged`` holding ``groups`` as well (``merged`` itself when the copy is not needed)."""
-    trial = merged.clone(initial_basis=list(merged.local_basis))
+    trial = merged.clone()
     for group in groups:
         trial.add_states(group)
     return trial
@@ -177,7 +177,7 @@ def _orbit_reps(orbits, basis, keys, importance):
     if importance is not None:
         scores = [min(1.0, -np.log10(max(float(w), 1e-30)) / 30.0) for w in sums[:, 0]]
     else:
-        scores = [d.get_hash() / 2.0**64 for d in orbits.representative_det(reps)]
+        scores = orbits.representative_det(reps).hashes() / 2.0**64
     return reps, np.array(scores, dtype=float)
 
 

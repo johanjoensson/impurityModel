@@ -20,6 +20,7 @@ from impurityModel.ed.mpi_comm import (
     graph_alltoall_block,
     routed_index_lookup,
 )
+from impurityModel.ed.packed_keys import PackedKeys
 
 
 def collective_top_k_bounds(scores, k, comm):
@@ -237,31 +238,6 @@ def collective_mass_cutoff(scores, budget, comm):
     return lo
 
 
-class PackedKeys(Sequence):
-    """Determinants as an array, ``words[i]`` the ``uint64`` words of the ``i``-th. An object is made of one when it is
-    asked for, which is for few of the millions that a selection round looks at."""
-
-    __slots__ = ("words",)
-
-    def __init__(self, words):
-        self.words = words
-
-    def __len__(self):
-        return len(self.words)
-
-    def __getitem__(self, i):
-        return SlaterDeterminant(tuple(self.words[i].tolist()))
-
-    def take(self, rows):
-        """Those at ``rows`` (indices or a mask)."""
-        return PackedKeys(self.words[rows])
-
-    @property
-    def flat(self):
-        """The words of all of them, one determinant after another."""
-        return np.ascontiguousarray(self.words).reshape(-1)
-
-
 class _LocalBasisView:
     """A read-only sequence view of a rank's local determinants.
 
@@ -452,7 +428,8 @@ class Basis:
             assert delta_valence_occ is None
             assert delta_conduction_occ is None
             assert delta_impurity_occ is None
-            initial_basis = [self._as_determinant(state) for state in initial_basis]
+            if not isinstance(initial_basis, PackedKeys):
+                initial_basis = [self._as_determinant(state) for state in initial_basis]
         else:
             assert nominal_impurity_occ is not None
             initial_basis, _num_spin_orbitals = generate_initial_basis(
@@ -504,7 +481,7 @@ class Basis:
     def clone(self, initial_basis=None, restrictions=INHERIT, weighted_restrictions=INHERIT, verbose=None, comm=None):
         """Create a new Basis instance, optionally overriding initial_basis and restrictions.
 
-        If initial_basis is None, the new basis will start with self.local_basis.
+        If initial_basis is None, the new basis holds the same determinants.
         ``restrictions`` / ``weighted_restrictions``: :data:`INHERIT` (the default) keeps this
         basis's window; ``None`` means **unrestricted** -- the meaning every window helper
         (:func:`basis_restrictions.union_windows` and friends) gives it. ``None`` used to mean
@@ -519,13 +496,19 @@ class Basis:
             settings["weighted_restrictions"] = weighted_restrictions
         if verbose is not None:
             settings["verbose"] = verbose
-        return self._carry_cap_settings(
+        new = self._carry_cap_settings(
             Basis(
-                initial_basis=initial_basis if initial_basis is not None else list(self.local_basis),
+                initial_basis=initial_basis if initial_basis is not None else [],
                 comm=comm if comm is not None else self.comm,
                 **settings,
             )
         )
+        if initial_basis is None and (comm is None or comm is self.comm):  # each is with its owner already
+            new._keys = self._keys.copy()
+            new._refresh_partition()
+        elif initial_basis is None:
+            new.add_states(self.packed_keys())
+        return new
 
     def settings(self):
         """The constructor arguments of this basis except its determinants and its communicator."""
@@ -606,8 +589,8 @@ class Basis:
         return (self.n_bytes + 7) // 8
 
     def packed_keys(self):
-        """This rank's determinants in order, packed back to back (a copy)."""
-        return self._keys.packed_keys(self.chunks_per_state)
+        """This rank's determinants in order (a copy)."""
+        return self.as_packed(self._keys.packed_keys(self.chunks_per_state))
 
     def as_packed(self, flat):
         """Determinants packed back to back as :class:`PackedKeys`."""

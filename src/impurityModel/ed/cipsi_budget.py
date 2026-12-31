@@ -241,8 +241,7 @@ class CapRefiner:
 
     Under a binding cap each cycle drops the least important determinants and admits the best candidates;
     the energy can ping-pong, so the best basis (and its eigenvectors) is snapshotted and restored when the
-    last cycle left a worse one. The snapshot is the packed key array (9.8 B/determinant, against 80 for a
-    list of determinants), since it is retained across every later cycle alongside the live basis.
+    last cycle left a worse one. The snapshot is packed, since it is held through every later cycle beside the basis.
     """
 
     def __init__(self, e_tol, max_cycles, patience=2):
@@ -267,10 +266,7 @@ class CapRefiner:
         if self.best_e0 is None or e0 < self.best_e0:
             self._snapshot_this_cycle = True
             self.best_e0 = e0
-            keys = np.empty((len(basis.local_basis), basis.n_bytes), dtype=np.uint8)
-            for row, state in enumerate(basis.local_basis):
-                keys[row] = np.frombuffer(bytes(state.to_bytearray()[: basis.n_bytes]), dtype=np.uint8)
-            self._keys, self._psis, self._e_ref = keys, psi_refs, e_ref
+            self._keys, self._psis, self._e_ref = basis.packed_keys(), psi_refs, e_ref
             self._cap_bound = bool(cap_bound)
         self._no_improve = 0 if improved else self._no_improve + 1
         return self._no_improve >= self.patience or cycles >= self.max_cycles
@@ -293,7 +289,7 @@ class CapRefiner:
         if self._keys is None or not e0 > self.best_e0:
             return None
         basis.clear()
-        basis.add_states(self._keys[row].tobytes() for row in range(self._keys.shape[0]))
+        basis.add_states(self._keys)
         psis = self._psis
         psi_refs = basis.redistribute_block(
             psis if isinstance(psis, ManyBodyState) else ManyBodyState.from_states(list(psis))

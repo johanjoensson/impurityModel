@@ -138,7 +138,7 @@ def test_new_rows_take_the_next_slots_and_no_older_slot_moves(comm):
         fresh = sorted(set(_owned(part, comm)) - set(known))
         reached = {k for d in part for k in applyOp(op, ManyBodyState({d: 1.0}), cutoff=0).keys()}
         mat.grow(_owned(part, comm))
-        now = mat.keys_of(np.arange(mat.n_k_local))
+        now = list(mat.keys_of(np.arange(mat.n_k_local)))
         n = len(known) + len(fresh)
         assert now[:n] == known + fresh
         assert sorted(now[n:]) == sorted(set(_owned(sorted(reached), comm)) - set(now[:n]))
@@ -318,6 +318,40 @@ def test_sorting_the_p_slots_numbers_them_in_key_order_before_the_columns_are_bu
     assert [_key(k) for k in ref.p_keys()] == keys
     X = _x_of(mat.p_keys())
     np.testing.assert_allclose(mat.matvec(X, rows="P"), ref.matvec(X, rows="P"), atol=1e-12)
+
+
+@pytest.mark.parametrize("comm", COMMS)
+def test_a_block_follows_its_determinants_onto_the_matrix(comm):
+    """``p_slots`` and the seed block of a recurrence: rows in any order land on the slot of their determinant, the rows
+    of the others are zero, and a determinant that has left the matrix is left out."""
+    from impurityModel.ed.gf_recurrence import _seed_block_on_final_slots
+
+    op = _operator()
+    mine = _owned(_admitted(120), comm)
+    seeds, later = mine[::3], [det for i, det in enumerate(mine) if i % 3]
+    block = _x_of(seeds)
+    mat = _matrix(op, comm, seeds)
+    mat.grow(later)
+    placed = _seed_block_on_final_slots(mat, seeds, block)
+    want = {_key(det): row for det, row in zip(seeds, block)}
+    for slot, det in enumerate(mat.p_keys()):
+        np.testing.assert_array_equal(placed[slot], want.get(_key(det), np.zeros(WIDTH)))
+    mat.set_p_keys(sorted(later + seeds[2:]))
+    slots = mat.p_slots(seeds)
+    assert (slots[:2] == -1).all() and (slots[2:] >= 0).all()
+    placed = _seed_block_on_final_slots(mat, seeds, block)
+    np.testing.assert_array_equal(placed[slots[2:]], block[2:])
+    assert np.count_nonzero(np.abs(placed).sum(axis=1)) == len(seeds[2:])
+
+
+@pytest.mark.mpi
+@pytest.mark.skipif(MPI.COMM_WORLD.size == 1, reason="one rank owns every determinant")
+def test_a_determinant_of_another_rank_is_refused():
+    comm = MPI.COMM_WORLD
+    mat = _matrix(_operator(), comm, [])
+    others = [det for det in _admitted(60) if det.routing_hash() % comm.size != comm.rank]
+    with pytest.raises(ValueError, match="the rank owns"):
+        mat.admit_keys(others)
 
 
 def _each_segment_cache_entry_is_its_own_owner_set(mat):

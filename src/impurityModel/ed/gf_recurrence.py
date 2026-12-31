@@ -114,8 +114,7 @@ class DiscoveredSupport:
 
     def retained_keys(self):
         """This rank's admitted determinants (sorted by P slot); diagnostics and tests only."""
-        alive = self.matrix.alive()
-        return [k for k, a in zip(self.matrix.p_keys(), alive) if a]
+        return list(self.matrix.p_keys().take(self.matrix.alive().astype(bool)))
 
     @property
     def retained_mask(self):
@@ -672,8 +671,7 @@ class _ApplyEngine:
             new = matrix.admit_keys([applied.key_at(int(i)) for i in ids])
             w_new = np.zeros((matrix.n_p_local, x.shape[1]), dtype=complex)
             w_new[: w_p.shape[0]] = w_p
-            new_keys = matrix.keys_of(matrix.p_to_k_slot()[new])
-            rows = applied.find_rows(new_keys)
+            rows = applied.find_rows_packed(matrix.keys_of(matrix.p_to_k_slot()[new]).flat, matrix.cps)
             w_new[new] = amps[rows]
             w_p = w_new
         return w_p
@@ -1035,30 +1033,20 @@ def start_discovered(
     )
     decisions = SupportDecisions(comm, cap, int(basis.size), memory=basis.memory_limit)
     support = DiscoveredSupport(matrix, decisions, eta=eta, first_shell_tol=first_shell_tol, pt2=pt2)
-    local = list(basis.local_basis)
+    seeds = basis.packed_keys()
     if mode == "discovered":
-        matrix.grow(local)
+        matrix.grow(seeds)
     else:
-        matrix.admit_keys(local)
-    p_keys = matrix.p_keys()
-    where = basis._keys.find_rows(p_keys)  # local positions of the P-slot keys in basis order
-    q0 = np.ascontiguousarray(np.asarray(psi_dense_local, dtype=complex)[where])
-    return matrix, support, q0
+        matrix.admit_keys(seeds)
+    return matrix, support, _seed_block_on_final_slots(matrix, seeds, np.asarray(psi_dense_local, dtype=complex))
 
 
 def _seed_block_on_final_slots(matrix, seed_keys, q0):
-    """The seed block ``q0`` (rows in the order of ``seed_keys``) on the matrix's final P slots, zero on the rows the
-    growth added. The slots only grew when nothing renumbered them (the keys of the first rows are still the
-    seeds'), else the rows follow their determinants."""
-    final = matrix.p_keys()
-    if final[: len(seed_keys)] == seed_keys:
-        return _pad_rows(q0, len(final))
-    where = {bytes(k.to_bytearray()): i for i, k in enumerate(seed_keys)}
-    out = np.zeros((len(final), q0.shape[1]), dtype=complex)
-    for slot, key in enumerate(final):
-        i = where.get(bytes(key.to_bytearray()))
-        if i is not None:
-            out[slot] = q0[i]
+    """The seed block ``q0`` (rows in the order of ``seed_keys``) on the matrix's P slots, zero on the rows the
+    growth added."""
+    out = np.zeros((matrix.n_p_local, q0.shape[1]), dtype=complex)
+    slots = matrix.p_slots(seed_keys)
+    out[slots[slots >= 0]] = q0[slots >= 0]
     return out
 
 

@@ -240,7 +240,7 @@ class RestartFolder:
             with open(self._rank_file(self.token, self.rank), "wb") as f:
                 for member in gs.members:
                     words = member.basis.chunks_per_state
-                    np.save(f, member.basis.packed_keys())
+                    np.save(f, member.basis.packed_keys().flat)
                     for state in member.states:
                         np.save(f, state.packed_keys(words))
                         np.save(f, np.asarray(state))

@@ -387,7 +387,7 @@ def test_the_columns_come_when_something_needs_them(comm, ask, monkeypatch):
 @pytest.mark.parametrize("words, limits", [(1, None), (2, LIMITS)], ids=["free", "limited"])
 def test_the_end_of_the_growth_builds_the_columns_within_the_basis(comm, words, limits, monkeypatch):
     stored, bare = _pair(comm, (40, 150), monkeypatch, words, limits)
-    order = bare.p_keys()
+    order = list(bare.p_keys())
     looked_up = []
     real = DistributedSparseMatrix._gather_tables
     monkeypatch.setattr(
@@ -396,7 +396,7 @@ def test_the_end_of_the_growth_builds_the_columns_within_the_basis(comm, words, 
     assert stored.drop_frontier() and bare.drop_frontier()
     assert not any(looked_up), "no table as long as all of K on every rank"
     assert not bare.columns_pending and bare._buffers.nbytes == 0
-    assert bare.p_keys() == order and bare.n_k_local == bare.n_p_local
+    assert list(bare.p_keys()) == order and bare.n_k_local == bare.n_p_local
     assert bare.nnz == stored.nnz > 0 or bare.n_p_local == 0
     for rows in ("P", "all"):
         _same_rows(stored, bare, lambda m, x, rows=rows: m.matvec(x, rows=rows))

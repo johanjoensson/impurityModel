@@ -48,13 +48,13 @@ from impurityModel.ed import config
 from impurityModel.ed.ManyBodyUtils import (
     KeyIndex,
     ManyBodyState,
-    SlaterDeterminant,
     SplitPlan,
     applyOp,
-    pack_determinants_ordered_cy,
+    packed_owners,
 )
 from impurityModel.ed.mpi_comm import MatvecExchangePlan, agreed_block_width, routed_index_lookup
 from impurityModel.ed.node_shared import NodeSharedVector
+from impurityModel.ed.packed_keys import PackedKeys
 from impurityModel.ed.solver_trace import note as _trace_note
 from impurityModel.ed.SparseScatter import gather_discovered, scatter_discovered, split_discovered
 from impurityModel.ed.split_product import Buffers, split_product
@@ -297,9 +297,15 @@ class DistributedSparseMatrix:
     def key_slots(self, keys):
         """K slot of each local ``key`` (this rank owns them all), ``-1`` for one not in K. Not collective."""
         self._need_keys("key_slots")
-        keys = list(keys)
-        packed = pack_determinants_ordered_cy(keys, np.arange(len(keys), dtype=np.int64), self.cps)
-        return self._index.find(packed)
+        return self._index.find(PackedKeys.of(keys, self.cps).flat)
+
+    def p_slots(self, keys):
+        """P slot of each local ``key``, ``-1`` for one not in P. Not collective."""
+        kslots = self.key_slots(keys)
+        found = kslots >= 0
+        out = np.full(len(kslots), -1, dtype=np.int64)
+        out[found] = self._k_pslot[kslots[found]]
+        return out
 
     def slots_of(self, state):
         """K slot of each determinant of the :class:`ManyBodyState` ``state``, ``-1`` for one not in K. Rank-local."""
@@ -311,10 +317,9 @@ class DistributedSparseMatrix:
         return self._index.take(np.ascontiguousarray(kslots, dtype=np.int64))
 
     def keys_of(self, kslots):
-        """The determinants at K slots ``kslots``."""
+        """The determinants at K slots ``kslots`` (:class:`~impurityModel.ed.packed_keys.PackedKeys`)."""
         self._need_keys("keys_of")
-        packed = self._packed_keys(kslots).reshape(-1, max(self.cps, 1))
-        return [SlaterDeterminant(tuple(words)) for words in packed.tolist()]
+        return PackedKeys(self._packed_keys(kslots).reshape(-1, max(self.cps, 1)))
 
     def sorted_k(self):
         """``(keys, slots)``: the determinants of ``K`` in key order, as a :class:`ManyBodyState` without columns, and
@@ -355,13 +360,13 @@ class DistributedSparseMatrix:
     def _new_kslots(self, keys):
         """The K slots of the determinants of ``keys`` that are not in ``P``, in ascending key order. One that is new
         to ``K`` is registered there."""
-        keys = list(keys)
-        for key in keys:
-            if self.size > 1 and key.routing_hash() % self.size != self.rank:
-                raise ValueError("this takes determinants the rank owns")
-        if not keys:
+        flat = PackedKeys.of(keys, self.cps).flat
+        if self.size > 1 and np.any(packed_owners(flat, self.cps, self.size) != self.rank):
+            raise ValueError("this takes determinants the rank owns")
+        if not len(flat):
             return np.zeros(0, dtype=np.int64)
-        kslots = self._slots_of_packed(ManyBodyState.from_keys(keys).packed_keys(self.cps))
+        in_order, _rows = ManyBodyState.from_packed_keys(flat, self.cps)
+        kslots = self._slots_of_packed(in_order.packed_keys(self.cps))
         return kslots[self._k_pslot[kslots] < 0]
 
     def _images(self, kslots):
@@ -524,12 +529,9 @@ class DistributedSparseMatrix:
         column built earlier keeps the rows of keys admitted later. **Collective**: every rank calls it, each with
         its own keys. Returns ``(added, dropped)`` counts on this rank."""
         self._need_keys("set_p_keys")
-        keys = list(keys)
-        kslots = self.key_slots(keys)
-        pslots = np.full(len(keys), -1, dtype=np.int64)
-        known = kslots >= 0
-        pslots[known] = self._k_pslot[kslots[known]]
-        new = [key for key, pslot in zip(keys, pslots) if pslot < 0]
+        keys = PackedKeys.of(keys, self.cps)
+        pslots = self.p_slots(keys)
+        new = keys.take(pslots < 0)
         keep = np.zeros(self.n_p_local, dtype=bool)
         keep[pslots[pslots >= 0]] = True
         gone = np.flatnonzero(self.alive() & ~keep)

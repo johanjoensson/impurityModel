@@ -14,9 +14,9 @@ from mpi4py import MPI
 
 from impurityModel.ed import cipsi_solver, split_product
 from impurityModel.ed.cipsi_solver import CIPSISolver
-from impurityModel.ed.manybody_basis import PackedKeys
 from impurityModel.ed.ManyBodyUtils import ManyBodyState, SlaterDeterminant
 from impurityModel.ed.orbits import Orbits, _bits
+from impurityModel.ed.packed_keys import PackedKeys
 from impurityModel.test.basis.test_discovered_matrix import _admitted
 from impurityModel.test.basis.test_sparse_matrix_build import _basis, _operator
 from impurityModel.test.support.comms import COMMS

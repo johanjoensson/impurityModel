@@ -118,7 +118,7 @@ def test_one_capped_cycle_below_the_asked_accuracy_ends_the_refinement():
     """UO2, 2026-12: at a constant 229k determinants two more cycles moved the energy by under 1e-7, 20 s each."""
     from impurityModel.ed.cipsi_budget import CapRefiner
 
-    basis = SimpleNamespace(local_basis=[], n_bytes=1)
+    basis = SimpleNamespace(packed_keys=lambda: None)
     churn = [-12.10540, -12.105399911, -12.105400005, -12.105400010]  # at the cap: +8.9e-8, then -9e-8 steps
     fine = CapRefiner(e_tol=1e-8, max_cycles=10)
     settled = CapRefiner(e_tol=1e-5, max_cycles=10, patience=1)

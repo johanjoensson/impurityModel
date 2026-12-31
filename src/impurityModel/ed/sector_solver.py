@@ -408,7 +408,7 @@ def _thermal_union(merged, plan, kept, importance, orbits, cap, max_two_sz, n_or
     if orbits is not None:
         # Whole symmetry orbits instead of classes plus ladder rows: the seed is closed first, so the union
         # (and any cut of it) is made of whole orbits. A mirror is the same orbits as its source.
-        seed_reps = _orbit_reps(orbits, merged, ManyBodyState.from_keys(list(merged.local_basis)), None)
+        seed_reps = _orbit_reps(orbits, merged, merged._keys, None)
         merged, _ = _add_orbits_within_cap(merged, [seed_reps], orbits, None, truncate=False)
         level_sources = [i for i in level if kept.derived[i] is None]
         units = [
@@ -505,7 +505,7 @@ def _label_blocks(plan, kept, basis, orbits, parities, n_orb):
         for i, w in enumerate(kept.in_window):
             if w:
                 probe.extend(list(kept[i].keys())[:64])
-        probe.extend(list(basis.local_basis)[:64])
+        probe.extend(basis.local_basis[:64])
         if probe:
             patterns = np.unique(orbits.pattern(_bits(probe, n_orb)), axis=0)
             saved, orbits.det_filter = orbits.det_filter, None
@@ -602,10 +602,9 @@ def _solve_window_per_label(
         two_szs = {n[0] for n in lab}
         if len(two_szs) == 1 and None not in two_szs:
             restrictions = _label_window(basis, _plan_sz_weights(plan), next(iter(two_szs)))
+        own = basis.packed_keys()
         seed = basis.clone(
-            initial_basis=[
-                d for d, nd in zip(basis.local_basis, node_of(_bits(basis.local_basis, n_orb))) if nd in lab
-            ],
+            initial_basis=own.take([nd in lab for nd in node_of(_bits(own, n_orb))]),
             weighted_restrictions=restrictions,
         )
         orbits_l = None
@@ -638,7 +637,7 @@ def _solve_window_per_label(
         references.append(int((solver_l.last_selection or {}).get("n_references", 0)))
         energies.append(es_l)
         states.extend(psis_l.to_states())
-        key_sets.append(list(union_l.local_basis))
+        key_sets.append(union_l.packed_keys())
         if verbose and (comm is None or comm.rank == 0):
             print(f"  thermal window, block {lab}: {union_l.size:,} determinants, {len(es_l)} state(s)", flush=True)
         del solver_l, union_l, psis_l, seed, sub
@@ -646,7 +645,7 @@ def _solve_window_per_label(
     order = np.argsort(es_all, kind="stable")
     keep = _energy_cut_indices(es_all, window, max(_degeneracy_tol(es_all, slater_weight_min), group_tol or 0.0))
     keep = sorted(keep, key=lambda j: (es_all[j], j))
-    merged = basis.clone(initial_basis=list(basis.local_basis))
+    merged = basis.clone()
     for keys in key_sets:
         merged.add_states(keys)
     del order, key_sets
@@ -781,7 +780,7 @@ def solve_certified(
     with measured_phase("thermal window", comm, verbose=verbose_memory) as phase:
         importance = _importance(psis)
         merged, union_cut, cut = _thermal_union(
-            basis.clone(initial_basis=list(basis.local_basis)),
+            basis.clone(),
             plan,
             kept,
             importance,

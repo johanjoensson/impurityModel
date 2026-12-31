@@ -1183,11 +1183,17 @@ def test_an_uncertified_ground_state_sector_is_announced_once_at_every_verbosity
 def test_a_cubic_d6_level_split_across_labels_stays_whole_under_a_cap_below_the_thermal_union(monkeypatch, cap):
     """Real-cubic d6 has a 15-fold level whose members live in different hard labels, which no orbit of the
     detected group ties. One common cut of the thermal union (994 determinants) kept 10 of the 15 (the FeO
-    shape); solving the window per label block, each under the full cap, keeps all of them degenerate."""
+    shape); solving the window per label block, each under the full cap, keeps all of them degenerate. A block
+    starts from the determinants of the seed that are its own."""
+    from impurityModel.ed import sector_solver
     from impurityModel.ed.eigensolvers import Within
     from impurityModel.ed.groundstate import solve_sector
     from impurityModel.test.support.cubic_d_shell import cubic_d_shell
 
+    seeds, union = [], sector_solver._thermal_union
+    monkeypatch.setattr(
+        sector_solver, "_thermal_union", lambda seed, *a: seeds.append(set(seed.local_basis)) or union(seed, *a)
+    )
     _h, h_op, imp, baths = cubic_d_shell(n_bath_sets=1, real_cubic=True)
     result = solve_sector(
         h_op,
@@ -1205,6 +1211,9 @@ def test_a_cubic_d6_level_split_across_labels_stays_whole_under_a_cap_below_the_
         e_pt2_tol=1e-8,
         truncation_threshold=cap,
     )
+    whole, *blocks = seeds
+    assert len(blocks) >= 2 and all(block < whole for block in blocks)
+    assert len(set().union(*blocks)) == sum(map(len, blocks))
     check = result.solver.manifold_check
     assert check["found"] == check["expected"] == 15, check
     es = np.sort(np.real(result.es))
