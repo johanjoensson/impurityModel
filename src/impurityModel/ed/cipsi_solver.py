@@ -11,7 +11,7 @@ from impurityModel.ed.basis_transcription import (
     build_state,
     iter_local_operator_images,
 )
-from impurityModel.ed.cipsi_budget import CapRefiner, MemoryGuard
+from impurityModel.ed.cipsi_budget import CapRefiner, MemoryGuard, window_cap
 from impurityModel.ed.degeneracy import absorb_degenerate_tail, degenerate_groups
 from impurityModel.ed.DistributedSparseMatrix import DistributedSparseMatrix
 from impurityModel.ed.eigensolvers import (
@@ -406,6 +406,15 @@ def _kernel_verbose(basis):
     ``debug`` flag (library use) turns them back on. Print only: the kernels never gate a collective on it.
     """
     return bool(basis.verbose) and bool(getattr(basis, "debug", False))
+
+
+class WindowNeedsMoreMemory(Exception):
+    """A window solve found more states than there is memory to solve for on this basis; ``eig`` is what it had by then.
+    Every rank raises it."""
+
+    def __init__(self, eig):
+        super().__init__(f"the thermal window holds more than the {eig.n_in} states there was memory for")
+        self.eig = eig
 
 
 class CIPSISolver:
@@ -995,13 +1004,23 @@ class CIPSISolver:
         _heartbeat = Heartbeat()
         while True:
             cycle_start = guard.start_cycle()
-            e_ref, psi_refs = self.get_eigenvectors(
-                H,
-                manifold,
-                dense_cutoff=dense_cutoff,
-                slaterWeightMin=slaterWeightMin,
-                psi_refs=psi_refs,
-            )
+            too_wide = None
+            try:
+                e_ref, psi_refs = self.get_eigenvectors(
+                    H,
+                    manifold,
+                    dense_cutoff=dense_cutoff,
+                    slaterWeightMin=slaterWeightMin,
+                    psi_refs=psi_refs,
+                )
+            except WindowNeedsMoreMemory as error:  # on every rank
+                too_wide = error.eig
+            if too_wide is not None:
+                self._cut_basis_for_window(too_wide, slaterWeightMin)
+                too_wide = None
+                refiner.forget()
+                residual_current = False
+                continue
             if len(e_ref) == 0:
                 break
             guard.solved(self._krylov_held)
@@ -1041,7 +1060,9 @@ class CIPSISolver:
             states_to_come, vectors_to_come = 1, self._krylov_held
             if not lowest:
                 states_to_come = self._window_request()
-                vectors_to_come = gs_krylov_bytes(old_size, self._n_local_mean, self.n_random, states_to_come)
+                vectors_to_come = gs_krylov_bytes(
+                    old_size, self._n_local_mean, self.n_random, states_to_come, fewest=True
+                )
             with _trace_timed("cipsi_selection", cycle=cycle) as _sel_event:
                 new_Dj = self.determine_new_Dj(
                     e_ref,
@@ -1188,6 +1209,19 @@ class CIPSISolver:
 
         if self.basis.verbose and (self.basis.comm is None or self.basis.comm.rank == 0):
             print(f"After expansion, the basis contains {self.basis.size} elements.", flush=True)
+
+    def _cut_basis_for_window(self, eig, slaterWeightMin):
+        """Drop determinants until a window solve fits the memory. ``eig`` is what the one that did not has found: not
+        converged, but good enough to say which determinants matter least."""
+        found = max(1, len(eig.e))
+        cap = self._guard.cut_for_window(self._n_local_mean, self.n_random, found)
+        states = build_state(self.basis, eig.vecs.T, slaterWeightMin=slaterWeightMin)
+        eig.vecs = None
+        self._h_matrix = None  # of a basis that is gone; what it takes is needed now
+        self._guard.note_truncation()
+        self._window_sizes = []
+        self._expected_states = found
+        self.truncate(states, eig.e, target=cap, slaterWeightMin=slaterWeightMin)
 
     def _refuse_admission(self):
         """The last round's admission does not take place after all: correct its record, and return the importance of
@@ -1434,6 +1468,10 @@ class CIPSISolver:
         self._window_sizes = []
         self.n_random = max(_MIN_RANDOM_COLUMNS, int(copies) + 1)
 
+    def cap_for_window(self, memory, prices, blocks=0):
+        """:func:`~impurityModel.ed.cipsi_budget.window_cap` for the window this solver is prepared for."""
+        return window_cap(self.basis, memory, prices, self._window_request(), self.n_random - 1, blocks)
+
     def _window_request(self):
         """How many states the next window solve retains at first (:func:`_manifold_request`)."""
         if not self._window_sizes:
@@ -1665,7 +1703,9 @@ class CIPSISolver:
         # use the previous result's scale when there is one, else the floor, and re-derive from the
         # converged energies below.
         deg_tol = _degeneracy_tol(self._last_energies, slaterWeightMin)
-        _trace_note("eigensolve_block_width", p=int(self.n_random), num_wanted=int(num_wanted))
+        # Outside an expansion a solve is of a basis that an expansion has solved before.
+        room_for = None if self._guard is None else self._guard.columns_for_solve(self._n_local_mean, self.n_random)
+        _trace_note("eigensolve_block_width", p=int(self.n_random), num_wanted=int(num_wanted), max_columns=room_for)
         with _trace_timed("eigensolve", n=len(self.basis), window=float(max_energy)):
             eig = solve_window(
                 H_mat,
@@ -1677,9 +1717,12 @@ class CIPSISolver:
                 num_wanted=num_wanted,
                 n_global=len(self.basis),
                 n_random=self.n_random,
+                max_columns=room_for,
                 max_restarts=100,
                 verbose=_kernel_verbose(self.basis),
             )
+        if eig.status == "ceiling":
+            raise WindowNeedsMoreMemory(eig)
         eig.generation = self.basis.generation
         eig.manifold = Within(max_energy)
         self.eig = eig

@@ -98,13 +98,14 @@ def test_the_window_solve_skips_the_class_expansions_with_a_certificate(monkeypa
         comm = None
         truncation_threshold = np.inf
         num_spin_orbitals = 6
+        size = 0
         local_basis = ()
 
         def clone(self, **_):
             return self
 
     plan = type("P", (), {"labels": {b"\x00": (0, (0,))}, "su2": False})()
-    verdict = type("V", (), {"stopped_early": False, "energy": -1.0, "residual_pt2": 0.0})()
+    verdict = type("V", (), {"stopped_early": False, "energy": -1.0, "residual_pt2": 0.0, "levels": (-1.0,)})()
     cert = WindowCertificate(verdicts=[verdict], kept=[], window=1.0)
     from impurityModel.ed.eigensolvers import Within
 

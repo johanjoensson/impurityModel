@@ -23,7 +23,12 @@ from impurityModel.ed.average import energy_cut
 from impurityModel.ed.BlockLanczosCore import block_inner, block_normalize
 from impurityModel.ed.degeneracy import degenerate_groups
 from impurityModel.ed.DistributedSparseMatrix import DistributedSparseMatrix
-from impurityModel.ed.memory_estimate import LOWEST_KRYLOV_BLOCKS, gs_krylov_blocks
+from impurityModel.ed.memory_estimate import (
+    LOWEST_KRYLOV_BLOCKS,
+    fewest_krylov_blocks,
+    gs_krylov_blocks,
+    most_retained_blocks,
+)
 from impurityModel.ed.mpi_root import on_root
 from impurityModel.ed.trlm import STATUS_CONVERGED, Window, _deflate, trlm
 
@@ -346,7 +351,7 @@ def solve_window(
     num_wanted,
     n_global,
     n_random=4,
-    max_keep=None,
+    max_columns=None,
     max_restarts=100,
     verbose=False,
 ):
@@ -388,8 +393,9 @@ def solve_window(
     n_random : int
         Generic columns ``R`` in the start block: one more than the copies of the widest level, for a
         solve without a fallback.
-    max_keep : int, optional
-        Ceiling on retained vectors; reaching it returns ``certified=False``.
+    max_columns : int, optional
+        The most Krylov vectors there is memory for. A solve that cannot do with them ends uncertified with status
+        ``"ceiling"``, and what it has found so far. The smallest solve there is, of five blocks, is always tried.
 
     Returns
     -------
@@ -398,7 +404,7 @@ def solve_window(
     """
     mpi = comm is not None and getattr(comm, "size", 1) > 1
 
-    def run(psi0, wanted, locked=None, window=None):
+    def run(psi0, wanted, locked=None, window=None, max_columns=None):
         # The room is the complement of the locked set: sizing on the whole space over-asks a fallback.
         room = n_global - (0 if locked is None else locked.shape[1])
         return trlm(
@@ -412,8 +418,10 @@ def solve_window(
             verbose=verbose,
             locked=locked,
             window=window or Window(max_energy, deg_tol),
-            max_keep=max_keep,
+            max_columns=max_columns,
         )
+
+    fewest = fewest_krylov_blocks(1) + 1  # with the residual block
 
     start = [cold_vector(hashes)]
     if n_random > 1:
@@ -421,7 +429,11 @@ def solve_window(
     q0, _ = block_normalize(np.ascontiguousarray(np.hstack(start)), mpi, comm, 0.0)
     generic = q0.shape[1]  # fewer than asked for in a space that has no more dimensions
     wanted = max(1, min(int(num_wanted), n_global - 1))
-    res = run(q0, wanted)
+    if max_columns is not None:
+        max_columns = max(max_columns, fewest * generic)
+        # What the solve retains at first is what can be retained; if the window holds more, it says so.
+        wanted = min(wanted, generic * most_retained_blocks(max_columns // generic - 1))
+    res = run(q0, wanted, max_columns=max_columns)
     e, vecs, n_in = res.eigvals, res.eigvecs, res.n_in
     certified = res.status in STATUS_CONVERGED
     status, columns = res.status, res.columns
@@ -454,8 +466,12 @@ def solve_window(
         if rank_c == 0:
             saturated = []  # the complement is exhausted: nothing left to miss
             break
+        left = None if max_columns is None else max_columns - vecs.shape[1]
+        if left is not None and left < fewest * r_new:
+            certified, status = False, "ceiling"
+            break
         try:
-            res2 = run(fresh, r_new, locked=locked, window=win)
+            res2 = run(fresh, r_new, locked=locked, window=win, max_columns=left)
         except ValueError:
             # trlm raises on replicated data only (a breakdown of the TSQR factor, or a depth it cannot use),
             # so every rank takes this branch together. Either way the complement was not searched.

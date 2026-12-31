@@ -39,6 +39,7 @@ from impurityModel.ed.BlockLanczosCore import (
 )
 from impurityModel.ed.degeneracy import absorb_degenerate_tail
 from impurityModel.ed.DistributedSparseMatrix import DistributedSparseMatrix
+from impurityModel.ed.memory_estimate import fewest_krylov_blocks, most_retained_blocks
 from impurityModel.ed.solver_trace import note as _trace_note
 from impurityModel.ed.solver_trace import timed as _trace_timed
 
@@ -219,6 +220,10 @@ class Window:
         return n_in, (max(edge, float(theta[n_in - 1])) if n_in else edge)
 
 
+#: A Ritz value counts as an eigenvalue in the window when its residual is below this part of the window's width.
+_CERTAIN = 0.1
+
+
 class TRLMResult(NamedTuple):
     """``eigvals`` ascending, ``eigvecs`` ``(n_local, len(eigvals))``, exit ``status``, and ``n_in``.
 
@@ -388,7 +393,7 @@ def trlm(
     num_converge=None,
     locked=None,
     window=None,
-    max_keep=None,
+    max_columns=None,
 ):
     """Thick-restart block Lanczos for the lowest eigenpairs of ``h_op``.
 
@@ -419,9 +424,10 @@ def trlm(
         Orthonormal columns; the solve is restricted to their orthogonal complement.
     window : Window, optional
         Window mode, see the module docstring.
-    max_keep : int, optional
-        Window mode: ceiling on retained vectors. Reaching it ends the solve with status
-        ``"ceiling"`` -- the window is then *not* certified whole.
+    max_columns : int, optional
+        Window mode: the most Krylov vectors there is memory for. The depth is cut to that. When the window holds more
+        states than such a depth can retain (:func:`~impurityModel.ed.memory_estimate.fewest_krylov_blocks`), or the
+        solve does not converge at it, the status is ``"ceiling"`` -- the window is then *not* certified whole.
 
     Returns
     -------
@@ -447,6 +453,15 @@ def trlm(
     if m <= k_blocks:
         raise ValueError("max_subspace_blocks must be strictly greater than ceil(num_wanted / p).")
     spare = max(1, m - 2 * k_blocks)
+
+    def depth(k, at_least):
+        """``(blocks, blocks wanted)`` of a sweep that retains ``k`` blocks; the first is what fits ``max_columns``."""
+        wanted = max(at_least, 2 * k + spare)
+        return (wanted if max_columns is None else min(wanted, max_columns // p - 1)), wanted
+
+    if window is not None:
+        m = max(k_blocks + 1, depth(k_blocks, m)[0])
+    short = m < max_subspace_blocks
     n_converge = num_wanted if num_converge is None else max(1, min(int(num_converge), num_wanted))
 
     # --- Initial sweep ---------------------------------------------------
@@ -540,12 +555,21 @@ def trlm(
             want = n_in + 1 + p
             if want > nkeep:
                 new_blocks = int(np.ceil(want / p))
-                if max_keep is not None and new_blocks * p > max_keep:
-                    status = "ceiling"
-                    break
-                k_blocks, nkeep = new_blocks, new_blocks * p
-                m = max(m, 2 * k_blocks + spare)
-                monitor = StagnationMonitor()
+                deeper, unlimited = depth(new_blocks, m)
+                if deeper < min(unlimited, fewest_krylov_blocks(new_blocks)):
+                    # As many Ritz values as that would not fit, but early on there may be more of them in the window
+                    # than eigenvalues. Each has an eigenvalue within its residual: those that are certain count.
+                    new_blocks = max(k_blocks, most_retained_blocks(deeper))
+                    certain = int(np.count_nonzero(res[:n_in] < _CERTAIN * window.max_energy))
+                    if mpi:
+                        (certain,) = _root_bcast(comm, "certain", (restart, D), (certain,))
+                    if certain + 1 > new_blocks * p:
+                        status = "ceiling"
+                        break
+                if new_blocks > k_blocks:
+                    k_blocks, nkeep = new_blocks, new_blocks * p
+                    monitor = StagnationMonitor()
+                m, short = deeper, deeper < unlimited
 
         keep = np.argsort(theta)[:nkeep]
         k_ret = len(keep)  # less than nkeep when the whole subspace is
@@ -625,6 +649,8 @@ def trlm(
                 q_m = q_next
                 p_resid = w_next
 
+    if short and status not in STATUS_CONVERGED:
+        status = "ceiling"
     vals, vecs, n_in = _extract(T_full, store, int(sum(cur_widths)), num_wanted, comm, window)
     if verbose and rank0:
         print(f"[TRLM] Final eigvals:\n{vals}", flush=True)

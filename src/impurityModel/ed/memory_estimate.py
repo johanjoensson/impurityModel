@@ -319,6 +319,28 @@ def gs_krylov_blocks(n_dets, block_width, num_wanted):
     return max(k + 1, min(2 * k + 8, max(2, n_dets // p - 1)))
 
 
+def fewest_krylov_blocks(k_blocks):
+    """The least depth, in blocks, at which a window solve that retains ``k_blocks`` blocks is tried.
+
+    What a solve is cut to when the memory has no room for the depth of :func:`gs_krylov_blocks`. On matrices of NiO and
+    SrMnO3 with 4 to 122 states in the window it takes 30 to 47% fewer vectors and 3 to 60% more products with the
+    matrix; with less, some of the solves stagnated.
+    """
+    return ceil(1.5 * k_blocks) + 2
+
+
+def most_retained_blocks(blocks):
+    """The most blocks a window solve of a depth of ``blocks`` can retain (:func:`fewest_krylov_blocks`), at least 1."""
+    return max(1, 2 * (blocks - 2) // 3)
+
+
+def krylov_columns_within(n_bytes, n_local, block_width):
+    """The most Krylov vectors for which :func:`krylov_bytes` stays within ``n_bytes``."""
+    # 2 c^2 + n_local c + (6 p n_local - n_bytes / 16) = 0
+    left = n_bytes / _COMPLEX_BYTES - n_local * _KRYLOV_WORK_BLOCKS * block_width
+    return int((math.sqrt(n_local**2 + 8 * left) - n_local) / 4) if left > 0 else 0
+
+
 def krylov_bytes(n_local, columns, block_width):
     """Bytes a rank with ``n_local`` determinants needs for a solve that has room for ``columns`` Krylov vectors.
 
@@ -327,10 +349,14 @@ def krylov_bytes(n_local, columns, block_width):
     return _COMPLEX_BYTES * (n_local * (columns + _KRYLOV_WORK_BLOCKS * block_width) + 2 * columns**2)
 
 
-def gs_krylov_bytes(n_dets, n_local, block_width, num_wanted):
-    """:func:`krylov_bytes` of a window solve on ``n_dets`` determinants that is asked for ``num_wanted`` states."""
-    columns = (gs_krylov_blocks(n_dets, block_width, num_wanted) + 1) * block_width
-    return krylov_bytes(n_local, columns, block_width)
+def gs_krylov_bytes(n_dets, n_local, block_width, num_wanted, fewest=False):
+    """:func:`krylov_bytes` of a window solve on ``n_dets`` determinants that is asked for ``num_wanted`` states;
+    ``fewest``: of one that has no more memory than it needs."""
+    p = max(1, block_width)
+    blocks = gs_krylov_blocks(n_dets, p, num_wanted)
+    if fewest:
+        blocks = min(blocks, fewest_krylov_blocks(ceil(max(1, num_wanted) / p)))
+    return krylov_bytes(n_local, (blocks + 1) * p, p)
 
 
 def resolve_gs_num_wanted():

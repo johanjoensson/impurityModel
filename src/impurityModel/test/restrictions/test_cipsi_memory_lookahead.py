@@ -301,7 +301,8 @@ def test_a_round_is_asked_about_the_solve_that_comes_next(monkeypatch):
 
     def spy(guard, states, vectors_to_come, states_to_come, widening=1.0):
         n, request = solver.basis.size, solver._window_request()
-        assert vectors_to_come == gs_krylov_bytes(n, n, solver.n_random, request) and states_to_come == 16 * n * request
+        assert vectors_to_come == gs_krylov_bytes(n, n, solver.n_random, request, fewest=True)
+        assert states_to_come == 16 * n * request
         asked.append((states / (16 * n), request))
         return real(guard, states, vectors_to_come, states_to_come, widening)
 

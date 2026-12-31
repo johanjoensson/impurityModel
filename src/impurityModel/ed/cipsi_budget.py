@@ -13,7 +13,12 @@ from mpi4py import MPI
 
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyState
-from impurityModel.ed.memory_estimate import emit_memory_warning, format_bytes
+from impurityModel.ed.memory_estimate import (
+    emit_memory_warning,
+    format_bytes,
+    gs_krylov_bytes,
+    krylov_columns_within,
+)
 from impurityModel.ed.node_memory import heaviest_node, release_freed_heap, reset_peak_rss
 
 #: How much dearer a determinant is taken to be in a larger basis than it has been so far: the part of the growth that
@@ -46,11 +51,39 @@ class StepPrices:
         if n_dets > 0 and (step not in self._seen or 3 * n_dets >= self._seen[step][0]):
             self._seen[step] = (n_dets, max(0.0, taken) / n_dets)
 
+    def solve(self, n_dets):
+        """Bytes per rank a solve on ``n_dets`` determinants is expected to take beside its vectors; 0 if unknown."""
+        return self._seen.get("solve", (0, 0.0))[1] * n_dets
+
     def dearest(self, vectors=0.0, states=0.0):
         """Bytes per determinant of the step that takes the most, for a solve with ``vectors`` bytes of Krylov vectors
         and a round with ``states`` bytes of states for each determinant; ``None`` when nothing has been measured."""
         beside = {"matrix": 0.0, "solve": vectors, "selection": states}
         return max((price + beside[step] for step, (_n, price) in self._seen.items()), default=None)
+
+
+def window_cap(basis, memory, prices, states, copies, blocks=0):
+    """The most determinants on which the memory that is free now allows a thermal window of ``states`` states, of which
+    ``copies`` share a level; ``inf`` when memory has no say or nothing has been measured. Collective on the basis.
+
+    ``prices`` (:class:`StepPrices`) are those of the class expansions, which solve for one state. A window has its
+    vectors on top of that and starts a selection round from all its states. ``blocks``: the window is solved in so many
+    parts, whose bases and states are held until the last is done.
+    """
+    if memory is None or not memory.enforced or prices is None:
+        return np.inf
+    comm = basis.comm if basis.is_distributed else None
+    release_freed_heap()
+    ranks = 1 if comm is None else comm.size
+    n = 1 << 40  # the vectors of a large basis: what does not grow with it is left out
+    vectors = gs_krylov_bytes(n, n // ranks, copies + 1, states, fewest=True) / n
+    held = np.dtype(complex).itemsize * states / ranks
+    price = prices.dearest(vectors, held)
+    if not price:
+        return np.inf
+    if blocks:
+        price += held + 8 * basis.chunks_per_state * blocks / ranks
+    return max(0.0, memory.room(comm).left) / ((1.0 + _PRICE_MARGIN) * price)
 
 
 class MemoryGuard:
@@ -187,6 +220,27 @@ class MemoryGuard:
             release_freed_heap()
             self._step = reset_peak_rss()
             self._before_solve = self.memory.held() - self._held
+
+    def columns_for_solve(self, n_local, block_width):
+        """The most Krylov vectors the solve about to start has room for beside the matrix; ``None`` when memory has no
+        say. **Collective**; the answer is the same on all ranks."""
+        if not (self._measures and self._sparse):
+            return None
+        held = heaviest_node(self._comm, self._before_solve)
+        left = self._room - max(held, self._prices.solve(self.basis.size))
+        return krylov_columns_within(left, n_local, block_width)
+
+    def cut_for_window(self, n_local, block_width, states):
+        """The window holds more states than the solve had room for, at least ``states``: lower the cap to a size at
+        which twice as many fit, and return it. At least a fifth of the basis goes, so this ends."""
+        n = self.basis.size
+        vectors = gs_krylov_bytes(n, n_local, block_width, 2 * states, fewest=True)
+        held = heaviest_node(self._comm, self._before_solve)
+        fits = n * self._room / max(1.0, vectors + max(held, self._prices.solve(n)))
+        # From `dense_cutoff` on a solve has Krylov vectors; one determinant less, and it has none.
+        self._largest = max(self._largest, vectors + held)
+        self._set_cap(max(min(fits, 0.8 * n), min(self._dense_cutoff, n) - 1, 1))
+        return int(self.threshold)
 
     def solved(self, vectors):
         """The solve has ended. It had room for ``vectors`` bytes of Krylov vectors on each rank. Collective."""

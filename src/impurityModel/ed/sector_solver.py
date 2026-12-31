@@ -38,6 +38,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from impurityModel.ed.basis_transcription import comm_support_filter
+from impurityModel.ed.cipsi_budget import StepPrices
 from impurityModel.ed.cipsi_solver import (
     DEGENERACY_TOL,
     DEGENERACY_TOL_MARGIN,
@@ -220,12 +221,12 @@ def multiplet_split(plan, verdicts, es, psis, basis, roundoff, *, certified=True
     return split
 
 
-def _record_union_cut(solver, union_cut, cap, retained):
+def _record_union_cut(solver, union_cut, cap, retained, by_memory=False):
     """Say in the solver's reports what the cap did to the thermal union (review S3).
 
     A union that left out or cut a class is a truncated basis: ``truncation_report`` gets ``union_cut``, and the
     convergence report is no longer ``converged``. The ``manifold_check`` rides on the convergence report, which
-    is what reaches the ground-state JSON.
+    is what reaches the ground-state JSON. ``by_memory``: ``cap`` is what the memory allows, not the determinant cap.
     """
     conv = solver.convergence_report
     if conv is None:
@@ -265,6 +266,7 @@ def _record_union_cut(solver, union_cut, cap, retained):
             conv["limited_by"] = conv.get("limited_by") or why
         return
     report.update(cap_hit=True, cap_bound=True, union_cut=dict(union_cut), retained=int(retained))
+    report["memory_bound"] = bool(report.get("memory_bound") or by_memory)
     report.setdefault("threshold", int(cap) if cap is not None and np.isfinite(cap) else int(retained))
     solver.truncation_report = report
     conv["converged"] = False
@@ -417,6 +419,7 @@ def _solve_window_per_label(
     kept,
     orbits,
     cap,
+    memory_cap,
     manifold,
     nodes_of,
     block_of,
@@ -440,6 +443,9 @@ def _solve_window_per_label(
     state as the window reaches there, by the energies of its classes and their error bars; where its lowest state turns
     out lower than that, it is solved again for the whole window. ``kept`` is consumed.
 
+    ``memory_cap`` is the most determinants a block may have by the memory there is. It is the same for all blocks, not
+    what the ones before have left; where memory stops one, the ones after it are not larger. ``inf``: no such cap.
+
     One block's solver and basis are alive at a time. ``merged`` holds the window's states (it is the union of
     the bases they were found in, enough to hold and measure them, not to expand); it may exceed ``cap``. The states
     are those within ``manifold.max_energy`` of the lowest over all blocks. ``info`` carries ``labels`` (the number of
@@ -461,7 +467,7 @@ def _solve_window_per_label(
         solver.orbits = block_orbits
         solver.group_tol = group_tol
         solver.expect_window(*expected_window(verdicts, window, multiplicity, labels))
-        solver.expand(h_op, Within(reach), **expand_kwargs)
+        solver.expand(h_op, Within(reach), memory_cap=memory_cap if memory_cap < cap else None, **expand_kwargs)
         es, psis = solver.get_eigenvectors(
             h_op,
             Within(reach),
@@ -492,7 +498,7 @@ def _solve_window_per_label(
             block_orbits = copy.copy(orbits)
             block_orbits.weighted_restrictions = list(restrictions)
             block_orbits.det_filter = lambda bits, block=block: np.array([n in block for n in nodes_of(bits)], bool)
-        add_classes(union, classes.pop(block), block_orbits, cap)
+        add_classes(union, classes.pop(block), block_orbits, min(cap, memory_cap))
         lowest = min((es[0] for es, _psis in found), default=np.inf)
         reach = window
         if found:
@@ -500,6 +506,7 @@ def _solve_window_per_label(
         solver, es, psis = solve(union, block_orbits, labels, reach)
         if reach < min(lowest - es[0], 0.0) + window:
             solver, es, psis = solve(union, block_orbits, labels, window)
+        memory_cap = min(memory_cap, union.truncation_threshold)
         eig = getattr(solver, "eig", None)
         certified.append(union.size < dense_cutoff or eig is None or bool(eig.certified))
         converged.append((solver.convergence_report or {}).get("converged") is not False)
@@ -554,6 +561,11 @@ def _solve_window_per_label(
         solver.convergence_report["limited_by"] = "cap" if any(is_cap_bound(r) for r in hit) else "de2_min"
     info = {"labels": len(order), "certified": all(certified), "sizes": sizes}
     return merged, solver, es, psis, info
+
+
+def _at_least(basis, dense_cutoff, memory_cap):
+    """``memory_cap``, but neither below the seed, which always stays, nor so low that the solves would be dense."""
+    return max(memory_cap, basis.size, dense_cutoff)
 
 
 def solve_certified(
@@ -613,11 +625,16 @@ def solve_certified(
         if certify_window is None:
             return result
         es, psis, winner_basis, solver, verdicts, kept = result
-        held = None if kept is None else WindowCertificate(verdicts, kept, float(certify_window))
+        held = (
+            None
+            if kept is None
+            else WindowCertificate(verdicts, kept, float(certify_window), expand_kwargs.get("step_prices"))
+        )
         return es, psis, winner_basis, solver, verdicts, held
     if certificate is not None:
         # The walk certified this sector for this very window (:class:`GsHandoff`): its classes are not run again.
         verdicts, kept = certificate.verdicts, certificate.kept
+        expand_kwargs = {**expand_kwargs, "step_prices": certificate.prices}
     else:
         with measured_phase("class expansions", comm, verbose=verbose_memory) as phase:
             _es, _psis, winner_basis, _solver, verdicts, kept = certify_sector(
@@ -645,13 +662,21 @@ def solve_certified(
     multiplicity = max(abs(label[0] or 0) for label in plan.labels.values()) + 1 if plan.su2 else 1
     with measured_phase("thermal window", comm, verbose=verbose_memory) as phase:
         merged = basis.clone()
-        whole = add_classes(merged, kept, orbits, cap)
+        solver = CIPSISolver(merged)
+        solver.orbits = orbits
+        solver.group_tol = group_tol
+        solver.expect_window(*expected_window(verdicts, float(manifold.max_energy), multiplicity))
+        limits = expand_kwargs.get("memory"), expand_kwargs.get("step_prices")
+        memory_cap = _at_least(basis, dense_cutoff, solver.cap_for_window(*limits))
+        by_memory = memory_cap < cap
+        whole = add_classes(merged, kept, orbits, min(cap, memory_cap))
         union_cut = None if whole else {"classes": len(kept)}
         blocks = None
         if not whole:
             if verbose_memory:
                 print(
-                    f"  thermal window: held at the cap ({merged.size:,} of {int(cap):,} determinants): the "
+                    f"  thermal window: held at the {'memory limit' if by_memory else 'cap'} ({merged.size:,} of "
+                    f"{int(min(cap, memory_cap)):,} determinants): the "
                     f"{len(kept)} class(es) inside the window were cut to a common share",
                     flush=True,
                 )
@@ -660,7 +685,9 @@ def solve_certified(
             # The in-window union does not fit and holds several hard labels: solve the window label by label
             # (review S2). Labels are exact symmetries, so each is its own problem under the full cap, and a
             # level whose members live in different labels is degenerate to each solve's convergence.
-            del merged
+            n_blocks = len(set(blocks[1].values()))
+            memory_cap = _at_least(basis, dense_cutoff, solver.cap_for_window(*limits, blocks=n_blocks))
+            del merged, solver
             merged, solver, es, psis, per_label = _solve_window_per_label(
                 h_op,
                 basis,
@@ -669,6 +696,7 @@ def solve_certified(
                 kept,
                 orbits,
                 cap,
+                memory_cap,
                 manifold,
                 *blocks,
                 expand_kwargs=expand_kwargs,
@@ -680,26 +708,30 @@ def solve_certified(
                 group_tol=group_tol,
             )
             union_cut["per_label"] = per_label["labels"]
+            if by_memory:
+                limit_text = "the memory there is"
+                advice = "Use more nodes"
+            else:
+                limit_text = f"the determinant cap of {int(cap):,}"
+                advice = (
+                    "Raise truncation_threshold above the union size (TOML [many_body_basis] truncation_threshold, "
+                    "RSPt `truncation_threshold N`, CLI --truncation_threshold N)"
+                )
             emit_memory_warning(
-                f"WARNING thermal window: the in-window union of the sector's symmetry classes does not fit the "
-                f"determinant cap of {int(cap):,}, so the window was solved separately in "
+                f"WARNING thermal window: the in-window union of the sector's symmetry classes does not fit "
+                f"{limit_text}, so the window was solved separately in "
                 f"{per_label['labels']} symmetry block(s) "
                 f"(largest {max(per_label['sizes']):,} determinants), each under the full cap, and the states "
                 "merged; a level whose members sit in different blocks stays degenerate to each solve's "
-                "convergence. Raise truncation_threshold above the union size (TOML [many_body_basis] "
-                "truncation_threshold, RSPt `truncation_threshold N`, CLI --truncation_threshold N) to solve it "
-                "in one basis.",
+                f"convergence. {advice} to solve it in one basis.",
                 root=comm is None or comm.rank == 0,
                 kind="union-split",
             )
             certified = per_label["certified"]
         else:
             kept.clear()
-            solver = CIPSISolver(merged)
-            solver.orbits = orbits
-            solver.group_tol = group_tol
-            solver.expect_window(*expected_window(verdicts, float(manifold.max_energy), multiplicity))
-            solver.expand(h_op, manifold, **expand_kwargs)
+            # Whole, it may grow as far as the memory guard of the expansion lets it.
+            solver.expand(h_op, manifold, memory_cap=memory_cap if by_memory and not whole else None, **expand_kwargs)
             es, psis = solver.get_eigenvectors(
                 h_op,
                 manifold,
@@ -736,7 +768,7 @@ def solve_certified(
     solver.manifold_check.update(
         window_found=in_window, window_expected=in_window_expected, window_complete=in_window >= in_window_expected
     )
-    _record_union_cut(solver, union_cut, cap, merged.size)
+    _record_union_cut(solver, union_cut, min(cap, memory_cap), merged.size, by_memory)
     if found < expected and (basis.comm is None or basis.comm.rank == 0):
         print(
             f"WARNING: the thermal manifold holds {found} states of its lowest level, but certification "
@@ -759,12 +791,14 @@ class WindowCertificate:
     """A sector's class certification for a thermal window, as :func:`solve_certified`'s ``Within`` solve uses it.
 
     ``verdicts`` is every class's verdict, ``kept`` the :class:`~impurityModel.ed.thermal_union.KeptClass` of each
-    inside ``window``. Consumed once: the window solve clears ``kept``.
+    inside ``window``. Consumed once: the window solve clears ``kept``. ``prices`` is what the steps of the class
+    expansions have taken (:class:`~impurityModel.ed.cipsi_budget.StepPrices`).
     """
 
     verdicts: list
     kept: list
     window: float
+    prices: StepPrices | None = None
 
 
 class GsHandoff:
