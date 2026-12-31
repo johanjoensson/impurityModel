@@ -1112,6 +1112,37 @@ def test_a_class_is_in_the_window_by_its_own_error_bar_not_the_largest_residual_
     assert _classes_in_window(verdict_of, {0: keys[0], 1: keys[1]}, 0.0, 1e-3) == [0]
 
 
+def test_a_leaked_class_is_in_the_window_only_if_the_class_whose_state_it_ended_in_is():
+    """NiO: a class outside the window (27.4 mRy, window 23) was kept there because its state had leaked into another
+    class's, and its error bar was extrapolated from a trajectory between the two states (9 mRy). Its symmetry block
+    was then solved for nothing. The class that has the state as its own knows its energy better, if there is one."""
+    from dataclasses import replace
+
+    from impurityModel.ed.sector_certify import CertificationJob, _classes_in_window
+
+    def verdict(label, seed_class, energy, error, leaked=False):
+        job = CertificationJob(two_sz=label, parity=(), seed_class=seed_class, n_seed=1)
+        return replace(_verdict(0, energy, 4, error, stopped=leaked)[1], job=job)
+
+    def inside(*others):
+        verdict_of = dict(enumerate([verdict(0, 0, 0.0, 1e-5), *others]))
+        return _classes_in_window(verdict_of, dict.fromkeys(verdict_of), 0.0, 23.0e-3)
+
+    leaked = verdict(1, 1, 27.377e-3, 9.0e-3, leaked=True)
+    assert inside(leaked) == [0, 1], "the only class that has seen the state"
+    assert inside(leaked, verdict(1, 0, 27.367e-3, 1e-5)) == [0]
+    assert inside(leaked, verdict(2, 0, 27.367e-3, 1e-5)) == [0, 1], "a state of another hard label is another state"
+    assert inside(leaked, verdict(1, 0, 27.380e-3, 1e-5)) == [0, 1], "its state lies below that class's"
+    assert inside(leaked, verdict(1, 0, 25.0e-3, 1e-5)) == [0, 1], "too far below to be the state it ended in"
+    # Which of two classes just below it leaked into is not known: the one that may still fall furthest counts.
+    assert inside(leaked, verdict(1, 0, 27.367e-3, 1e-5), verdict(1, 2, 27.0e-3, 5e-3)) == [0, 3, 1]
+    # A class that did not leak has a state of its own, whatever lies next to it; and one in the window by its energy
+    # is in it.
+    own = verdict(1, 1, 27.377e-3, 9.0e-3)
+    assert inside(own, verdict(1, 0, 27.367e-3, 1e-5)) == [0, 1]
+    assert inside(verdict(1, 1, 22.8e-3, 9e-3, leaked=True), verdict(1, 0, 22.7e-3, 1e-5)) == [0, 2, 1]
+
+
 def test_the_window_warning_names_the_memory_when_it_held_a_class():
     """A class held by the memory limit cannot be helped by a larger cap: the advice must not say so
     (CrI3 -n 4 printed "raise the cap" while the memory, not the cap, had stopped it)."""

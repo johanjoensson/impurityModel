@@ -818,7 +818,7 @@ def certify_sector(
             ],
             # In the window by the class's *own* error bar, not through the margin that the largest residual
             # of any class inflates: these are never dropped, only cut to a common share.
-            [verdict_of[source].energy - floor <= within + _energy_error(verdict_of[source]) for source, _m in order],
+            [True for _ in order],
             [
                 None if mirror is None else (position[source], image_of_source(plan.images[mirror]))
                 for source, mirror in order
@@ -886,13 +886,35 @@ def _ranking_contenders(verdict_of, candidates, reach):
 def _classes_in_window(verdict_of, keys, floor, within):
     """The job indices, lowest energy first, of the classes inside the thermal window that still hold keys.
 
-    A class is inside by its *own* error bar (``within`` plus :func:`_energy_error`): the largest residual of
-    any other class does not widen it (review B2), as that admitted classes the window does not contain.
+    A class is inside by what is known of *its* state (:func:`_state_bound`): the largest residual of any other class
+    does not widen the window (review B2), as that admitted classes it does not contain.
     """
     return sorted(
-        (k for k, v in verdict_of.items() if v.energy - floor <= within + _energy_error(v) and k in keys),
+        (k for k, v in verdict_of.items() if _state_bound(v, verdict_of.values()) - floor <= within and k in keys),
         key=lambda k: verdict_of[k].energy,
     )
+
+
+def _state_bound(verdict, verdicts):
+    """The lowest energy the state that ``verdict``'s class ended in may still reach.
+
+    A class that leaked ended in the state of another class of its hard label. Where that class was expanded too (it
+    did not leak, and lies at most :data:`LEAK_ENERGY_TOL` below), its error bar says more about the state than the
+    leaked one's, which is extrapolated from a trajectory that led from one state to another: on NiO 9 mRy, enough to
+    solve a whole symmetry block 4 mRy above the window.
+    """
+    own = verdict.energy - _energy_error(verdict)
+    if not verdict.stopped_early:
+        return own
+    label = (verdict.job.two_sz, verdict.job.parity)
+    hosts = [
+        v.energy - _energy_error(v)
+        for v in verdicts
+        if not v.stopped_early
+        and (v.job.two_sz, v.job.parity) == label
+        and 0.0 <= verdict.energy - v.energy < LEAK_ENERGY_TOL
+    ]
+    return max(own, min(hosts, default=own))
 
 
 class KeptClasses(list):
