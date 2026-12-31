@@ -16,8 +16,8 @@ from mpi4py import MPI
 
 from impurityModel.ed import groundstate, gs_ensemble, node_memory
 from impurityModel.ed import memory_estimate as me
-from impurityModel.ed.cipsi_budget import SolveMemory
-from impurityModel.ed.cipsi_solver import CIPSISolver, _memory_growth_bound
+from impurityModel.ed.cipsi_budget import MemoryGuard, StepPrices
+from impurityModel.ed.cipsi_solver import CIPSISolver
 from impurityModel.ed.eigensolvers import Within
 from impurityModel.ed.node_memory import MemoryLimit, settle_memory_limit
 from impurityModel.test.support.comms import COMMS
@@ -91,6 +91,17 @@ def test_a_double_counting_search_hands_its_limit_to_every_sector_solve():
 # --- what a process holds is no part of what it may take --------------------------------------------------------------
 
 
+def _admitted(memory, monkeypatch):
+    """What a round of 8 KiB may admit to a basis of 120 determinants."""
+    basis = SimpleNamespace(size=120, comm=None, is_distributed=False, truncation_threshold=float("inf"), verbose=False)
+    held = memory.held()
+    monkeypatch.setattr(MemoryLimit, "peak", lambda self, since=None: held + 8 * 1024)
+    guard = MemoryGuard(basis, memory)
+    guard.start_cycle()
+    guard.start_round()
+    return guard.limit_admission(0, 0, 0)
+
+
 def test_a_kilobyte_selection_round_can_still_grow_a_seed_basis(monkeypatch):
     """The SrMnO3 cubic gap double counting, as its log shows it (``impurityModel-Mn-dc.out:509``, 4.9 GiB per rank free
     and 2.5 GiB held): a 120-determinant basis with 86 references, whose selection round took 8 KiB, was told it could
@@ -98,15 +109,11 @@ def test_a_kilobyte_selection_round_can_still_grow_a_seed_basis(monkeypatch):
     every sector after the first was pinned at its seed basis."""
     _pretend_node(monkeypatch, 4900 * MIB, 2500 * MIB)
     memory = settle_memory_limit()
-    room = memory.room_beside(None, memory.held())
-    assert room.left > 0
-    cap, reason = _memory_growth_bound(basis_size=120, p_now=86, p_next=96)(8 * 1024, room.left)
-    assert cap > 4032 and reason == "transient"
+    assert _admitted(memory, monkeypatch) > 4032
     # The next sector, with nothing free any more. Little was left when the limit was settled for this one.
     _pretend_node(monkeypatch, 0, 8192 * MIB)
     memory = settle_memory_limit()
-    room = memory.room_beside(None, memory.held())
-    assert _memory_growth_bound(basis_size=120, p_now=86, p_next=96)(8 * 1024, room.left) == (0, "full")
+    assert _admitted(memory, monkeypatch) == 12  # a tenth, to swap
 
 
 # --- the expansions ---------------------------------------------------------------------------------------------------
@@ -114,12 +121,12 @@ def test_a_kilobyte_selection_round_can_still_grow_a_seed_basis(monkeypatch):
 
 @pytest.mark.parametrize("comm", COMMS)
 @pytest.mark.parametrize("cap", [None, 400], ids=["auto", "user"])
-def test_the_expansions_of_a_sector_share_one_limit_and_one_record_of_their_eigensolves(comm, cap, monkeypatch):
-    """Each has few solves of its own to go by. Another sector is another operator, and gets a record of its own."""
+def test_the_expansions_of_a_sector_share_one_limit_and_one_record_of_their_prices(comm, cap, monkeypatch):
+    """Each has few cycles of its own to go by. Another sector is another operator, and gets a record of its own."""
     records, real = [], CIPSISolver.expand
 
     def spy(self, *args, **kwargs):
-        records[-1].append((kwargs.get("solve_memory"), kwargs.get("memory")))
+        records[-1].append((kwargs.get("step_prices"), kwargs.get("memory")))
         return real(self, *args, **kwargs)
 
     monkeypatch.setattr(CIPSISolver, "expand", spy)
@@ -132,9 +139,9 @@ def test_the_expansions_of_a_sector_share_one_limit_and_one_record_of_their_eige
             comm=comm, verbose=False, truncation_threshold=policy,
         )  # fmt: skip
     assert min(map(len, records)) > 2, "the classes and the thermal window"
-    first, second = ({id(solves) for solves, _memory in of_sector} for of_sector in records)
-    assert isinstance(records[0][0][0], SolveMemory) and len(first) == len(second) == 1 and first != second
-    limits = [memory for of_sector in records for _solves, memory in of_sector]
+    first, second = ({id(prices) for prices, _memory in of_sector} for of_sector in records)
+    assert isinstance(records[0][0][0], StepPrices) and len(first) == len(second) == 1 and first != second
+    limits = [memory for of_sector in records for _prices, memory in of_sector]
     assert all(memory.limit == policy.memory.limit for memory in limits)
     assert all(memory.enforced == (cap is None) for memory in limits)
 

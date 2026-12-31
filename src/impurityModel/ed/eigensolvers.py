@@ -784,4 +784,5 @@ def solve_lowest(
         bool(n and res.status in STATUS_CONVERGED),
         1,
         res.status,
+        res.columns,
     )

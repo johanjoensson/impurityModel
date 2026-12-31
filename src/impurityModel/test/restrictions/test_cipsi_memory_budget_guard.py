@@ -393,15 +393,6 @@ def test_a_cap_already_at_the_basis_size_is_not_tightened_again(monkeypatch, cap
     assert not guard.withheld
 
 
-def test_a_clamped_round_withholds(monkeypatch):
-    from impurityModel.ed.cipsi_budget import MemoryGuard
-
-    solver, _n = _expand_with_peak(monkeypatch, None)
-    guard = MemoryGuard(solver.basis, MemoryLimit(1 << 30))
-    guard.after_selection({"memory_admit_cap": 3, "n_candidates": 10}, solver.basis.size, None)
-    assert guard.withheld and guard.limited
-
-
 def test_a_trip_wire_that_cuts_deeper_than_the_starting_cap_withholds():
     """The lowered cap is below the starting one: a truncation to it withheld memory's share, even when the
     basis is also over the starting cap (the lowering was within ~10% of it)."""

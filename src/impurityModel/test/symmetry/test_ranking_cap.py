@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 from mpi4py import MPI
 
-from impurityModel.ed import cipsi_solver, sector_certify
+from impurityModel.ed import cipsi_budget, sector_certify
 from impurityModel.ed.cipsi_solver import CIPSISolver
 from impurityModel.ed.node_memory import MemoryLimit
 from impurityModel.ed.packed_keys import PackedKeys
@@ -178,7 +178,7 @@ def test_a_class_that_memory_stops_in_pass_1_is_bounded_like_one_at_the_ranking_
         return out
 
     monkeypatch.setattr(sector_certify, "_expand_job", spy)
-    monkeypatch.setattr(cipsi_solver, "reset_peak_rss", lambda: True)
+    monkeypatch.setattr(cipsi_budget, "reset_peak_rss", lambda: 1)
     monkeypatch.setattr(MemoryLimit, "held", lambda self: 10)
     monkeypatch.setattr(MemoryLimit, "peak", lambda self, since=None: 2000 if ranking[0] else peak_in_pass_2)
     es, *_, verdicts = certify_sector(

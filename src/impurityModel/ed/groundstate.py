@@ -10,7 +10,7 @@ from impurityModel.ed.basis_restrictions import (
     excitation_bound_restrictions,
     get_effective_excitation_bounds,
 )
-from impurityModel.ed.cipsi_budget import SolveMemory
+from impurityModel.ed.cipsi_budget import StepPrices
 from impurityModel.ed.cipsi_solver import DEFAULT_E_PT2_TOL, CIPSISolver
 from impurityModel.ed.eigensolvers import Lowest, Within
 from impurityModel.ed.gs_connectivity import measure_gs_connectivity
@@ -329,7 +329,7 @@ def solve_sector(
             # What the basis may take of the node's memory. It can hold the basis below a cap that was derived
             # from memory; a cap the user has set is final, and too much memory in use only warns.
             memory=CapPolicy.coerce(truncation_threshold).watch(comm),
-            solve_memory=SolveMemory(),
+            step_prices=StepPrices(),
         )
         if memory_estimate.SECTOR_CERTIFY:
             store = plan_store

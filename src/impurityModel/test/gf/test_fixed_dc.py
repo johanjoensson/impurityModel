@@ -52,6 +52,7 @@ from impurityModel.ed.dc_search import bracket_width_tol
 from impurityModel.ed.density_matrices import build_density_matrices
 from impurityModel.ed.lie_algebra import tensors_to_operator
 from impurityModel.ed.model import BasisOptions, ImpurityModel, SolverOptions
+from impurityModel.ed.node_memory import MemoryLimit, Room
 from impurityModel.ed.selfenergy import (
     DoubleCountingUnreachable,
     fixed_gap_dc,
@@ -2609,12 +2610,12 @@ def test_a_memory_bound_search_raises_on_every_rank(monkeypatch):
     per-rank-verbose rule exist for. `_any_memory_bound` reduces over facts that are broadcast
     where they are stored, so the verdict should be rank-invariant; this asserts that it is.
 
-    With next to no memory the first cycle of every sector uses it up, which is
+    With no memory left no sector may admit anything, which is
     the production failure in miniature. The cap is left to memory (``None``): a cap the user set is
     final and too much memory in use only a warning, so only an auto cap can become memory-bound -- see
     ``test_a_user_cap_is_never_memory_bound`` below.
     """
-    monkeypatch.setenv("MEMORY_FRACTION", "1e-9")
+    monkeypatch.setattr(MemoryLimit, "room", lambda memory, comm=None, to_come=0: Room(0, 2**30))
     # A hybridization that leaves candidates to admit: at v = 0.01 every seed is already complete, the guard then
     # withholds nothing, and (since the M4 fix) a guard that withheld nothing is not "memory-bound".
     kwargs, _ = common_kwargs(v=0.5, tau=1e-3, dc_scale=0.0)
