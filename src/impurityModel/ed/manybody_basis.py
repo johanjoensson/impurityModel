@@ -183,8 +183,17 @@ def _tie_bins(scores):
     return np.ldexp(np.floor(mantissa * 2.0**_TIE_BITS + 0.5) / 2.0**_TIE_BITS, exponent)
 
 
+#: Scores this close (relative) to the smallest one above a :func:`collective_mass_cutoff` are above it too.
+#: Determinants that a symmetry of ``H`` maps onto each other score the same up to the accuracy of the state, about
+#: 1e-5 for the eigensolver's. Cut by rounding, two, three or four of such a four were kept depending on the number of
+#: ranks: the basis lost the symmetry, and one symmetry class of NiO (10 baths) converged to states 0.1 Ry apart on
+#: 1 and on 2 ranks. Far below any difference that a selection should act on.
+_TIE_WIDTH = 1e-4
+
+
 def collective_mass_cutoff(scores, budget, comm):
-    """Largest cutoff whose tail ``sum(score <= cutoff)`` stays within ``budget``, across all ranks.
+    """A cutoff whose tail ``sum(score <= cutoff)`` stays within ``budget``, across all ranks: the largest that does
+    not separate equal scores (:data:`_TIE_WIDTH`).
 
     The mass-weighted sibling of :func:`collective_top_k_bounds`: where that one bounds the
     *number* of entries above the cutoff, this bounds the *summed importance* of the entries at or
@@ -236,7 +245,10 @@ def collective_mass_cutoff(scores, budget, comm):
             lo = mid
         else:
             hi = mid
-    return lo
+    first = np.searchsorted(positive, lo, side="right")
+    above = float(positive[first]) if first < positive.size else np.inf
+    smallest_kept = comm.allreduce(above, op=MPI.MIN) if mpi else above
+    return min(lo, smallest_kept * (1.0 - _TIE_WIDTH))
 
 
 class _LocalBasisView:

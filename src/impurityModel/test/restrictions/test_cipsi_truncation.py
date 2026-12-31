@@ -222,6 +222,25 @@ def test_mass_cutoff_empty_scores():
 
 
 @pytest.mark.mpi
+@pytest.mark.parametrize("noise", [1e-13, 1e-9, 1e-5])
+def test_mass_cutoff_keeps_equal_scores_together(noise):
+    """Determinants that a symmetry maps onto each other score the same up to noise: all of them are kept or none, and
+    which it is does not depend on the noise or on the ranks they are on."""
+    comm = MPI.COMM_WORLD
+    groups = np.repeat([3.0e-4, 1.5e-6, 5.6e-7, 2.0e-9], [3, 4, 8, 5])
+    budget = 1.1 * groups[7:].sum() + 0.5e-6  # room for the two last groups, not for one more score
+    rng = np.random.default_rng(0)
+    for _ in range(20):
+        scores = groups * (1.0 + noise * rng.uniform(-1.0, 1.0, len(groups)))
+        cutoff = collective_mass_cutoff(scores[comm.rank :: comm.size], budget, comm)
+        assert np.array_equal(scores > cutoff, groups > 1.0e-6)
+    # Room for two of the four: the group stays whole, above the cutoff.
+    scores = groups * (1.0 + noise * rng.uniform(-1.0, 1.0, len(groups)))
+    cutoff = collective_mass_cutoff(scores[comm.rank :: comm.size], groups[5:].sum() * 1.001, comm)
+    assert np.array_equal(scores > cutoff, groups > 1.0e-6)
+
+
+@pytest.mark.mpi
 def test_mass_cutoff_mpi_agrees_with_serial_including_an_empty_rank():
     comm = MPI.COMM_WORLD
     pool = np.array([10.0 ** -(k % 7 + 3) * (1 + k) for k in range(40)])

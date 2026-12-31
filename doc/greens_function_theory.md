@@ -163,8 +163,9 @@ refinement**: the best candidates fill the budget, the converged state is cut ba
 largest amplitudes, and the round is repeated. What the budget leaves out is reported as the
 residual second-order energy. The MPI layout is one hash-owner per determinant
 (`routing_hash() % n_ranks`), and *all* selection decisions derive from
-globally reduced quantities, so the basis trajectory is rank-count independent up to
-summation-order rounding at exact ties.
+globally reduced quantities. Scores that agree to 1e-4 are kept or left out together, so rounding
+does not decide between them and the basis does not depend on the number of ranks; where a budget
+has room for a part of such a group only, the order of the determinants decides.
 
 ### 2.2 The block-Lanczos eigensolver
 
