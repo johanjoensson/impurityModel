@@ -18,6 +18,8 @@ from impurityModel.ed.gf_growth_score import GrowthScorer, pt2_mesh
 from impurityModel.ed.gf_primitives import SupportDecisions
 from impurityModel.ed.gf_solvers import block_Green_sparse
 from impurityModel.ed.greens_function import calc_G
+from impurityModel.ed.manybody_basis import Basis
+from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant
 from impurityModel.ed.node_memory import MemoryLimit
 from impurityModel.test.gf.test_gf_truncation import _redistribute_as_width1
 from impurityModel.test.support.gf_oracles import DELTA, MATSUBARA, OMEGA, _dense_G_on, _seed_basis, _seeds, _siam_6
@@ -285,6 +287,27 @@ def test_a_breakdown_off_the_scoring_cadence_is_scored_before_it_ends_the_growth
     g4, info = _run(1e-12, comm=comm)
     assert _keys(info, comm) == _keys(tight) and len(_keys(tight)) == CLOSURE
     np.testing.assert_allclose(g4, g1, atol=1e-9)
+
+
+def test_a_step_that_is_redone_goes_on_with_the_rows_it_has_admitted(monkeypatch):
+    """A chain of four orbitals with a weak link, the seed on the first and ``P`` starting as the first two. The second
+    step meets the first determinant outside, over the weak link, and admits it as the first shell, though the residual
+    there is below what a breakdown is. The step is redone on the larger ``P``."""
+    monkeypatch.setattr(gf_growth_score, "PT2_SCORE_EVERY", 4)
+    hops = {(0, 0): 1.0, (0, 1): 0.7, (1, 1): -0.5, (1, 2): 1e-12, (2, 2): 0.3, (2, 3): 0.6, (3, 3): 0.2}
+    terms = {((i, "c"), (j, "a")): t for (a, b), t in hops.items() for i, j in {(a, b), (b, a)}}
+    dets = [SlaterDeterminant.from_bytes(bytes([1 << (7 - orb)]).ljust(8, b"\0")) for orb in range(4)]
+    basis = Basis({0: [[0]]}, ({0: [[1, 2, 3]]}, {0: []}), initial_basis=dets[:2], comm=None, verbose=False)
+    info = {}
+    em = _gf_eval_meshes(None, OMEGA, 0, DELTA, [0.0])
+    seed = ManyBodyState({dets[0]: 1.0}, width=1)
+    a, b, r = block_Green_sparse(
+        ManyBodyOperator(terms), [seed], basis, DELTA, verbose=False, cap_info=info, pt2_tol=1e-3, eval_meshes=em
+    )
+    assert set(info["proxy"].retained_keys()) > set(dets[:2])
+    h = np.array([[hops.get((min(i, j), max(i, j)), 0.0) for j in range(4)] for i in range(4)])
+    exact = [np.linalg.inv((w + 1j * DELTA) * np.eye(4) - h)[0, 0] for w in OMEGA]
+    np.testing.assert_allclose(calc_G(a, b, r, OMEGA, 0.0, DELTA)[:, 0, 0], exact, atol=1e-9)
 
 
 def test_a_finished_growth_releases_the_accumulator(monkeypatch):

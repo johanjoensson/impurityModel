@@ -899,6 +899,9 @@ def block_lanczos_discovered(
             # SIAM at cadence 4 ended on 8 of 18 rows, G 17 % off). Every condition is replicated.
             retried = True
             support.step_counts.pop()  # the discarded attempt's admission count; the redo books its own
+            # The attempt may have admitted rows, on which this block and the last have nothing: the first shell comes
+            # in on any block, over couplings too weak to leave a residual too.
+            x = _pad_rows(x, matrix.n_p_local)
             continue
         retried = False
         if k <= 0:
