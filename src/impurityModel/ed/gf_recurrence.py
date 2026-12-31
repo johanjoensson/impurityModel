@@ -721,7 +721,9 @@ def start_discovered(
     cps = (basis.n_bytes + 7) // 8
     # While the basis grows, only products over all of K are needed: the columns can wait, and whoever asks for memory
     # counts them (``_Admission._scores_and_columns``).
-    matrix = DistributedSparseMatrix(hop, cps, comm, keep_frontier=grows, plan_width=psi_dense_local.shape[1])
+    matrix = DistributedSparseMatrix(
+        hop, cps, comm, keep_frontier=grows, plan_width=psi_dense_local.shape[1], window=basis.window
+    )
     decisions = SupportDecisions(comm, cap, int(basis.size), memory=basis.memory_limit)
     support = DiscoveredSupport(matrix, decisions, prunes)
     seeds = basis.packed_keys()

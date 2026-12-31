@@ -26,6 +26,83 @@ cdef tuple[tuple[int, str]] ints_to_processes(ManyBodyOperator_cpp.value_type.fi
             processes.append((i, 'c'))
     return  tuple(processes[::-1])
 
+cdef class OccupationWindow:
+    """Which determinants a calculation admits: every condition must hold. It never changes once made.
+
+    Parameters
+    ----------
+    restrictions : dict, optional
+        ``{frozenset of orbitals: (min, max)}``: the occupation of those orbitals lies in ``[min, max]``.
+    weighted_restrictions : list, optional
+        ``[({orbital: integer weight}, (q_min, q_max)), ...]``: ``q_min <= sum_i weights[i] * n_i <= q_max``, e.g.
+        ``S_z = sum +-1 n_i`` or ``L_z = sum m_l n_i`` scaled to integers.
+
+    Both are kept as they were given, ``None`` included: no condition of that kind. Two windows are equal when their
+    conditions are.
+    """
+
+    cdef WindowPtr p
+    cdef readonly object restrictions
+    cdef readonly object weighted_restrictions
+
+    def __cinit__(self, restrictions=None, weighted_restrictions=None):
+        cdef vector[pair[vector[pair[long, vector[size_t]]], pair[long, long]]] forms
+        cdef vector[pair[long, vector[size_t]]] groups
+        cdef long w
+        self.restrictions = None if restrictions is None else dict(restrictions)
+        self.weighted_restrictions = None if weighted_restrictions is None else list(weighted_restrictions)
+        for orbitals, bounds in (self.restrictions or {}).items():
+            if len(orbitals) == 0:
+                continue
+            groups.clear()
+            groups.push_back(pair[long, vector[size_t]](1, sorted(orbitals)))
+            forms.push_back(
+                pair[vector[pair[long, vector[size_t]]], pair[long, long]](
+                    groups, pair[long, long](<long>bounds[0], <long>bounds[1])
+                )
+            )
+        for entry in self.weighted_restrictions or []:
+            if len(entry) != 2:
+                raise ValueError("a weighted restriction with an admission tail is not supported by the operator yet")
+            weights, bounds = entry
+            by_weight = {}
+            for orb, weight in weights.items():
+                by_weight.setdefault(int(weight), []).append(int(orb))
+            groups.clear()
+            for w, orbs in by_weight.items():
+                if w != 0:
+                    groups.push_back(pair[long, vector[size_t]](w, sorted(orbs)))
+            forms.push_back(
+                pair[vector[pair[long, vector[size_t]]], pair[long, long]](
+                    groups, pair[long, long](<long>bounds[0], <long>bounds[1])
+                )
+            )
+        with nogil:
+            self.p = make_window(forms)
+
+    def with_weighted(self, weighted_restrictions):
+        """This window with these weighted conditions in place of its own."""
+        return OccupationWindow(self.restrictions, weighted_restrictions)
+
+    def __eq__(self, other):
+        return isinstance(other, OccupationWindow) and (self.restrictions, self.weighted_restrictions) == (
+            other.restrictions, other.weighted_restrictions
+        )
+
+    def __reduce__(self):
+        return (OccupationWindow, (self.restrictions, self.weighted_restrictions))
+
+    def __repr__(self):
+        return f"OccupationWindow({self.restrictions!r}, {self.weighted_restrictions!r})"
+
+
+cdef WindowPtr _window_ptr(OccupationWindow window):
+    cdef WindowPtr p
+    if window is not None:
+        p = window.p
+    return p
+
+
 cdef class KeyFilter:
     """Bloom filter over determinant keys, for :meth:`ManyBodyOperator.apply_block`'s ``keep``.
 
@@ -84,12 +161,8 @@ cdef class ManyBodyOperator:
     ``{(): 1, ((0, 'c'), (0, 'a')): -1}``, the same operator. Only ``__setitem__`` can
     break the invariant; see :meth:`canonicalize`.
 
-    Occupation restrictions (:meth:`set_restrictions` /
-    :meth:`set_weighted_restrictions`) are a property of the operator *object*, not of
-    the operator algebra. A result of ``+``, ``-`` or ``*`` (scalar or composition) is built
-    in C++ from a copy of the left operand, so it carries *that* operand's restriction masks
-    whatever the right one has. Never rely on that: set a result's restrictions explicitly
-    (this is what e.g. ``gf_solvers`` and ``manybody_basis.Basis`` do).
+    An operator knows no occupation limits. Whoever applies it says with ``window`` which
+    determinants may come out (an :class:`OccupationWindow`; ``None``: all of them).
     """
     # Opt out of numpy's ufunc dispatch. Without this a numpy scalar on the left of a
     # mixed expression (`np.complex128(z) - hOp`, which is what a frequency taken from a
@@ -303,72 +376,17 @@ cdef class ManyBodyOperator:
         """
         return len(self)
 
-    def set_restrictions(self,  dict[frozenset[int], pair[int, int]] restrictions=None):
-        """
-        Configure orbital restrictions for operator application.
-        """
-        cdef frozenset[int] indices
-        cdef pair[size_t, size_t] limits
-        cdef vector[pair[vector[size_t], pair[size_t, size_t]]] rest
-
-        if restrictions is None:
-            restrictions = dict()
-        rest.reserve(len(restrictions))
-        for indices, limits in restrictions.items():
-            if len(indices) == 0:
-                continue
-            rest.push_back(pair[vector[size_t], pair[size_t, size_t]](sorted(indices), pair[size_t, size_t](limits.first, limits.second)))
-        with nogil:
-            self.o.build_restriction_mask(rest)
-
-    def set_weighted_restrictions(self, list restrictions=None):
-        """
-        Configure weighted-sum occupation constraints, e.g. S_z = sum +-1 n_i or
-        L_z = sum m_l n_i (after scaling weights to integers).
-
-        Each element of ``restrictions`` is ``(weights, (q_min, q_max))`` (a third, tail element is refused: it is
-        not implemented) where
-        ``weights`` maps an orbital index to its (integer) weight; a Slater
-        determinant passes iff ``q_min <= sum_i weights[i] * n_i <= q_max``.
-        """
-        cdef vector[pair[vector[pair[long, vector[size_t]]], pair[long, long]]] rest
-        cdef vector[pair[long, vector[size_t]]] groups
-        cdef long w
-
-        if restrictions is None:
-            restrictions = []
-        rest.reserve(len(restrictions))
-        for entry in restrictions:
-            if len(entry) != 2:
-                raise ValueError("a weighted restriction with an admission tail is not supported by the operator yet")
-            weights, bounds = entry[0], entry[1]
-            by_weight = {}
-            for orb, weight in weights.items():
-                by_weight.setdefault(int(weight), []).append(int(orb))
-            groups.clear()
-            for w, orbs in by_weight.items():
-                if w == 0:
-                    continue
-                groups.push_back(pair[long, vector[size_t]](w, sorted(orbs)))
-            rest.push_back(
-                pair[vector[pair[long, vector[size_t]]], pair[long, long]](
-                    groups, pair[long, long](<long>bounds[0], <long>bounds[1])
-                )
-            )
-        with nogil:
-            self.o.build_weighted_restriction_mask(rest)
-
-    def  __call__(self, psi, double cutoff = 0):
+    def  __call__(self, psi, double cutoff = 0, OccupationWindow window = None):
         """Apply to a ``ManyBodyState`` (any width -- ``p == 1`` an ordinary block)."""
-        return self.apply_block(psi, cutoff)
+        return self.apply_block(psi, cutoff, None, window)
 
-    def apply(self, psi, double cutoff=0):
+    def apply(self, psi, double cutoff=0, OccupationWindow window = None):
         """Same as :meth:`__call__` (this is the ``self.o.apply(...)`` spelling rather
         than ``self.o(...)``; both reach the same C++ ``apply`` -- ``operator()`` is
         defined to forward to it)."""
-        return self.apply_block(psi, cutoff)
+        return self.apply_block(psi, cutoff, None, window)
 
-    def apply_multi(self, list psis, double cutoff = 0) -> list:
+    def apply_multi(self, list psis, double cutoff = 0, OccupationWindow window = None) -> list:
         """
         Apply operator to a list of ManyBodyStates.
 
@@ -376,9 +394,11 @@ cdef class ManyBodyOperator:
         batch call across the whole list -- applied one block at a time via
         :meth:`apply_block` instead.
         """
-        return [self.apply_block(p, cutoff) for p in psis]
+        return [self.apply_block(p, cutoff, None, window) for p in psis]
 
-    def apply_block(self, ManyBodyState block, double cutoff = 0, KeyFilter keep = None):
+    def apply_block(
+        self, ManyBodyState block, double cutoff = 0, KeyFilter keep = None, OccupationWindow window = None
+    ):
         """Apply the operator to a shared-support block of p vectors (Phase 2.2).
 
         The term loop, fermion sign, restriction checks and the accumulator hash
@@ -390,19 +410,23 @@ cdef class ManyBodyOperator:
         threshold), so the output block retains its shared support.
 
         ``keep`` (a :class:`KeyFilter`) drops every out-determinant the filter rules out as it
-        is generated, as a restriction would: the rows that are kept are bit-identical to the
+        is generated, as a window would: the rows that are kept are bit-identical to the
         unfiltered apply's, and a false positive only keeps a row the caller does not read.
+
+        ``window`` drops every out-determinant outside it, exactly. The operator remembers what its
+        terms do to the last window it saw, so pass the same object again rather than an equal one.
         """
         cdef ManyBodyState res = ManyBodyState()
         cdef KeyBloom_cpp* f = NULL
+        cdef WindowPtr w = _window_ptr(window)
         if keep is not None:
             f = keep.f
         with nogil:
-            res.b = self.o.apply(block.b, cutoff, f)
+            res.b = self.o.apply(block.b, cutoff, f, w)
         return res
 
-    def diagonal(self, ManyBodyState block):
-        """The diagonal elements ``<D|H|D>`` for every determinant of ``block``, in row order.
+    def diagonal(self, ManyBodyState block, OccupationWindow window = None):
+        """The diagonal elements ``<D|H|D>`` for every determinant of ``block``, in row order; zero outside ``window``.
 
         Amplitudes and width are ignored — only the keys are read — so the natural argument is
         whatever block already holds the determinants of interest, with no new state built for
@@ -423,8 +447,9 @@ cdef class ManyBodyOperator:
         cdef vector[ManyBodyBlockState_cpp.Value] vals
         cdef Py_ssize_t n
         cdef Py_ssize_t i
+        cdef WindowPtr w = _window_ptr(window)
         with nogil:
-            vals = self.o.diagonal(block.b)
+            vals = self.o.diagonal(block.b, w)
         n = <Py_ssize_t>vals.size()
         out = np.empty(n, dtype=complex)
         cdef double complex[::1] ov = out
@@ -611,11 +636,11 @@ cdef class ManyBodyOperator:
         return self.o.num_flat_terms()
 
 
-def applyOp(ManyBodyOperator op, psi, double cutoff=0):
+def applyOp(ManyBodyOperator op, psi, double cutoff=0, OccupationWindow window=None):
     """
     Apply a ManyBodyOperator to a ManyBodyState (see ManyBodyOperator.__call__).
     """
-    return op(psi, cutoff)
+    return op(psi, cutoff, window)
 
 
 def commutator(ManyBodyOperator A, ManyBodyOperator B) -> ManyBodyOperator:

@@ -440,70 +440,35 @@ build_orbital_mask(const std::vector<size_t> &orbitals) {
 }
 } // namespace
 
-void ManyBodyOperator::build_restriction_mask(
-    const Restrictions &restrictions) noexcept {
-  std::vector<SlaterKey> masks;
-  std::vector<size_t> min_vals;
-  std::vector<size_t> max_vals;
-  masks.reserve(restrictions.size());
-  min_vals.reserve(restrictions.size());
-  max_vals.reserve(restrictions.size());
-  for (const auto &restriction : restrictions) {
-    masks.push_back(build_orbital_mask(restriction.first));
-    min_vals.push_back(restriction.second.first);
-    max_vals.push_back(restriction.second.second);
-  }
-
-  m_restr_delta_dirty = true;
-  this->m_restrictions_mask =
-      std::tuple<std::vector<SlaterKey>, std::vector<size_t>,
-                 std::vector<size_t>>{std::move(masks), std::move(min_vals),
-                                      std::move(max_vals)};
-}
-
-void ManyBodyOperator::build_weighted_restriction_mask(
-    const WeightedRestrictions &restrictions) noexcept {
-  m_restr_delta_dirty = true;
-  m_weighted_restrictions_mask.clear();
-  m_weighted_restrictions_mask.reserve(restrictions.size());
-  for (const auto &restriction : restrictions) {
-    std::vector<std::pair<long, SlaterKey>> groups;
-    groups.reserve(restriction.first.size());
-    for (const auto &[weight, orbitals] : restriction.first) {
-      groups.emplace_back(weight, build_orbital_mask(orbitals));
+OccupationWindow::OccupationWindow(const std::vector<std::pair<Orbitals, Bounds>> &forms) {
+  m_forms.reserve(forms.size());
+  for (const auto &[orbitals, bounds] : forms) {
+    Form form{{}, bounds};
+    form.groups.reserve(orbitals.size());
+    for (const auto &[weight, group] : orbitals) {
+      form.groups.emplace_back(weight, build_orbital_mask(group));
     }
-    m_weighted_restrictions_mask.emplace_back(std::move(groups),
-                                              restriction.second);
+    m_forms.push_back(std::move(form));
   }
 }
 
-bool ManyBodyOperator::state_is_within_restrictions(
-    const SlaterKey &state) const noexcept {
-
-  const auto &[masks, min_vals, max_vals] = m_restrictions_mask;
-  for (size_t i = 0; i < masks.size(); i++) {
-    size_t bit_count = 0;
-    const size_t limit = std::min(masks[i].size(), state.size());
-    for (size_t j = 0; j < limit; j++) {
-      bit_count += set_bits(state[j] & masks[i][j]);
+long OccupationWindow::value(std::size_t f, const uint64_t *state, std::size_t n_words) const noexcept {
+  long v = 0;
+  for (const auto &[weight, mask] : m_forms[f].groups) {
+    std::size_t bits = 0;
+    const std::size_t limit = std::min(mask.size(), n_words);
+    for (std::size_t j = 0; j < limit; j++) {
+      bits += set_bits(state[j] & mask[j]);
     }
-    if (bit_count < min_vals[i] || bit_count > max_vals[i]) {
-      return false;
-    }
+    v += weight * static_cast<long>(bits);
   }
+  return v;
+}
 
-  // Weighted-sum restrictions: sum_w  w * (#occupied orbitals in group w).
-  for (const auto &[groups, bounds] : m_weighted_restrictions_mask) {
-    long weighted_sum = 0;
-    for (const auto &[weight, mask] : groups) {
-      size_t bit_count = 0;
-      const size_t limit = std::min(mask.size(), state.size());
-      for (size_t j = 0; j < limit; j++) {
-        bit_count += set_bits(state[j] & mask[j]);
-      }
-      weighted_sum += weight * static_cast<long>(bit_count);
-    }
-    if (weighted_sum < bounds.first || weighted_sum > bounds.second) {
+bool OccupationWindow::contains(const uint64_t *state, std::size_t n_words) const noexcept {
+  for (std::size_t f = 0; f < m_forms.size(); f++) {
+    const long v = value(f, state, n_words);
+    if (v < m_forms[f].bounds.first || v > m_forms[f].bounds.second) {
       return false;
     }
   }
@@ -733,7 +698,7 @@ bool apply_parallel_build() noexcept {
 }
 
 [[nodiscard]] std::vector<std::complex<double>>
-ManyBodyOperator::diagonal(const ManyBodyBlockState &block) const {
+ManyBodyOperator::diagonal(const ManyBodyBlockState &block, const WindowPtr &window) const {
   // The diagonal half of apply(), lifted out: the same firing test, over the diagonal terms only, and the same
   // sums in the same order. Serial on purpose -- there is no accumulator and no hashing, and it replaces an
   // apply() whose output was 10x the rows anyone read.
@@ -749,8 +714,6 @@ ManyBodyOperator::diagonal(const ManyBodyBlockState &block) const {
     build_fire_masks(nc);
   }
   const FireFn fire_fn = fire_kernel(nc);
-  const bool check_restrictions = !std::get<0>(m_restrictions_mask).empty() ||
-                                  !m_weighted_restrictions_mask.empty();
   std::vector<uint8_t> flags(m_only_dens_tpad);
   std::vector<uint64_t> words(m_only_dens_tpad / 64);
   // The block keeps its keys in ONE flat buffer, so `key(r)` materializes. Copy the
@@ -760,8 +723,8 @@ ManyBodyOperator::diagonal(const ManyBodyBlockState &block) const {
   for (std::size_t r = 0; r < block.rows(); ++r) {
     const auto kv = block.key_view(r);
     slater.assign(kv.data(), kv.data() + kv.size());
-    if (check_restrictions && !state_is_within_restrictions(slater)) {
-      continue; // a diagonal term leads back to this row, which the restrictions exclude
+    if (window && !window->contains(slater.data(), nc)) {
+      continue; // a diagonal term leads back to this row, which is outside the window
     }
     // Density terms first, summed exactly as `apply`'s row kernel sums them: the firing ones in term order, two
     // alternating chains per 64-term word of the full term list, chains added at the end. Then the other diagonal
@@ -806,7 +769,7 @@ ManyBodyOperator::diagonal(const ManyBodyBlockState &block) const {
 
 [[nodiscard]] ManyBodyBlockState
 ManyBodyOperator::apply(const ManyBodyBlockState &block, double cutoff,
-                        const KeyBloom *keep) const {
+                        const KeyBloom *keep, const WindowPtr &window) const {
   // Block variant of the serial apply above: one pass over the shared support,
   // per-(determinant, term) work done once, p amplitudes emitted per hit. The
   // accumulator maps out-determinant -> row index of a growing row-major buffer
@@ -817,40 +780,31 @@ ManyBodyOperator::apply(const ManyBodyBlockState &block, double cutoff,
   }
   const std::size_t p = block.width();
   const double cutoff2 = cutoff * cutoff;
-  const bool check_restrictions = !std::get<0>(m_restrictions_mask).empty() ||
-                                  !m_weighted_restrictions_mask.empty();
-  if (check_restrictions && m_restr_delta_dirty) {
-    build_restriction_deltas();
-  }
-  const std::size_t n_forms = m_restr_forms.size();
+  use_window(window);
+  const std::size_t n_forms = window ? window->forms().size() : 0;
+  const bool check_restrictions = n_forms > 0;
   // The row's restriction values, and whether the row itself is inside every bound. An output's value is
   // the row's plus the term's constant delta, so no popcount pass runs per emitted determinant.
   const std::size_t fire_nc = block.key_store().chunks();
   const auto row_restrictions = [&](const uint64_t *state, long *row_val) {
     bool ok = true;
     for (std::size_t f = 0; f < n_forms; f++) {
-      long v = 0;
-      for (const auto &[weight, mask] : m_restr_forms[f]) {
-        std::size_t bits = 0;
-        const std::size_t limit = std::min(mask.size(), fire_nc);
-        for (std::size_t j = 0; j < limit; j++) {
-          bits += set_bits(state[j] & mask[j]);
-        }
-        v += weight * static_cast<long>(bits);
-      }
+      const long v = window->value(f, state, fire_nc);
+      const auto &[low, high] = window->forms()[f].bounds;
       row_val[f] = v;
-      ok = ok && v >= m_restr_bounds[f].first && v <= m_restr_bounds[f].second;
+      ok = ok && v >= low && v <= high;
     }
     return ok;
   };
   const auto output_ok = [&](std::size_t op_idx, bool row_ok, const long *row_val) {
-    if (m_restr_term_neutral[op_idx]) {
+    if (m_term_neutral[op_idx]) {
       return row_ok;
     }
-    const long *delta = m_restr_term_delta.data() + op_idx * n_forms;
+    const long *delta = m_term_delta.data() + op_idx * n_forms;
     for (std::size_t f = 0; f < n_forms; f++) {
       const long v = row_val[f] + delta[f];
-      if (v < m_restr_bounds[f].first || v > m_restr_bounds[f].second) {
+      const auto &[low, high] = window->forms()[f].bounds;
+      if (v < low || v > high) {
         return false;
       }
     }
@@ -1600,59 +1554,51 @@ void ManyBodyOperator::build_fire_masks(std::size_t n_chunks) const {
   m_fire_nc = n_chunks;
 }
 
-void ManyBodyOperator::build_restriction_deltas() const {
+void ManyBodyOperator::use_window(const WindowPtr &window) const {
+  if (!m_window_stale && window == m_window) {
+    return;
+  }
   m_splitter.reset();
-  m_restr_forms.clear();
-  m_restr_bounds.clear();
-  const auto &[masks, min_vals, max_vals] = m_restrictions_mask;
-  for (size_t i = 0; i < masks.size(); i++) {
-    m_restr_forms.push_back({{1L, masks[i]}});
-    m_restr_bounds.emplace_back(static_cast<long>(min_vals[i]),
-                                static_cast<long>(max_vals[i]));
-  }
-  for (const auto &[groups, bounds] : m_weighted_restrictions_mask) {
-    m_restr_forms.push_back(groups);
-    m_restr_bounds.push_back(bounds);
-  }
+  m_window = window;
   const size_t n_terms = m_flat_coeffs.size();
-  const size_t K = m_restr_forms.size();
-  m_restr_term_delta.assign(n_terms * K, 0);
-  m_restr_term_neutral.assign(n_terms, 1);
+  const size_t K = window ? window->forms().size() : 0;
+  m_term_delta.assign(n_terms * K, 0);
+  m_term_neutral.assign(n_terms, 1);
   const size_t num_bits = 8 * sizeof(SlaterKey::value_type);
   // Weight of one orbital in form f: the sum of the weights of the groups whose mask contains it.
   const auto orbital_weight = [&](size_t f, size_t o) {
     const size_t chunk = o / num_bits;
     const auto bit = static_cast<SlaterKey::value_type>(1) << (num_bits - 1 - (o % num_bits));
     long w = 0;
-    for (const auto &[weight, mask] : m_restr_forms[f]) {
+    for (const auto &[weight, mask] : window->forms()[f].groups) {
       if (chunk < mask.size() && (mask[chunk] & bit)) {
         w += weight;
       }
     }
     return w;
   };
-  for (size_t t = 0; t < n_terms; t++) {
+  for (size_t t = 0; t < n_terms && K > 0; t++) {
     for (size_t i = m_flat_offsets[t]; i < m_flat_offsets[t + 1]; i++) {
       const int64_t idx = m_flat_indices[i];
       const long step = idx >= 0 ? 1 : -1;
       const size_t o = idx >= 0 ? static_cast<size_t>(idx) : static_cast<size_t>(-(idx + 1));
       for (size_t f = 0; f < K; f++) {
-        m_restr_term_delta[t * K + f] += step * orbital_weight(f, o);
+        m_term_delta[t * K + f] += step * orbital_weight(f, o);
       }
     }
     for (size_t f = 0; f < K; f++) {
-      if (m_restr_term_delta[t * K + f] != 0) {
-        m_restr_term_neutral[t] = 0;
+      if (m_term_delta[t * K + f] != 0) {
+        m_term_neutral[t] = 0;
       }
     }
   }
-  m_restr_delta_dirty = false;
+  m_window_stale = false;
 }
 
 void ManyBodyOperator::build_flat_representation() const {
   if (!m_flat_dirty)
     return;
-  m_restr_delta_dirty = true;
+  m_window_stale = true;
   m_fire_nc = 0;
   m_splitter.reset();
   m_flat_indices.clear();

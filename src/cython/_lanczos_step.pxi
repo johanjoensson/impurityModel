@@ -730,9 +730,10 @@ def _block_lanczos_mbs(
     _needs_redistribute = basis is not None and ((mpi and comm is not None) or getattr(basis, "caps_growth", False))
     _n_chunks = config.APPLY_ROW_CHUNKS.get() if _needs_redistribute else 1
     _n_chunks = 1 if _n_chunks is None else int(_n_chunks)
+    _window = None if basis is None else basis.window
 
     def matvec(q):
-        return apply_and_redistribute(h_op, q, basis, slaterWeightMin, _needs_redistribute, _n_chunks)
+        return apply_and_redistribute(h_op, q, basis, slaterWeightMin, _needs_redistribute, _window, _n_chunks)
 
     it, termination = _lanczos_loop(
         matvec, q_prev, q_curr, Q_basis, alphas_buf, betas_buf, start_it, _buf_size, block_widths, converged_fn, reort,

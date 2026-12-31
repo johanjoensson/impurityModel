@@ -20,7 +20,7 @@ import numpy as np
 from impurityModel.ed.basis_restrictions import build_excited_restrictions
 from impurityModel.ed.basis_transcription import build_dense_matrix
 from impurityModel.ed.manybody_basis import Basis
-from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState
+from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, OccupationWindow
 from impurityModel.ed.memory_estimate import GsConnectivity
 from impurityModel.ed.mpi_root import from_root
 
@@ -60,11 +60,6 @@ def measure_gs_connectivity(
 
 def _probe(h_op, impurity_orbitals, bath_states, nominal_occ, target, frozen_occupations=None, blocks=None):
     start = time.perf_counter()
-    # A private copy: the probe runs on rank 0 alone, and restrictions set on the shared operator would
-    # survive on rank 0 only (review H-GS13). ``* 1.0`` is an exact copy, restrictions included (the C++
-    # copy constructor carries both masks), so the probe measures under the caller's weighted restrictions as
-    # before; it is only the caller's object that is no longer touched.
-    h_op = h_op * 1.0
     unmoved = dict.fromkeys(nominal_occ, 0)
     basis = Basis(
         impurity_orbitals,
@@ -76,25 +71,23 @@ def _probe(h_op, impurity_orbitals, bath_states, nominal_occ, target, frozen_occ
         frozen_occupations=frozen_occupations,
         chain_restrict=True,
     )
-    basis.restrictions = build_excited_restrictions(basis, h_op, psis=None, es=None, slater_weight_min=0)
-    h_op.set_restrictions(basis.restrictions)
-    try:
-        seed = list(basis.local_basis)
-        window = _lowest_level_degeneracy(h_op, basis)
-        members = set(seed)
-        frontier = seed
-        while frontier and len(members) < target:
-            image = h_op.apply_block(ManyBodyState(dict.fromkeys(frontier, 1.0)), 0.0)
-            new = sorted((k for k in image.keys() if k not in members), key=lambda k: k.get_hash())
-            new = new[: target - len(members)]
-            members.update(new)
-            frontier = new
-        dets = sorted(members, key=lambda k: k.get_hash())
-        sample = dets[:: max(1, len(dets) // _RAW_SAMPLE)]
-        raw = np.array([len(h_op.apply_block(ManyBodyState({k: 1.0}), 0.0)) for k in sample], dtype=float)
-        block = len(h_op.apply_block(ManyBodyState(dict.fromkeys(dets, 1.0)), 0.0)) / len(dets)
-    finally:
-        h_op.set_restrictions(None)
+    basis.window = reachable = OccupationWindow(
+        build_excited_restrictions(basis, h_op, psis=None, es=None, slater_weight_min=0)
+    )
+    seed = list(basis.local_basis)
+    window = _lowest_level_degeneracy(h_op, basis)
+    members = set(seed)
+    frontier = seed
+    while frontier and len(members) < target:
+        image = h_op.apply_block(ManyBodyState(dict.fromkeys(frontier, 1.0)), 0.0, None, reachable)
+        new = sorted((k for k in image.keys() if k not in members), key=lambda k: k.get_hash())
+        new = new[: target - len(members)]
+        members.update(new)
+        frontier = new
+    dets = sorted(members, key=lambda k: k.get_hash())
+    sample = dets[:: max(1, len(dets) // _RAW_SAMPLE)]
+    raw = np.array([len(h_op.apply_block(ManyBodyState({k: 1.0}), 0.0, None, reachable)) for k in sample], dtype=float)
+    block = len(h_op.apply_block(ManyBodyState(dict.fromkeys(dets, 1.0)), 0.0, None, reachable)) / len(dets)
     # Generic amplitudes: no determinant that two of a block's operators reach drops out.
     states = ManyBodyState(dict(zip(dets, 1.0 + np.random.default_rng(1).random(len(dets)))))
     seeds = [

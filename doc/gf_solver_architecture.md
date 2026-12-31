@@ -56,8 +56,8 @@ enumerates its own units, (eigenstate x chunk of incoming energies), and uses it
 `basis_restrictions.build_excited_restrictions` and combined with
 `union_windows`/`intersect_windows`. `None` means unrestricted everywhere, and
 `Basis.clone(restrictions=...)` inherits the parent's window only on its explicit `INHERIT`
-default. Every consumer states the mask it needs on the shared Hamiltonian (`None` clears), and
-the moments clear it: masks are sticky on the operator object and cannot be read back.
+default. The window belongs to the basis (`basis.window`) and is an argument of every operator
+application; the operator itself holds none. The moments are applied without one.
 
 ## Self-energy estimators (`sigma_estimators.py`)
 

@@ -28,7 +28,6 @@ from impurityModel.ed.gs_stage import (
     GroundStateResult,
     GroundStateSpec,
     OrbitalLayout,
-    clear_masks,
     solve_ground_state_stage,
 )
 from impurityModel.ed.lie_algebra import extract_tensors
@@ -632,7 +631,6 @@ def spectroscopy_from_ground_state(sgs, *, verbosity=V_RESULT, release=False):
 
     def spectra_of(member_es, member_psis, member_basis):
         """One member's spectra; the one-sector run and every ensemble member share it."""
-        clear_masks(hOp)
         target = SpectraTarget(
             hOp=hOp,
             psis=member_psis,

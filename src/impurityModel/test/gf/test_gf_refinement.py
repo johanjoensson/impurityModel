@@ -60,7 +60,7 @@ def _setup(comm, drop=False):
     dets = _all_dets()
     op = _real_operator()
     basis = _basis(dets[::3], comm)
-    matrix = DistributedSparseMatrix(op, (basis.n_bytes + 7) // 8, comm if comm.size > 1 else None)
+    matrix = DistributedSparseMatrix(op, (basis.n_bytes + 7) // 8, comm if comm.size > 1 else None, window=None)
     matrix.grow(list(basis.local_basis))
     h, index = _dense_operator(op, dets)
     in_p = np.zeros(len(dets), dtype=bool)

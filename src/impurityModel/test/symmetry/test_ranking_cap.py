@@ -119,12 +119,12 @@ def test_pass_2_continues_a_capped_class_by_its_frozen_verdict_and_not_by_the_fa
             verdict = _capped(job, -0.5, 0.001)
         else:  # pass 2: class 1 (and its partner) converge 0.03 lower
             verdict = ClassVerdict(job, -1.03, 200, 0.0, False, False)
-        ended_on = SimpleNamespace(packed_keys=lambda: [], weighted_restrictions=None)
+        ended_on = SimpleNamespace(packed_keys=lambda: [], window=None)
         return verdict, np.array([verdict.energy]), None, ended_on, None
 
     monkeypatch.setattr(sector_certify, "_expand_job", fake_expand_job)
-    basis = SimpleNamespace(is_distributed=False, comm=None, weighted_restrictions=None, truncation_threshold=1000)
-    h_op = SimpleNamespace(set_weighted_restrictions=lambda w: None)
+    basis = SimpleNamespace(is_distributed=False, comm=None, window=None, truncation_threshold=1000)
+    h_op = None
     certify_sector(h_op, basis, plan, expand_kwargs={}, dense_cutoff=1000, slater_weight_min=0, ranking_cap=100)
     assert sorted(k for k, ranking in calls if not ranking) == [1, 2], calls
     assert all(ranking for k, ranking in calls if k == 3) and (3, False) not in calls
@@ -294,7 +294,7 @@ def test_a_pass_2_solve_replaces_the_pass_1_solve_of_the_same_class_even_when_it
 
     def fake_expand_job(h_op, basis, plan, job, finished, *args, rank=False, keys=None, window=None, **_):
         verdict = _capped(job, -1.0, 0.02) if rank else ClassVerdict(job, -1.0 + 1e-10, 200, 0.0, False, False)
-        marker = Marker(packed_keys=lambda: [], weighted_restrictions=None, truncation_threshold=100 if rank else 1000)
+        marker = Marker(packed_keys=lambda: [], window=None, truncation_threshold=100 if rank else 1000)
         marker.pass_2 = not rank
         if rank:
             from_pass_1.append(weakref.ref(marker))
@@ -303,8 +303,8 @@ def test_a_pass_2_solve_replaces_the_pass_1_solve_of_the_same_class_even_when_it
         return verdict, np.array([verdict.energy]), None, marker, None
 
     monkeypatch.setattr(sector_certify, "_expand_job", fake_expand_job)
-    basis = SimpleNamespace(is_distributed=False, comm=None, weighted_restrictions=None, truncation_threshold=1000)
-    h_op = SimpleNamespace(set_weighted_restrictions=lambda w: None)
+    basis = SimpleNamespace(is_distributed=False, comm=None, window=None, truncation_threshold=1000)
+    h_op = None
     _es, _psis, winner, _solver, verdicts = certify_sector(
         h_op, basis, plan, expand_kwargs={}, dense_cutoff=1000, slater_weight_min=0, ranking_cap=100
     )

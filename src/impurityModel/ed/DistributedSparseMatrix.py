@@ -56,7 +56,6 @@ from impurityModel.ed.ManyBodyUtils import (
     KeyIndex,
     ManyBodyState,
     SplitPlan,
-    applyOp,
     packed_owners,
 )
 from impurityModel.ed.mpi_comm import MatvecExchangePlan, agreed_block_width, routed_index_lookup
@@ -173,12 +172,24 @@ class DistributedSparseMatrix:
         up to this many columns. For a caller that needs only ``rows="all"`` products while the basis grows, and whose
         memory guard adds :attr:`pending_bytes` to what it measures: the columns are built when something else asks
         for them.
+    window : OccupationWindow or None
+        Which determinants ``hop`` may reach (``None``: all). It is asked for so that nobody forgets it.
     """
 
     def __init__(
-        self, hop=None, chunks_per_state=0, comm=None, batch=_GROW_BATCH, keep_frontier=True, keep=None, plan_width=0
+        self,
+        hop=None,
+        chunks_per_state=0,
+        comm=None,
+        batch=_GROW_BATCH,
+        keep_frontier=True,
+        keep=None,
+        plan_width=0,
+        *,
+        window,
     ):
         self.hop = hop
+        self.window = window
         self._keyless = False
         self._shape = None
         self.cps = int(chunks_per_state)
@@ -426,9 +437,7 @@ class DistributedSparseMatrix:
                 some = self.keys_of(kslots[i : i + _QUEUE_POKE_KETS])  # objects for these only
             key = some[i % _QUEUE_POKE_KETS]
             unit[key] = 1.0
-            image = (
-                applyOp(self.hop, unit, cutoff=0) if self._keep is None else self.hop.apply_block(unit, 0.0, self._keep)
-            )
+            image = self.hop.apply_block(unit, 0.0, self._keep, self.window)
             unit.erase(key)
             sizes.append(len(image))
             if len(image):
@@ -453,7 +462,7 @@ class DistributedSparseMatrix:
         n = min(len(kslots), self._images_per_plan)
         queue_progress()  # see _QUEUE_POKE_KETS
         try:
-            plan = SplitPlan(self.hop, self._packed_keys(kslots[:n]), self.cps, self.size, self._keep)
+            plan = SplitPlan(self.hop, self._packed_keys(kslots[:n]), self.cps, self.size, self._keep, self.window)
         except ValueError as refusal:
             _trace_note("split_plan_refused", why=str(refusal))
             return None
@@ -1128,6 +1137,7 @@ class DistributedSparseMatrix:
                     width,
                     lambda rows: self._slots_of_packed(rows, append=self.columns_pending).astype(np.int32),
                     self._buffers,
+                    self.window,
                 )
             if self._split is not None and self._agreed_any(self._split.left_out):
                 _trace_note("split_plan_refused", why=f"{self._split.left_out} rows outside K")
@@ -1220,7 +1230,7 @@ class DistributedSparseMatrix:
             for begin in range(m, n, _DIAGONAL_BATCH):  # a determinant takes several times its element on the way
                 slots = np.arange(begin, min(begin + _DIAGONAL_BATCH, n))
                 new, order = self._in_key_order(slots)
-                diag[slots[order]] = self.hop.diagonal(new)
+                diag[slots[order]] = self.hop.diagonal(new, self.window)
             diag.flags.writeable = False
             self._k_diag = diag
         return self._k_diag
@@ -1245,7 +1255,7 @@ class DistributedSparseMatrix:
         csc = sps.csc_array(mat)
         csc.sort_indices()
         n_rows, n_cols = csc.shape
-        self = cls(None, 0, comm)
+        self = cls(None, 0, comm, window=None)
         if self.comm is None:
             counts = np.array([n_cols], dtype=np.int64)
         else:

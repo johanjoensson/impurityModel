@@ -141,8 +141,6 @@ def _spectrum(h_op):
             chunk |= 1 << (63 - orb)
         dets.append(SlaterDeterminant((chunk,)))
     index = {det: i for i, det in enumerate(dets)}
-    h_op.set_restrictions(None)
-    h_op.set_weighted_restrictions(None)
     h = np.zeros((len(dets), len(dets)), dtype=complex)
     for j, det in enumerate(dets):
         for key, row in applyOp(h_op, ManyBodyState({det: 1.0}), cutoff=0).items():

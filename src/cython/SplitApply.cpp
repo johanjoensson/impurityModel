@@ -808,18 +808,19 @@ void add_rows(const std::int32_t *slot, std::size_t n, std::size_t width, const 
 
 std::unique_ptr<split_apply::Plan> ManyBodyOperator::split_plan(const std::uint64_t *keys, std::size_t n,
                                                                 std::size_t n_words, std::size_t n_ranks,
-                                                                const KeyBloom *keep) const {
-  return splitter(n_words).plan(keys, n, n_ranks, keep);
+                                                                const KeyBloom *keep,
+                                                                const WindowPtr &window) const {
+  return splitter(n_words, window).plan(keys, n, n_ranks, keep);
 }
 
 void ManyBodyOperator::split_diagonal(const std::uint64_t *keys, std::size_t n, std::size_t n_words,
-                                      std::complex<double> *out) const {
-  splitter(n_words).diagonal(keys, n, out);
+                                      std::complex<double> *out, const WindowPtr &window) const {
+  splitter(n_words, window).diagonal(keys, n, out);
 }
 
-const split_apply::Splitter &ManyBodyOperator::splitter(std::size_t n_words) const {
+const split_apply::Splitter &ManyBodyOperator::splitter(std::size_t n_words, const WindowPtr &window) const {
   build_flat_representation();
-  if (m_restr_delta_dirty) build_restriction_deltas();
+  use_window(window);
   if (m_splitter && m_splitter_words == n_words) return *m_splitter;
   if (m_fire_nc != n_words) build_fire_masks(n_words);
   // The lead has every orbital that a string of more than two operators touches, so only one-body strings reach the
@@ -839,9 +840,10 @@ const split_apply::Splitter &ManyBodyOperator::splitter(std::size_t n_words) con
   const split_apply::Strings strings{m_flat_coeffs.size(), n_words,       m_fire_tpad,        m_fire_occ.data(),
                                      m_fire_vac.data(),    m_flip.data(), m_sign_mask.data(), coeff.data()};
   std::vector<split_apply::Bound> bounds;
-  for (std::size_t f = 0; f < m_restr_forms.size(); ++f) {
-    split_apply::Bound bound{m_restr_bounds[f].first, m_restr_bounds[f].second, {}};
-    for (const auto &[weight, mask] : m_restr_forms[f]) {
+  for (std::size_t f = 0; window && f < window->forms().size(); ++f) {
+    const OccupationWindow::Form &form = window->forms()[f];
+    split_apply::Bound bound{form.bounds.first, form.bounds.second, {}};
+    for (const auto &[weight, mask] : form.groups) {
       bound.groups.emplace_back(weight, std::vector<uint64_t>(mask.begin(), mask.end()));
     }
     bounds.push_back(std::move(bound));

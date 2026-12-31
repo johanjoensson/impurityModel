@@ -275,6 +275,4 @@ def build_ground_state_workload(
         de2_min=de2_min,
     )
     basis, solver = ground_state.basis, ground_state.solver
-    if basis.restrictions is not None:
-        h.set_restrictions(basis.restrictions)
     return {"h": h, "basis": basis, "solver": solver, "tau": tau, "comm": comm}

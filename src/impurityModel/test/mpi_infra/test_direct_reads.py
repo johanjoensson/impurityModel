@@ -18,7 +18,7 @@ from mpi4py import MPI
 from impurityModel.ed import DistributedSparseMatrix as matrix_module
 from impurityModel.ed import mpi_comm, node_memory, node_shared
 from impurityModel.ed.DistributedSparseMatrix import DistributedSparseMatrix
-from impurityModel.ed.ManyBodyUtils import ManyBodyOperator
+from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, OccupationWindow
 from impurityModel.test.basis.test_discovered_matrix import _admitted, _owned
 from impurityModel.test.basis.test_sparse_matrix_build import N_ORB, _operator
 from impurityModel.test.support.comms import COMMS
@@ -57,8 +57,8 @@ def _agree(pair):
     np.testing.assert_allclose(read, scattered, rtol=0, atol=1e-13 * max(1.0, np.abs(scattered).max(initial=0.0)))
 
 
-def _matrix(comm, admitted, op=None, stages=1, **kwargs):
-    matrix = DistributedSparseMatrix(_operator() if op is None else op, 1, comm, **kwargs)
+def _matrix(comm, admitted, op=None, stages=1, window=None, **kwargs):
+    matrix = DistributedSparseMatrix(_operator() if op is None else op, 1, comm, window=window, **kwargs)
     mine = _owned(admitted, comm)
     for part in range(stages):
         matrix.grow(mine[part::stages])
@@ -69,7 +69,7 @@ def _matrix(comm, admitted, op=None, stages=1, **kwargs):
 @pytest.mark.parametrize("wide_rows", [False, True], ids=["int32", "int64"])
 @pytest.mark.parametrize("form", ["frontier", "no frontier", "dead columns"])
 def test_reading_gives_the_scattered_product(comm, wide_rows, form, monkeypatch):
-    matrix = DistributedSparseMatrix(_operator(), 1, comm)
+    matrix = DistributedSparseMatrix(_operator(), 1, comm, window=None)
     if wide_rows:
         matrix._slot_bits = 0
     mine = _owned(_admitted(150), comm)
@@ -92,7 +92,7 @@ def test_reading_gives_the_scattered_product(comm, wide_rows, form, monkeypatch)
 def test_reading_only_reorders_the_stored_columns(comm, wide_rows, monkeypatch):
     """The entries with a row in ``P`` move to the front of their column. Everything else reads the same matrix: the
     scattered products are the same to the last bit, also for the rows outside ``P``."""
-    matrix = DistributedSparseMatrix(_operator(), 1, comm)
+    matrix = DistributedSparseMatrix(_operator(), 1, comm, window=None)
     if wide_rows:
         matrix._slot_bits = 0
     mine = _owned(_admitted(150), comm)
@@ -122,7 +122,7 @@ def test_reading_only_reorders_the_stored_columns(comm, wide_rows, monkeypatch):
 @pytest.mark.parametrize("comm", COMMS)
 def test_reading_follows_every_change_of_the_matrix(comm, monkeypatch):
     """What reading keeps for one state of the matrix must not outlive it: a product after each kind of change."""
-    matrix = DistributedSparseMatrix(_operator(), 1, comm)
+    matrix = DistributedSparseMatrix(_operator(), 1, comm, window=None)
     mine = _owned(_admitted(200), comm)
     changes = {
         "grown": lambda: matrix.grow(mine[: len(mine) // 2]),
@@ -149,7 +149,7 @@ def test_columns_that_are_not_stored_give_zero_rows(comm, columns, monkeypatch):
         matrix = _matrix(comm, _admitted(150))
         matrix._segments, matrix._diag = [], np.zeros(matrix.n_p_local, dtype=complex)
     else:
-        matrix = DistributedSparseMatrix(_operator(), 1, comm, keep_frontier=False)
+        matrix = DistributedSparseMatrix(_operator(), 1, comm, keep_frontier=False, window=None)
         matrix.admit_keys(_owned(_admitted(150), comm))
     plan = matrix.exchange_plan(3)
     assert plan.reads
@@ -225,9 +225,9 @@ def test_a_matrix_that_is_not_hermitian_is_scattered(comm, monkeypatch):
     scattered, fallen_back = _both(matrix, 2, monkeypatch, reads=False)
     np.testing.assert_array_equal(fallen_back, scattered)
 
-    limited = _operator()  # determinants outside its limit have a column, but no other column has their row
-    limited.set_restrictions({frozenset(range(N_ORB // 2)): (0, 2)})
-    matrix = _matrix(comm, _admitted(150), limited)
+    # Determinants outside the window have a column, but no other column has their row.
+    limited = OccupationWindow({frozenset(range(N_ORB // 2)): (0, 2)})
+    matrix = _matrix(comm, _admitted(150), window=limited)
     scattered, fallen_back = _both(matrix, 2, monkeypatch, reads=False)
     np.testing.assert_array_equal(fallen_back, scattered)
 

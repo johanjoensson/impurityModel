@@ -623,7 +623,7 @@ class CIPSISolver:
             # vector's capacity -- so every chunk's "bounded" apply ran alongside a full-size
             # copy, and the mask cost one Python key object per row of the whole block.
             part = block.row_slice(int(lo), int(hi))
-            raw = H.apply_block(part, 0.0)
+            raw = H.apply_block(part, 0.0, None, self.basis.window)
             del part
             piece = self.basis.redistribute_block(raw)
             del raw
@@ -666,7 +666,8 @@ class CIPSISolver:
         known.add(self.basis.packed_keys().flat)
         rows = np.flatnonzero(known.find(keys) < 0)
         scores = np.zeros(len(rows))
-        _raise_scores(scores, np.asarray(block), rows, e_ref, np.real(H.diagonal(block))[rows], groups)
+        energies = np.real(H.diagonal(block, self.basis.window))[rows]
+        _raise_scores(scores, np.asarray(block), rows, e_ref, energies, groups)
         return _Candidates(PackedKeys(keys.reshape(-1, words)[rows]), scores, len(block))
 
     def _candidates_by_plan(self, H, psi_ref, cutoff, e_ref, groups):
@@ -682,13 +683,15 @@ class CIPSISolver:
         block = psi_ref if isinstance(psi_ref, ManyBodyState) else ManyBodyState.from_states(psi_ref)
         batches = _batches(groups, _STATES_AT_ONCE)
         width = max(sum(len(level) for level in batch) for batch in batches)
-        found = rows_reached(H, block.packed_keys(words), words, self._comm, width, first=basis.packed_keys().flat)
+        found = rows_reached(
+            H, block.packed_keys(words), words, self._comm, width, first=basis.packed_keys().flat, window=basis.window
+        )
         if found is None:
             return None
         index, product = found
         new = np.arange(len(basis.local_basis), len(index))  # the basis has the first rows
         keys = index.take(new)
-        energies = np.real(split_diagonal(H, keys, words))
+        energies = np.real(split_diagonal(H, keys, words, basis.window))
         amplitudes = np.asarray(block)
         reached = np.zeros(len(index), dtype=bool)
         scores = np.zeros(len(new))
@@ -944,10 +947,6 @@ class CIPSISolver:
         """
         if isinstance(H, dict):
             H = ManyBodyOperator(H)
-        # Unconditional (None clears): a mask left on H by an earlier Green's-function stage must
-        # not survive into this solve (review ledger C3).
-        H.set_restrictions(self.basis.restrictions)
-        H.set_weighted_restrictions(self.basis.weighted_restrictions)
         lowest = isinstance(manifold, Lowest)
         # The next solve starts from these; a window solve starts from none, and has better use for the memory.
         psi_refs = self.psi_refs if lowest else None
@@ -1410,11 +1409,11 @@ class CIPSISolver:
         identity check cannot be fooled by a recycled ``id``); any other key builds a new one. Outside an
         expansion the matrix is the ``P H P`` of :func:`basis_transcription.build_sparse_matrix`.
         """
-        key = (H, repr(self.basis.restrictions), repr(self.basis.weighted_restrictions))
+        key = (H, self.basis.window)
         H_mat = None
         if self._keeps_matrix:
             held, self._h_matrix = self._h_matrix, None
-            reuse = held is not None and held[0][0] is H and held[0][1:] == key[1:]
+            reuse = held is not None and held[0][0] is H and held[0][1] == key[1]
             if self.basis.is_distributed:
                 reuse = self.basis.comm.allreduce(reuse, op=MPI.LAND)
             if reuse:
@@ -1422,7 +1421,9 @@ class CIPSISolver:
             elif self._frontier_matrix_fits(H):
                 op = ManyBodyOperator(H) if isinstance(H, dict) else H
                 comm = self.basis.comm if self.basis.is_distributed else None
-                H_mat = DistributedSparseMatrix(op, (self.basis.n_bytes + 7) // 8, comm, keep_frontier=True)
+                H_mat = DistributedSparseMatrix(
+                    op, (self.basis.n_bytes + 7) // 8, comm, keep_frontier=True, window=self.basis.window
+                )
             fresh = H_mat is not None and not reuse
             del held
             if H_mat is not None:
@@ -1520,10 +1521,6 @@ class CIPSISolver:
             raise TypeError(f"manifold must be Lowest or Within, got {manifold!r}")
         if isinstance(H, dict):
             H = ManyBodyOperator(H)
-        # Unconditional (None clears): a mask left on H by an earlier Green's-function stage must
-        # not survive into this solve (review ledger C3).
-        H.set_restrictions(self.basis.restrictions)
-        H.set_weighted_restrictions(self.basis.weighted_restrictions)
         if h_matrix is not None and h_matrix.shape[0] != len(self.basis):
             raise ValueError(
                 f"h_matrix was built for a basis of {h_matrix.shape[0]} determinants but this one "

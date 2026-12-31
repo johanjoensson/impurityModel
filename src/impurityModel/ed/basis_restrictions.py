@@ -771,7 +771,7 @@ def excitation_budget_restriction(bath_states, budget, cost_fn=None, extra_orbit
     :math:`E = C + \sum_o w_o n_o` with :math:`w_o = -c_o` on valence, :math:`+c_o` on
     conduction and :math:`C = \sum_{\text{val}} c_o`, the constraint ``0 <= E <= budget``
     is exactly the integer weighted restriction ``(w, (-C, budget - C))`` consumed by
-    :meth:`ManyBodyOperator.set_weighted_restrictions`. It composes (AND) with any other
+    :class:`~impurityModel.ed.ManyBodyUtils.OccupationWindow`. It composes (AND) with any other
     weighted restriction (e.g. ``S_z``) and, on a Green's-function sector, widens correctly
     through :func:`symmetries.widen_weighted_restrictions` (max ``|weight|`` = max cost).
 
@@ -1040,7 +1040,7 @@ def build_weighted_restrictions(
 
     The optional hopping-cost budget (see :func:`cost_budget_restriction`), returned as a *list* so more
     weighted restrictions can be appended later and so it matches
-    :meth:`ManyBodyOperator.set_weighted_restrictions`' contract. Returns ``None`` when nothing is requested
+    :class:`~impurityModel.ed.ManyBodyUtils.OccupationWindow`'s contract. Returns ``None`` when nothing is requested
     (the drivers then leave ``Basis.weighted_restrictions`` unset). There is no excitation budget here: the
     bath-excitation bounds are derived from the converged ground state (see
     :func:`get_effective_excitation_bounds`) and appended by ``solve_member``.

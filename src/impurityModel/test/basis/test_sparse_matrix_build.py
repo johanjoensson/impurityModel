@@ -112,6 +112,7 @@ def _dense_columns(basis, op, keep):
         batch=basis_transcription._SPARSE_BUILD_BATCH,
         keep_frontier=False,
         keep=keep,
+        window=None,
     )
     matrix.admit_keys(list(basis.local_basis))
     matrix.build_columns()
@@ -245,7 +246,6 @@ def test_columns_from_plans_are_the_same_matrix(monkeypatch, n_dets, batch):
     monkeypatch.setenv("MATVEC_APPLY_PLAN", "0")
     one_by_one = build_sparse_matrix(basis, op)
     monkeypatch.setenv("MATVEC_APPLY_PLAN", "1")
-    monkeypatch.setattr(sparse_matrix_module, "applyOp", None)
     monkeypatch.setattr(DistributedSparseMatrix, "_images", None)
     planned = build_sparse_matrix(basis, op)
     assert planned.nnz == one_by_one.nnz and planned.n_applied == len(basis.local_basis)

@@ -94,11 +94,7 @@ def _basis(dets, restrictions=None, weighted_restrictions=None, comm=MPI.COMM_SE
 
 
 def _matrix(basis, op):
-    """What ``get_eigenvectors`` builds: restrictions onto the operator, then assemble."""
-    if basis.restrictions is not None:
-        op.set_restrictions(basis.restrictions)
-    if basis.weighted_restrictions is not None:
-        op.set_weighted_restrictions(basis.weighted_restrictions)
+    """What ``get_eigenvectors`` builds."""
     return build_sparse_matrix(basis, op).toarray()
 
 
@@ -252,7 +248,6 @@ def test_restricted_matrix_is_hermitian_distributed():
 
     basis = _basis(_dets_where(allowed), restrictions=restrictions, comm=comm)
     op = _anderson_6()
-    op.set_restrictions(basis.restrictions)
     # Only this rank's columns are populated; sum them to get the whole matrix.
     h_local = build_sparse_matrix(basis, op).toarray()
     h = np.zeros_like(h_local)

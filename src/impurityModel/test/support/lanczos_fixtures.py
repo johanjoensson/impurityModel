@@ -16,6 +16,8 @@ from impurityModel.ed.trlm import trlm
 
 
 class MockBasis:
+    window = None
+
     def __init__(self, size):
         self.size = size
         self.comm = None

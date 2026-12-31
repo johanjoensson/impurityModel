@@ -1,12 +1,8 @@
-"""The GF must not leave its excited-sector mask on the caller's Hamiltonian (ledger row C3).
+"""The moments are those of the whole Hamiltonian, whatever window the Green's functions ran in before them.
 
-``ManyBodyOperator.set_restrictions`` is sticky on the operator object. ``_block_green_group``
-installs each unit's excited window on the shared ``hOp`` and never restores it, and
-``calc_selfenergy`` then hands the *same* ``h`` to ``get_greens_function_moments``
-(``selfenergy.py``), whose moments are documented as exact. With a confining window the
-moments are computed with ``P H P`` instead of ``H``: ``M_1`` survives (one application of H on
-the seed stays in the window) but ``M_2``, ``M_3`` -- and so ``sigma_moment_1``/``_2`` -- are
-truncated.
+Occupation limits once stuck to the operator object: the moments that ``calc_selfenergy`` computes after the Green's
+functions were then those of ``P H P``. ``M_1`` survives that (one application of H on the seed stays in the window),
+``M_2`` and ``M_3``, and with them ``sigma_moment_1``/``_2``, do not.
 """
 
 import contextlib
@@ -19,8 +15,6 @@ from impurityModel.ed.greens_function import get_Greens_function, get_greens_fun
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyState
 from impurityModel.test.support.gf_branch_oracle import _det, two_orbital_model
-
-C3 = "C3: sticky excited-sector mask left on hOp (doc/reviews/gf_review.md)"
 
 
 def _setup():

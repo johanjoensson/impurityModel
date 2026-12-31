@@ -113,14 +113,6 @@ def matvec_cut_after_sum(bint redistributes, double cutoff):
     return redistributes
 
 
-cdef object _apply_through(object H, object V, double cutoff, object keep):
-    """``H.apply_block`` with ``keep`` passed only when there is one, so an operator stand-in with the
-    two-argument signature (the benchmarks' counting wrappers) still works on every unfiltered path."""
-    if keep is None:
-        return H.apply_block(V, cutoff)
-    return H.apply_block(V, cutoff, keep)
-
-
 # Opt-in matvec stage timer (``IMPMOD_MATVEC_PROF=1``, via ``config``): per-process seconds and call counts per stage of
 # ``apply_and_redistribute``, printed to stderr every 30 s. Measurement aid only -- no collective inside.
 cdef dict _MATVEC_PROF = {}
@@ -159,9 +151,13 @@ cdef void _matvec_prof_dump(Py_ssize_t rows_in, Py_ssize_t rows_out) except *:
 
 
 def apply_and_redistribute(
-    object H, object V, object basis, double cutoff, bint redistribute, int n_chunks=1, object prof=None,
+    object H, object V, object basis, double cutoff, bint redistribute, object window, int n_chunks=1,
+    object prof=None,
 ):
     """``H V`` for a shared-support block, routed onto ``basis``'s owners when ``redistribute``.
+
+    ``window`` (an ``OccupationWindow`` or ``None``) says which determinants may come out: ``basis.window`` for a
+    recurrence in that basis.
 
     The one recurrence matvec: the block-Lanczos step, and the BiCGSTAB/GMRES matvec
     go through here. The ``cutoff`` row prune is made on each row's summed amplitude, so the result does
@@ -202,7 +198,7 @@ def apply_and_redistribute(
         if policy.frozen:
             keep_filter = policy.apply_filter
     if not redistribute or n_chunks <= 1:
-        W = _apply_through(H, V, apply_cutoff, keep_filter)
+        W = H.apply_block(V, apply_cutoff, keep_filter, window)
         if prof is not None:
             prof("matvec_apply", t0)
         t1 = _time.perf_counter()
@@ -227,7 +223,7 @@ def apply_and_redistribute(
             # full-size duplicate of V per chunk, which is why chunking once measured slower with a HIGHER peak).
             part = V.row_slice(lo, hi)
             t2 = _time.perf_counter()
-            raw = _apply_through(H, part, apply_cutoff, keep_filter)
+            raw = H.apply_block(part, apply_cutoff, keep_filter, window)
             del part
             if timed:
                 _matvec_prof_add("chunk_apply", t2)
@@ -278,12 +274,13 @@ cpdef object block_apply(object H, object V, object basis=None, bint mpi=False, 
         # there); apply_block is the block-native counterpart, near-flat cost in
         # width vs. apply_multi's linear scaling.
         return apply_and_redistribute(
-            H, V, basis, slaterWeightMin, mpi and basis is not None and getattr(basis, "comm", None) is not None
+            H, V, basis, slaterWeightMin, mpi and basis is not None and getattr(basis, "comm", None) is not None,
+            None if basis is None else basis.window,
         )
     else:
         redistribute = mpi and basis is not None and basis.comm is not None
         after = matvec_cut_after_sum(redistribute, slaterWeightMin)
-        wp = H.apply_multi(V, cutoff=0.0 if after else slaterWeightMin)
+        wp = H.apply_multi(V, 0.0 if after else slaterWeightMin, None if basis is None else basis.window)
         if redistribute:
             wp = basis.redistribute_psis(*wp)
         if after:

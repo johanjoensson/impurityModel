@@ -166,8 +166,6 @@ def nio_workload():
         de2_min=1e-6,
     )
     basis, _solver = ground_state.basis, ground_state.solver
-    if basis.restrictions is not None:
-        h.set_restrictions(basis.restrictions)
     return {"h": h, "basis": basis, "comm": comm, "shared": {}}
 
 

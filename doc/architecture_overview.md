@@ -28,7 +28,7 @@ operators.
 
      Products cost `len(A) * len(B)` term pairs before cancellation, so compose small operators — squaring a full Hamiltonian is not tractable. The two-body observables are built this way: `observables.casimir_operator` ($J^2 = J_-J_+ + J_z^2 + J_z$), and `observables.spin_correlation_operator` ($\mathbf S_A\cdot\mathbf S_B$). Build them once and reuse across states.
 
-   - **Restrictions are not algebraic:** the occupation masks set by `set_restrictions` / `set_weighted_restrictions` belong to the operator *object*, not to the operator, and are **not** propagated through `+`, `-`, `*` or any bracket. A derived operator must have its restrictions set explicitly — which is what `gf_solvers` and `manybody_basis.Basis.set_restrictions` do.
+   - **Occupation limits are an argument:** an operator holds none. `OccupationWindow(restrictions, weighted_restrictions)` says which determinants a calculation admits, never changes once made, and is passed with every `apply_block`, `diagonal`, `SplitPlan` and `DistributedSparseMatrix`. A `Basis` has its window as `basis.window`, and whatever works in the basis applies operators inside it; replace the window as a whole to change it. The moments of the Green's functions and the observables take none.
 
 4. **MPI Utilities**
    - **Role:** Efficient parallelization across ranks.

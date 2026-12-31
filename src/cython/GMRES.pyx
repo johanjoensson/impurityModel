@@ -104,9 +104,6 @@ def block_gmres(A, x0, y, basis, double slaterWeightMin, atol=1e-8, restart=40, 
     cdef Py_ssize_t j, i, rank_r, w_next
     comm = basis.comm if mpi else None
 
-    if not is_arr and hasattr(A, "set_restrictions"):
-        A.set_restrictions(basis.restrictions)
-
     matmat = _make_matmat(A, basis, slaterWeightMin, is_arr, mpi)
     tracker = None if is_arr else _SupportTracker(basis, slaterWeightMin, mpi, comm)
 

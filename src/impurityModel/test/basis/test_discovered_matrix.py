@@ -66,7 +66,7 @@ def _oracle(op, dets):
 
 
 def _matrix(op, comm, owned):
-    mat = DistributedSparseMatrix(op, chunks_per_state=1, comm=comm)
+    mat = DistributedSparseMatrix(op, chunks_per_state=1, comm=comm, window=None)
     mat.grow(owned)
     return mat
 
@@ -113,7 +113,7 @@ def test_one_application_per_admitted_key_in_any_arrival_order(comm):
     op = _operator()
     admitted = _admitted(120)
     mine = _owned(admitted, comm)
-    mat = DistributedSparseMatrix(op, 1, comm, batch=200)  # several lookup batches
+    mat = DistributedSparseMatrix(op, 1, comm, batch=200, window=None)  # several lookup batches
     half = len(mine) // 2
     mat.grow(mine[:half])
     mat.grow(mine[:half])  # a repeat admits nothing
@@ -132,7 +132,7 @@ def test_new_rows_take_the_next_slots_and_no_older_slot_moves(comm):
     names its row by slot, so a slot that moved would silently relabel old columns."""
     op = _operator()
     admitted = _admitted(30)
-    mat = DistributedSparseMatrix(op, chunks_per_state=1, comm=comm)
+    mat = DistributedSparseMatrix(op, chunks_per_state=1, comm=comm, window=None)
     known = []
     for part in (admitted[:3], admitted[3:11], admitted[11:]):
         fresh = sorted(set(_owned(part, comm)) - set(known))
@@ -164,8 +164,8 @@ def test_the_number_of_words_per_determinant_changes_nothing_but_the_keys(monkey
             if d[0] >> (63 - o) & 1:
                 words[spread(o) // 64] |= 1 << (63 - spread(o) % 64)
         wide_dets.append(SlaterDeterminant(tuple(words)))
-    one = DistributedSparseMatrix(narrow, chunks_per_state=1, batch=50)
-    three = DistributedSparseMatrix(wide, chunks_per_state=3, batch=50)
+    one = DistributedSparseMatrix(narrow, chunks_per_state=1, batch=50, window=None)
+    three = DistributedSparseMatrix(wide, chunks_per_state=3, batch=50, window=None)
     for part in (slice(0, 15), slice(10, 40)):
         one.grow(dets[part])
         three.grow(wide_dets[part])
@@ -242,7 +242,7 @@ def test_without_the_frontier_the_matrix_is_p_h_p(comm):
     op = _operator()
     admitted = _admitted(150)
     mine = _owned(admitted, comm)
-    mat = DistributedSparseMatrix(op, 1, comm, keep_frontier=False)
+    mat = DistributedSparseMatrix(op, 1, comm, keep_frontier=False, window=None)
     mat.grow(mine)
     assert mat.n_k_local == mat.n_p_local, "K must stay equal to P"
     alive_keys = mat.p_keys()
@@ -259,9 +259,9 @@ def test_without_the_frontier_the_matrix_is_p_h_p(comm):
 def test_columns_built_after_admission_equal_columns_grown_with_it(comm):
     op = _operator()
     mine = _owned(_admitted(120, seed=8), comm)
-    grown = DistributedSparseMatrix(op, 1, comm, keep_frontier=False)
+    grown = DistributedSparseMatrix(op, 1, comm, keep_frontier=False, window=None)
     grown.grow(mine)
-    late = DistributedSparseMatrix(op, 1, comm, keep_frontier=False)
+    late = DistributedSparseMatrix(op, 1, comm, keep_frontier=False, window=None)
     late.admit_keys(mine)
     assert late.n_applied == 0 and late.nnz == 0
     late.build_columns()
@@ -278,7 +278,7 @@ def test_both_row_widths_give_the_same_matrix(comm, slot_bits):
     the matvec and ``to_scipy`` are the same either way."""
     op = _operator()
     admitted = _admitted(150)
-    mat = DistributedSparseMatrix(op, chunks_per_state=1, comm=comm)
+    mat = DistributedSparseMatrix(op, chunks_per_state=1, comm=comm, window=None)
     if slot_bits is not None:
         mat._slot_bits = slot_bits
     mat.grow(_owned(admitted, comm))
@@ -305,7 +305,7 @@ def test_sorting_the_p_slots_numbers_them_in_key_order_before_the_columns_are_bu
     that gives the product the matrix admitted in one sorted batch has, with the block carried by ``order``."""
     op = _operator()
     mine = _owned(_admitted(150), comm)
-    mat = DistributedSparseMatrix(op, 1, comm, keep_frontier=False)
+    mat = DistributedSparseMatrix(op, 1, comm, keep_frontier=False, window=None)
     mat.admit_keys(mine[: len(mine) // 3])
     mat.admit_keys(mine[len(mine) // 3 :])  # two batches: the slots are in arrival order
     old_keys = mat.p_keys()
@@ -314,7 +314,7 @@ def test_sorting_the_p_slots_numbers_them_in_key_order_before_the_columns_are_bu
     assert keys == sorted(keys)
     assert [_key(old_keys[i]) for i in order] == keys
     mat.build_columns()
-    ref = DistributedSparseMatrix(op, 1, comm, keep_frontier=False)
+    ref = DistributedSparseMatrix(op, 1, comm, keep_frontier=False, window=None)
     ref.admit_keys(mine)
     ref.build_columns()
     assert [_key(k) for k in ref.p_keys()] == keys
@@ -381,7 +381,7 @@ def test_owner_flags_cached_per_segment_equal_the_flags_recomputed_after_every_g
     op = _operator()
     admitted = _admitted(120)
     mine = _owned(admitted, comm)
-    mat = DistributedSparseMatrix(op, 1, comm, batch=200)
+    mat = DistributedSparseMatrix(op, 1, comm, batch=200, window=None)
     third = max(1, len(mine) // 3)
     for part in (mine[:third], mine[third : 2 * third], mine[2 * third :]):
         mat.grow(part)
@@ -402,7 +402,7 @@ def test_replaced_segments_are_not_kept_alive_by_the_owner_cache(comm):
     """After the freeze's sort (every segment replaced) and a rows="P" plan, nothing but live segments is held."""
     op = _operator()
     mine = _owned(_admitted(120), comm)
-    mat = DistributedSparseMatrix(op, 1, comm, batch=200, keep_frontier=True)
+    mat = DistributedSparseMatrix(op, 1, comm, batch=200, keep_frontier=True, window=None)
     third = max(1, len(mine) // 3)
     for part in (mine[:third], mine[third:]):
         mat.grow(part)
@@ -427,7 +427,7 @@ def test_dropping_the_frontier_keeps_the_p_rows_bitwise_and_needs_no_translation
     op = _operator()
     admitted = _admitted(150)
     mine = _owned(admitted, comm)
-    mat = DistributedSparseMatrix(op, 1, comm, batch=200)
+    mat = DistributedSparseMatrix(op, 1, comm, batch=200, window=None)
     third = max(1, len(mine) // 3)
     for part in (mine[:third], mine[third:]):
         mat.grow(part)

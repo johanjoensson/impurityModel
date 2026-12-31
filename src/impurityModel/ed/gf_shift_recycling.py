@@ -219,7 +219,7 @@ class SectorResolventCache:
         while True:
             queue_progress()  # see work_queue: a closure walk can take minutes on rank 0
             old_size = basis.size
-            probe = hOp.apply_block(probe, slaterWeightMin)
+            probe = hOp.apply_block(probe, slaterWeightMin, None, basis.window)
             basis.add_states(
                 {state for state in probe.support_keys(0.0) if not basis.contains_local(state)},
             )

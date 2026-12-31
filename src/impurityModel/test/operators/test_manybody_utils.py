@@ -4,6 +4,7 @@ import pytest
 from impurityModel.ed.ManyBodyUtils import (
     ManyBodyOperator,
     ManyBodyState,
+    OccupationWindow,
     SlaterDeterminant,
 )
 
@@ -123,8 +124,7 @@ def test_ManyBodyOperator_apply3():
     #                      1010
     res = ManyBodyState({SlaterDeterminant.from_bytes(b"\xa0"): 1.0j})
 
-    op.set_restrictions({frozenset([2, 3]): (1, 1)})
-    assert all_isclose(res, op(psi, 0))
+    assert all_isclose(res, op(psi, 0, OccupationWindow({frozenset([2, 3]): (1, 1)})))
 
 
 def test_ManyBodyOperator_pickle():
@@ -325,17 +325,16 @@ def test_diagonal_matches_applying_to_each_determinant_alone(n_orb, n_terms, see
     """
     op = _random_operator(n_orb=n_orb, n_terms=n_terms, seed=seed)
     dets = _determinants(n_orb=n_orb, n_dets=40, seed=seed + 100)
-    if restricted:
-        op.set_restrictions({frozenset(range(10)): (4, 5)})
+    window = OccupationWindow({frozenset(range(10)): (4, 5)}) if restricted else None
     block = ManyBodyState(dict.fromkeys(dets, 1.0 + 0j), width=1)
 
-    got = op.diagonal(block)
+    got = op.diagonal(block, window)
     assert got.shape == (len(block),)
 
     # `diagonal` reports in the block's ROW order, which is sorted, not insertion order.
     expected = []
     for key in block.keys():
-        row = op(ManyBodyState({key: 1.0 + 0j}, width=1), 0).get(key)
+        row = op(ManyBodyState({key: 1.0 + 0j}, width=1), 0, window).get(key)
         expected.append(0j if row is None else row[0])
     assert got.tobytes() == np.array(expected, dtype=complex).tobytes()
     if restricted:

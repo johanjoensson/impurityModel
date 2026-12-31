@@ -113,21 +113,22 @@ def gather_seed(basis):
     return sorted(det for part in parts for det in part)
 
 
-def _images(op, det):
-    """``op |det>`` as ``{chunk tuple: amplitude}``, with whatever restrictions ``op`` carries."""
-    out = applyOp(op, ManyBodyState({SlaterDeterminant(det): 1.0}), cutoff=0)
+def _images(op, det, window):
+    """``op |det>`` inside ``window`` as ``{chunk tuple: amplitude}``."""
+    out = applyOp(op, ManyBodyState({SlaterDeterminant(det): 1.0}), 0, window)
     return {tuple(int(chunk) for chunk in key): complex(row[0]) for key, row in out.items()}
 
 
-def seed_matrices(h_op, seed):
-    """``A = P H P`` and ``M = P H Q H P`` in canonical seed coordinates, plus ``H`` on the first shell."""
+def seed_matrices(h_op, seed, window=None):
+    """``A = P H P`` and ``M = P H Q H P`` in canonical seed coordinates, plus ``H`` on the first shell,
+    inside ``window``."""
     index = {det: i for i, det in enumerate(seed)}
     n0 = len(seed)
     a = np.zeros((n0, n0), dtype=complex)
     outside = {}
     rows, cols, vals = [], [], []
     for j, det in enumerate(seed):
-        for key, amp in _images(h_op, det).items():
+        for key, amp in _images(h_op, det, window).items():
             i = index.get(key)
             if i is not None:
                 a[i, j] += amp
@@ -276,13 +277,9 @@ def seed_class_plan(h_op, basis, *, max_seed=1000, verbose=False):
         return None
     seed = gather_seed(basis)
     rank = comm.rank if comm is not None else 0
-    # On every rank, not only on the one that builds the plan: whatever applies ``h_op`` next must
-    # see the same operator everywhere.
-    h_op.set_restrictions(basis.restrictions)
-    h_op.set_weighted_restrictions(basis.weighted_restrictions)
 
     def _build_plan():
-        a, m, _b, _outside = seed_matrices(h_op, seed)
+        a, m, _b, _outside = seed_matrices(h_op, seed, basis.window)
         classes, ok = _build_classes(a, m)
         evals_a = np.linalg.eigvalsh(a)
         width = float(evals_a[-1] - evals_a[0]) if n0 > 1 else 0.0

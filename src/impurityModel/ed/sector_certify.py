@@ -243,8 +243,6 @@ def certification_plan(h_op, basis, *, max_seed=1000, spin_layout=None):
     per-spin grouped impurity.
     """
     comm = basis.comm if basis.is_distributed else None
-    h_op.set_restrictions(basis.restrictions)
-    h_op.set_weighted_restrictions(basis.weighted_restrictions)
     if len(basis) == 0 or len(basis) > max_seed:
         # Dense seed matrices are what the plan is built from; above max_seed the sector is solved
         # by a single expansion and reported uncertified (``None``), never refused.
@@ -339,8 +337,6 @@ def certification_plan(h_op, basis, *, max_seed=1000, spin_layout=None):
         for k, job in [(k, job) for k, job in enumerate(jobs) if (job.two_sz, job.parity) == rep]:
             images[len(jobs)] = to_lab
             jobs.append(CertificationJob(lab[0], lab[1], job.seed_class, job.n_seed, image_of=k))
-    h_op.set_restrictions(basis.restrictions)
-    h_op.set_weighted_restrictions(basis.weighted_restrictions)
     return CertificationPlan(jobs, labels, pairs, su2, class_plans, images, layout, sz_weights)
 
 
@@ -816,8 +812,7 @@ def certify_sector(
     # The winner carries the full cap whatever pass solved it: later users of its basis (the thermal window,
     # the sector's state) grow it under the cap the caller asked for.
     class_basis.truncation_threshold = basis.truncation_threshold
-    class_basis.weighted_restrictions = basis.weighted_restrictions
-    h_op.set_weighted_restrictions(basis.weighted_restrictions)
+    class_basis.window = basis.window
     if within is not None:
         return es, psis, class_basis, solver, verdicts, kept
     return es, psis, class_basis, solver, verdicts

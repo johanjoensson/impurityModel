@@ -114,7 +114,7 @@ def test_one_step_gives_the_same_alpha_for_an_array_block_and_its_manybodystate_
     betas2 = np.zeros((1, P, P), dtype=complex)
     basis = MockBasis(n)
     _qn2, alpha_mbs, _beta2, norm_mbs, k_mbs, broke2 = lanczos_step(
-        lambda q: apply_and_redistribute(h_op, q, basis, 0.0, False, 1),
+        lambda q: apply_and_redistribute(h_op, q, basis, 0.0, False, None),
         ManyBodyState(width=P),
         q_mbs,
         None,
@@ -162,7 +162,7 @@ def test_the_locked_vectors_are_projected_out_in_both_representations(representa
 
         basis = MockBasis(n)
         q_next, *_ = lanczos_step(
-            lambda q: apply_and_redistribute(h_op, q, basis, 0.0, False, 1),
+            lambda q: apply_and_redistribute(h_op, q, basis, 0.0, False, None),
             ManyBodyState(width=P),
             ManyBodyState.from_states(_seed_states(basis_states, start)),
             None,

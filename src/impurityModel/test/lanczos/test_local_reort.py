@@ -191,7 +191,7 @@ def _cython_one_step(representation, local_reort):
     basis = MockBasis(n)
     x_prev, x = states(range(P_SMALL)), states(range(P_SMALL, 2 * P_SMALL))
     q_next, *_rest = cy_step(
-        lambda v: apply_and_redistribute(h_op, v, basis, 0.0, False, 1),
+        lambda v: apply_and_redistribute(h_op, v, basis, 0.0, False, None),
         x_prev,
         x,
         None,
@@ -247,7 +247,7 @@ def test_the_cython_manybodystate_step_projects_on_ranks_one_of_which_is_empty()
     alphas = np.zeros((2, P_SMALL, P_SMALL), dtype=complex)
     betas = np.zeros((2, P_SMALL, P_SMALL), dtype=complex)
     q_next, *_rest = cy_step(
-        lambda v: apply_and_redistribute(h_op, v, basis, 0.0, False, 1),
+        lambda v: apply_and_redistribute(h_op, v, basis, 0.0, False, None),
         x_prev,
         x,
         None,

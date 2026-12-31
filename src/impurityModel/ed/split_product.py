@@ -156,13 +156,13 @@ class SplitProduct:
         return self.plan.nbytes + sum(r.slots.nbytes + r.own_slots.nbytes for r in self.rounds)
 
 
-def split_product(op, keys, chunks_per_state, comm, width, place, buffers):
-    """The :class:`SplitProduct` of ``op`` on this rank's determinants ``keys`` (packed ``uint64`` words), or ``None``
-    on every rank when the operator, or some rank's determinants, are not for :class:`SplitPlan`. Every rank raises
-    when one has no memory left for its plan. **Collective**."""
+def split_product(op, keys, chunks_per_state, comm, width, place, buffers, window):
+    """The :class:`SplitProduct` of ``op`` inside ``window`` on this rank's determinants ``keys`` (packed ``uint64``
+    words), or ``None`` on every rank when the operator, or some rank's determinants, are not for :class:`SplitPlan`.
+    Every rank raises when one has no memory left for its plan. **Collective**."""
     plan, error = None, None
     try:
-        plan = SplitPlan(op, keys, chunks_per_state, 1 if comm is None else comm.size)
+        plan = SplitPlan(op, keys, chunks_per_state, 1 if comm is None else comm.size, None, window)
     except (ValueError, MemoryError) as e:
         error = e
     worst = 0 if error is None else 2 if isinstance(error, MemoryError) else 1
@@ -176,7 +176,7 @@ def split_product(op, keys, chunks_per_state, comm, width, place, buffers):
     return SplitProduct(plan, comm, width, place, buffers)
 
 
-def rows_reached(op, keys, chunks_per_state, comm, width, first=()):
+def rows_reached(op, keys, chunks_per_state, comm, width, first=(), *, window):
     """The determinants ``op`` reaches from others, and the product with their amplitudes: ``(index, product)``.
 
     Parameters
@@ -190,6 +190,8 @@ def rows_reached(op, keys, chunks_per_state, comm, width, first=()):
         The widest block of amplitudes the product will be asked for, equal on every rank.
     first : np.ndarray, optional
         Determinants of this rank that get the first rows, reached or not.
+    window : OccupationWindow or None
+        Which determinants ``op`` may reach.
 
     Returns
     -------
@@ -206,6 +208,6 @@ def rows_reached(op, keys, chunks_per_state, comm, width, first=()):
     if len(first):
         index.add(first)
     product = split_product(
-        op, keys, chunks_per_state, comm, width, lambda rows: index.add(rows).astype(np.int32), Buffers()
+        op, keys, chunks_per_state, comm, width, lambda rows: index.add(rows).astype(np.int32), Buffers(), window
     )
     return None if product is None else (index, product)

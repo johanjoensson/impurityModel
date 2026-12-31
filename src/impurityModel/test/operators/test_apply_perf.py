@@ -27,7 +27,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant
+from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, OccupationWindow, SlaterDeterminant
 from impurityModel.test.support.bench_opts import regen_golden
 
 from .apply_reference import (
@@ -431,20 +431,14 @@ def test_block_apply_restriction_deltas_match_the_per_state_check(seed):
     op = _make_hamiltonian(rng, 60, 60)
     psi = _make_state(rng, 60)
     # N_ELEC = 80 of 160 orbitals: bounds straddle the typical occupation so some outputs are cut.
-    op.set_restrictions({frozenset(range(0, 40)): (18, 22), frozenset(range(30, 90)): (28, 33)})
-    op.set_weighted_restrictions(
-        [
-            ({o: (1 if o % 2 else -1) for o in range(0, 80)}, (-3, 3)),
-            (dict.fromkeys(range(10, 30), 2) | dict.fromkeys(range(25, 60), -1), (-12, 14)),
-        ]
-    )
     restr = {frozenset(range(0, 40)): (18, 22), frozenset(range(30, 90)): (28, 33)}
     weighted = [
         ({o: (1 if o % 2 else -1) for o in range(0, 80)}, (-3, 3)),
         (dict.fromkeys(range(10, 30), 2) | dict.fromkeys(range(25, 60), -1), (-12, 14)),
     ]
     states = state_to_orbital_sets(psi)
-    got = block_to_orbital_sets(op.apply_block(block_from_orbital_sets(states, N_CHUNKS), 0.0))
+    window = OccupationWindow(restr, weighted)
+    got = block_to_orbital_sets(op.apply_block(block_from_orbital_sets(states, N_CHUNKS), 0.0, None, window))
     ref = reference_apply(op.to_dict(), states, N_CHUNKS, restr, weighted)
     assert len(ref) > 0
     unrestricted = reference_apply(op.to_dict(), states, N_CHUNKS)
@@ -491,13 +485,14 @@ def test_wide_block_apply_with_restrictions_matches_reference():
     column by column (this is also the serial path's wide-block check)."""
     rng = random.Random(23)
     op = _make_hamiltonian(rng, 40, 40)
-    op.set_restrictions({frozenset(range(0, 60)): (26, 34)})
-    op.set_weighted_restrictions([({o: (1 if o % 2 else -1) for o in range(0, 100)}, (-4, 4))])
+    window = OccupationWindow(
+        {frozenset(range(0, 60)): (26, 34)}, [({o: (1 if o % 2 else -1) for o in range(0, 100)}, (-4, 4))]
+    )
     psis = []
     support = list(_make_state(rng, 1500).to_dict())
     for _ in range(3):
         psis.append(ManyBodyState({sd: complex(rng.gauss(0, 1), rng.gauss(0, 1)) for sd in support}))
-    got = block_to_orbital_sets(op.apply_block(ManyBodyState.from_states(psis), 0.0))
+    got = block_to_orbital_sets(op.apply_block(ManyBodyState.from_states(psis), 0.0, None, window))
     states = {}
     for c, psi in enumerate(psis):
         for occ, v in state_to_orbital_sets(psi).items():

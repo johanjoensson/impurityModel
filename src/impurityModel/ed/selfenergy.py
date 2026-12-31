@@ -37,7 +37,7 @@ from impurityModel.ed.greens_function import (
     get_greens_function_moments,
 )
 from impurityModel.ed.gs_problem import solve_valence_ground_state
-from impurityModel.ed.gs_stage import GroundStateMember, clear_masks
+from impurityModel.ed.gs_stage import GroundStateMember
 from impurityModel.ed.mpi_root import from_root, on_every_rank
 from impurityModel.ed.sigma import (  # noqa: F401
     get_hcorr_v_hbath,
@@ -502,7 +502,6 @@ class _Calculation:
         )
         parts = []
         for m in self.members:
-            clear_masks(self.problem.h)
             parts.append(self._member_green(estimator, m, blocks, refine))
             self._check_green(estimator, parts[-1], numbers)
 

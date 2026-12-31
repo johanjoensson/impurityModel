@@ -489,18 +489,6 @@ def _members_of(solved):
     )
 
 
-def clear_masks(h):
-    """Take every occupation mask off ``h``: a consumer calls it before each member's work.
-
-    Masks are sticky on the operator and cannot be read back, so whatever the ground-state solve, an earlier
-    consumer or the previous member's Green's functions left on it would otherwise steer a reader that applies
-    ``h`` without setting its own (``spectra._component_seed_moments``, for one). Each member starts unmasked,
-    as the first one does.
-    """
-    h.set_restrictions(None)
-    h.set_weighted_restrictions(None)
-
-
 def solve_ground_state_stage(problem: GroundStateProblem, *, verbose, report_files=None) -> GroundStateResult:
     """Solve the ground state of ``problem`` to completion: the first of the two stages of a calculation.
 

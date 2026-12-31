@@ -137,7 +137,7 @@ class RssSampler:
 class CountingOperator:
     """Pass-through wrapper counting ``apply_block`` matvecs.
 
-    ``block_bicgstab`` only ever touches ``set_restrictions`` and ``apply_block`` on the
+    ``block_bicgstab`` only ever touches ``apply_block`` on the
     sparse path, so this is enough to recover the iteration count without editing the
     solver: one matvec for the initial residual, then two per iteration.
     """
@@ -146,12 +146,9 @@ class CountingOperator:
         self.op = op
         self.n_apply = 0
 
-    def set_restrictions(self, restrictions):
-        self.op.set_restrictions(restrictions)
-
-    def apply_block(self, block, cutoff=0.0, keep=None):
+    def apply_block(self, block, cutoff=0.0, keep=None, window=None):
         self.n_apply += 1
-        return self.op.apply_block(block, cutoff, keep)
+        return self.op.apply_block(block, cutoff, keep, window)
 
     @property
     def iterations(self):
@@ -231,8 +228,6 @@ def _solve(workload, width, z, sample_rss=True):
         weighted_restrictions=workload["excited_weighted"],
         verbose=False,
     )
-    if excited_basis.weighted_restrictions is not None:
-        h.set_weighted_restrictions(excited_basis.weighted_restrictions)
 
     shift = z + workload["e0"]
     a_op = CountingOperator(shift - h)

@@ -17,6 +17,7 @@ from impurityModel.ed.ManyBodyUtils import (
     KeyFilter,
     ManyBodyOperator,
     ManyBodyState,
+    OccupationWindow,
     SlaterDeterminant,
     SplitPlan,
     add_rows,
@@ -24,7 +25,14 @@ from impurityModel.ed.ManyBodyUtils import (
     split_diagonal,
 )
 
-from .apply_reference import assert_matches, orbitals_from_chunks, reference_apply, sd_from_orbitals
+from .apply_reference import (
+    assert_matches,
+    block_from_orbital_sets,
+    block_to_orbital_sets,
+    orbitals_from_chunks,
+    reference_apply,
+    sd_from_orbitals,
+)
 
 
 def _hamiltonian(rng, n_lead, n_orb, real=False, n_terms=60):
@@ -211,11 +219,11 @@ def test_columns_of_nothing():
         plan.columns(np.zeros(1, np.int64))
 
 
-def _diagonals(op, determinants, n_chunks):
+def _diagonals(op, determinants, n_chunks, window=None):
     """``(split, one by one)``, in the order of ``determinants``."""
     packed = _pack(determinants, n_chunks)
     block, rows = ManyBodyState.from_packed_keys(packed, n_chunks)
-    return split_diagonal(op, packed, n_chunks), op.diagonal(block)[rows]
+    return split_diagonal(op, packed, n_chunks, window), op.diagonal(block, window)[rows]
 
 
 @pytest.mark.parametrize("n_lead, n_orb, n_chunks", SHAPES)
@@ -279,9 +287,8 @@ def test_restrictions_hold_for_every_row(name):
     unrestricted = _expected(op, determinants, X, 1)
     expected = _expected(op, determinants, X, 1, restrictions, weighted)
     assert len(expected) < 0.9 * len(unrestricted) and (name == "impossible") == (not expected)
-    op.set_restrictions(restrictions)
-    op.set_weighted_restrictions(weighted)
-    plan = SplitPlan(op, _pack(determinants, 1), 1, 3)
+    window = OccupationWindow(restrictions, weighted)
+    plan = SplitPlan(op, _pack(determinants, 1), 1, 3, None, window)
     for n_rounds in (1, 4):
         got = _run(plan, X, n_rounds)
         assert_matches(got, expected)
@@ -292,7 +299,7 @@ def test_restrictions_hold_for_every_row(name):
             summed[d] = summed.get(d, 0.0) + element * x
     assert_matches(summed, expected)
     assert _within(summed, restrictions, weighted)
-    split, one_by_one = _diagonals(op, determinants, 1)
+    split, one_by_one = _diagonals(op, determinants, 1, window)
     assert np.count_nonzero(one_by_one) < 200
     np.testing.assert_allclose(split, one_by_one, rtol=0, atol=1e-13)
 
@@ -304,36 +311,49 @@ def _within(rows, restrictions, weighted):
 
 
 def test_a_plan_sees_the_operator_as_it_is_when_the_plan_is_made():
-    """The operator keeps the form the plans are made from. It is made anew after a change of the terms, of either
-    kind of restriction, or of the length of the determinants, also when ``apply_block`` ran in between."""
+    """The operator keeps the form the plans are made from. It is made anew after a change of the terms, of the window,
+    or of the length of the determinants, also when ``apply_block`` ran in between, in the same window or another."""
     rng = random.Random(2)
     op = _hamiltonian(rng, 5, 30)
     determinants = _determinants(rng, 30, 60, 5)
     X = _block(60, 2)
+    limit, sz = {frozenset(range(5)): (1, 2)}, [({o: 1 if o % 2 else -1 for o in range(30)}, (-1, 2))]
+    limited = OccupationWindow(limit)
+    one = block_from_orbital_sets({determinants[0]: np.ones(1)}, 1)
 
     def check(n_chunks=1, restrictions=None, weighted=None):
-        for between in (False, True):
-            if between:
-                op.apply_block(ManyBodyState({sd_from_orbitals(determinants[0], n_chunks): 1.0}), 0.0)
-            got = _run(SplitPlan(op, _pack(determinants, n_chunks), n_chunks), X)
+        window = OccupationWindow(restrictions, weighted)
+        for between in (False, window, None, limited):
+            if between is not False:
+                op.apply_block(one, 0.0, None, between)
+            got = _run(SplitPlan(op, _pack(determinants, n_chunks), n_chunks, 1, None, window), X)
             assert_matches(got, _expected(op, determinants, X, n_chunks, restrictions, weighted))
 
     check()
     check(n_chunks=2)
-    limit, sz = {frozenset(range(5)): (1, 2)}, [({o: 1 if o % 2 else -1 for o in range(30)}, (-1, 2))]
-    op.set_restrictions(limit)
     check(restrictions=limit)
-    op.set_weighted_restrictions(sz)
     check(restrictions=limit, weighted=sz)
-    op.set_restrictions(None)
     check(weighted=sz)
-    op.set_weighted_restrictions(None)
     check()
     op[((7, "c"), (2, "a"))] = 2.5
     check()
+    check(restrictions=limit)
     copy = 1.0 * op
     copy[((8, "c"), (1, "a"))] = -1.5
     check()  # of the original
+
+
+def test_a_new_term_is_seen_in_the_window_the_operator_was_last_applied_in():
+    """What the terms do to the window's sums is kept for the last window: a new term must join it."""
+    rng = random.Random(3)
+    op = _hamiltonian(rng, 5, 30)
+    window = OccupationWindow({frozenset(range(5)): (1, 2)})
+    states = {d: np.ones(1, dtype=complex) for d in _determinants(rng, 30, 60, 5)}
+    for _ in range(2):
+        got = block_to_orbital_sets(op.apply_block(block_from_orbital_sets(states, 1), 0.0, None, window))
+        assert_matches(got, reference_apply(op.to_dict(), states, 1, window.restrictions))
+        op[((3, "c"), (20, "a"))] = 0.7
+        op[((21, "c"), (1, "a"))] = -0.4
 
 
 def test_rows_a_filter_rules_out_are_left_out():

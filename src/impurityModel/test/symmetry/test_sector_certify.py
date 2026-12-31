@@ -179,8 +179,6 @@ def _exact_spectrum(h_op, empty=None):
             chunk |= 1 << (63 - orb)
         dets.append(SlaterDeterminant((chunk,)))
     index = {det: i for i, det in enumerate(dets)}
-    h_op.set_restrictions(None)
-    h_op.set_weighted_restrictions(None)
     h = np.zeros((len(dets), len(dets)), dtype=complex)
     for j, det in enumerate(dets):
         for key, row in applyOp(h_op, ManyBodyState({det: 1.0}), cutoff=0).items():
@@ -356,8 +354,6 @@ def test_with_spin_orbit_coupling_neither_spin_label_is_assumed_and_the_answer_i
         sum((1 << (7 - o % 8)) << (8 * (2 - o // 8)) for o in occ).to_bytes(3, "big")
         for occ in itertools.combinations(range(n_orb), n_imp_el + 10)
     ]
-    h_op.set_restrictions(None)
-    h_op.set_weighted_restrictions(None)
     exact = float(np.linalg.eigvalsh(build_dense_matrix(Basis(imp, baths, initial_basis=dets, verbose=False), h_op))[0])
     basis, _solver = build_basis_and_solver(
         h_op,
@@ -412,8 +408,6 @@ def test_a_spin_and_orbitally_degenerate_thermal_level_comes_back_whole(monkeypa
         sum((1 << (7 - o % 8)) << (8 * (2 - o // 8)) for o in occ).to_bytes(3, "big")
         for occ in itertools.combinations(range(n_orb), n_imp_el + 10)
     ]
-    h_op.set_restrictions(None)
-    h_op.set_weighted_restrictions(None)
     exact = np.linalg.eigvalsh(build_dense_matrix(Basis(imp, baths, initial_basis=dets, verbose=False), h_op))
     multiplicity = int(np.sum(exact - exact[0] < 1e-6))
     assert multiplicity == 8 and exact[multiplicity] - exact[0] > 0.1
@@ -885,12 +879,12 @@ def test_pass_2_reruns_a_ranked_class_only_if_its_bound_reaches_the_lowest_energ
             verdict = ClassVerdict(job, e_win if k == 0 else e_ranked, 1, 0.0, False, False)
         else:
             verdict = ClassVerdict(job, e_ranked, 1, tail, False, False, ranked=True, lower=e_ranked - tail)
-        ended_on = SimpleNamespace(packed_keys=lambda: [], weighted_restrictions=None)
+        ended_on = SimpleNamespace(packed_keys=lambda: [], window=None)
         return verdict, np.array([verdict.energy]), None, ended_on, None
 
     monkeypatch.setattr(sector_certify, "_expand_job", fake_expand_job)
-    basis = SimpleNamespace(is_distributed=False, comm=None, weighted_restrictions=None, truncation_threshold=np.inf)
-    h_op = SimpleNamespace(set_weighted_restrictions=lambda w: None)
+    basis = SimpleNamespace(is_distributed=False, comm=None, window=None, truncation_threshold=np.inf)
+    h_op = None
     certify_sector(h_op, basis, plan, expand_kwargs={}, dense_cutoff=1000, slater_weight_min=0)
     assert ((1, False) in calls) == rerun, calls
 

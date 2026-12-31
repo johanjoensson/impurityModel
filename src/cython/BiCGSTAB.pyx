@@ -90,7 +90,7 @@ def _make_matmat(A, basis, double slaterWeightMin, bint is_arr, bint mpi):
 
         def matmat(v):
             queue_progress()
-            return apply_and_redistribute(A, v, basis, slaterWeightMin, mpi or caps)
+            return apply_and_redistribute(A, v, basis, slaterWeightMin, mpi or caps, basis.window)
 
     return matmat
 
@@ -222,9 +222,6 @@ def block_bicgstab(A, x0, y, basis, double slaterWeightMin, atol=1e-8, rtol=1e-1
     cdef double y_scale
     cdef double r0_scale
     comm = basis.comm if mpi else None
-
-    if not is_arr and hasattr(A, "set_restrictions"):
-        A.set_restrictions(basis.restrictions)
 
     matmat = _make_matmat(A, basis, slaterWeightMin, is_arr, mpi)
 

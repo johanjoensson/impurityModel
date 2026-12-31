@@ -14,6 +14,7 @@ from mpi4py import MPI
 
 from impurityModel.ed.basis_restrictions import intersect_windows, union_windows
 from impurityModel.ed.manybody_basis import Basis
+from impurityModel.ed.ManyBodyUtils import OccupationWindow
 from impurityModel.test.support.gf_branch_oracle import _det
 
 C4 = "C4: None means unrestricted / inherit / empty depending on the helper (doc/reviews/gf_review.md)"
@@ -23,7 +24,7 @@ GS_WINDOW = {frozenset({2, 3}): (2, 2)}  # a ground-state window: the valence pa
 
 def _gs_basis():
     basis = Basis({0: [[0, 1]]}, ({0: [[2, 3]]}, {0: [[]]}), initial_basis=[_det((0, 2, 3), 4)], comm=MPI.COMM_SELF)
-    basis.restrictions = dict(GS_WINDOW)
+    basis.window = OccupationWindow(GS_WINDOW)
     return basis
 
 

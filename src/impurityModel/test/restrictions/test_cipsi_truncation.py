@@ -727,6 +727,7 @@ def test_selection_cuts_the_summed_amplitude_not_each_chunks_partial(monkeypatch
     psi = ManyBodyState.from_states([ManyBodyState({a: 1.0 + 0j, b: 1.0 + 0j})])
 
     class _Serial:
+        window = None
         def redistribute_block(self, block):
             return block
 

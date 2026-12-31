@@ -38,12 +38,12 @@ def _fake_sector(monkeypatch):
         else:
             verdict = ClassVerdict(job, -1.01, 200, 0.0, False, False)
         solver = SimpleNamespace(convergence_report={"residual_pt2": 0.0, "converged": True})
-        basis_k = SimpleNamespace(packed_keys=lambda: [], weighted_restrictions=None)
+        basis_k = SimpleNamespace(packed_keys=lambda: [], window=None)
         return verdict, np.array([verdict.energy]), None, basis_k, solver
 
     monkeypatch.setattr(sector_certify, "_expand_job", fake_expand_job)
-    basis = SimpleNamespace(is_distributed=False, comm=None, weighted_restrictions=None, truncation_threshold=1000)
-    h_op = SimpleNamespace(set_weighted_restrictions=lambda w: None)
+    basis = SimpleNamespace(is_distributed=False, comm=None, window=None, truncation_threshold=1000)
+    h_op = None
 
     def run(prune_above):
         calls.clear()

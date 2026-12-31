@@ -14,7 +14,7 @@ import numpy as np
 from mpi4py import MPI
 
 from impurityModel.ed.DistributedSparseMatrix import DistributedSparseMatrix
-from impurityModel.ed.ManyBodyUtils import KeyFilter, ManyBodyOperator, ManyBodyState, Row, applyOp
+from impurityModel.ed.ManyBodyUtils import KeyFilter, ManyBodyOperator, ManyBodyState, Row
 from impurityModel.ed.memory_estimate import MATRIX_BATCH_ELEMENTS
 
 
@@ -221,7 +221,7 @@ def basis_filter(basis):
 
 
 def iter_local_operator_images(basis, op, slaterWeightMin, indices=None, keep=None):
-    """Yield ``op`` applied to each (MPI local) basis state, in basis order.
+    """Yield ``op`` applied to each (MPI local) basis state inside the basis's window, in basis order.
 
     One image at a time: a list of them would hold the whole ``H|D>`` image of the local basis,
     ``O(N_local * fan-out)`` rows, before the first one is read.
@@ -239,11 +239,7 @@ def iter_local_operator_images(basis, op, slaterWeightMin, indices=None, keep=No
     local_basis = basis.local_basis
     for state in local_basis if indices is None else (local_basis[int(i)] for i in indices):
         unit_state[state] = 1.0
-        yield (
-            applyOp(op, unit_state, cutoff=slaterWeightMin)
-            if keep is None
-            else op.apply_block(unit_state, slaterWeightMin, keep)
-        )
+        yield op.apply_block(unit_state, slaterWeightMin, keep, basis.window)
         unit_state.erase(state)
 
 
@@ -286,6 +282,7 @@ def build_sparse_matrix(basis, op: ManyBodyOperator):
         batch=_SPARSE_BUILD_BATCH,
         keep_frontier=False,
         keep=basis_filter(basis),
+        window=basis.window,
     )
     matrix.admit_keys(basis.packed_keys())
     matrix.build_columns()

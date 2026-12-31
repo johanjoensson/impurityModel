@@ -15,6 +15,9 @@ cdef extern from "ManyBodyOperator.cpp" nogil:
     pass
 
 cdef extern from "ManyBodyOperator.h" nogil:
+    cppclass WindowPtr:
+        WindowPtr()
+    WindowPtr make_window(const vector[pair[vector[pair[long, vector[size_t]]], pair[long, long]]]&) except +
     bint apply_parallel_build()
 
     cdef cppclass KeyBloom:
@@ -37,8 +40,6 @@ cdef extern from "ManyBodyOperator.h" nogil:
         ctypedef vector[value_type].const_iterator const_iterator
         ctypedef vector[value_type].reverse_iterator reverse_iterator
         ctypedef vector[value_type].const_reverse_iterator const_reverse_iterator
-        ctypedef vector[pair[vector[size_t], pair[size_t, size_t]]] restrictions
-        ctypedef vector[pair[vector[pair[long, vector[size_t]]], pair[long, long]]] weighted_restrictions
 
         ManyBodyOperator()
         ManyBodyOperator(const ManyBodyOperator&)
@@ -48,13 +49,11 @@ cdef extern from "ManyBodyOperator.h" nogil:
 
         mapped_type& operator[](const key_type&)
         mapped_type& at(const key_type&)
-        void build_restriction_mask(const restrictions&)
-        void build_weighted_restriction_mask(const weighted_restrictions&)
         ManyBodyBlockState apply(const ManyBodyBlockState&, double)
-        ManyBodyBlockState apply(const ManyBodyBlockState&, double, const KeyBloom*)
-        vector[ManyBodyBlockState.Value] diagonal(const ManyBodyBlockState&)
-        unique_ptr[SplitPlan] split_plan(const uint64_t*, size_t, size_t, size_t, const KeyBloom*) except +
-        void split_diagonal(const uint64_t*, size_t, size_t, mapped_type*) except + nogil
+        ManyBodyBlockState apply(const ManyBodyBlockState&, double, const KeyBloom*, const WindowPtr&)
+        vector[ManyBodyBlockState.Value] diagonal(const ManyBodyBlockState&, const WindowPtr&)
+        unique_ptr[SplitPlan] split_plan(const uint64_t*, size_t, size_t, size_t, const KeyBloom*, const WindowPtr&) except +
+        void split_diagonal(const uint64_t*, size_t, size_t, mapped_type*, const WindowPtr&) except + nogil
 
         mapped_type constant()
         void set_constant(mapped_type)

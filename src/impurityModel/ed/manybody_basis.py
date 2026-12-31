@@ -11,6 +11,7 @@ from impurityModel.ed.basis_generation import generate_initial_basis
 from impurityModel.ed.ManyBodyUtils import (
     ManyBodyOperator,
     ManyBodyState,
+    OccupationWindow,
     SlaterDeterminant,
     applyOp,
 )
@@ -453,12 +454,10 @@ class Basis:
         self.verbose = verbose
         self.debug = debug
         self.comm = comm
-        self.restrictions = restrictions
-        # Weighted-sum restrictions (e.g. S_z), list of (weights, (q_min, q_max)); see
-        # ManyBodyOperator.set_weighted_restrictions. None = none. A thermal ground-state solve
-        # (groundstate.solve_member) appends the three bath-excitation bounds it observed (valence
-        # holes, conduction electrons, total) to this list, which the excited bases then inherit (+1).
-        self.weighted_restrictions = weighted_restrictions
+        #: Which determinants an operator may reach from this basis (an ``OccupationWindow``); everything that works
+        #: in the basis applies operators inside it. Replace it as a whole to change it. A thermal ground-state solve
+        #: (``groundstate.solve_member``) adds the bath-excitation bounds it observed, and the excited bases widen it.
+        self.window = OccupationWindow(restrictions, weighted_restrictions)
         # Adaptive MPI split policy (Phase 7): cap the number of split colors near the
         # participation ratio of the block costs, scaled by split_threshold. Larger =>
         # split more aggressively; 0 => never split (unified communicator). 1.0 keeps the
@@ -477,6 +476,16 @@ class Basis:
         self.local_indices = range(0, 0)
         self.index_bounds = [None] * comm.size if self.is_distributed else [None]
         self.add_states(initial_basis)
+
+    @property
+    def restrictions(self):
+        """The window's plain bounds, ``{orbitals: (min, max)}`` or ``None``."""
+        return self.window.restrictions
+
+    @property
+    def weighted_restrictions(self):
+        """The window's weighted bounds, ``[({orbital: weight}, (min, max)), ...]`` or ``None``."""
+        return self.window.weighted_restrictions
 
     def clone(self, initial_basis=None, restrictions=INHERIT, weighted_restrictions=INHERIT, verbose=None, comm=None):
         """Create a new Basis instance, optionally overriding initial_basis and restrictions.
@@ -783,10 +792,6 @@ class Basis:
         """
         if isinstance(op, dict):
             op = ManyBodyOperator(op)
-        op.set_restrictions(self.restrictions)
-        # Unconditional (like set_restrictions): passing None clears any stale weighted
-        # mask left on a reused operator object.
-        op.set_weighted_restrictions(self.weighted_restrictions)
 
         def global_count(n):
             return self.comm.allreduce(n, op=MPI.SUM) if self.is_distributed else n
@@ -800,7 +805,7 @@ class Basis:
             for _ in range(max_inner_loops):
                 images = set()
                 for state in frontier:
-                    images.update(applyOp(op, ManyBodyState({state: 1}), cutoff=slaterWeightMin).keys())
+                    images.update(applyOp(op, ManyBodyState({state: 1}), slaterWeightMin, self.window).keys())
                 fresh = self.new_owned_keys(images, exclude=pending)
                 if global_count(len(fresh)) == 0:
                     break

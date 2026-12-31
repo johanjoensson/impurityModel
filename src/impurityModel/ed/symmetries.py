@@ -701,7 +701,7 @@ def weighted_restriction(weights, target, slack=0):
     r"""Build one weighted-sum restriction ``({orbital: int weight}, (q_min, q_max))``.
 
     This is the format consumed by
-    ``ManyBodyOperator.set_weighted_restrictions``: a determinant passes iff
+    ``ManyBodyUtils.OccupationWindow``: a determinant passes iff
     ``q_min <= sum_i weights[i] * n_i <= q_max``. Weights and ``target`` must be
     integers (scale a fractional charge — e.g. ``S_z`` — to integers first; see
     :func:`sz_weighted_restriction`). This is the Phase-6 counterpart of

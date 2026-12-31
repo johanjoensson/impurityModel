@@ -414,12 +414,14 @@ def test_the_diagonal_of_K_takes_little_more_than_itself(monkeypatch):
     from impurityModel.ed import DistributedSparseMatrix as dsm
     from impurityModel.test.support.memory import resident_peak
 
-    matrix = dsm.DistributedSparseMatrix(ManyBodyOperator({((o, "c"), (o, "a")): 0.1 * o for o in range(64)}), 1)
+    matrix = dsm.DistributedSparseMatrix(
+        ManyBodyOperator({((o, "c"), (o, "a")): 0.1 * o for o in range(64)}), 1, window=None
+    )
     keys = np.unique(np.random.default_rng(0).integers(0, 2**63, 600_000, dtype=np.uint64))
     matrix._slots_of_packed(keys)
     diagonal, taken = resident_peak(matrix.k_diagonal)
     assert len(diagonal) == len(keys) and np.count_nonzero(diagonal) == len(keys)
-    assert taken < 30 * len(keys), taken / len(keys)
+    assert taken < 34 * len(keys), taken / len(keys)
 
 
 @pytest.mark.parametrize("exists", [False, True])

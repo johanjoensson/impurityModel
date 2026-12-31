@@ -41,7 +41,9 @@ def _stages():
 
 
 def _held(basis, op, comm):
-    return DistributedSparseMatrix(op, (basis.n_bytes + 7) // 8, comm if comm is not None and comm.size > 1 else None)
+    return DistributedSparseMatrix(
+        op, (basis.n_bytes + 7) // 8, comm if comm is not None and comm.size > 1 else None, window=None
+    )
 
 
 @pytest.mark.parametrize("comm", COMMS)

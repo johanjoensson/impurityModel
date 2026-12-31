@@ -93,11 +93,6 @@ def _block_green_group(
         weighted_restrictions=excited_weighted_restrictions,
         verbose=False,
     )
-    # Unconditional: masks are sticky on the operator object and cannot be read back, so every
-    # consumer states the mask it needs (None clears). A conditional set left the previous
-    # unit's -- or the ground state's -- window in force (review ledger C3).
-    hOp.set_restrictions(excited_basis.restrictions)
-    hOp.set_weighted_restrictions(excited_basis.weighted_restrictions)
     cap = getattr(excited_basis, "truncation_threshold", np.inf)
     # The seed support: the union of the unit's seed columns, before any recurrence step. When it
     # alone reaches the cap the solve is frozen at its seeds (gf_diagnostics.check_basis_truncation).

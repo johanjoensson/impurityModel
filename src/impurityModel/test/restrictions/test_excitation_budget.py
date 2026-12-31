@@ -2,7 +2,7 @@
 
 ``basis_restrictions.excitation_budget_restriction`` turns a "max total bath excitations"
 budget into a single weighted restriction consumed by
-``ManyBodyOperator.set_weighted_restrictions``. Reference occupation: valence baths filled,
+``ManyBodyUtils.OccupationWindow``. Reference occupation: valence baths filled,
 conduction baths empty; a hole in a filled-valence orbital or an electron in an
 empty-conduction orbital each costs one (default), and the budget caps their sum.
 """
@@ -14,7 +14,7 @@ import pytest
 from mpi4py import MPI
 
 from impurityModel.ed.basis_restrictions import build_weighted_restrictions, excitation_budget_restriction
-from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant
+from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, OccupationWindow, SlaterDeterminant
 
 
 def _sd(occ, n=8):
@@ -60,8 +60,8 @@ def test_budget_filters_by_excitation_order():
 
     for budget in (0, 1, 2, 3, 4):
         rest = excitation_budget_restriction(_BATHS, budget=budget)
-        n_total.set_weighted_restrictions([rest])
-        survivors = [_occset(d) for d, _ in n_total(psi).items()]
+        window = OccupationWindow(None, [rest])
+        survivors = [_occset(d) for d, _ in n_total(psi, 0, window).items()]
         assert survivors, f"budget {budget} kept nothing"
         assert all(_excitations(o) <= budget for o in survivors), budget
         # Everything within budget is kept (the mask is exact, not a superset).
@@ -78,8 +78,8 @@ def test_budget_infinite_is_noop():
     all_dets = {frozenset(_occset(d)) for d, _ in n_total(psi).items()}
 
     rest = excitation_budget_restriction(_BATHS, budget=8)  # max cost = 4 holes + 4 electrons
-    n_total.set_weighted_restrictions([rest])
-    survivors = {frozenset(_occset(d)) for d, _ in n_total(psi).items()}
+    window = OccupationWindow(None, [rest])
+    survivors = {frozenset(_occset(d)) for d, _ in n_total(psi, 0, window).items()}
     assert survivors == all_dets
 
 

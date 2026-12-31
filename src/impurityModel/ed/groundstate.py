@@ -18,7 +18,7 @@ from impurityModel.ed.gs_connectivity import measure_gs_connectivity
 from impurityModel.ed.hartree_fock import hartree_fock_occupation
 from impurityModel.ed.lie_algebra import tensors_to_operator
 from impurityModel.ed.manybody_basis import Basis
-from impurityModel.ed.ManyBodyUtils import SlaterDeterminant
+from impurityModel.ed.ManyBodyUtils import OccupationWindow, SlaterDeterminant
 from impurityModel.ed.mpi_root import on_root
 from impurityModel.ed.orbits import build_orbits
 from impurityModel.ed.sector_certify import WINDOW_OVERTAKE_WARN, certification_plan, describe_plan, window_overtake
@@ -127,7 +127,10 @@ def build_basis_and_solver(
     solver.truncate_initial(h_op, manifold, dense_cutoff=dense_cutoff)
     solver.orbits = None
 
-    basis.restrictions = build_excited_restrictions(basis, h_op, psis=None, es=None, slater_weight_min=slaterWeightMin)
+    basis.window = OccupationWindow(
+        build_excited_restrictions(basis, h_op, psis=None, es=None, slater_weight_min=slaterWeightMin),
+        weighted_restrictions,
+    )
     return basis, solver
 
 
@@ -205,12 +208,10 @@ def widen_by_single_excitations(basis, *, max_seed):
     def _excitations():
         n = basis.num_spin_orbitals
         excite = tensors_to_operator(np.ones((n, n)))
-        excite.set_restrictions(basis.restrictions)
-        excite.set_weighted_restrictions(basis.weighted_restrictions)
         known = set(seed)
         found = set()
         for det in seed:
-            found.update(key for key in seed_images(excite, det) if key not in known)
+            found.update(key for key in seed_images(excite, det, basis.window) if key not in known)
             if len(seed) + len(found) > max_seed:
                 break  # decided on rank 0: the rest of the shell is never built or broadcast
         return False if len(seed) + len(found) > max_seed else sorted(found)
@@ -1451,14 +1452,13 @@ def solve_member(
     # The bath-excitation bounds this ground state needed (valence holes, conduction electrons, total): an
     # output of the solve, so the excited bases (Green's function, spectra, RIXS, susceptibility) run under them
     # through the one inheritance step, `widen(floor(basis.weighted_restrictions))` (+1 on each). Collective
-    # (one Allreduce) and unconditional on every rank. The list is REBOUND, never mutated: the caller's list is
-    # shared by every ensemble member and every double-counting trial shift. (The occupation search of
-    # `dc_occupation` also passes through here, so it pays one basis scan per trial on a basis it then discards.)
+    # (one Allreduce) and unconditional on every rank. (The occupation search of `dc_occupation` also passes
+    # through here, so it pays one basis scan per trial on a basis it then discards.)
     bounds = get_effective_excitation_bounds(basis, cap_bound=is_cap_bound(solver.truncation_report))
     basis.excitation_bounds = bounds
     if bounds is not None:
-        basis.weighted_restrictions = list(basis.weighted_restrictions or []) + excitation_bound_restrictions(
-            bath_states, bounds
+        basis.window = basis.window.with_weighted(
+            [*(basis.weighted_restrictions or []), *excitation_bound_restrictions(bath_states, bounds)]
         )
 
     # The residual in `solver.convergence_report` covers the reference states `expand` carried: the

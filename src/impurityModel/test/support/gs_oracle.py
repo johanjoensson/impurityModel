@@ -34,8 +34,6 @@ def popcount(d):
 
 
 def exact_spectra(h_op, n_orb):
-    h_op.set_restrictions(None)
-    h_op.set_weighted_restrictions(None)
     out = {}
     for n in range(n_orb + 1):
         dets = [det(o) for o in itertools.combinations(range(n_orb), n)]

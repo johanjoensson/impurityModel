@@ -283,11 +283,8 @@ def test_there_are_only_as_many_groups_as_have_room_for_a_unit(cap, seeds_everyw
     expected = 4 * 7 if np.isinf(cap) else 50
     hop = ManyBodyOperator(_HOPPING)
     fanout = mean_fanout(basis, hop)
-    hop.set_restrictions({frozenset({0}): (0, 0)})
-    assert mean_fanout(basis, hop) < fanout, "premise: a window that was left on the operator cuts the count"
     for part in range(1, comm.size + 2):
         # A rank may take what ``part`` ranks need for a unit together, so a group has at least that many.
-        hop.set_restrictions({frozenset({0}): (0, 0)})
         stage_may_take(monkeypatch, expected / part)
         gf_units.run_units_distributed(basis, unit_seeds, np.ones(2 * comm.size), kernel, hOp=hop)
         n_groups = round(comm.allreduce(1.0 / ranks.pop()))

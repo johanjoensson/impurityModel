@@ -95,7 +95,9 @@ def test_the_cut_is_after_the_sum_whenever_something_is_summed(monkeypatch):
 
 def test_no_redistribute_is_the_plain_apply():
     H, block = _siam_6(), ManyBodyState.from_states(_states())
-    _assert_rows_match(_rows(apply_and_redistribute(H, block, None, 0.3, False)), _rows(H.apply_block(block, 0.3)))
+    _assert_rows_match(
+        _rows(apply_and_redistribute(H, block, None, 0.3, False, None)), _rows(H.apply_block(block, 0.3))
+    )
 
 
 def _distributed(comm):
@@ -119,7 +121,7 @@ def _list_reference(cutoff):
 
 def _block_result(cutoff, comm):
     out = apply_and_redistribute(
-        _siam_6(), ManyBodyState.from_states(_my_share(_states(), comm)), _distributed(comm), cutoff, True
+        _siam_6(), ManyBodyState.from_states(_my_share(_states(), comm)), _distributed(comm), cutoff, True, None
     )
     return _gathered(_rows(out), comm)
 
@@ -150,7 +152,7 @@ def _capped_matvec(cutoff, cap, comm=None):
     call it on a capped unit), the input rows split over ``comm``'s ranks by position."""
     proxy = SupportPolicy(Basis(_IMP, _BATHS, initial_basis=_initial_keys(), verbose=False, comm=comm), cap=cap)
     states = _states() if comm is None else _my_share(_states(), comm)
-    out = apply_and_redistribute(_siam_6(), ManyBodyState.from_states(states), proxy, cutoff, True)
+    out = apply_and_redistribute(_siam_6(), ManyBodyState.from_states(states), proxy, cutoff, True, None)
     rows = _rows(out) if comm is None else _gathered(_rows(out), comm)
     return rows, proxy.frozen, proxy.cap_hit, proxy.retained_size
 
@@ -200,7 +202,7 @@ def _frozen_matvec(cutoff, comm=None, n_chunks=1):
     proxy = SupportPolicy(Basis(_IMP, _BATHS, initial_basis=initial, verbose=False, comm=comm), cap=len(initial))
     assert proxy.frozen
     states = _states() if comm is None else _my_share(_states(), comm)
-    out = apply_and_redistribute(_siam_6(), ManyBodyState.from_states(states), proxy, cutoff, True, n_chunks)
+    out = apply_and_redistribute(_siam_6(), ManyBodyState.from_states(states), proxy, cutoff, True, None, n_chunks)
     return (_rows(out) if comm is None else _gathered(_rows(out), comm)), proxy
 
 
@@ -415,7 +417,7 @@ def test_a_row_whose_partials_cancel_is_dropped_after_the_sum():
     *_, cancelled = _cancelling_seed()
     reference = _rows(_siam_6().apply_block(_split_seed(None), 0.0))
     assert not set(cancelled) & set(reference)
-    got = _gathered(_rows(apply_and_redistribute(_siam_6(), _split_seed(comm), _sector(comm), 0.0, True)), comm)
+    got = _gathered(_rows(apply_and_redistribute(_siam_6(), _split_seed(comm), _sector(comm), 0.0, True, None)), comm)
     _assert_rows_match(got, reference)
 
 

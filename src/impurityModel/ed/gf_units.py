@@ -30,7 +30,7 @@ from impurityModel.ed.BlockLanczosCore import apply_and_redistribute, matvec_cut
 from impurityModel.ed.gf_recurrence import GROWTH_PRICE_FACTOR, unit_need_bytes
 from impurityModel.ed.gf_solvers import mean_fanout
 from impurityModel.ed.manybody_basis import Basis
-from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState
+from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, OccupationWindow
 from impurityModel.ed.mpi_comm import gather_distributed_results
 from impurityModel.ed.mpi_root import collective_finally, everyone_is_here, raise_on_every_rank, ranks_text
 from impurityModel.ed.node_memory import format_bytes, release_freed_heap, settle_memory_limit
@@ -412,9 +412,6 @@ def run_units_distributed(
     expected_dets = int(cap) if np.isfinite(cap) else GROWTH_PRICE_FACTOR * largest_unit
     fanout = 0.0
     if hOp is not None:
-        # Masks stay on the operator: without this the count would go by the window of whoever applied it last.
-        hOp.set_restrictions(basis.restrictions)
-        hOp.set_weighted_restrictions(basis.weighted_restrictions)
         fanout = mean_fanout(basis, hOp)
 
     def most_colors(equal_widths):
@@ -807,10 +804,9 @@ def _apply_transition_ops(tOps, psis, excited_restrictions, excited_weighted_res
     psi_blk = ManyBodyState.from_states(list(psis))
     redistribute = basis is not None and matvec_cut_after_sum(basis.is_distributed, slaterWeightMin)
     block_v = [[ManyBodyState({}) for _ in tOps] for _ in psis]
+    window = OccupationWindow(excited_restrictions, excited_weighted_restrictions)
     for i_tOp, tOp in enumerate(tOps):
-        tOp.set_restrictions(excited_restrictions)
-        tOp.set_weighted_restrictions(excited_weighted_restrictions)
-        res_psis = apply_and_redistribute(tOp, psi_blk, basis, slaterWeightMin, redistribute).to_states()
+        res_psis = apply_and_redistribute(tOp, psi_blk, basis, slaterWeightMin, redistribute, window).to_states()
         for j_psi, res_psi in enumerate(res_psis):
             block_v[j_psi][i_tOp] += res_psi
     return block_v

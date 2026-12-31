@@ -129,14 +129,7 @@ def _plan_sz_weights(plan):
 
 def _total_spin_casimir(plan):
     """``S^2`` over the plan's spin pairs, unrestricted (it is applied to states, not used to build a basis)."""
-    ladders = make_spin_operators(plan.pairs)
-    for op in ladders:
-        op.set_restrictions(None)
-        op.set_weighted_restrictions(None)
-    s2 = casimir_operator(*ladders)
-    s2.set_restrictions(None)
-    s2.set_weighted_restrictions(None)
-    return s2
+    return casimir_operator(*make_spin_operators(plan.pairs))
 
 
 def roundoff_tol(es, *, dense, slater_weight_min):

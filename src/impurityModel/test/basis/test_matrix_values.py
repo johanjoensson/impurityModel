@@ -6,6 +6,7 @@ import scipy.sparse as sps
 from mpi4py import MPI
 
 from impurityModel.ed.DistributedSparseMatrix import DistributedSparseMatrix
+from impurityModel.ed.ManyBodyUtils import OccupationWindow
 from impurityModel.ed.SparseScatter import MOST_SHORT_NUMBERS, ValueTable
 from impurityModel.test.basis.test_discovered_matrix import _admitted, _owned
 from impurityModel.test.basis.test_sparse_matrix_build import _operator
@@ -84,8 +85,8 @@ def test_segments_with_short_and_long_numbers_are_put_in_order_together(comm, wi
     """The first columns are stored before the table has grown past 65,536 values, the later ones after that."""
     op, admitted = _operator(), _admitted(150)
     mine = _owned(admitted, comm)
-    plain = DistributedSparseMatrix(op, 1, comm)
-    mixed = DistributedSparseMatrix(op, 1, comm)
+    plain = DistributedSparseMatrix(op, 1, comm, window=None)
+    mixed = DistributedSparseMatrix(op, 1, comm, window=None)
     if wide_rows:
         plain._slot_bits = mixed._slot_bits = 0
     for part in (mine[:1], mine[1:40], mine[40:]):
@@ -133,8 +134,7 @@ def test_the_diagonal_follows_its_columns(comm):
     """Through every way of renumbering them, also those of determinants the operator's limits exclude, which have
     none."""
     op, admitted = _operator(), _admitted(150)
-    op.set_restrictions({frozenset(range(4)): (0, 2)})
-    matrix = DistributedSparseMatrix(op, 1, comm, batch=200)
+    matrix = DistributedSparseMatrix(op, 1, comm, batch=200, window=OccupationWindow({frozenset(range(4)): (0, 2)}))
     mine = _owned(admitted, comm)
 
     def check(what):
@@ -168,7 +168,7 @@ def test_the_diagonal_follows_its_columns(comm):
 
 def test_an_element_takes_six_bytes():
     op = _operator()
-    matrix = DistributedSparseMatrix(op, 1, None, keep_frontier=False)
+    matrix = DistributedSparseMatrix(op, 1, None, keep_frontier=False, window=None)
     matrix.admit_keys(_owned(_admitted(200), None))
     matrix.build_columns()
     elements = sum(packed.nbytes + numbers.nbytes for _, _, packed, numbers in matrix._segments)
@@ -184,7 +184,7 @@ def test_an_element_takes_six_bytes():
 def test_a_small_matrix_on_top(comm, many_values, wide_rows, frontier, monkeypatch):
     """The sum is another matrix: this one, whose columns it shares in part, stays what it was."""
     op, admitted = _operator(), _admitted(150)
-    matrix = DistributedSparseMatrix(op, 1, comm, keep_frontier=frontier)
+    matrix = DistributedSparseMatrix(op, 1, comm, keep_frontier=frontier, window=None)
     if wide_rows:
         bits, matrix._slot_bits = matrix._slot_bits, 0
     mine = _owned(admitted, comm)
@@ -247,7 +247,7 @@ def test_a_small_matrix_on_top(comm, many_values, wide_rows, frontier, monkeypat
 @pytest.mark.parametrize("comm", COMMS)
 def test_a_small_matrix_shares_the_columns_it_does_not_change(comm):
     """Making it takes no more than the columns it changes: through scipy it was 80 bytes for each element."""
-    matrix = DistributedSparseMatrix(_operator(), 1, comm)
+    matrix = DistributedSparseMatrix(_operator(), 1, comm, window=None)
     mine = _owned(_admitted(150), comm)
     for part in (mine[:10], mine[10:]):
         matrix.grow(part)

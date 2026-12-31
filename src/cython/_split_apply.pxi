@@ -11,13 +11,14 @@ cdef class SplitPlan:
     Parameters
     ----------
     op : ManyBodyOperator
-        Its restrictions hold for every row of the output, as in :meth:`ManyBodyOperator.apply_block`.
     keys : array of uint64
         The determinants, ``chunks_per_state`` words each, back to back, in any order, no two alike.
     chunks_per_state : int
     n_ranks : int
     keep : KeyFilter, optional
         Rows it rules out are left out.
+    window : OccupationWindow, optional
+        Rows outside it are left out, as in :meth:`ManyBodyOperator.apply_block`.
 
     Raises
     ------
@@ -32,7 +33,7 @@ cdef class SplitPlan:
     cdef readonly size_t n_ranks
 
     def __cinit__(self, ManyBodyOperator op, const uint64_t[::1] keys, size_t chunks_per_state, size_t n_ranks=1,
-                  KeyFilter keep=None):
+                  KeyFilter keep=None, OccupationWindow window=None):
         if chunks_per_state == 0 or keys.shape[0] % <Py_ssize_t>chunks_per_state != 0:
             raise ValueError(f"{keys.shape[0]} words are not whole determinants of {chunks_per_state} words")
         self.n_rows = <size_t>keys.shape[0] // chunks_per_state
@@ -40,8 +41,9 @@ cdef class SplitPlan:
         self.n_ranks = n_ranks
         cdef const uint64_t* first = &keys[0] if self.n_rows else NULL
         cdef KeyBloom_cpp* wanted = keep.f if keep is not None else NULL
+        cdef WindowPtr w = _window_ptr(window)
         with nogil:
-            self.p = op.o.split_plan(first, self.n_rows, chunks_per_state, n_ranks, wanted)
+            self.p = op.o.split_plan(first, self.n_rows, chunks_per_state, n_ranks, wanted, w)
 
     def __len__(self):
         return dereference(self.p).n_parts()
@@ -142,17 +144,20 @@ cdef class SplitPlan:
         return dereference(self.p).bytes()
 
 
-def split_diagonal(ManyBodyOperator op, const uint64_t[::1] keys, size_t chunks_per_state):
+def split_diagonal(
+    ManyBodyOperator op, const uint64_t[::1] keys, size_t chunks_per_state, OccupationWindow window=None
+):
     """:meth:`ManyBodyOperator.diagonal` of packed determinants, in any order: many times faster, and rounded
     differently. Raises ``ValueError`` for an operator that :class:`SplitPlan` does not take."""
     if chunks_per_state == 0 or keys.shape[0] % <Py_ssize_t>chunks_per_state != 0:
         raise ValueError(f"{keys.shape[0]} words are not whole determinants of {chunks_per_state} words")
     out = np.empty(keys.shape[0] // <Py_ssize_t>chunks_per_state, dtype=complex)
     cdef double complex[::1] view = out
+    cdef WindowPtr w = _window_ptr(window)
     if view.shape[0]:
         with nogil:
             op.o.split_diagonal(
-                &keys[0], <size_t>view.shape[0], chunks_per_state, <complex_cpp[double]*>&view[0]
+                &keys[0], <size_t>view.shape[0], chunks_per_state, <complex_cpp[double]*>&view[0], w
             )
     return out
 

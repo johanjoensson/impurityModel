@@ -199,13 +199,8 @@ def get_greens_function_moments(psis, es, tau, basis, hOp, impurity_indices, max
         flat = [i for block in blocks for i in block]
         if any(i < 0 or i >= n_corr for i in flat) or len(set(flat)) != len(flat):
             raise ValueError(f"blocks must be disjoint positions in [0, {n_corr}), got {blocks}")
-    # The moments are exact, so they need the full H. ``hOp`` is usually the solver Hamiltonian
-    # the ground state and the Green's function just ran on, and both leave their occupation
-    # windows on it (masks are sticky and cannot be read back). Clear them: with a window in
-    # force, (H - E) applied to the seeds drops every out-of-window row and M_2, M_3 -- and so
-    # sigma_moment_1/_2 -- are truncated (review ledger C3: up to 18%).
-    hOp.set_restrictions(None)
-    hOp.set_weighted_restrictions(None)
+    # The moments are exact, so H is applied with no window here: inside the ground state's, (H - E) on the seeds
+    # drops every row outside it and M_2, M_3 -- and so sigma_moment_1/_2 -- come out wrong by up to 18%.
     # Per-state moments, indexed [state, order, a, b]. M[., 0] is the identity because
     # {c_a, c_b^dag} = delta_ab, so the greater/lesser contributions sum to I on every state.
     # Set it on exactly one rank (root): every other slot below is a genuine per-rank partial

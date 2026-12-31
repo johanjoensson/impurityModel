@@ -17,7 +17,7 @@ import numpy as np
 import pytest
 
 from impurityModel.ed.basis_restrictions import build_weighted_restrictions, excitation_budget_restriction
-from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant
+from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, OccupationWindow, SlaterDeterminant
 from impurityModel.ed.solver_basis import prepare_solver_basis
 from impurityModel.test.support.bench_opts import bench_opt
 from impurityModel.test.support.real_workload import build_options, load_workload
@@ -59,8 +59,7 @@ def problem():
     )
     weights, (lo, hi) = excitation_budget_restriction(sb.bath_states, EXCITATION_BUDGET)
     windows, weighted = _windows(sb), [(weights, (lo - 1, hi + 1))]
-    sb.h.set_restrictions(windows)
-    sb.h.set_weighted_restrictions(weighted)
+    window = OccupationWindow(windows, weighted)
 
     filled, empty = ([o for sets in side.values() for orbs in sets for o in orbs] for side in sb.bath_states)
     impurity = {group: [o for orbs in sets for o in orbs] for group, sets in sb.impurity_orbitals.items()}
@@ -71,7 +70,7 @@ def problem():
         chunks[o // 64] |= 1 << (63 - o % 64)
     psi = ManyBodyState({SlaterDeterminant(tuple(chunks)): 1.0 + 0j})
     for _ in range(8):
-        psi = sb.h.apply_block(psi, 0.0)
+        psi = sb.h.apply_block(psi, 0.0, None, window)
         if len(psi) > 20_000:
             break
     return sb, windows, weighted, psi
@@ -83,11 +82,11 @@ def _block(psi, width):
     return ManyBodyState.from_keys_and_amps(psi, rng.standard_normal((n, width)) + 1j * rng.standard_normal((n, width)))
 
 
-def _timed(op, blk, reps=4):
+def _timed(op, blk, window, reps=4):
     best = 1e9
     for _ in range(reps):
         t0 = time.perf_counter()
-        op.apply_block(blk, 0.0)
+        op.apply_block(blk, 0.0, None, window)
         best = min(best, time.perf_counter() - t0)
     return best
 
@@ -101,14 +100,16 @@ def test_the_block_apply_matches_the_reference_on_a_sample(problem):
         orbitals_from_chunks(k): rng.standard_normal(2) + 1j * rng.standard_normal(2) for k in random.sample(keys, 400)
     }
     n_chunks = len(keys[0])
-    got = block_to_orbital_sets(sb.h.apply_block(block_from_orbital_sets(states, n_chunks), 0.0))
+    window = OccupationWindow(windows, weighted)
+    got = block_to_orbital_sets(sb.h.apply_block(block_from_orbital_sets(states, n_chunks), 0.0, None, window))
     ref = reference_apply(sb.h.to_dict(), states, n_chunks, windows, weighted)
     assert len(ref) > 1000
     assert_matches(got, ref)
 
 
 def test_the_speed_of_the_block_apply(problem, capsys):
-    sb, windows, _weighted, psi = problem
+    sb, windows, weighted, psi = problem
+    window = OccupationWindow(windows, weighted)
     n = len(psi)
     impurity = {o for sets in sb.impurity_orbitals.values() for orbs in sets for o in orbs}
     isimp = lambda k: all(o in impurity for o, _ in k)  # noqa: E731
@@ -122,18 +123,18 @@ def test_the_speed_of_the_block_apply(problem, capsys):
     with capsys.disabled():
         print(f"\n[apply] {n} input rows, {sb.h.num_flat_terms()} terms")
         for p in (1, 2, 4):
-            print(f"[apply] p={p}: {1e6 * _timed(sb.h, _block(psi, p)) / n:.2f} us/row (full operator)")
+            print(f"[apply] p={p}: {1e6 * _timed(sb.h, _block(psi, p), window) / n:.2f} us/row (full operator)")
         blk = _block(psi, 1)
         for name, pred in subsets.items():
             sub = ManyBodyOperator({k: v for k, v in sb.h.to_dict().items() if pred(k)})
-            sub.set_restrictions(windows)
-            print(f"[apply]   {name:26s} {sub.num_flat_terms():4d} terms: {1e6 * _timed(sub, blk) / n:.2f} us/row")
+            took = 1e6 * _timed(sub, blk, OccupationWindow(windows)) / n
+            print(f"[apply]   {name:26s} {sub.num_flat_terms():4d} terms: {took:.2f} us/row")
 
 
 def test_the_cost_of_the_cost_budgets_form_per_row(problem, capsys):
     """What a second weighted form with many weight groups (the cost budget's) adds per input row to the excitation
     budget's form alone: below 25 %."""
-    sb, _w, weighted, psi = problem
+    sb, windows, weighted, psi = problem
     cost_only = build_weighted_restrictions(
         sb.bath_states, cost_budget=0.3, h_op=sb.h, impurity_orbitals=sb.impurity_orbitals, slater_weight_min=1e-10
     )
@@ -145,9 +146,7 @@ def test_the_cost_of_the_cost_budgets_form_per_row(problem, capsys):
     blk = _block(psi, 1)
     times = {}
     for name, forms in (("excitation form only", weighted), ("excitation + cost form", [*weighted, cost_form])):
-        sb.h.set_weighted_restrictions(forms)
-        times[name] = _timed(sb.h, blk, reps=6)
-    sb.h.set_weighted_restrictions(weighted)
+        times[name] = _timed(sb.h, blk, OccupationWindow(windows, forms), reps=6)
     ratio = times["excitation + cost form"] / times["excitation form only"]
     with capsys.disabled():
         for name, t in times.items():

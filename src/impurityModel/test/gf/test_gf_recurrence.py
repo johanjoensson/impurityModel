@@ -98,7 +98,7 @@ def test_a_recurrence_that_fills_the_space_is_exact_not_truncated(seed):
         h[0, n - 1] = h[n - 1, 0] = 0.03
         # One particle on n sites: the matrix above is the operator itself.
         op = ManyBodyOperator({((i, "c"), (j, "a")): h[i, j] for i in range(n) for j in range(n) if h[i, j]})
-        matrix = DistributedSparseMatrix(op, 1, None, keep_frontier=False)
+        matrix = DistributedSparseMatrix(op, 1, None, keep_frontier=False, window=None)
         matrix.admit_keys([SlaterDeterminant.from_bytes(bytes([1 << (7 - i)])) for i in range(n)])
         matrix.build_columns()
         decisions = SupportDecisions(None, n, n)

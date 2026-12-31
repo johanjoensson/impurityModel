@@ -539,12 +539,8 @@ class SupportPolicy:
         return self._basis.is_distributed
 
     @property
-    def restrictions(self):
-        return self._basis.restrictions
-
-    @property
-    def weighted_restrictions(self):
-        return self._basis.weighted_restrictions
+    def window(self):
+        return self._basis.window
 
     def redistribute_psis(self, *blocks):
         return self._basis.redistribute_psis(*blocks)
@@ -1109,7 +1105,7 @@ def boundary_residual(A_op, X, basis, n_cols, slaterWeightMin, comm):
     The norms are broadcast from rank 0, so they are bitwise identical on every rank: callers compare them
     with a tolerance and pick different collectives on the answer (the frozen solve's accept or the sparse
     fallback), and MPI does not promise an Allreduce returns the same bits everywhere."""
-    AX = basis.redistribute_block(A_op.apply_block(X, 0.0))
+    AX = basis.redistribute_block(A_op.apply_block(X, 0.0, None, basis.window))
     outside = AX.copy()
     outside.keep_rows(AX.keys_new_above(basis._keys, 0.0))
     if slaterWeightMin > 0:
