@@ -4,69 +4,18 @@ linear-algebra objects: wavefunction vectors and operator matrices (single-parti
 density matrices live in :mod:`impurityModel.ed.density_matrices`).
 
 All functions take the basis as their first argument. The ones documented as
-reducing over ranks (`build_vector` without root, `build_dense_matrix`) contain MPI collectives and
+reducing over ranks (`build_dense_matrix`) contain MPI collectives and
 must be called by all ranks of ``basis.comm``.
 """
 
-from typing import Any, Optional, Union
+from typing import Any, Union
 
 import numpy as np
 from mpi4py import MPI
 
 from impurityModel.ed.DistributedSparseMatrix import DistributedSparseMatrix
-from impurityModel.ed.ManyBodyUtils import KeyFilter, ManyBodyOperator, ManyBodyState, Row, applyOp
-
-
-def build_vector(
-    basis, psis: list[ManyBodyState], root: Optional[int] = None, slaterWeightMin: float = 0
-) -> np.ndarray:
-    """Build a dense matrix representation of wavefunctions in the basis.
-
-    Parameters
-    ----------
-    psis : list of ManyBodyState
-        The wavefunctions to represent.
-    root : int, optional
-        MPI rank to reduce the vector to. If None, it is reduced to all ranks.
-    slaterWeightMin : float, default 0
-        Minimum amplitude threshold below which coefficients are ignored.
-
-    Returns
-    -------
-    np.ndarray
-        The 2D dense matrix representation of the wavefunctions.
-    """
-    v = np.zeros((len(psis), basis.size), dtype=complex, order="C")
-    # psis = basis.redistribute_psis(psis)
-    # row_states_in_basis: list[bytes] = []
-    # row_dict = {state: basis._index_dict[state] for state in basis.local_basis}
-    # col_dict = dict(zip(basis.local_basis, range(basis.local_indices.start, basis.local_indices.stop)))
-    _size = basis.size
-    for row, psi in enumerate(psis):
-        for state, val in psi.items():
-            idx = basis._local_index(state)
-            # psi may be a ManyBodyState (val is a width-1 Row) or a plain dict of
-            # scalars (a documented duck-typed input): only a Row needs unwrapping.
-            amp = val[0] if isinstance(val, Row) else val
-            if idx == _size or abs(amp) < slaterWeightMin:
-                continue
-            v[row, idx] = amp
-
-    if basis.is_distributed and root is None:
-        basis.comm.Allreduce(MPI.IN_PLACE, v, op=MPI.SUM)
-    elif basis.is_distributed and root == 0:
-        basis.comm.Reduce(MPI.IN_PLACE if basis.comm.rank == root else v, v, op=MPI.SUM, root=root)
-    elif basis.is_distributed:
-        # Every caller passes root=0 or None today, so this branch is unreached -- but an
-        # IN_PLACE Reduce at a non-zero root segfaults on MPICH 4.0 above the 2048-byte
-        # eager threshold (measured; see BlockLanczosArray.pyx's matvec), and `v` here is
-        # (n_psis x n_basis), so a future caller passing root=1 would hit it at any real
-        # size. Pay for a temporary on that path rather than leave the trap armed.
-        out = np.zeros_like(v) if basis.comm.rank == root else None
-        basis.comm.Reduce(v, out, op=MPI.SUM, root=root)
-        if basis.comm.rank == root:
-            v[...] = out
-    return v
+from impurityModel.ed.ManyBodyUtils import KeyFilter, ManyBodyOperator, ManyBodyState
+from impurityModel.ed.memory_estimate import MATRIX_BATCH_ELEMENTS
 
 
 def build_distributed_vector(basis, psis: list[ManyBodyState], dtype: Any = complex) -> np.ndarray:
@@ -220,12 +169,10 @@ def basis_filter(basis):
 
 
 def iter_local_operator_images(basis, op, slaterWeightMin, indices=None, keep=None):
-    """Yield ``op`` applied to each (MPI local) basis state, in basis order.
+    """Yield ``op`` applied to each (MPI local) basis state inside the basis's window, in basis order.
 
-    The streaming counterpart of :func:`build_local_operator_list`. A caller that consumes
-    one image at a time should use this: the list form keeps every image alive at once, so
-    the whole ``H|D>`` image of the local basis -- ``O(N_local * fan-out)`` rows -- is
-    resident before the first one is read, and stays resident until the consumer finishes.
+    One image at a time: a list of them would hold the whole ``H|D>`` image of the local basis,
+    ``O(N_local * fan-out)`` rows, before the first one is read.
 
     ``indices`` (local positions) restricts the walk to those states, in the order given; a
     caller sampling the image size passes a stride, because ``local_basis`` is sorted and its
@@ -240,30 +187,12 @@ def iter_local_operator_images(basis, op, slaterWeightMin, indices=None, keep=No
     local_basis = basis.local_basis
     for state in local_basis if indices is None else (local_basis[int(i)] for i in indices):
         unit_state[state] = 1.0
-        yield (
-            applyOp(op, unit_state, cutoff=slaterWeightMin)
-            if keep is None
-            else op.apply_block(unit_state, slaterWeightMin, keep)
-        )
+        yield op.apply_block(unit_state, slaterWeightMin, keep, basis.window)
         unit_state.erase(state)
 
 
-def build_local_operator_list(basis, op, slaterWeightMin):
-    """
-    Apply the operator to all (MPI local) basis states, in order.
-    Return the results in a list.
-
-    Materializes every image at once; prefer :func:`iter_local_operator_images` unless the
-    whole list is genuinely needed.
-    """
-    return list(iter_local_operator_images(basis, op, slaterWeightMin))
-
-
-def build_dense_matrix(basis, op, distribute=True):
-    """
-    Get the operator as a dense matrix in the current basis.
-    by default the dense matrix is distributed to all ranks.
-    """
+def build_dense_matrix(basis, op):
+    """The operator as a dense matrix in the current basis, the same on every rank."""
     h_local = build_sparse_matrix(basis, op).toarray()
     if basis.is_distributed:
         h = np.empty(h_local.shape, dtype=h_local.dtype)
@@ -278,10 +207,7 @@ def build_dense_matrix(basis, op, distribute=True):
 #: collectives. 2**19 (80 MiB budgeted) rather than 2**21 (320 MiB): the batch is part of the
 #: frozen-basis matrix's memory need, and it decided several of the CrI3 units the 2026-10 runs
 #: declined; an SrMnO3 auto-cap unit (~87M raw elements per rank) then does ~166 lookups, not ~41.
-_SPARSE_BUILD_BATCH = 1 << 19
-
-#: Determinant keys materialised at once while the build admits the basis (~100 B each as Python objects).
-_ADMIT_CHUNK = 1 << 16
+_SPARSE_BUILD_BATCH = MATRIX_BATCH_ELEMENTS
 
 
 def build_sparse_matrix(basis, op: ManyBodyOperator):
@@ -304,9 +230,8 @@ def build_sparse_matrix(basis, op: ManyBodyOperator):
         batch=_SPARSE_BUILD_BATCH,
         keep_frontier=False,
         keep=basis_filter(basis),
+        window=basis.window,
     )
-    local = basis.local_basis
-    for start in range(0, len(local), _ADMIT_CHUNK):  # a chunk of key objects at a time, not every key at once
-        matrix.admit_keys(list(local[start : start + _ADMIT_CHUNK]))
+    matrix.admit_keys(basis.packed_keys())
     matrix.build_columns()
     return matrix

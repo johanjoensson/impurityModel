@@ -8,17 +8,20 @@ certificate in a per-call :class:`GsHandoff`; the thermal solve of the same sect
 import numpy as np
 import pytest
 
-from impurityModel.ed import groundstate, sector_solver, solver_trace
+from impurityModel.ed import sector_solver, solver_trace
 from impurityModel.ed.sector_solver import GsHandoff, WindowCertificate
+from impurityModel.ed.utils import Reporter
+from impurityModel.test.support import sectors
 from impurityModel.test.support.comms import COMMS
+from impurityModel.test.support.ground_state import solve_ground_state
 from impurityModel.test.symmetry.test_sector_certify import BATH_STATES, IMPURITY_ORBITALS, _hamiltonian
 
 
 def _ground_state(comm):
     """A sector of several symmetry classes, certified in the walk and solved for a window that holds two."""
-    return groundstate.solve_ground_state(
+    return solve_ground_state(
         _hamiltonian(), IMPURITY_ORBITALS, BATH_STATES, {0: 2}, tau=1e-3, slaterWeightMin=0, comm=comm,
-        verbose=0, de2_min=0, e_pt2_tol=1e-12, use_hf_seed=False,
+        verbose=0, de2_min=0, e_pt2_tol=1e-12, every_sector=True,
     )  # fmt: skip
 
 
@@ -59,18 +62,9 @@ def test_nothing_outlives_the_call(comm, monkeypatch):
     assert made and all(len(h) == 0 for h in made)
 
 
-class _Kept(list):
-    pass
-
-
-class _NoRows:
-    def keys(self):
-        return []
-
-
 def test_a_certificate_is_handed_only_to_the_same_operator_shift_and_window():
     h, other = object(), object()
-    cert = WindowCertificate(psis=None, verdicts=[], kept=_Kept(), window=0.5)
+    cert = WindowCertificate(verdicts=[], kept=[], window=0.5)
     for shift, op, window, expected in (
         (0.0, h, 0.5, cert),
         (0.1, h, 0.5, None),  # another double-counting shift
@@ -85,7 +79,7 @@ def test_a_certificate_is_handed_only_to_the_same_operator_shift_and_window():
 def test_only_the_sectors_inside_the_window_keep_their_certificates():
     handoff = GsHandoff(0.5)
     for total in (1, 2, 3):
-        handoff.put((total, 99), 0.0, None, WindowCertificate(None, [], _Kept(), 0.5))
+        handoff.put((total, 99), 0.0, None, WindowCertificate([], [], 0.5))
     handoff.keep_only({2})
     assert len(handoff) == 1 and handoff.take((2, 99), 0.0, None, 0.5, None) is not None
 
@@ -100,20 +94,22 @@ def test_the_window_solve_skips_the_class_expansions_with_a_certificate(monkeypa
     def stop_here(*a, **k):
         raise stop
 
-    monkeypatch.setattr(sector_solver, "_thermal_union", stop_here)
+    monkeypatch.setattr(sector_solver, "add_classes", stop_here)
 
     class _Basis:
+        say = Reporter(0)
         comm = None
         truncation_threshold = np.inf
         num_spin_orbitals = 6
+        size = 0
         local_basis = ()
 
         def clone(self, **_):
             return self
 
-    plan = type("P", (), {"labels": {b"\x00": (0, (0,))}})()
-    verdict = type("V", (), {"stopped_early": False, "energy": -1.0, "residual_pt2": 0.0})()
-    cert = WindowCertificate(psis=_NoRows(), verdicts=[verdict], kept=_Kept(), window=1.0)
+    plan = type("P", (), {"labels": {b"\x00": (0, (0,))}, "su2": False})()
+    verdict = type("V", (), {"stopped_early": False, "energy": -1.0, "residual_pt2": 0.0, "levels": (-1.0,)})()
+    cert = WindowCertificate(verdicts=[verdict], kept=[], window=1.0)
     from impurityModel.ed.eigensolvers import Within
 
     with pytest.raises(RuntimeError, match="past the class expansions"):
@@ -127,7 +123,6 @@ def test_the_window_solve_skips_the_class_expansions_with_a_certificate(monkeypa
 @pytest.mark.parametrize("comm", COMMS)
 def test_every_mixed_valence_member_takes_the_walks_certificate(comm, monkeypatch):
     """Each member of a charge-sector ensemble is solved from the certificate the walk filed for its sector."""
-    from impurityModel.ed import gs_ensemble
     from impurityModel.test.support.gs_oracle import pinned_model
 
     h_op, imp, bath, N0, *_ = pinned_model(20261016, 10)  # three members: N_imp = 0, 1, 2
@@ -138,7 +133,7 @@ def test_every_mixed_valence_member_takes_the_walks_certificate(comm, monkeypatc
 
     def run():
         with solver_trace.tracing() as trace:
-            result = gs_ensemble.solve_charge_sector_ensemble(
+            result = sectors.solve_charge_sector_ensemble(
                 h_op, imp, bath, N0, mixed_valence=True, visitor=Keep(), slaterWeightMin=1e-12,
                 truncation_threshold=np.inf, verbose=False, comm=comm, tau=0.15,
             )  # fmt: skip

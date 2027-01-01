@@ -15,6 +15,8 @@ import json
 import os
 from pathlib import Path
 
+from impurityModel.ed.causality import UnphysicalGreensFunctionError
+from impurityModel.ed.restart import RestartFolder
 from impurityModel.ed.utils import V_DEBUG
 from impurityModel.inputformat import schema
 from impurityModel.inputformat.reader import apply_environment, load_input
@@ -153,7 +155,7 @@ def _write_provenance(path, resolved, built):
         group.create_dataset("resolved", data=json.dumps(_provenance(resolved, built), indent=1, default=str))
 
 
-def _dispatch(resolved, built, comm, verbosity, outdir):
+def _dispatch(resolved, built, comm, verbosity, outdir, restart=None):
     """Call the driver this input file selected, with the arguments it actually takes."""
     output = built.extra.get("output")
     cluster = built.extra.get("cluster_label", "cluster")
@@ -174,6 +176,7 @@ def _dispatch(resolved, built, comm, verbosity, outdir):
             cluster_label=os.path.splitext(os.path.basename(target))[0],
             report_dir=os.path.dirname(target) or None,
             auto_block_structure=built.extra["auto_block_structure"],
+            restart=restart,
         )
         result = spectroscopy.spectroscopy_from_ground_state(ground_state, verbosity=verbosity, release=True)
         del ground_state
@@ -194,6 +197,7 @@ def _dispatch(resolved, built, comm, verbosity, outdir):
             cluster_label=cluster,
             output=target,
             report_dir=outdir,
+            restart=restart,
         )
         return target
 
@@ -210,6 +214,7 @@ def _dispatch(resolved, built, comm, verbosity, outdir):
         cluster_label=cluster,
         n_matsubara=built.extra.get("n_matsubara", 0),
         output=target,
+        restart=restart,
     )
     return target
 
@@ -248,7 +253,16 @@ def run(args):
     # call, on every rank -- is early enough. They are restored on the way out, which matters
     # for anything that calls this more than once in a process.
     with apply_environment(resolved.environment):
-        built = build(resolved, comm=comm, verbosity=verbosity)
+        outdir = resolved.tables["run"]["outdir"]
+        restart = None
+        from_archive = resolved.hamiltonian_source == "archive"
+        if not args.show_resolved and not from_archive:
+            label = resolved.tables[resolved.calculation]["cluster"]
+            restart = RestartFolder.beside(outdir, resolved.calculation, label, comm)
+        built = build(resolved, comm=comm, verbosity=verbosity, restart=restart)
+        if from_archive and not args.show_resolved:
+            # The archive may name the cluster, so the folder's name is known only now (building saves nothing here).
+            restart = RestartFolder.beside(outdir, resolved.calculation, built.extra["cluster_label"], comm)
 
         if args.show_resolved:
             if comm.rank == 0:
@@ -259,16 +273,21 @@ def run(args):
             for note in built.notes:
                 print(f"note: {note}")
 
-        outdir = resolved.tables["run"]["outdir"]
         if comm.rank == 0:
             Path(outdir).mkdir(parents=True, exist_ok=True)
         comm.Barrier()
 
-        target = _dispatch(resolved, built, comm, verbosity, outdir)
+        try:
+            target = _dispatch(resolved, built, comm, verbosity, outdir, restart)
+        except UnphysicalGreensFunctionError as error:
+            if comm.rank == 0 and error.saved_to is not None:
+                _write_provenance(error.saved_to, resolved, built)
+            raise
 
     if comm.rank == 0:
         _write_provenance(target, resolved, built)
         print(f"Wrote {target} (with a provenance record of this input file).")
+    restart.finish()
     return 0
 
 
@@ -422,81 +441,3 @@ def show_schema(args):
         if key.choices:
             print(f"      choices: {', '.join(repr(c) for c in key.choices)}")
     return 0
-
-
-# --------------------------------------------------------------------------------------
-# The migration bridge: an old command line, written out as the input file that replaces it
-# --------------------------------------------------------------------------------------
-
-
-def _line(key, value, comment=None):
-    rendered = toml_value(value)
-    if rendered is None:
-        return f"# {key} =" + (f"    # {comment}" if comment else "")
-    return f"{key} = {rendered}" + (f"    # {comment}" if comment else "")
-
-
-def emit_toml(command, args):
-    """Render an argparse ``Namespace`` as the input file that would do the same thing.
-
-    Called *before* the unit conversion, so the emitted file declares the unit the user typed
-    and keeps their numbers as they typed them, rather than silently rewriting everything into
-    eV. That makes the output a translation of the command line rather than a normalisation
-    of it.
-
-    This is a bridge, not an oracle. It can only emit the subset the flags can express: the
-    double-counting schemes and the tuning knobs have no flag to translate.
-    """
-    out = [
-        f"# Generated by `impurityModel {command} ... --emit-toml`.",
-        "# A translation of the command line, in the unit it was typed in.",
-        "",
-        "[format]",
-        f"version = [{schema.SPEC_VERSION[0]}, {schema.SPEC_VERSION[1]}]",
-        "",
-        "[units]",
-        f'energy = "{args.unit}"',
-        "",
-        "[hamiltonian.file]",
-        _line("path", args.h0_filename or "SET_ME"),
-    ]
-
-    out += [
-        "",
-        "[[shell]]",
-        _line("l", args.ls),
-        _line("role", "valence"),
-        _line("n_bath", args.nBaths),
-        _line("nominal_occupation", args.n0imps),
-        _line("soc", args.xi),
-    ]
-    if args.hField is not None:
-        out.append(_line("zeeman_splitting", list(args.hField)))
-    out += [
-        "",
-        "[interaction.slater]",
-        _line("F_vv", list(args.Fdd)),
-        "",
-        "[temperature]",
-        _line("tau", args.tau),
-        "",
-        f"[{command}]",
-        _line("cluster", args.clustername),
-        "",
-        f"[{command}.real_axis]",
-        _line("enabled", getattr(args, "realaxis", True)),
-        f"mesh = {{ min = {args.w_min!r}, max = {args.w_max!r}, n = {args.w_n} }}",
-        _line("broadening", args.delta),
-        "",
-        f"[{command}.matsubara]",
-        _line("enabled", args.n_matsubara > 0),
-        _line("n_points", args.n_matsubara),
-    ]
-
-    out += [
-        "",
-        "# Not expressible as a command-line flag, and therefore not emitted here:",
-        "#   [double_counting.*] beyond mlft and [environment].",
-        "# Run `impurityModel schema` to see them.",
-    ]
-    return "\n".join(out)

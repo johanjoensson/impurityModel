@@ -35,6 +35,10 @@ HOST = 0
 _REQUEST = 1
 _REPLY = 2
 
+# What a request says: "the next index, please" (answered), or "hand out no more" (not answered).
+_NEXT = 0
+_STOP = 1
+
 # Queues this rank hosts, innermost last. A stack rather than a flag so a nested queue (none
 # exists today) could not switch off its parent's progress.
 _hosted: list = []
@@ -62,20 +66,6 @@ def queue_order(weights, tiebreak=None) -> np.ndarray:
     return np.lexsort((-np.asarray(tiebreak, dtype=float), primary))
 
 
-def queue_makespan(walls, order, n_colors: int) -> float:
-    """Wall time of a pull queue that hands units out in ``order`` to ``n_colors`` identical colors.
-
-    Pure list scheduling: each unit goes to the color that frees up first. Used to judge an
-    ordering against measured per-unit walls without an MPI run.
-    """
-    walls = np.asarray(walls, dtype=float)
-    free_at = np.zeros(max(1, int(n_colors)))
-    for u in order:
-        c = int(np.argmin(free_at))
-        free_at[c] += walls[int(u)]
-    return float(free_at.max())
-
-
 class UnitQueue:
     """A shared counter handing out ``0, 1, 2, ...`` to whichever client asks next.
 
@@ -85,25 +75,19 @@ class UnitQueue:
     index handed out: the indices below it are the caller's to assign without messages.
 
     Construction and :meth:`free` are collective on ``comm`` (a ``Dup`` is created and freed);
-    :meth:`fetch` and :meth:`finish` are not. Every rank calls :meth:`finish` after its last fetch
-    on the success path: the host keeps answering there until every other client has been handed
-    an index past ``limit``, so a host that runs out of work first cannot strand a client in its
-    fetch, and the caller's collectives after the loop can follow. (It is not part of
-    :meth:`free`: on a path where every rank raised, clients stop fetching without reaching
-    ``limit``, and a host waiting for that would hang.) Free at a synchronized point -- a
-    ``finally`` that every rank reaches -- never from the garbage collector.
+    :meth:`fetch`, :meth:`stop` and :meth:`finish` are not. Every rank calls :meth:`finish` after its
+    last fetch: the host keeps answering there until every other client has been handed an index past
+    ``limit``, so a host that runs out of work first cannot strand a client in its fetch, and the
+    caller's collectives after the loop can follow. Free at a synchronized point after that, never
+    from the garbage collector.
 
-    A host that reaches :meth:`free` without :meth:`finish` is failing: it answers every fetch still
-    to come with :attr:`ABORTED` instead of a real index, so the other colors stop (and raise) at
-    their next fetch rather than start units whose results nobody will collect.
+    A client whose unit failed calls :meth:`stop` instead of fetching again: whoever asks after that is
+    handed an index past ``limit``, as if the work had run out, so every client leaves its loop once
+    it has finished the unit it is in.
 
     ``max_wait`` is the longest single :meth:`fetch` that returned a real index on this rank, in
     seconds: a long wait means the host computed without calling :func:`queue_progress`.
     """
-
-    #: Returned by :meth:`fetch` after the host failed. Negative, so callers must test for it
-    #: before using the value as an index (``order[-1]`` would silently run the last unit).
-    ABORTED = -1
 
     def __init__(self, comm, limit: int, is_client: bool = True, start: int = 0):
         self._comm = comm.Dup()
@@ -118,8 +102,6 @@ class UnitQueue:
         # Clients already handed an index past `limit`: a client that asked again (an API misuse)
         # must not be counted out twice, or finish() would return while another still waits.
         self._done_clients: set = set()
-        self._aborting = False
-        self._finished = False
         self._next = int(start)
         self._request = np.zeros(1, dtype=np.int64)
         self._reply = np.zeros(1, dtype=np.int64)
@@ -133,15 +115,26 @@ class UnitQueue:
         self._next += 1
         return got
 
-    def _answer(self) -> None:
-        """Receive the request already probed into ``self._status`` and send it the next index."""
-        source = self._status.Get_source()
-        self._comm.Recv(self._request, source=source, tag=_REQUEST)
-        self._reply[0] = self.ABORTED if self._aborting else self._take()
-        if self._reply[0] >= self._limit and source not in self._done_clients:
-            self._done_clients.add(source)
+    def _hand_out_no_more(self) -> None:
+        self._next = max(self._next, self._limit)
+
+    def _client_is_done(self, client) -> None:
+        if client not in self._done_clients:
+            self._done_clients.add(client)
             self._open_clients -= 1
-        self._comm.Send(self._reply, dest=source, tag=_REPLY)
+
+    def _answer(self) -> None:
+        """Receive the request already probed into ``self._status``, and send the next index to a client that asked."""
+        client = self._status.Get_source()
+        self._comm.Recv(self._request, source=client, tag=_REQUEST)
+        if self._request[0] == _STOP:
+            self._hand_out_no_more()
+            self._client_is_done(client)
+            return
+        self._reply[0] = self._take()
+        if self._reply[0] >= self._limit:
+            self._client_is_done(client)
+        self._comm.Send(self._reply, dest=client, tag=_REPLY)
 
     def _serve_pending(self) -> None:
         while self._comm.Iprobe(source=MPI.ANY_SOURCE, tag=_REQUEST, status=self._status):
@@ -154,49 +147,43 @@ class UnitQueue:
             self._serve_pending()  # first come, first served
             got = self._take()
         else:
+            self._request[0] = _NEXT
             self._comm.Send(self._request, dest=HOST, tag=_REQUEST)
             self._comm.Recv(self._reply, source=HOST, tag=_REPLY)
             got = int(self._reply[0])
-        if 0 <= got < self._limit:
+        if got < self._limit:
             # Only a wait for real work costs anything: a color told to stop has nothing to do,
             # and counting its wait would flag a missing poke where there is none.
             self.max_wait = max(self.max_wait, time.perf_counter() - start)
         return got
 
+    def stop(self) -> None:
+        """Hand out no more work: called by a client whose unit failed, in place of its remaining fetches.
+
+        Not collective. The other clients leave their loops at their next :meth:`fetch`.
+        """
+        if self._is_host:
+            self._hand_out_no_more()
+            return
+        self._request[0] = _STOP
+        self._comm.Send(self._request, dest=HOST, tag=_REQUEST)
+
     def finish(self) -> None:
-        """On the host, answer requests until every client has been handed an index past ``limit``.
+        """On the host, answer requests until every client has been handed an index past ``limit`` or has stopped.
 
         A no-op on every other rank. Not collective.
         """
         if not self._is_host:
             return
-        self._finished = True
         while self._open_clients > 0:
             self._comm.Probe(source=MPI.ANY_SOURCE, tag=_REQUEST, status=self._status)
             self._answer()
 
     def free(self) -> None:
-        """Release the communicator. Collective.
-
-        The host keeps answering requests until every rank has arrived. On the success path
-        :meth:`finish` already answered them all. Without it the host is failing, and a client may
-        still be waiting on its fetch (or start one later): it is answered :attr:`ABORTED`, so it
-        raises and gets here. (That is why the arrival is a
-        non-blocking barrier: a blocking ``Free`` on the host would wait for that client forever.)
-        """
+        """Release the communicator. Collective, once every rank has called :meth:`finish`."""
         if self._comm is None:
             return
-        try:
-            arrived = self._comm.Ibarrier()
-            if self._is_host:
-                self._aborting = not self._finished
-                while not arrived.Test():
-                    self._serve_pending()
-            else:
-                arrived.Wait()
-        finally:
-            # Unregistered on every path, so later queue_progress calls never poke a dead queue.
-            if self._is_host:
-                _hosted.remove(self)
+        if self._is_host:
+            _hosted.remove(self)
         self._comm.Free()
         self._comm = None

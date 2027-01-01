@@ -10,166 +10,49 @@ either of those two, or from :mod:`greens_function` itself.
 from contextlib import contextmanager
 
 import numpy as np
-import scipy as sp
 from mpi4py import MPI
 
-from impurityModel.ed.basis_transcription import (
-    build_distributed_vector,
-    build_vector,
-    comm_support_filter,
-)
+from impurityModel.ed.basis_transcription import comm_support_filter
 from impurityModel.ed.BlockLanczosCore import BETA_BLOWUP_FACTOR
 from impurityModel.ed.manybody_basis import collective_first_keys, collective_top_k_bounds
 from impurityModel.ed.ManyBodyUtils import ManyBodyState
-from impurityModel.ed.memory_estimate import (
+from impurityModel.ed.node_memory import (
+    PricePerDeterminant,
     emit_memory_warning,
     format_bytes,
+    heaviest_node,
     release_freed_heap,
-    resident_set_bytes,
-    resident_set_note,
+    reset_peak_rss,
 )
-
-
-def build_qr(psi):
-    """
-    Perform an economic QR decomposition of a state matrix.
-
-    Parameters
-    ----------
-    psi : ndarray
-        The input state matrix.
-
-    Returns
-    -------
-    psi_orthogonal : ndarray
-        The orthogonalized matrix Q.
-    r : ndarray
-        The upper triangular matrix R.
-    """
-    # Do a QR decomposition of the starting block.
-    # Later on, use r to restore the psi block
-    psi, r = sp.linalg.qr(psi.copy(), mode="economic", overwrite_a=True, check_finite=False, pivoting=False)
-    return np.ascontiguousarray(psi), r
-
-
-def _scatter_qr_columns(comm, psi_dense, r, local_size):
-    """Scatter the row-distributed QR factor ``Q`` (held on rank 0) across MPI ranks.
-
-    Rank 0 holds the full ``(N, n)`` ``Q`` and the ``(n, n)`` ``R`` after :func:`build_qr`.
-    Broadcast ``R`` and the column count, then ``Scatterv`` ``Q``'s rows onto each rank's
-    local partition (``local_size`` rows). Shared by ``block_green_impl`` (sparse branch)
-    and ``block_Green_sparse``.
-
-    Returns
-    -------
-    psi_dense_local : ndarray
-        This rank's ``(local_size, n)`` slice of ``Q``.
-    r : ndarray
-        The ``(n, n)`` ``R`` factor (replicated on every rank).
-    """
-    rank = comm.rank
-    r = comm.bcast(r if rank == 0 else None, root=0)
-    columns = comm.bcast(psi_dense.shape[1] if rank == 0 else None, root=0)
-    psi_dense_local = np.empty((local_size, columns), dtype=complex, order="C")
-    send_counts = np.empty((comm.size), dtype=int) if rank == 0 else None
-    comm.Gather(np.array([psi_dense_local.size]), send_counts, root=0)
-    offsets = np.array([np.sum(send_counts[:rr]) for rr in range(comm.size)], dtype=int) if rank == 0 else None
-    comm.Scatterv(
-        [psi_dense, send_counts, offsets, MPI.C_DOUBLE_COMPLEX] if rank == 0 else None,
-        psi_dense_local,
-        root=0,
-    )
-    return psi_dense_local, r
-
-
-def _gather_qr_rows(comm, psi_local):
-    """Gather each rank's local ``(local_size, n)`` row-block onto rank 0 as ``(N, n)``.
-
-    The ``Gatherv`` counterpart of :func:`_scatter_qr_columns`. Every rank contributes only
-    its own local block; only rank 0 ever holds the full ``(N, n)`` array -- unavoidable
-    since the seed QR must run on the whole block, but a real bound compared to
-    :func:`~impurityModel.ed.basis_transcription.build_vector`'s ``root=0`` path, which
-    allocates the full ``(n, N)`` array on *every* rank before reducing into rank 0's copy
-    (see that function's ``Reduce`` branch and CLAUDE.md's "No full state-vector gathers").
-
-    Returns
-    -------
-    ndarray or None
-        The ``(N, n)`` matrix on rank 0; ``None`` on every other rank.
-    """
-    rank = comm.rank
-    n = psi_local.shape[1]
-    recv_counts = np.empty(comm.size, dtype=int) if rank == 0 else None
-    comm.Gather(np.array([psi_local.size]), recv_counts, root=0)
-    if rank == 0:
-        offsets = np.array([np.sum(recv_counts[:rr]) for rr in range(comm.size)], dtype=int)
-        # `// n` only when there is a column to divide by: a width-0 seed block gives every
-        # rank a (local_size, 0) slice and a zero element count, and `block_green_impl` calls
-        # this *before* its own `shape[1] == 0` early return (gf_solvers.py), so this must stay
-        # total the way the `build_vector` path it replaced was. A (0, 0) result is what the
-        # QR and scatter below both expect on that path.
-        rows = int(np.sum(recv_counts)) // n if n else 0
-        psi_dense = np.empty((rows, n), dtype=complex, order="C")
-    else:
-        offsets = None
-        psi_dense = None
-    comm.Gatherv(
-        np.ascontiguousarray(psi_local),
-        [psi_dense, recv_counts, offsets, MPI.C_DOUBLE_COMPLEX] if rank == 0 else None,
-        root=0,
-    )
-    return psi_dense
+from impurityModel.ed.TSQR import tsqr
+from impurityModel.ed.utils import Reporter
 
 
 def _distributed_seed_qr(basis, psi_arr, slaterWeightMin=0):
-    """Row-distributed orthonormal seed block + its ``R`` factor.
+    """The start block of a recurrence: ``(q, r)`` with ``q`` this rank's ``(n_local, k)`` rows of an orthonormal block
+    and ``r`` the replicated ``(k, n)`` factor that gives the seeds back, ``psi = q r``.
 
-    Shared preamble of every resolvent solver that needs an orthonormal seed block
-    distributed by ``basis``'s ownership (:func:`block_Green_sparse`, the sparse branch
-    of :func:`block_green_impl`, :class:`KrylovShiftedResolvent`): build the dense seed
-    matrix, QR it on rank 0 (:func:`build_qr`), then scatter ``Q``'s rows onto each rank's
-    local partition (:func:`_scatter_qr_columns`) so every rank ends up with only its own
-    slice. Serial (``basis.comm is None``) just runs ``build_qr`` directly.
-
-    The MPI branch builds the seed matrix via
-    :func:`~impurityModel.ed.basis_transcription.build_distributed_vector` (local-shaped,
-    ``(n, len(local_basis))`` per rank) and :func:`_gather_qr_rows`, not
-    ``build_vector(..., root=0)``: the latter allocates the full ``(n, basis.size)`` array
-    on every rank before its ``Reduce`` -- unbounded in the basis size and invisible to
-    :func:`~impurityModel.ed.memory_estimate.estimate_gf_peak_bytes` (see
-    ``doc/plans/dc_smo_memory.md``, "GF unit memory", item 5). Only rank 0 now holds a
-    global-shaped array, which is unavoidable since the QR itself runs there.
-
-    Returns
-    -------
-    psi_dense_local : ndarray
-        This rank's ``(local_size, n)`` slice of the orthonormal seed block ``Q``.
-    r : ndarray
-        The ``(n, n)`` ``R`` factor (replicated on every rank).
+    ``k`` is smaller than the number ``n`` of seeds when some depend linearly on the others or are zero (0 when all
+    are). The seeds are brought to norm 1 first, so a weak seed counts as much as a strong one. Amplitudes below
+    ``slaterWeightMin`` are left out. The factorization is :func:`~impurityModel.ed.TSQR.tsqr`: no rank holds more than
+    its own rows. **Collective** on ``basis.comm``.
     """
-    comm = basis.comm
-    mpi = comm is not None
-    rank = comm.rank if mpi else 0
-    if mpi:
-        psi_local = build_distributed_vector(basis, psi_arr).T
-        if slaterWeightMin > 0:
-            # Reproduce build_vector's amplitude cutoff (entries below slaterWeightMin are
-            # left at their initialized zero there); applied post-hoc since
-            # build_distributed_vector has no cutoff parameter of its own.
-            psi_local[np.abs(psi_local) < slaterWeightMin] = 0
-        psi_dense = _gather_qr_rows(comm, psi_local)
-    else:
-        psi_dense = build_vector(basis, psi_arr, slaterWeightMin=slaterWeightMin).T
-    r = None
-    if rank == 0:
-        psi_dense, r = build_qr(psi_dense)
-    if mpi:
-        psi_dense_local, r = _scatter_qr_columns(
-            comm, psi_dense if rank == 0 else None, r if rank == 0 else None, len(basis.local_basis)
-        )
-    else:
-        psi_dense_local = psi_dense
-    return psi_dense_local, r
+    n, comm = len(psi_arr), basis.comm
+    psis = [psi if psi.width else ManyBodyState(width=1) for psi in basis.redistribute_psis(*psi_arr)]
+    seeds = block_to_local_dense(basis, ManyBodyState.from_states(psis), n)
+    if slaterWeightMin > 0:
+        seeds[np.abs(seeds) < slaterWeightMin] = 0
+    norms = np.sum(np.abs(seeds) ** 2, axis=0)
+    if comm is not None:
+        comm.Allreduce(MPI.IN_PLACE, norms, op=MPI.SUM)
+    norms = np.sqrt(norms)
+    seeds /= np.where(norms > 0, norms, 1.0)
+    q, r, k, _sv = tsqr(seeds, comm)
+    if k < 0:
+        raise FloatingPointError("the start vectors of a Green's function hold numbers that are not finite")
+    if k == 0:
+        return seeds[:, :0], np.zeros((0, n), dtype=complex)
+    return q, r * norms
 
 
 def calc_thermally_averaged_G(alphas, betas, r, mesh, es, e0, tau, delta):
@@ -201,28 +84,36 @@ def calc_thermally_averaged_G(alphas, betas, r, mesh, es, e0, tau, delta):
 
 
 class SupportDecisions:
-    """The block-agnostic decisions of a capped support: counts, the cap, the memory guard, the boundary
+    """The block-agnostic decisions of a capped support: counts, the cap, the limit on the memory, the boundary
     ranking, and the log phrases.
 
     Everything here works on scalars, arrays and key bytes -- never on a ``ManyBodyState`` -- so the same
     decisions serve :class:`SupportPolicy` (which applies them to the matvec's block states) and the
     recurrence on a discovered-key matrix (``gf_recurrence``, which applies them to dense frontier rows).
-    :class:`SupportPolicy` holds one and forwards the attributes below under their old names.
+    :class:`SupportPolicy` holds one and forwards the attributes below.
 
     ``global_count`` is the replicated number of admitted determinants; ``frozen`` is whether the retained set
-    is final (replicated: derived only from allreduced data).
+    is final (replicated: derived only from allreduced data). ``memory`` is the
+    :class:`~impurityModel.ed.node_memory.MemoryLimit` the ranks of ``comm`` keep to, ``None`` for no check.
+
+    Memory is asked before determinants are admitted, not after (:meth:`memory_for`): a support can grow sixfold in one
+    step. What it has taken of each rank so far, counted from the making of this object, gives the price of one more.
     """
 
-    def __init__(self, comm, cap, global_count, memory_budget=None, memory_policy="tighten"):
+    def __init__(self, comm, cap, global_count, memory=None):
         self.comm = comm
         self.cap = int(cap)
         self.global_count = int(global_count)
         self.frozen = self.global_count >= self.cap
         self.cap_hit = self.frozen
-        self.memory_budget = memory_budget
-        self.memory_policy = memory_policy
+        self.memory = memory
         self.memory_frozen = False
         self.memory_warned = False
+        self._price = PricePerDeterminant()
+        self._start, self._mark = 0, None
+        if self.watches:
+            release_freed_heap()  # the support would refill it first and seem to take nothing
+            self._start, self._mark = memory.held(), reset_peak_rss()
         #: The support is closed under ``H``: every row the matvec reaches is already retained, so nothing can ever be
         #: admitted and the support is final without being cap-bound (``cap_hit`` stays as it was).
         self.closed = False
@@ -232,64 +123,105 @@ class SupportDecisions:
             return value
         return self.comm.allreduce(value, op=MPI.SUM)
 
-    def _worst_resident_set(self, to_come):
-        rss = resident_set_bytes() + int(to_come)
-        return rss if self.comm is None or self.comm.size == 1 else self.comm.allreduce(rss, op=MPI.MAX)
+    @property
+    def watches(self):
+        """Whether the memory is looked at (still): not without a limit, and no more once the user, whose cap is final,
+        has been warned. Replicated."""
+        return self.memory is not None and self.memory.watched and not self.memory_warned
 
-    def over_memory_budget(self, to_come=0):
-        """Collective (on the color's comm) when the guard is on: is the color's MAX RSS at budget?
+    def note_memory(self, apart=0):
+        """Measure what the support, at its present size, has taken of each rank at the most since the last time.
 
-        ``to_come`` counts as if it were there: what this rank will hold more of when the growth is over.
-        Memory that was freed but not handed back to the system counts in what is measured, though the next step would
-        use it again: before the answer is yes, every rank hands it back and is measured once more.
+        ``apart`` is the part of it that this rank holds now and that :meth:`memory_for` gets told instead of going by
+        the measurement. **Collective.**"""
+        if not self.watches:
+            return
+        # Where the high-water mark cannot be reset it may be from long ago: what is held now has to do.
+        most = self.memory.held() if self._mark is None else self.memory.peak(self._mark)
+        self._price.note(self.global_count, heaviest_node(self.comm, most - self._start - apart))
+        self._mark = reset_peak_rss()
 
-        Called only on the pre-freeze path, right beside that path's own admission-count
-        allreduce, so every rank of the color reaches it equally often. The answer is replicated.
+    def memory_for(self, n_new, apart=0, afterwards=0):
+        """How many of ``n_new`` more determinants there is memory for: a negative number when the support has already
+        taken more than it may.
+
+        They are priced at the most that a determinant has taken so far (:meth:`note_memory`). ``apart`` is what this
+        rank needs besides, at the present size, and ``afterwards`` how much more (or less) than now it will hold when
+        the growth is over; both are taken to grow with the support.
+
+        A cap the user has set is final: the answer is then ``n_new``, with a warning the first time there is less.
+        **Collective**; the answer is replicated.
         """
-        if self.memory_budget is None or self.memory_warned:
+        if not self.watches:
+            return n_new
+        n = self.global_count
+        taken = self.memory.held() - self._start
+        apart, after = heaviest_node(self.comm, apart, taken + afterwards)
+        needed = max((self._price.at(n) or 0.0) * n + apart, after, 1.0)  # now, for each rank
+        may_take = max(0.0, self.memory.room(self.comm, -taken).left)
+        fits = min(n_new, int(n * may_take / needed) - n)
+        if fits >= n_new or self.memory.enforced:
+            return fits
+        self.memory_warned = True
+        self._warn(
+            f"with the {n + n_new:,} determinants a Green's-function unit is growing to, each rank is expected to take "
+            f"{format_bytes(needed * (n + n_new) / n)}, more than the {format_bytes(may_take)} it should. Your "
+            f"truncation_threshold={self.cap:,} is kept as set; if the job is killed, lower it, use 'auto', or run "
+            "fewer ranks per node."
+        )
+        return n_new
+
+    def _warn(self, text):
+        emit_memory_warning(
+            f"WARNING determinant cap: {text}", root=self.comm is None or self.comm.rank == 0, kind="gf-memory"
+        )
+
+    def out_of_memory(self):
+        """Whether the ranks hold as much as they may: for a step whose own output, which nobody could foresee, is too
+        large before there is anything to admit.
+
+        A cap the user has set is final: the answer is then always no, with a warning the first time.
+
+        Called only while the support still grows, right beside that path's own reduction of the number admitted, so
+        every rank reaches it equally often. Collective when there is a limit; the answer is replicated.
+        """
+        if not self.watches:
             return False
-        rss = self._worst_resident_set(to_come)
-        if rss >= self.memory_budget:
-            release_freed_heap()
-            rss = self._worst_resident_set(to_come)
-        if rss < self.memory_budget:
+        room = self.memory.room(self.comm)
+        if room.left > 0:
             return False
-        root = self.comm is None or self.comm.rank == 0
-        if self.memory_policy == "tighten":
-            cap_text = f"GF cap {self.cap:,}" if self.cap < 2**62 else "no GF cap"
-            emit_memory_warning(
-                f"WARNING determinant cap: a Green's-function unit stopped growing at {self.global_count:,} "
-                f"determinants ({cap_text}): measured {format_bytes(rss)}/rank ({resident_set_note()}) reached the "
-                f"{format_bytes(self.memory_budget)} memory budget.",
-                root=root,
-                kind="gf-memory",
-            )
+        if self.memory.enforced:
             return True
         self.memory_warned = True
-        emit_memory_warning(
-            f"WARNING determinant cap: a Green's-function unit at {self.global_count:,} determinants uses "
-            f"{format_bytes(rss)}/rank >= the {format_bytes(self.memory_budget)} memory budget. Your "
+        self._warn(
+            f"with {self.global_count:,} determinants in a Green's-function unit each rank holds "
+            f"{format_bytes(room.held)} of memory, more than the {format_bytes(room.limit)} it should. Your "
             f"truncation_threshold={self.cap:,} is kept as set; if the job is killed, lower it, use 'auto', or "
-            "run fewer ranks per node.",
-            root=root,
-            kind="gf-memory",
+            "run fewer ranks per node."
         )
         return False
 
-    def freeze_on_memory(self):
-        """The memory guard tripped: freeze where the support stands. Nothing new is admitted from here on,
-        exactly as a cap hit at the current size (the recurrence continues as the exact PHP on what is
-        retained)."""
+    def freeze_on_memory(self, n_admitted_local=0, wanted=0):
+        """The memory is used up: count what the last step admitted (summed over the ranks) and freeze. Nothing new is
+        admitted from here on, exactly as at a cap (the recurrence continues as the exact ``P H P`` on what is
+        retained). ``wanted`` is how many determinants the step would have taken, for the message."""
+        admitted = self.allreduce_sum(n_admitted_local)
+        self.global_count += admitted
         self.frozen = True
         self.cap_hit = True
         self.memory_frozen = True
+        left_out = f" {wanted - admitted:,} more would have followed." if wanted else ""
+        self._warn(
+            f"a Green's-function unit stops growing at {self.global_count:,} determinants, because the memory is used "
+            f"up.{left_out}"
+        )
 
-    def rank_boundary(self, norms2):
-        """Rank the candidates' max column ``|amp|^2`` for the ``cap - retained`` free slots: whole near-tie
+    def rank_boundary(self, norms2, n_free):
+        """Rank the candidates' max column ``|amp|^2`` for ``n_free`` places: whole near-tie
         groups above the boundary, then the boundary group. Returns
         :func:`~impurityModel.ed.manybody_basis.collective_top_k_bounds`'s ``(above, boundary, n_fill)``.
         Collective."""
-        return collective_top_k_bounds(norms2, self.cap - self.global_count, self.comm)
+        return collective_top_k_bounds(norms2, n_free, self.comm)
 
     def first_keys(self, key_bytes, n_fill):
         """The first ``n_fill`` boundary-group keys in determinant-key order, collectively
@@ -320,7 +252,7 @@ class SupportDecisions:
         """One-line description of the cap state (rank-0 logging)."""
         if self.memory_frozen:
             return (
-                f"GF basis held at {self.global_count:,} determinants by the measured-memory guard; the Green's "
+                f"GF basis held at {self.global_count:,} determinants by the memory limit; the Green's "
                 "function is exact on the retained subspace."
             )
         if self.closed and not self.cap_hit:
@@ -348,15 +280,14 @@ class SupportPolicy:
     freeze/admit decision below runs once, on the step's whole summed output: a chunk
     holds partial amplitudes, and deciding per chunk made the frozen set depend on the
     colour layout. The cap-crossing step therefore holds its whole unprojected output
-    (``retained`` plus that step's new rows) until :meth:`finish_step` trims it -- one
-    step per unit, not priced by ``memory_estimate.estimate_gf_peak_bytes``; the memory
-    guard still checks every chunk.
+    (``retained`` plus that step's new rows) until :meth:`finish_step` trims it; the memory
+    is looked at after every chunk.
 
     Policy (freeze-growth + importance-ranked boundary admission):
 
-    * while ``retained + n_new <= cap``: admit every newly discovered determinant;
+    * while ``retained + n_new <= cap`` and there is memory for them: admit every newly discovered determinant;
     * on the single overflow step: rank that step's candidate rows by max column
-      ``|amp|^2`` of the residual and admit exactly the top ``cap - retained``
+      ``|amp|^2`` of the residual and admit exactly the top ones that still have a place
       (``collective_top_k_bounds``: whole near-tie groups, then the boundary group in
       determinant-key order -- collective and layout-invariant), then freeze;
     * after the freeze: drop non-retained rows of every residual (rank-local
@@ -392,28 +323,19 @@ class SupportPolicy:
     #: Capability flags, read instead of the class (``doc/gf_support_pipeline.md``): this basis counts the
     #: support (``retained_size``, ``cap_hit``), and whether it admits by importance and bans the rest.
     tracks_support = True
-    #: Ask ``block_lanczos`` to stop with status ``"frozen"`` at the end of the step that
-    #: froze the support (see :func:`gf_solvers.block_Green_sparse`'s frozen-basis CSR
-    #: fallback). Off by default: every other user of the proxy runs on through the freeze.
-    stop_on_freeze = False
     #: A :class:`KeyFilter` of the frozen retained set (built by :meth:`begin_step`), or None; the matvec
     #: applies through it so rows the projection would drop are never generated.
     apply_filter = None
 
-    def __init__(self, basis, cap, memory_budget=None, memory_policy="tighten"):
-        """``memory_budget`` (absolute per-rank bytes, ``None`` = off, the default) adds a measured
-        guard: before admitting a step's new rows, the color's MAX resident set is compared with
-        it, and at or over it the support freezes where it stands (``memory_policy="tighten"``,
-        for an auto cap; ``memory_frozen`` records it) or a warning is printed once
-        (``"warn"``, for a cap the user set, which is final). Must be replicated across the
-        communicator; it is computed once per color by ``gf_units.run_units_distributed``,
-        never probed here."""
+    def __init__(self, basis, cap):
+        """The support of a solve that starts on ``basis``, at most ``cap`` determinants. Before a step's new rows are
+        admitted, what the ranks hold is compared with ``basis.memory_limit``: where that is used up the support
+        freezes as it stands (``memory_frozen`` records it), or, for a cap the user has set, a warning is printed
+        once."""
         self._basis = basis
         self.comm = basis.comm
-        # The block-agnostic state and decisions (cap, counts, memory guard, log phrases).
-        self.decisions = SupportDecisions(
-            basis.comm, cap, int(basis.size), memory_budget=memory_budget, memory_policy=memory_policy
-        )
+        # The block-agnostic state and decisions (cap, counts, memory, log phrases).
+        self.decisions = SupportDecisions(basis.comm, cap, int(basis.size), memory=basis.memory_limit)
         # Width-0 key-only mask of the retained determinants on this rank; grown by
         # in-place C++ sorted merges only (no per-row Python objects in the hot path).
         # Straight to the width-0 key mask. The previous spelling went via a
@@ -437,20 +359,12 @@ class SupportPolicy:
         self.decisions.cap = value
 
     @property
-    def memory_budget(self):
-        return self.decisions.memory_budget
+    def memory(self):
+        return self.decisions.memory
 
-    @memory_budget.setter
-    def memory_budget(self, value):
-        self.decisions.memory_budget = value
-
-    @property
-    def memory_policy(self):
-        return self.decisions.memory_policy
-
-    @memory_policy.setter
-    def memory_policy(self, value):
-        self.decisions.memory_policy = value
+    @memory.setter
+    def memory(self, value):
+        self.decisions.memory = value
 
     @property
     def memory_frozen(self):
@@ -510,22 +424,18 @@ class SupportPolicy:
         return self._basis.is_distributed
 
     @property
-    def restrictions(self):
-        return self._basis.restrictions
-
-    @property
-    def weighted_restrictions(self):
-        return self._basis.weighted_restrictions
+    def window(self):
+        return self._basis.window
 
     def redistribute_psis(self, *blocks):
         return self._basis.redistribute_psis(*blocks)
 
-    def add_states(self, new_states, unique_sorted=False):
+    def add_states(self, new_states):
         # Growth bookkeeping only: every determinant block_bicgstab offers here came off a
         # redistribute_block-capped block, so it is already inside the retained mask and
         # counted by _global_count -- the wrapped basis can never outgrow the cap through
         # this path.
-        return self._basis.add_states(new_states, unique_sorted=unique_sorted)
+        return self._basis.add_states(new_states)
 
     def contains_local(self, state):
         return self._basis.contains_local(state)
@@ -555,11 +465,6 @@ class SupportPolicy:
 
     def _allreduce_sum(self, value):
         return self.decisions.allreduce_sum(value)
-
-    def _over_memory_budget(self):
-        """Collective (on the color's comm) when the guard is on: is the color's MAX RSS at budget?
-        See :meth:`SupportDecisions.over_memory_budget`."""
-        return self.decisions.over_memory_budget()
 
     def redistribute_block(self, block):
         return self._admit(self._basis.redistribute_block(block))
@@ -622,42 +527,50 @@ class SupportPolicy:
         if self._frozen:
             block.keep_rows(self._mask)
             return block
-        if self._over_memory_budget():
+        if self.decisions.out_of_memory():
             return self._freeze_on_memory(block)
         if self._deferred:
             return block
         return self._admit_counted(block)
 
     def _freeze_on_memory(self, block):
-        """The memory guard tripped: freeze where the support stands. Nothing new is admitted from here on,
-        exactly as a cap hit at the current size (the recurrence continues as the exact PHP on what is
-        retained)."""
+        """The memory is used up: freeze where the support stands (:meth:`SupportDecisions.freeze_on_memory`)."""
         self.decisions.freeze_on_memory()
         block.keep_rows(self._mask)
         return block
 
     def _admit_counted(self, block):
-        """Admit ``block``'s new rows if they fit under the cap, else its top rows, and freeze. Collective."""
+        """Admit ``block``'s new rows if they fit under the cap and in the memory, else the top ones, and freeze.
+        Collective."""
+        d = self.decisions
         n_new = self._allreduce_sum(len(block) - block.count_rows_in(self._mask))
-        if self._global_count + n_new <= self.cap:
+        fits = under_cap = min(n_new, self.cap - self._global_count)
+        if n_new:
+            d.note_memory()
+            fits = d.memory_for(under_cap)
+        if fits >= n_new:
             self._mask.merge_keys(block)
             self._global_count += n_new
             return block
-        self._admit_top_and_freeze(block)
+        admitted = self._admit_top(block, fits) if fits > 0 else ()
+        if fits < under_cap:
+            d.freeze_on_memory(len(admitted), n_new)
+        else:
+            d.freeze_at_cap(len(admitted))
         block.keep_rows(self._mask)
         return block
 
-    def _admit_top_and_freeze(self, block):
-        """Admit the ``cap - retained`` most important candidate rows, then freeze.
+    def _admit_top(self, block, n_free):
+        """Admit the ``n_free`` most important candidate rows, which are returned as a key-only block.
 
         Ranked on the rows' max column ``|amp|^2`` by
         :func:`~impurityModel.ed.manybody_basis.collective_top_k_bounds`: whole near-tie groups
         above the boundary, then the boundary group filled in determinant-key order
-        (:func:`~impurityModel.ed.manybody_basis.collective_first_keys`). The cap is filled exactly
+        (:func:`~impurityModel.ed.manybody_basis.collective_first_keys`). The places are filled exactly
         and the retained set does not depend on the rank count, colour width or rounding.
         """
         norms2 = block.new_row_max_norms2(self._mask)
-        above, boundary, n_fill = self.decisions.rank_boundary(norms2)
+        above, boundary, n_fill = self.decisions.rank_boundary(norms2, n_free)
         admitted = block.keys_new_above(self._mask, above)
         if n_fill > 0:
             # The boundary group: new rows above `boundary` that are not already admitted (a key-only
@@ -668,7 +581,7 @@ class SupportPolicy:
             picked = [k for k in group_keys if bytes(k.to_bytearray()) in chosen]
             admitted = admitted.key_union(ManyBodyState.from_keys(picked))
         self._mask.merge_keys(admitted)
-        self.decisions.freeze_at_cap(len(admitted))
+        return admitted
 
     def stop_phrase(self):
         """How the support stopped growing, as the opening of a log line: held or frozen at the cap."""
@@ -694,26 +607,14 @@ def _allreduced_col_norms2(block, n_cols, comm):
     return out
 
 
-#: The pre-merge name; every capped or pruned GF support is one :class:`SupportPolicy`.
-_CappedBasisProxy = SupportPolicy
-
-
 def guarded_proxy(basis, cap):
-    """``basis`` capped at ``cap`` and memory-guarded as the GF stage configured it.
+    """``basis`` with its growth held to ``cap`` determinants and to ``basis.memory_limit``.
 
-    The guard's budget and policy are the ones ``gf_units.run_units_distributed`` puts on the
-    split basis (``gf_memory_budget``/``gf_memory_policy``), which every clone carries. Returns a
-    :class:`_CappedBasisProxy` when there is a finite cap *or* a budget (an ``unlimited`` GF unit
-    keeps its guard, with an effectively infinite count cap), else ``basis`` itself.
+    Returns a :class:`SupportPolicy` when there is a finite cap *or* a limit on the memory (without a cap the unit
+    still keeps to that), else ``basis`` itself.
     """
-    budget = getattr(basis, "gf_memory_budget", None)
-    if np.isfinite(cap) or budget is not None:
-        return _CappedBasisProxy(
-            basis,
-            cap if np.isfinite(cap) else 2**62,
-            memory_budget=budget,
-            memory_policy=getattr(basis, "gf_memory_policy", None) or "tighten",
-        )
+    if np.isfinite(cap) or (basis.memory_limit is not None and basis.memory_limit.watched):
+        return SupportPolicy(basis, cap if np.isfinite(cap) else 2**62)
     return basis
 
 
@@ -771,6 +672,7 @@ def _sanitize_continued_fraction(alphas, betas, rank=0):
 
     Returns the (possibly shortened) ``(alphas, betas)`` and warns when a tail is dropped.
     """
+    say = Reporter(0, rank)
     norm_max = 0.0
     keep = len(alphas)
     for i in range(len(alphas)):
@@ -786,12 +688,10 @@ def _sanitize_continued_fraction(alphas, betas, rank=0):
             break
         norm_max = max(norm_max, a_norm, b_norm)
     if keep < len(alphas):
-        if rank == 0:
-            print(
-                f"warning: discarding {len(alphas) - keep} corrupted block(s) from the "
-                f"Green's-function continued fraction before computing the self-energy.",
-                flush=True,
-            )
+        say.warn(
+            f"discarding {len(alphas) - keep} corrupted block(s) from the "
+            f"Green's-function continued fraction before computing the self-energy."
+        )
         return alphas[:keep], betas[:keep]
     return alphas, betas
 
@@ -1089,7 +989,7 @@ def boundary_residual(A_op, X, basis, n_cols, slaterWeightMin, comm):
     The norms are broadcast from rank 0, so they are bitwise identical on every rank: callers compare them
     with a tolerance and pick different collectives on the answer (the frozen solve's accept or the sparse
     fallback), and MPI does not promise an Allreduce returns the same bits everywhere."""
-    AX = basis.redistribute_block(A_op.apply_block(X, 0.0))
+    AX = basis.redistribute_block(A_op.apply_block(X, 0.0, None, basis.window))
     outside = AX.copy()
     outside.keep_rows(AX.keys_new_above(basis._keys, 0.0))
     if slaterWeightMin > 0:

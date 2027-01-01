@@ -161,59 +161,6 @@ def matrix_print(m: np.ndarray, label: Optional[str] = None, n_prec: int = 15, *
     print(matrix_to_string(m, n_prec, 4 + (len(label) - len(label.lstrip())) if label is not None else 0), **kwargs)
 
 
-def matrix_connectivity_print(m: np.ndarray, block_size: int = 1, label: Optional[str] = None) -> None:
-    """Print the connections in a matrix.
-
-    "O" signifies a (block-) diagonal term, "X" represents a (block-) offdiagonal term.
-
-    Parameters
-    ----------
-    m : np.ndarray
-        Matrix to print.
-    block_size : int, default 1
-        Size of blocks.
-    label : str, optional
-        Label to print above the matrix.
-    """
-
-    def get_char(el: float | complex, i: int, j: int) -> str:
-        """Get the character representation for a matrix element.
-
-        Parameters
-        ----------
-        el : float or complex
-            The matrix element value to represent.
-        i : int
-            The block row index of the element.
-        j : int
-            The block column index of the element.
-
-        Returns
-        -------
-        str
-            "O" if diagonal, "X" if off-diagonal, or " " if zero.
-        """
-        if np.abs(el) <= np.finfo(float).eps:
-            return " "
-        if i == j:
-            return "O"
-        return "X"
-
-    offset = 4 + (len(label) - len(label.lstrip())) if label is not None else 0
-    if label is not None:
-        print(label)
-        print(" " * offset, end="")
-
-    print(
-        ("\n" + " " * offset).join(
-            [
-                " ".join([get_char(el, i // block_size, j // block_size) for j, el in enumerate(row)])
-                for i, row in enumerate(m)
-            ]
-        )
-    )
-
-
 REPORT_WIDTH = 80
 
 
@@ -302,13 +249,18 @@ V_DEBUG = 3
 class Reporter:
     """Rank- and verbosity-gated print helper for driver-layer code.
 
-    Wraps an integer ``rank`` (never an ``mpi4py`` communicator, so this class cannot
-    perform a collective and stays safe to construct on every rank independently) and an
-    integer ``verbosity``. Intended for use above :func:`run_units_distributed` and
-    similar split-communicator boundaries -- under a split communicator "rank 0" is the
-    color root, not the world root, so a ``Reporter`` must always be built from the local
-    communicator's rank, never a cached world rank. Kernel- and GF-unit-level prints keep
-    their existing local-comm-derived rank gating rather than routing through this class.
+    The verbosity is passed down unchanged to every layer, and each message states its own level:
+
+    ============ ===========================================================================
+    `V_RESULT`   always: results, what a result rests on, warnings (:meth:`warn`), files written
+    `V_SUMMARY`  ``-v``: what each stage does and what came out of it
+    `V_DETAIL`   ``-vv``: the full ground-state report, each symmetry class and Green's-function unit
+    `V_DEBUG`    ``-vvv``: every cycle of an iteration, seeds, memory of each phase
+    ============ ===========================================================================
+
+    Build it with :meth:`on` from the communicator the code runs on: inside a group of ranks (a Green's-function
+    unit) that is the group's, whose rank 0 prints. It holds the rank, never the communicator, so it cannot
+    communicate, and may be built on one rank alone.
 
     Parameters
     ----------
@@ -319,17 +271,28 @@ class Reporter:
     """
 
     def __init__(self, verbosity: int, rank: int = 0):
-        self.verbosity = verbosity
+        self.verbosity = int(verbosity)
         self.rank = rank
+
+    @classmethod
+    def on(cls, comm, verbosity: int = 0) -> "Reporter":
+        """The reporter of the ranks of ``comm`` (``None``: a serial calculation). Only reads the rank."""
+        return cls(verbosity, 0 if comm is None else comm.rank)
 
     def enabled(self, level: int) -> bool:
         """Whether a message at ``level`` would be printed on this rank."""
         return self.rank == 0 and self.verbosity >= level
 
-    def __call__(self, msg: str = "", *, level: int = V_SUMMARY, flush: bool = False) -> None:
-        """Print ``msg`` if ``level`` is enabled at the current verbosity, on rank 0 only."""
+    def __call__(self, msg: str = "", *, level: int = V_SUMMARY) -> None:
+        """Print ``msg`` if ``level`` is enabled at the current verbosity, on rank 0 only.
+
+        Every line is flushed: what a run printed last must survive when the job is killed."""
         if self.enabled(level):
-            print(msg, flush=flush)
+            print(msg, flush=True)
+
+    def warn(self, msg: str) -> None:
+        """Print ``WARNING: msg`` at every verbosity, on rank 0 only."""
+        self(f"WARNING: {msg}", level=V_RESULT)
 
     def banner(self, title: str, *, level: int = V_SUMMARY) -> None:
         """``report_banner`` gated on ``level``."""

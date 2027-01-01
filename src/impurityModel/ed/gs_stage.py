@@ -6,13 +6,11 @@
 thermal states on its own basis, the realised ensemble, the density matrices and the report data. What runs on the
 ground state afterwards (a Green's function, spectra, a susceptibility) is a separate stage that consumes the result
 and may :meth:`GroundStateResult.release` each member once it is done with it.
-
-:func:`~impurityModel.ed.gs_calc.calc_gs` is the single-sector view of the same stage (the dominant member's
-states, its energies and basis), kept for its callers.
 """
 
+import sys
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Any, Optional
 
 import numpy as np
 
@@ -21,26 +19,27 @@ from impurityModel.ed.basis_restrictions import (
     build_weighted_restrictions,
 )
 from impurityModel.ed.block_structure import BlockStructure
-from impurityModel.ed.groundstate import GS_DE2_MIN, GS_E_PT2_TOL
-from impurityModel.ed.gs_ensemble import _agree_on_switch, solve_charge_sector_ensemble
+from impurityModel.ed.cap_policy import CapPolicy
+from impurityModel.ed.groundstate import GS_DE2_MIN, GS_E_PT2_TOL, SectorModel
+from impurityModel.ed.gs_ensemble import solve_charge_sector_ensemble
 from impurityModel.ed.gs_report import (
     finalize_members,
+    limited_by_words,
     measure_member,
     sharpen_for_report,
 )
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState
+from impurityModel.ed.node_memory import release_freed_heap
 from impurityModel.ed.sector_ensemble import (
     resolve_mixed_valence,
 )
 from impurityModel.ed.spin_pairs import spin_layout
-from impurityModel.ed.utils import (
-    V_SUMMARY,
-)
+from impurityModel.ed.utils import V_RESULT, Reporter
 
 
 @dataclass(frozen=True)
 class GroundStateSpec:
-    """What decides *which state* ``solve_ground_state`` finds, apart from the model (A1).
+    """What decides *which state* the ground-state stage finds, apart from the model.
 
     One per driver, built explicitly so the differences between drivers (spectra solves at a Slater
     weight of 0 and builds its restrictions at another; susceptibility never chain-restricts) are
@@ -56,10 +55,10 @@ class GroundStateSpec:
     ----------
     tau : float
         Temperature (thermal window width).
-    chain_restrict, dense_cutoff, use_hf_seed, e_pt2_tol, de2_min :
-        As in :func:`solve_ground_state`.
+    chain_restrict, dense_cutoff, e_pt2_tol, de2_min :
+        As in :class:`~impurityModel.ed.groundstate.SectorModel`.
     truncation_threshold : int, float, CapPolicy or None
-        The determinant cap, or the caller-resolved policy (P10).
+        The determinant cap, or the caller-resolved policy.
     cost_budget, restriction_slater_weight_min :
         Inputs of :func:`~impurityModel.ed.basis_restrictions.build_weighted_restrictions`.
     """
@@ -67,7 +66,6 @@ class GroundStateSpec:
     tau: float
     chain_restrict: bool = False
     dense_cutoff: int = config.GS_DENSE_CUTOFF
-    use_hf_seed: bool = True
     e_pt2_tol: float = GS_E_PT2_TOL
     de2_min: float = GS_DE2_MIN
     truncation_threshold: object = None
@@ -75,27 +73,21 @@ class GroundStateSpec:
     restriction_slater_weight_min: Optional[float] = None
     mixed_valence: object = None
 
-    def solve_kwargs(self, *names):
-        """The ``solve_ground_state`` keywords this spec decides (only ``names`` when given).
-
-        A narrower entry (``find_ground_state_sector``, ``solve_sector``) takes a subset; naming it keeps
-        the value in one place without handing a keyword to a function that does not have it.
-        """
-        kwargs = {
-            "tau": self.tau,
-            "chain_restrict": self.chain_restrict,
-            "dense_cutoff": self.dense_cutoff,
-            "use_hf_seed": self.use_hf_seed,
-            "e_pt2_tol": self.e_pt2_tol,
-            "de2_min": self.de2_min,
-            "truncation_threshold": self.truncation_threshold,
-        }
-        if names:
-            unknown = sorted(set(names) - set(kwargs))
-            if unknown:
-                raise KeyError(f"GroundStateSpec decides no {unknown}")
-            kwargs = {name: kwargs[name] for name in names}
-        return kwargs
+    def sector_model(self, h_op, impurity_orbitals, bath_states, **settings):
+        """The :class:`~impurityModel.ed.groundstate.SectorModel` of this specification: what every sector solve of
+        the calculation shares. ``settings`` are the fields that are not the specification's to decide."""
+        return SectorModel(
+            h_op,
+            impurity_orbitals,
+            bath_states,
+            tau=self.tau,
+            chain_restrict=self.chain_restrict,
+            dense_cutoff=self.dense_cutoff,
+            e_pt2_tol=self.e_pt2_tol,
+            de2_min=self.de2_min,
+            truncation_threshold=self.truncation_threshold,
+            **settings,
+        )
 
     def weighted_restrictions(self, bath_states, h_op, impurity_orbitals):
         """The weighted restrictions for ``h_op``.
@@ -122,9 +114,9 @@ class _MeasureVisitor:
     measurement keeps its basis (it carries the report).
     """
 
-    def __init__(self, report_args):
-        self.report_args = report_args
-        self.count = 0
+    def __init__(self, problem, spins):
+        self.problem = problem
+        self.spins = spins
         # What a failure path can still report: the members measured so far, and the one being visited (None
         # between visits, i.e. the failure came from a solve).
         self.measured = []
@@ -132,89 +124,87 @@ class _MeasureVisitor:
 
     def visit(self, member, state):
         self.current = member.total
-        basis, n = state.basis, len(state.es)
+        problem, layout, basis = self.problem, self.problem.layout, state.basis
+        n = len(state.es)
         raw = state.take_psis()
         blk = basis.redistribute_block(raw if isinstance(raw, ManyBodyState) else ManyBodyState.from_states(list(raw)))
         del raw
         blk.prune_rows(0.0)
         blk, manifold_basis = sharpen_for_report(
-            self.report_args["Hop"],
+            problem.h,
             basis,
             np.array(state.es),
             blk,
-            self.report_args["rot_to_spherical"],
-            self.report_args["spin_layout"],
-            self.report_args["shell_ls"],
-            self.report_args.get("slater_weight_min"),
+            layout.rot_to_spherical,
+            self.spins,
+            layout.shell_ls,
+            problem.slater_weight_min,
         )
         measurement = measure_member(
-            self.report_args["Hop"],
+            problem.h,
             basis,
             np.array(state.es),
             blk,
-            self.report_args["tau"],
-            self.report_args["block_structure"],
-            self.report_args["rot_to_spherical"],
-            spin_layout=self.report_args["spin_layout"],
-            shell_ls=self.report_args["shell_ls"],
+            problem.spec.tau,
+            layout.block_structure,
+            layout.rot_to_spherical,
+            spin_layout=self.spins,
+            shell_ls=layout.shell_ls,
             total=member.total,
-            keep_basis=self.count == 0,
-            slater_weight_min=self.report_args.get("slater_weight_min"),
+            keep_basis=not self.measured,
+            slater_weight_min=problem.slater_weight_min,
             manifold_basis=manifold_basis,
         )
-        self.count += 1
         self.measured.append(measurement)
         states = blk.to_states()
         del blk
         # A rank that received no rows holds a width-0 block whose to_states() is []: keep len(es) states on every rank.
         states = states if states else [ManyBodyState(width=1) for _ in range(n)]
-        if basis.comm is None or basis.comm.rank == 0:
-            print(f"[N_imp={member.total}] ground state solved", flush=True)
+        basis.say(f"[N_imp={member.total}] ground state solved", level=V_RESULT)
         self.current = None
         return measurement, state.truncation, state.convergence, states, basis
 
+    def report(self, measurements, verbose, report_files=None, truncation=None, convergence=None, **which):
+        """The ground-state report over ``measurements`` (:func:`~impurityModel.ed.gs_report.finalize_members`)."""
+        layout = self.problem.layout
+        return finalize_members(
+            self.problem.h,
+            measurements,
+            self.problem.spec.tau,
+            layout.block_structure,
+            layout.rot_to_spherical,
+            verbose,
+            report_files,
+            truncation,
+            convergence,
+            spin_layout=self.spins,
+            shell_ls=layout.shell_ls,
+            **which,
+        )
 
-def _report_what_exists(
-    measure, exc, Hop, tau, block_structure, rot_to_spherical, verbose, layout, shell_ls, comm=None, stage="solve"
-):
+
+def _report_what_exists(measure, exc, verbose, failed_in=None):
     """Failure path of the ground-state stage: print the reports gathered so far; never raises, never communicates.
 
-    A partial ground-state report over the members already measured (rank 0). No collectives, so it cannot
-    deadlock a run in which only some ranks failed; the statistics JSON is not written. Anything going wrong in
-    here is reduced to one line on stderr so the original exception is the one that propagates.
+    A partial ground-state report over the members already measured (rank 0), or, when ``failed_in`` names a step
+    after the last member, one line that says so. No collectives, so it cannot deadlock a run in which only some
+    ranks failed; the statistics JSON is not written. Anything going wrong in here is reduced to one line on stderr
+    so the original exception is the one that propagates.
     """
     try:
-        done = [m.total for m in measure.measured]
-        if stage != "solve":
-            where = stage
+        comm = measure.problem.comm
+        reason = f"({type(exc).__name__}: {exc})"
+        if failed_in is not None:
+            header = f"GROUND-STATE REPORT FAILED in {failed_in} {reason}"
         else:
+            done = [m.total for m in measure.measured]
             where = f"N_imp={measure.current}" if measure.current is not None else "a member's ground-state solve"
-        header = (
-            f"PARTIAL GROUND-STATE REPORT: members N_imp={done} measured; "
-            f"failed at {where} ({type(exc).__name__}: {exc})"
-        )
-        if stage != "solve":
-            header = f"GROUND-STATE REPORT FAILED in {stage} ({type(exc).__name__}: {exc})"
-        if measure.measured and stage == "solve":
-            finalize_members(
-                Hop,
-                measure.measured,
-                tau,
-                block_structure,
-                rot_to_spherical,
-                verbose,
-                None,
-                None,
-                None,
-                spin_layout=layout,
-                shell_ls=shell_ls,
-                partial=header,
-            )
+            header = f"PARTIAL GROUND-STATE REPORT: members N_imp={done} measured; failed at {where} {reason}"
+        if failed_in is None and measure.measured:
+            measure.report(measure.measured, verbose, partial=header)
         else:
-            print(header, flush=True)
+            Reporter.on(comm)(header, level=V_RESULT)
     except BaseException as printing:
-        import sys
-
         print(f"(partial report not printed: {type(printing).__name__}: {printing})", file=sys.stderr, flush=True)
 
 
@@ -249,7 +239,7 @@ class GroundStateProblem:
     layout: OrbitalLayout
     spec: GroundStateSpec
     slater_weight_min: float
-    comm: object
+    comm: Any
     context: object = None
 
 
@@ -284,6 +274,12 @@ class GroundStateMember:
     _states: Optional[list] = field(default=None, repr=False)
     _basis: object = field(default=None, repr=False)
     _released_by: Optional[str] = field(default=None, repr=False)
+    _size: Optional[int] = field(default=None, repr=False)
+
+    @property
+    def n_determinants(self):
+        """The size of the member's basis, also after it was released (``None`` when it never had one)."""
+        return self._size if self._basis is None else int(self._basis.size)
 
     @property
     def total(self):
@@ -343,7 +339,7 @@ class GroundStateResult:
         return self.members[0]
 
     def dominant_es(self):
-        """The dominant member's energies as the union orders them (ascending; rank 0's): ``calc_gs``'s ``es``."""
+        """The dominant member's energies as the union orders them (ascending; rank 0's)."""
         total = self.members[0].total
         sector = self.gs_info["ensemble"]["state_sector"]
         return np.asarray(self.union_es)[[k for k, t in enumerate(sector) if t == total]]
@@ -355,11 +351,10 @@ class GroundStateResult:
         raises on every rank alike. ``by`` names who released it, for that error.
         """
         if member._released_by is None:
+            member._size = member.n_determinants
             member._states = None
             member._basis = None
             member._released_by = by
-            from impurityModel.ed.memory_estimate import release_freed_heap
-
             release_freed_heap()
 
     def release_all(self, by="the caller"):
@@ -368,236 +363,120 @@ class GroundStateResult:
             self.release(member, by=by)
 
     def summary(self):
-        """A JSON-ready summary: per member its ``N_imp``, weight, lowest energy and state count; ``e0`` and ``tau``."""
+        """A JSON-ready summary: ``e0``, ``tau``, the determinant cap (``None``: there was none) and who set it; per
+        member its ``N_imp``, weight, lowest energy, state count, the size of its basis, how much energy that is
+        estimated to leave out and, if it stopped before that was within the tolerance, what stopped it."""
         ens = self.ensemble
+        cap = CapPolicy.coerce(None if self.problem is None else self.problem.spec.truncation_threshold)
+
+        def solve(member):
+            found = member.convergence or {}
+            residual, limit = found.get("residual_pt2"), found.get("limited_by")
+            return {
+                "n_determinants": member.n_determinants,
+                "residual_pt2": None if residual is None else float(residual),
+                "converged": found.get("converged"),
+                "stopped_by": None if limit is None else limited_by_words(limit),
+            }
+
         return {
             "e0": float(ens["e0"]),
             "tau": float(ens["tau"]),
             "mixed_valence": bool(self.mixed_valence),
             "refused_reason": ens.get("refused_reason"),
             "n_imp_interval": ens.get("n_imp_interval"),
+            "determinant_cap": None if cap.source == "unlimited" or cap.gs is None else int(cap.gs),
+            "cap_set_by": {"auto": "the free memory", "user": "you"}.get(cap.source),
             "members": [
-                {"n_imp": int(m.total), "weight": float(m.c_s), "e0": float(m.e0), "n_states": len(m.es)}
+                {"n_imp": int(m.total), "weight": float(m.c_s), "e0": float(m.e0), "n_states": len(m.es), **solve(m)}
                 for m in self.members
             ],
         }
 
 
-def _run_stage(
-    Hop,
-    basis_setup,
-    block_structure,
-    rot_to_spherical,
-    verbose,
-    slaterWeightMin,
-    shell_ls,
-    spec,
-    report_files,
-):
-    """The ground-state stage on a normalised ``basis_setup`` (see :func:`~impurityModel.ed.gs_calc.calc_gs`)."""
-    basis_setup = dict(basis_setup)
-    if spec is not None:
-        merged = spec.solve_kwargs()
-        merged["weighted_restrictions"] = spec.weighted_restrictions(
-            basis_setup["bath_states"], Hop, basis_setup["impurity_orbitals"]
-        )
-        clash = sorted(set(merged) & set(basis_setup))
-        if clash:
-            raise ValueError(f"calc_gs: {clash} given both in basis_setup and in the GroundStateSpec")
-        basis_setup.update(merged)
-    # The charge-sector switch is not a solve_ground_state keyword (J4): it picks the driver's path here.
-    mv_given = basis_setup.pop("mixed_valence", None)
-    if mv_given is None and spec is not None:
-        mv_given = spec.mixed_valence
-    mixed_valence, mv_note = resolve_mixed_valence(mv_given, driver_default="on")
-    _agree_on_switch(mixed_valence, basis_setup.get("comm"))
-    if mv_note is not None and (basis_setup.get("comm") is None or basis_setup["comm"].rank == 0):
-        print(mv_note, flush=True)
-    tau = basis_setup["tau"]
-    layout = basis_setup.get("spin_layout")
-    if layout is None:
-        # Not resolved by a driver (spectroscopy): resolve here, once, from the full operator.
-        blocks = [b for part in basis_setup["impurity_orbitals"].values() for b in part]
-        bath = [b for baths in basis_setup["bath_states"] for part in baths.values() for b in part]
-        n_orb = 1 + max(
-            max((o for term in Hop.keys() for o, _ in term), default=-1),
-            max((o for block in blocks + bath for o in block), default=-1),
-        )
-        layout = spin_layout(
-            Hop,
-            basis_setup["impurity_orbitals"],
-            basis_setup["bath_states"],
-            rot_to_spherical,
-            n_orb,
-            comm=basis_setup.get("comm"),
-            shell_ls=shell_ls,
-        )
-        basis_setup["spin_layout"] = layout
-    note = layout.provenance_note()
-    if note is not None and verbose >= V_SUMMARY and (basis_setup.get("comm") is None or basis_setup["comm"].rank == 0):
-        print(note, flush=True)
-    # One definition of "the ground state of this model", shared with the double-counting
-    # criteria (see solve_charge_sector_ensemble): it owns the sector walk, its cutoff, the eigensolver choice
-    # and the width of the thermal manifold. `basis_setup` is the caller's dict, so pass it through
-    # rather than re-listing its keys.
-    measure = _MeasureVisitor(
-        {
-            "Hop": Hop,
-            "tau": tau,
-            "block_structure": block_structure,
-            "rot_to_spherical": rot_to_spherical,
-            "spin_layout": layout,
-            "shell_ls": shell_ls,
-            "slater_weight_min": slaterWeightMin,
-        }
+def _spins_of(problem):
+    """The problem's spin layout, or, when its driver did not resolve one, that of the full operator (collective)."""
+    layout = problem.layout
+    if layout.spin_layout is not None:
+        return layout.spin_layout
+    blocks = [b for part in layout.impurity_orbitals.values() for b in part]
+    bath = [b for baths in layout.bath_states for part in baths.values() for b in part]
+    n_orb = 1 + max(
+        max((o for term in problem.h.keys() for o, _ in term), default=-1),
+        max((o for block in blocks + bath for o in block), default=-1),
     )
-    try:
-        result = solve_charge_sector_ensemble(
-            Hop,
-            verbose=verbose,
-            slaterWeightMin=slaterWeightMin,
-            mixed_valence=mixed_valence,
-            visitor=measure,
-            **basis_setup,
-        )
-    except BaseException as exc:
-        _report_what_exists(
-            measure,
-            exc,
-            Hop,
-            tau,
-            block_structure,
-            rot_to_spherical,
-            verbose,
-            layout,
-            shell_ls,
-            comm=basis_setup.get("comm"),
-        )
-        raise
-    try:
-        kept = result.visited
-        measurements = [k[0] for k in kept]
-        converged = [(k[2] or {}).get("converged") is not False for k in kept]
-        # The union's order, from rank 0's copy of the energies (identical on every rank); one member keeps its own.
-        union_es = np.concatenate([m.es_ref for m in measurements])
-        union = np.arange(len(union_es)) if len(measurements) == 1 else np.argsort(union_es, kind="stable")
-        labels = np.concatenate([np.full(len(m.es), m.total) for m in measurements])
-        info = {
-            "mixed_valence": bool(mixed_valence),
-            "tau": tau,
-            "e0": float(min(result.realised)),
-            "error_bar": result.error_bar,
-            "n_imp_interval": None if result.n_imp_interval is None else [float(x) for x in result.n_imp_interval],
-            "refused_reason": result.refused_reason,
-            "members": [
-                {
-                    "total": member.total,
-                    "weight": float(w),
-                    "e0": float(e0),
-                    "walk_energy": member.walk_energy,
-                    "residual_pt2": member.residual,
-                    "error_bar": member.error_bar,
-                    "n_states": len(m.es),
-                    "converged": ok,
-                    "truncation": k[1],
-                }
-                for member, w, e0, m, k, ok in zip(
-                    result.members, result.weights, result.realised, measurements, kept, converged
-                )
-            ],
-            # Per state of the merged union, which is ascending in energy (rank 0's order); "es" is that
-            # union, the energies `rhos` belongs to (review H-MV4).
-            "state_sector": [int(labels[k]) for k in union],
-            "es": [float(e) for e in union_es[union]],
-        }
-        _, es, _lead_basis, thermal_rho, gs_info = finalize_members(
-            Hop,
-            measurements,
-            tau,
-            block_structure,
-            rot_to_spherical,
-            verbose,
-            report_files,
-            result.truncation,
-            result.convergence,
-            spin_layout=layout,
-            shell_ls=shell_ls,
-            # The statistics and the printed overview describe an ensemble only when one was asked for.
-            ensemble=info if mixed_valence else None,
-        )
-    except BaseException as exc:
-        # Every member is done; what failed is the report itself.
-        _report_what_exists(
-            measure,
-            exc,
-            Hop,
-            tau,
-            block_structure,
-            rot_to_spherical,
-            verbose,
-            layout,
-            shell_ls,
-            comm=basis_setup.get("comm"),
-            stage="the report's assembly",
-        )
-        raise
-    gs_info["ensemble"] = info
-    visit_index = result.visit_index or tuple(range(len(kept)))
-    z = result.z or tuple(np.nan for _ in kept)
-    members = tuple(
+    return spin_layout(
+        problem.h,
+        layout.impurity_orbitals,
+        layout.bath_states,
+        layout.rot_to_spherical,
+        n_orb,
+        comm=problem.comm,
+        shell_ls=layout.shell_ls,
+    )
+
+
+def _ensemble_record(solved, mixed_valence, tau):
+    """The ensemble as plain numbers: its members and, per state of their union in ascending energy, the sector."""
+    measurements = [visited[0] for visited in solved.visited]
+    # The union's order, from rank 0's copy of the energies (identical on every rank); one member keeps its own.
+    union_es = np.concatenate([m.es_ref for m in measurements])
+    union = np.arange(len(union_es)) if len(measurements) == 1 else np.argsort(union_es, kind="stable")
+    labels = np.concatenate([np.full(len(m.es), m.total) for m in measurements])
+    return {
+        "mixed_valence": mixed_valence,
+        "tau": tau,
+        "e0": float(min(solved.realised)),
+        "error_bar": solved.error_bar,
+        "n_imp_interval": None if solved.n_imp_interval is None else [float(x) for x in solved.n_imp_interval],
+        "refused_reason": solved.refused_reason,
+        "members": [
+            {
+                "total": member.total,
+                "weight": float(weight),
+                "e0": float(e0),
+                "walk_energy": member.walk_energy,
+                "residual_pt2": member.residual,
+                "error_bar": member.error_bar,
+                "n_states": len(measurement.es),
+                "converged": (convergence or {}).get("converged") is not False,
+                "truncation": truncation,
+            }
+            for member, weight, e0, (measurement, truncation, convergence, _, _) in zip(
+                solved.members, solved.weights, solved.realised, solved.visited
+            )
+        ],
+        # "es" is the union, the energies `rhos` belongs to (review H-MV4).
+        "state_sector": [int(labels[k]) for k in union],
+        "es": [float(e) for e in union_es[union]],
+    }
+
+
+def _members_of(solved):
+    """The solved ensemble's members with their states and bases, the lowest first."""
+    n = len(solved.members)
+    visit_index = solved.visit_index or range(n)
+    z = solved.z or (np.nan,) * n
+    return tuple(
         GroundStateMember(
             member=member,
             visit_index=int(visit_index[k]),
             realised_index=k,
-            es=np.asarray(m.es),
-            es_ref=np.asarray(m.es_ref),
-            manifolds=m.manifold_basis,
-            truncation=kept[k][1],
-            convergence=kept[k][2],
-            e0=float(result.realised[k]),
+            es=np.asarray(measurement.es),
+            es_ref=np.asarray(measurement.es_ref),
+            manifolds=measurement.manifold_basis,
+            truncation=truncation,
+            convergence=convergence,
+            e0=float(solved.realised[k]),
             z=float(z[k]),
-            c_s=float(result.weights[k]),
-            _states=kept[k][3],
-            _basis=kept[k][4],
+            c_s=float(solved.weights[k]),
+            _states=states,
+            _basis=basis,
         )
-        for k, (member, m) in enumerate(zip(result.members, measurements))
+        for k, (member, (measurement, truncation, convergence, states, basis)) in enumerate(
+            zip(solved.members, solved.visited)
+        )
     )
-    del kept, measurements
-    return GroundStateResult(
-        members=members,
-        union_es=np.asarray(es),
-        thermal_rho=thermal_rho,
-        gs_info=gs_info,
-        mixed_valence=bool(mixed_valence),
-    )
-
-
-def clear_masks(h):
-    """Take every occupation mask off ``h``: a consumer calls it before each member's work.
-
-    Masks are sticky on the operator and cannot be read back, so whatever the ground-state solve, an earlier
-    consumer or the previous member's Green's functions left on it would otherwise steer a reader that applies
-    ``h`` without setting its own (``spectra._component_seed_moments``, for one). Each member starts unmasked,
-    as the first one does.
-    """
-    h.set_restrictions(None)
-    h.set_weighted_restrictions(None)
-
-
-def basis_setup_of(problem: GroundStateProblem) -> dict:
-    """``problem``'s orbital layout as :func:`~impurityModel.ed.gs_calc.calc_gs`'s ``basis_setup`` dict."""
-    layout = problem.layout
-    basis_setup = {
-        "impurity_orbitals": layout.impurity_orbitals,
-        "bath_states": layout.bath_states,
-        "N0": layout.N0,
-        "comm": problem.comm,
-    }
-    if layout.spin_layout is not None:
-        basis_setup["spin_layout"] = layout.spin_layout
-    if layout.frozen_occupations is not None:
-        basis_setup["frozen_occupations"] = layout.frozen_occupations
-    return basis_setup
 
 
 def solve_ground_state_stage(problem: GroundStateProblem, *, verbose, report_files=None) -> GroundStateResult:
@@ -608,17 +487,60 @@ def solve_ground_state_stage(problem: GroundStateProblem, *, verbose, report_fil
     outlives it except what the :class:`GroundStateResult` holds.
     """
     config.assert_uniform(problem.comm)
-    layout = problem.layout
-    result = _run_stage(
-        problem.h,
-        basis_setup_of(problem),
-        layout.block_structure,
-        layout.rot_to_spherical,
-        verbose,
-        problem.slater_weight_min,
-        layout.shell_ls,
-        problem.spec,
-        report_files,
+    layout, spec = problem.layout, problem.spec
+    say = Reporter.on(problem.comm, verbose)
+    mixed_valence, switch_note = resolve_mixed_valence(spec.mixed_valence, driver_default="on")
+    if switch_note is not None:
+        say(switch_note, level=V_RESULT)
+    spins = _spins_of(problem)
+    spins_note = spins.provenance_note()
+    if spins_note is not None:
+        say(spins_note)
+    restrictions = spec.weighted_restrictions(layout.bath_states, problem.h, layout.impurity_orbitals)
+    measure = _MeasureVisitor(problem, spins)
+    try:
+        # One definition of "the ground state of this model", shared with the double-counting criteria: it owns the
+        # sector walk, its cutoff, the eigensolver choice and the width of the thermal manifold.
+        solved = solve_charge_sector_ensemble(
+            spec.sector_model(
+                problem.h,
+                layout.impurity_orbitals,
+                layout.bath_states,
+                slater_weight_min=problem.slater_weight_min,
+                frozen_occupations=layout.frozen_occupations,
+                weighted_restrictions=restrictions,
+                spin_layout=spins,
+                comm=problem.comm,
+            ),
+            layout.N0,
+            mixed_valence=mixed_valence,
+            visitor=measure,
+            verbose=verbose,
+        )
+    except BaseException as exc:
+        _report_what_exists(measure, exc, verbose)
+        raise
+    try:
+        ensemble = _ensemble_record(solved, mixed_valence, spec.tau)
+        union_es, thermal_rho, gs_info = measure.report(
+            [visited[0] for visited in solved.visited],
+            verbose,
+            report_files,
+            solved.truncation,
+            solved.convergence,
+            # The statistics and the printed overview describe an ensemble only when one was asked for.
+            ensemble=ensemble if mixed_valence else None,
+        )
+    except BaseException as exc:
+        # Every member is done; what failed is the report itself.
+        _report_what_exists(measure, exc, verbose, failed_in="the report's assembly")
+        raise
+    gs_info["ensemble"] = ensemble
+    return GroundStateResult(
+        members=_members_of(solved),
+        union_es=np.asarray(union_es),
+        thermal_rho=thermal_rho,
+        gs_info=gs_info,
+        mixed_valence=mixed_valence,
+        problem=problem,
     )
-    result.problem = problem
-    return result

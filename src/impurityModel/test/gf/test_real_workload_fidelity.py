@@ -11,8 +11,10 @@ that an attribute the helper does not consume is reported instead of vanishing.
 
 import h5py
 import numpy as np
+import pytest
 
-from impurityModel.test.support.real_workload import build_options, load_workload
+from impurityModel.ed.archive import load_selfenergy_archive
+from impurityModel.test.support.real_workload import WORKLOADS, build_options, load_workload, store_workload
 
 N_IMP = 10
 
@@ -83,26 +85,17 @@ def test_the_bath_fit_provenance_is_not_flagged(tmp_path):
 
 def test_retired_kernel_and_admission_attributes_are_reported_as_retired(tmp_path):
     """An archive from a bicgstab run replays on the one Lanczos path; its attributes are retired, not ignored."""
-    workload = load_workload(_archive(tmp_path / "b.h5", gf_method="bicgstab", gf_admission="outer", gf_admit_tol=1e-3))
+    workload = load_workload(_archive(tmp_path / "b.h5", gf_method="bicgstab", gf_admit_tol=1e-3, gf_prune_tol=1e-4))
     assert workload["ignored_attrs"] == []
-    assert workload["retired_attrs"] == ["gf_admission", "gf_admit_tol", "gf_method"]
+    assert workload["retired_attrs"] == ["gf_admit_tol", "gf_method", "gf_prune_tol"]
 
 
-def test_the_archived_prune_options_reach_the_solver_and_an_explicit_argument_beats_them(tmp_path):
-    archive = _archive(tmp_path / "p.h5", gf_prune_tol=1e-4, gf_first_shell_tol=1e-6)
-    workload = load_workload(archive)
+def test_the_archived_growth_tolerance_reaches_the_solver_and_an_explicit_argument_beats_it(tmp_path):
+    workload = load_workload(_archive(tmp_path / "p.h5", gf_pt2_tol=1e-4))
     assert workload["ignored_attrs"] == []
-    solver = build_options(workload)[3]
-    assert (solver.gf_prune_tol, solver.gf_first_shell_tol) == (1e-4, 1e-6)
-    solver = build_options(workload, gf_prune_tol=3e-3, gf_first_shell_tol=0.0)[3]
-    assert (solver.gf_prune_tol, solver.gf_first_shell_tol) == (3e-3, 0.0)
-
-
-def test_an_explicit_prune_tolerance_reaches_the_solver_options(tmp_path):
-    archive = _archive(tmp_path / "s.h5", gf_method="lanczos")
-    workload = load_workload(archive)
-    assert build_options(workload)[3].gf_prune_tol is None
-    assert build_options(workload, gf_prune_tol=1e-3)[3].gf_prune_tol == 1e-3
+    assert build_options(workload)[3].gf_pt2_tol == 1e-4
+    assert build_options(workload, gf_pt2_tol=3e-3)[3].gf_pt2_tol == 3e-3
+    assert build_options(load_workload(_archive(tmp_path / "s.h5")))[3].gf_pt2_tol is None
 
 
 def test_the_bath_fit_and_dc_cap_attributes_are_not_flagged(tmp_path):
@@ -132,13 +125,41 @@ def test_the_replayed_iteration_is_the_one_whose_dc_cap_is_used(tmp_path, capsys
     assert (first["iteration"], first["dc_cap"]) == (1, 111)
 
 
-def test_the_archived_dc_cap_reaches_the_cap_ledger(tmp_path, monkeypatch):
-    from impurityModel.test.support import real_workload
+def _same(a, b):
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_same(a[k], b[k]) for k in a)
+    return np.array_equal(a, b) if isinstance(a, np.ndarray) else a == b
 
-    seen = {}
-    monkeypatch.setattr(real_workload, "calc_selfenergy", lambda *a, **kw: seen.update(kw) or {})
-    workload = load_workload(_archive(tmp_path / "a.h5", **{"DC ground state cap": 4321}))
-    real_workload.run_selfenergy(workload, comm=None)
-    assert seen["cap_ledger"].ceiling == 4321
-    real_workload.run_selfenergy(load_workload(_archive(tmp_path / "b.h5")), comm=None)
-    assert seen["cap_ledger"].ceiling is None
+
+def test_the_benchmarks_workloads_are_stored_here():
+    assert {"fcc_ni_4", "fcc_ni_15", "nio_5", "nio_10", "smo_3"} <= WORKLOADS.keys()
+    with pytest.raises(FileNotFoundError, match="nio_5"):  # says what there is
+        load_workload("no such workload")
+
+
+@pytest.mark.parametrize("name", WORKLOADS)
+def test_a_stored_workload_is_the_same_problem_to_both_readers(name):
+    workload = load_workload(name)
+    assert workload["ignored_attrs"] == workload["retired_attrs"] == []
+    model, meshes, basis, _solver = build_options(workload)
+    direct, direct_meshes, direct_basis, _solver, label = load_selfenergy_archive(WORKLOADS[name])
+    assert label == workload["label"]
+    assert _same(model.h0, direct.h0) and _same(model.u4, direct.u4) and _same(model.dc, direct.dc)
+    assert _same(meshes.iw, direct_meshes.iw) and _same(meshes.w, direct_meshes.w)
+    assert (basis.nominal_occ, basis.tau) == (direct_basis.nominal_occ, direct_basis.tau)
+
+
+def test_storing_a_workload_keeps_the_problem_and_drops_the_results(tmp_path):
+    path = _archive(tmp_path / "run.h5", e_pt2_tol=1e-9, truncation_threshold="None", excitation_budget=8)
+    with h5py.File(path, "a") as f:
+        f["Mn 1"]["Sigma real"] = np.ones((9, N_IMP, N_IMP))
+        f["Mn 1"].create_group("Operators").attrs.update({"source": "rspt", "frame": "crystal"})
+        f["Mn 1"]["Operators"]["Sz"] = np.eye(N_IMP)
+    stored = store_workload(path, "mn_0", source="a test", directory=tmp_path)
+    old, new = load_workload(path), load_workload(stored)
+    assert old.pop("retired_attrs") == ["excitation_budget"] and new.pop("retired_attrs") == []
+    assert _same(old, new) and new["e_pt2_tol"] == 1e-9
+    with h5py.File(stored) as f:
+        assert "Sigma real" not in f["Mn 1"] and "truncation_threshold" not in f["Mn 1"].attrs
+        np.testing.assert_array_equal(f["Mn 1"]["Operators"]["Sz"], np.eye(N_IMP))
+        assert f["Mn 1"]["Operators"].attrs["frame"] == "crystal"

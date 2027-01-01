@@ -1,4 +1,4 @@
-"""Shared ``-v``/``-vv``/``-vvv`` verbosity flag for ``selfenergy``/``susceptibility``.
+"""Shared ``-v``/``-vv``/``-vvv`` verbosity flag.
 
 Verbosity is rank-uniform: argparse runs identically on every rank, so ``args.verbose`` (and
 the ``resolve_verbosity`` result below) is the same integer everywhere -- never zero it out on
@@ -15,7 +15,8 @@ def add_verbosity_argument(parser):
         "--verbose",
         action="count",
         default=0,
-        help="Increase output detail (-v stage summaries, -vv per-restart/round, -vvv per-iteration).",
+        help="Print more: -v what each stage did, -vv also each symmetry class and Green's-function unit, "
+        "-vvv every cycle.",
     )
 
 

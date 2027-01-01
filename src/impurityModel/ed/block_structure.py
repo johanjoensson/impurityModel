@@ -50,50 +50,13 @@ def blocks_as_positions(block_structure, impurity_indices):
     )
 
 
-def print_block_structure(block_structure):
-    """Print a text representation of the block structure of the Hamiltonian.
-
-    Parameters
-    ----------
-    block_structure : BlockStructure
-        The block structure representation to print.
-    """
-    n_orb = sum(len(block) for block in block_structure.blocks)
-    mat = np.empty((n_orb, n_orb), dtype=int)
-    mat[:, :] = -1
-
-    # Map each block to its parent inequivalent block to reflect symmetry reduction
-    parent_map = {}
-    for inequiv in block_structure.inequivalent_blocks:
-        parent_map[inequiv] = inequiv
-        for b in block_structure.identical_blocks[inequiv]:
-            parent_map[b] = inequiv
-        for b in block_structure.transposed_blocks[inequiv]:
-            parent_map[b] = inequiv
-        for b in block_structure.particle_hole_blocks[inequiv]:
-            parent_map[b] = inequiv
-        for b in block_structure.particle_hole_transposed_blocks[inequiv]:
-            parent_map[b] = inequiv
-
-    for block_i, orbs in enumerate(block_structure.blocks):
-        idx = np.ix_(orbs, orbs)
-        mat[idx] = parent_map.get(block_i, block_i)
-    print("\n".join(" ".join(f"{el:^3d}" if el != -1 else " + " for el in row) for row in mat))
-
-
 def block_structure_summary(block_structure):
-    """One line: block count, inequivalent classes and their multiplicities (the ``+`` matrix is not printed)."""
-    bs = block_structure
-    n_blocks = len(bs.blocks)
-    classes = []
-    for i in bs.inequivalent_blocks:
-        copies = (
-            1
-            + sum(len(rel[i]) for rel in (bs.identical_blocks, bs.transposed_blocks, bs.particle_hole_blocks))
-            + len(bs.particle_hole_transposed_blocks[i])
-        )
-        classes.append(f"{copies} x {len(bs.blocks[i])}-orbital")
-    return f"{n_blocks} block(s), {len(classes)} inequivalent: " + ", ".join(classes)
+    """One line: the number of blocks, and for each block that is solved how many are equal to it and its size."""
+    classes = [
+        f"{len(copies)} x {len(block_structure.blocks[i])}-orbital"
+        for i, copies in zip(block_structure.inequivalent_blocks, get_equivalent_blocks(block_structure))
+    ]
+    return f"{len(block_structure.blocks)} block(s), {len(classes)} inequivalent: " + ", ".join(classes)
 
 
 def get_equivalent_orbs(block_structure):
@@ -767,39 +730,3 @@ def get_particle_hole_and_transpose_blocks(blocks, G=None, mat=None, tol=1e-6):
     if mat is None:
         mat = np.zeros((G.shape[1], G.shape[2]))
     return _particle_hole_transpose_blocks(blocks, G, mat, tol)
-
-
-def build_matrix(inequivalent_parts: list[np.ndarray], block_structure: BlockStructure):
-    """Build a full matrix from its unique inequivalent block parts.
-
-    Parameters
-    ----------
-    inequivalent_parts : list of np.ndarray
-        List of arrays representing the unique, inequivalent block parts.
-    block_structure : BlockStructure
-        The block structure describing the block mappings.
-
-    Returns
-    -------
-    np.ndarray
-        The assembled full matrix.
-    """
-    assert len(inequivalent_parts) != 0
-    assert len(inequivalent_parts[0].shape) == 2
-    n_orb = sum(len(block) for block in block_structure.blocks)
-    M = np.zeros((n_orb, n_orb), dtype=inequivalent_parts[0].dtype)
-    for i, m in enumerate(inequivalent_parts):
-        i_block = block_structure.inequivalent_blocks[i]
-        for block in block_structure.identical_blocks[i_block]:
-            orbs = np.ix_(block_structure.blocks[block], block_structure.blocks[block])
-            M[orbs] = m
-        for block in block_structure.transposed_blocks[i_block]:
-            orbs = np.ix_(block_structure.blocks[block], block_structure.blocks[block])
-            M[orbs] = m.T
-        for block in block_structure.particle_hole_blocks[i_block]:
-            orbs = np.ix_(block_structure.blocks[block], block_structure.blocks[block])
-            M[orbs] = m
-        for block in block_structure.particle_hole_transposed_blocks[i_block]:
-            orbs = np.ix_(block_structure.blocks[block], block_structure.blocks[block])
-            M[orbs] = m.T
-    return M

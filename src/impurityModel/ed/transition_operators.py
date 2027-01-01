@@ -19,6 +19,7 @@ from scipy.special import sph_harm_y, spherical_jn
 
 from impurityModel.ed.atomic_physics import gauntC
 from impurityModel.ed.operator_algebra import c2i, daggerOp
+from impurityModel.ed.utils import Reporter
 
 
 def sph_harm(m, n, theta, phi):
@@ -170,19 +171,15 @@ def nixs_operators(nBaths, qs, li, lj, Ri, Rj, r, kmin=1, *, verbose=False):
         By default kmin = 1, which means that the monopole contribution
         is not included.
         To include also the monopole scattering, set kmin = 0.
-    verbose : bool
-        Print progress. The caller picks the printing rank (pass ``comm.rank == 0``).
+    verbose : int
+        How much to print. The caller picks the printing rank (pass 0 on the others).
 
     """
-    if verbose:
-        if kmin == 0:
-            print("Monopole contribution included in the expansion")
-        elif kmin > 0:
-            print("Monopole contribution not included in the expansion")
+    say = Reporter(verbose)
+    say(f"Monopole contribution {'included' if kmin == 0 else 'not included'} in the expansion")
     tOps = []
     for q in qs:
-        if verbose:
-            print("q =", q)
+        say(f"q = {q}")
         tOps.append(nixs_operator(nBaths, q, li, lj, Ri, Rj, r, kmin, verbose=verbose))
     return tOps
 
@@ -226,8 +223,8 @@ def nixs_operator(nBaths, q, li, lj, Ri, Rj, r, kmin=1, *, verbose=False):
         By default kmin = 1, which means that the monopole contribution
         is not included.
         To include also the monopole scattering, set kmin = 0.
-    verbose : bool
-        Print progress. The caller picks the printing rank (pass ``comm.rank == 0``).
+    verbose : int
+        How much to print. The caller picks the printing rank (pass 0 on the others).
 
     """
     # Convert scattering list to numpy array
@@ -248,8 +245,7 @@ def nixs_operator(nBaths, q, li, lj, Ri, Rj, r, kmin=1, *, verbose=False):
     for k in range(kmin, abs(li + lj) + 1):
         if (li + lj + k) % 2 == 0:
             Rintegral = si.simpson(np.conj(Ri) * spherical_jn(k, qNorm * r) * Rj * r**2, r)
-            if verbose:
-                print("Rintegral(k=", k, ") =", Rintegral)
+            Reporter(verbose)(f"radial integral (k = {k}): {Rintegral}")
             for mi in range(-li, li + 1):
                 for mj in range(-lj, lj + 1):
                     m = mi - mj

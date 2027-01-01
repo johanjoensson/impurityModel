@@ -22,17 +22,16 @@ triangular factor is kept, merged into a running triangle by a Givens sweep
 (:func:`merge_packed_r`) that exploits the triangularity of *both* operands and never
 materializes the stacked ``2p x p`` matrix. The reflectors are discarded. This costs
 :math:`O(n p^2)` flops and only :math:`O(\texttt{panel\_rows}\cdot p + p^2)` scratch, and
-it never writes to ``A``. The rank-local triangles are then combined with a single
-``Allgather`` of the packed triangles followed by the same Givens merge replayed in rank
-order on every rank — so the global :math:`R` is *bitwise identical* everywhere by
-construction, which the shrinking-block deflation policy requires (every rank must pick
-the same block width). Ranks owning no rows contribute :math:`R = 0`, which the merge
-skips entry by entry.
+it never writes to ``A``. The rank-local triangles are then gathered on rank 0, which merges
+them in rank order with the same Givens sweep. Ranks owning no rows contribute :math:`R = 0`,
+which the merge skips entry by entry.
 
 **Pass 2 — the orthonormal factor.** :math:`R` is canonicalized to a real positive
 diagonal (making the factorization unique and matching the Cholesky convention the stored
 ``beta``s have always had), then its ``p x p`` SVD gives the block's *true* singular
-values, from which breakdown and rank deficiency are decided. At full rank
+values, from which breakdown and rank deficiency are decided. Rank 0 does this too and sends
+the triangle, the singular values and the retained rank to the others: every rank must go on
+with the same block width, and processors of different kinds may round differently. At full rank
 :math:`Q = A R^{-1}` is obtained by back substitution (one ``ztrsm`` — no inverse is ever
 formed); under deflation the retained directions are :math:`Q = A V_k \Sigma_k^{-1}`.
 
@@ -41,8 +40,7 @@ for any :math:`\kappa` up to :math:`\varepsilon^{-1}` — the first pass can nev
 triangular solve does inherit :math:`\lVert Q^\dagger Q - I\rVert = O(\kappa\varepsilon)`,
 so :func:`tsqr` repeats itself once (folding the correction into ``beta``) when
 :math:`\kappa` exceeds ``REFINE_TOL``; below that the first pass is already orthonormal to
-better than :math:`\varepsilon^{3/4}`, far under the ``sqrt(EPS)`` semi-orthogonality level
-the reorthogonalization machinery maintains.
+better than :math:`\varepsilon^{3/4}`.
 
 This module is a leaf: it imports nothing from the solver layer, and it owns the machine
 constants and deflation floors that ``BlockLanczosCore`` (and through it every other
@@ -80,9 +78,8 @@ EPS = EPS_VAL                              # ~2.22e-16
 # near-copies, leaving a partially-filled T and spurious Ritz values. Ten cells of that test
 # (five serial, five MPI) were marked xfail for it and now pass. The trade is downstream
 # conditioning: the retained block's kappa is now bounded by 1/DEFLATE_TOL ~ 2.7e10 instead
-# of 1.7e5, which propagates into ||beta^+|| in the W-estimator and into T.
+# of 1.7e5, which propagates into T.
 DEFLATE_TOL = EPS_VAL ** (2.0 / 3.0)       # ~3.67e-11
-DEFLATE_EVAL_TOL = DEFLATE_TOL * DEFLATE_TOL  # ~1.35e-21 : the same floor on a squared norm
 # Rank floor for blocks whose deficiency is *structural* rather than emergent, i.e. seed
 # blocks built by applying a set of transition operators (the Cartesian polarization
 # components of XAS/NIXS/RIXS) to an eigenstate. Symmetry makes some of those components
@@ -94,8 +91,7 @@ DEFLATE_EVAL_TOL = DEFLATE_TOL * DEFLATE_TOL  # ~1.35e-21 : the same floor on a 
 # seed, and that grows with the basis. Measured on the RIXS tensor benchmark the discarded
 # sigma/sigma_max reach 3.5e-11 -- already within 6% of the default DEFLATE_TOL, on a small
 # problem. Above the floor they would be *retained*, injecting a pure-noise direction with
-# sigma_min ~ 1e-11 into the block: ||beta^+|| ~ 1e11 in the estimator and a near-null
-# direction in the resolvent.
+# sigma_min ~ 1e-11 into the block: a near-null direction in the resolvent.
 #
 # So these callers ask a different question and get a different floor. There is no tension
 # with the default's job (resolving near-degeneracies down to ~1e-9): a genuinely distinct
@@ -115,8 +111,7 @@ def spectral_norm(a):
     Use this instead of ``np.linalg.norm(a, ord=2)`` anywhere in the Krylov machinery.
     numpy's ``ord=2`` computes the same SVD but calls LAPACK's ``gesdd`` directly, with no
     fallback -- and a core dump from CI run 33817368575 put the intermittent exit-139 inside
-    exactly such a call, in ``estimate_orthonormality``, on a block that had deflated to width
-    1. LAPACK is not instrumented by AddressSanitizer, which is why 68 instrumented runs
+    exactly such a call, on a block that had deflated to width 1. LAPACK is not instrumented by AddressSanitizer, which is why 68 instrumented runs
     crashed while reporting nothing.
 
     Returns ``0.0`` for an empty matrix, matching ``np.linalg.norm(..., ord=2)``; scipy's SVD
@@ -434,23 +429,15 @@ def local_r(A, Py_ssize_t panel_rows=PANEL_ROWS):
     return R_np
 
 
-def reduce_r(R_local, comm=None):
-    """Combine the rank-local packed triangles into the global one (one ``Allgather``).
-
-    **Collective**: every rank must call it. The gathered triangles are merged in rank
-    order with the same Givens sweep on every rank, so the returned triangle is bitwise
-    identical everywhere — which is what lets each rank decide the same deflated block
-    width without a further broadcast.
-    """
-    R_local = np.ascontiguousarray(R_local, dtype=complex)
-    if comm is None or comm.size == 1:
-        return R_local
+cdef _merge_on_root(R_local, comm):
+    """The merged, canonical packed triangle on rank 0, ``None`` on the others. **Collective** (one ``Gather``)."""
     cdef Py_ssize_t L = R_local.size
     cdef Py_ssize_t p = _p_from_packed(L)
-    if p == 0:
-        return R_local
-    buf = np.empty(comm.size * L, dtype=complex)
-    comm.Allgather(R_local, buf)
+    cdef bint on_root = comm.rank == 0
+    buf = np.empty(comm.size * L, dtype=complex) if on_root else None
+    comm.Gather(R_local, buf, root=0)
+    if not on_root:
+        return None
     out = np.ascontiguousarray(buf[:L])
     cdef double complex[::1] ov = out
     cdef double complex[::1] sv
@@ -462,6 +449,60 @@ def reduce_r(R_local, comm=None):
     with nogil:
         _canonicalize(&ov[0], p)
     return out
+
+
+def reduce_r(R_local, comm=None):
+    """Combine the rank-local packed triangles into the global one, the same on every rank.
+
+    **Collective**: rank 0 gathers the triangles, merges them in rank order and broadcasts the result.
+    """
+    R_local = np.ascontiguousarray(R_local, dtype=complex)
+    if comm is None or comm.size == 1 or R_local.size == 0:
+        return R_local
+    merged = _merge_on_root(R_local, comm)
+    out = merged if comm.rank == 0 else np.empty_like(R_local)
+    comm.Bcast(out, root=0)
+    return out
+
+
+cdef tuple _retained_rank(R_packed, Py_ssize_t p, double scale, double deflate_tol):
+    """``(k, R, sv, Vh)`` of the packed global triangle: how many directions :func:`tsqr` keeps (0 for a numerically
+    zero block, -1 for a non-finite one, whose ``sv`` and ``Vh`` are zero)."""
+    R = unpack_upper(R_packed, p)
+    if not np.all(np.isfinite(R_packed.view(float))):
+        return -1, R, np.zeros(p), np.zeros((p, p), dtype=complex)
+    _, sv, Vh = robust_svd(R)
+    cdef double s_max = float(sv[0])
+    if s_max <= BREAKDOWN_TOL * scale:
+        return 0, R, sv, Vh
+    # The second floor is the breakdown test per direction: in a block that is itself almost zero, rounding noise is
+    # far above `deflate_tol * s_max`, and keeping it as a direction costs the Krylov basis its orthogonality.
+    return int(np.count_nonzero(sv > max(deflate_tol * s_max, BREAKDOWN_TOL * scale))), R, sv, Vh
+
+
+cdef tuple _agreed_rank(R_local, Py_ssize_t p, object comm, double scale, double deflate_tol):
+    """:func:`_retained_rank` of the triangles of all ranks, decided on rank 0. **Collective**: one ``Gather`` and one
+    ``Bcast``. An SVD that fails there raises on every rank."""
+    if comm is None or comm.size == 1:
+        return _retained_rank(R_local, p, scale, deflate_tol)
+    merged = _merge_on_root(R_local, comm)
+    # [failed, k] sv | R | Vh, the complex parts as pairs of doubles
+    message = np.zeros(2 + p + 4 * p * p)
+    sv, R, Vh = message[2 : 2 + p], message[2 + p : 2 + p + 2 * p * p], message[2 + p + 2 * p * p :]
+    if merged is not None:
+        try:
+            k, R_root, sv_root, Vh_root = _retained_rank(merged, p, scale, deflate_tol)
+        except np.linalg.LinAlgError:
+            message[0] = 1.0
+        else:
+            message[1] = k
+            sv[:] = sv_root
+            R[:] = np.ascontiguousarray(R_root).view(float).ravel()
+            Vh[:] = np.ascontiguousarray(Vh_root, dtype=complex).view(float).ravel()
+    comm.Bcast(message, root=0)
+    if message[0]:
+        raise np.linalg.LinAlgError("the singular values of a block's triangular factor could not be calculated")
+    return int(message[1]), R.view(complex).reshape(p, p), sv.copy(), Vh.view(complex).reshape(p, p)
 
 
 def tsqr_r(A, comm=None, Py_ssize_t panel_rows=PANEL_ROWS):
@@ -534,9 +575,9 @@ def tsqr(A, comm=None, double scale=1.0, Py_ssize_t panel_rows=PANEL_ROWS, bint 
          double deflate_tol=-1.0):
     r"""Orthonormalize a row-distributed tall-skinny block: ``A = Q @ beta``.
 
-    **Collective** when ``comm`` is not ``None`` (one ``Allgather`` per pass; a second pass
-    fires only for ill-conditioned blocks, see ``REFINE_TOL``). Every rank returns the same
-    ``beta``, ``k`` and ``sv``; ``Q`` holds this rank's rows.
+    **Collective** when ``comm`` is not ``None`` (one ``Gather`` and one ``Bcast`` per pass; a second pass
+    fires only for ill-conditioned blocks, see ``REFINE_TOL``). Rank 0 decides, so every rank returns the
+    same ``beta``, ``k`` and ``sv``; ``Q`` holds this rank's rows.
 
     Parameters
     ----------
@@ -591,24 +632,16 @@ def tsqr(A, comm=None, double scale=1.0, Py_ssize_t panel_rows=PANEL_ROWS, bint 
     if p == 0:
         return A_np[:, :0].copy(), np.zeros((0, 0), dtype=complex), 0, np.zeros(0)
 
-    R_packed = tsqr_r(A_np, comm, panel_rows)
-    if not np.all(np.isfinite(R_packed.view(float))):
+    cdef Py_ssize_t k
+    k, R, sv, Vh = _agreed_rank(local_r(A_np, panel_rows), p, comm, scale, deflate_tol)
+    if k < 0:
         # A non-finite factor means the recurrence feeding this block is corrupted; that is
         # a different statement from "the block is zero" and the callers act differently.
         return None, None, -1, None
-    R = unpack_upper(R_packed, p)
-
-    _, sv, Vh = robust_svd(R)
-    cdef double s_max = float(sv[0]) if sv.size else 0.0
-    if s_max <= BREAKDOWN_TOL * scale:
-        return None, None, 0, sv
-    # The second floor is the breakdown test per direction: in a block that is itself almost zero, rounding noise is
-    # far above `deflate_tol * s_max`, and keeping it as a direction costs the Krylov basis its orthogonality.
-    cdef Py_ssize_t k = int(np.count_nonzero(sv > max(deflate_tol * s_max, BREAKDOWN_TOL * scale)))
-    if k == 0:                       # unreachable: sv[0] > 0 always survives its own floor
+    if k == 0:
         return None, None, 0, sv
 
-    cdef double kappa = s_max / float(sv[k - 1])
+    cdef double kappa = float(sv[0]) / float(sv[k - 1])
     Q = None
     if k == p:
         # Full rank: Q = A R^{-1} by back substitution. No inverse is formed, and the

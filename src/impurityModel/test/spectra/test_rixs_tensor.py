@@ -24,7 +24,8 @@ from mpi4py import MPI
 from impurityModel.ed import polarization, rixs, spectra
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant, applyOp, inner
-from impurityModel.ed.symmetries import impurity_symmetry_rotation, rotate_hamiltonian
+from impurityModel.ed.thermal_states import ThermalStates
+from impurityModel.test.support.basis_rotation import impurity_eigenbasis, rotate_operator
 from impurityModel.test.support.gf_switches import set_gf_switches
 
 # orbitals 0,1 = impurity "3d" (block key 2); orbital 2 = core "2p" (block key 1)
@@ -128,21 +129,15 @@ def _tin_tout():
     return tin, tout
 
 
-def _run_rixs(op, psis, es, tin, tout, dets):
+def _run_rixs(op, psis, es, tin, tout, dets, gf_pt2_tol=None):
     return spectra.calc_map(
-        op,
+        ThermalStates(op, psis, es, TAU, _basis(dets), occ_cutoff=1e-6, gf_pt2_tol=gf_pt2_tol),
         tin,
         tout,
-        psis,
-        es,
-        tau=TAU,
-        wIns=WIN,
-        wLoss=WLOSS,
-        delta1=D1,
-        delta2=D2,
-        basis=_basis(dets),
-        verbose=False,
-        slaterWeightMin=0.0,
+        WIN,
+        WLOSS,
+        D1,
+        D2,
         l_core=1,
         l_valence=2,
     )
@@ -164,10 +159,10 @@ def test_rixs_component_sum_is_rotation_invariant():
     base = _run_rixs(op, psis, es, tin, tout, dets).sum(axis=(0, 1))
 
     # Rotate the impurity block (0,1); rotate H, the operators and re-solve the states.
-    W, _ = impurity_symmetry_rotation(op, [0, 1], n_orb=N_ORB)
-    op_rot = rotate_hamiltonian(op, W)
-    tin_rot = [rotate_hamiltonian(ManyBodyOperator(t) if isinstance(t, dict) else t, W) for t in tin]
-    tout_rot = [rotate_hamiltonian(ManyBodyOperator(t) if isinstance(t, dict) else t, W) for t in tout]
+    W = impurity_eigenbasis(op, [0, 1], N_ORB)
+    op_rot = rotate_operator(op, W)
+    tin_rot = [rotate_operator(ManyBodyOperator(t) if isinstance(t, dict) else t, W) for t in tin]
+    tout_rot = [rotate_operator(ManyBodyOperator(t) if isinstance(t, dict) else t, W) for t in tout]
     psis_rot, es_rot, dets_rot, _, _ = _thermal_states(op_rot, 2)
     rot = _run_rixs(op_rot, psis_rot, es_rot, tin_rot, tout_rot, dets_rot).sum(axis=(0, 1))
 
@@ -214,21 +209,15 @@ def _dense_rixs_pol(op, tin_comp, tout_comp, epsIn, epsOut, es, vecs, states):
     return out / Z
 
 
-def _run_rixs_tensor(op, psis, es, tin, tout, dets, epsIn, epsOut):
+def _run_rixs_tensor(op, psis, es, tin, tout, dets, epsIn, epsOut, gf_pt2_tol=None):
     C = spectra.calc_tensor_map(
-        op,
+        ThermalStates(op, psis, es, TAU, _basis(dets), occ_cutoff=1e-6, gf_pt2_tol=gf_pt2_tol),
         tin,
         tout,
-        psis,
-        es,
-        tau=TAU,
-        wIns=WIN,
-        wLoss=WLOSS,
-        delta1=D1,
-        delta2=D2,
-        basis=_basis(dets),
-        verbose=False,
-        slaterWeightMin=0.0,
+        WIN,
+        WLOSS,
+        D1,
+        D2,
         l_core=1,
         l_valence=2,
     )
@@ -268,10 +257,10 @@ def test_rixs_tensor_is_rotation_invariant():
     tin, tout = _tin_tout()
     base = _run_rixs_tensor(op, psis, es, tin, tout, dets, ident, ident).sum(axis=(0, 1))
 
-    W, _ = impurity_symmetry_rotation(op, [0, 1], n_orb=N_ORB)
-    op_rot = rotate_hamiltonian(op, W)
-    tin_rot = [rotate_hamiltonian(ManyBodyOperator(t) if isinstance(t, dict) else t, W) for t in tin]
-    tout_rot = [rotate_hamiltonian(ManyBodyOperator(t) if isinstance(t, dict) else t, W) for t in tout]
+    W = impurity_eigenbasis(op, [0, 1], N_ORB)
+    op_rot = rotate_operator(op, W)
+    tin_rot = [rotate_operator(ManyBodyOperator(t) if isinstance(t, dict) else t, W) for t in tin]
+    tout_rot = [rotate_operator(ManyBodyOperator(t) if isinstance(t, dict) else t, W) for t in tout]
     psis_rot, es_rot, dets_rot, _, _ = _thermal_states(op_rot, 2)
     rot = _run_rixs_tensor(op_rot, psis_rot, es_rot, tin_rot, tout_rot, dets_rot, ident, ident).sum(axis=(0, 1))
 
@@ -317,19 +306,13 @@ def test_rixs_tensor_adaptive_matches_dense(monkeypatch):
 
     def run(adaptive_tol):
         C = spectra.calc_tensor_map(
-            op,
+            ThermalStates(op, psis, es, TAU, _basis(dets), occ_cutoff=1e-6),
             tin,
             tout,
-            psis,
-            es,
-            tau=TAU,
-            wIns=WIN_ADAPTIVE,
-            wLoss=WLOSS,
-            delta1=D1,
-            delta2=D2,
-            basis=_basis(dets),
-            verbose=False,
-            slaterWeightMin=0.0,
+            WIN_ADAPTIVE,
+            WLOSS,
+            D1,
+            D2,
             adaptive_wIn_tol=adaptive_tol,
             l_core=1,
             l_valence=2,
@@ -341,10 +324,9 @@ def test_rixs_tensor_adaptive_matches_dense(monkeypatch):
     solved_counts = []
     real_flat = rixs._rixs_map_flat
 
-    def counting_flat(*args, **kwargs):
-        # positional arg 5 is the wIn subset (hOp, in_ops, psis, Es, tau, wIns, ...)
-        solved_counts.append(len(args[5]))
-        return real_flat(*args, **kwargs)
+    def counting_flat(sweep, wIns):
+        solved_counts.append(len(wIns))
+        return real_flat(sweep, wIns)
 
     monkeypatch.setattr(rixs, "_rixs_map_flat", counting_flat)
     adaptive = run(1e-8)
@@ -362,25 +344,19 @@ def test_rixs_tensor_adaptive_short_grid_stays_dense(monkeypatch):
     solved_counts = []
     real_flat = rixs._rixs_map_flat
 
-    def counting_flat(*args, **kwargs):
-        solved_counts.append(len(args[5]))
-        return real_flat(*args, **kwargs)
+    def counting_flat(sweep, wIns):
+        solved_counts.append(len(wIns))
+        return real_flat(sweep, wIns)
 
     monkeypatch.setattr(rixs, "_rixs_map_flat", counting_flat)
     spectra.calc_tensor_map(
-        op,
+        ThermalStates(op, psis, es, TAU, _basis(dets), occ_cutoff=1e-6),
         tin,
         tout,
-        psis,
-        es,
-        tau=TAU,
-        wIns=WIN,
-        wLoss=WLOSS,
-        delta1=D1,
-        delta2=D2,
-        basis=_basis(dets),
-        verbose=False,
-        slaterWeightMin=0.0,
+        WIN,
+        WLOSS,
+        D1,
+        D2,
         adaptive_wIn_tol=1e-6,
         l_core=1,
         l_valence=2,
@@ -396,25 +372,19 @@ def test_rixs_tensor_adaptive_tolerance_enables_the_sampler(monkeypatch):
     solved_counts = []
     real_flat = rixs._rixs_map_flat
 
-    def counting_flat(*args, **kwargs):
-        solved_counts.append(len(args[5]))
-        return real_flat(*args, **kwargs)
+    def counting_flat(sweep, wIns):
+        solved_counts.append(len(wIns))
+        return real_flat(sweep, wIns)
 
     monkeypatch.setattr(rixs, "_rixs_map_flat", counting_flat)
     spectra.calc_tensor_map(
-        op,
+        ThermalStates(op, psis, es, TAU, _basis(dets), occ_cutoff=1e-6),
         tin,
         tout,
-        psis,
-        es,
-        tau=TAU,
-        wIns=WIN_ADAPTIVE,
-        wLoss=WLOSS,
-        delta1=D1,
-        delta2=D2,
-        basis=_basis(dets),
-        verbose=False,
-        slaterWeightMin=0.0,
+        WIN_ADAPTIVE,
+        WLOSS,
+        D1,
+        D2,
         l_core=1,
         l_valence=2,
         adaptive_wIn_tol=1e-8,
@@ -440,19 +410,13 @@ def test_rixs_tensor_adaptive_distributed_matches_dense():
             comm=comm,
         )
         C = spectra.calc_tensor_map(
-            op,
+            ThermalStates(op, psis, es, TAU, world_basis, occ_cutoff=1e-6),
             tin,
             tout,
-            psis,
-            es,
-            tau=TAU,
-            wIns=WIN_ADAPTIVE,
-            wLoss=WLOSS,
-            delta1=D1,
-            delta2=D2,
-            basis=world_basis,
-            verbose=False,
-            slaterWeightMin=0.0,
+            WIN_ADAPTIVE,
+            WLOSS,
+            D1,
+            D2,
             adaptive_wIn_tol=adaptive_tol,
             l_core=1,
             l_valence=2,
@@ -805,19 +769,13 @@ def test_rixs_tensor_distributed_krylov_recycler_matches_dense(monkeypatch):
         comm=comm,
     )
     C = spectra.calc_tensor_map(
-        op,
+        ThermalStates(op, psis, es, TAU, world_basis, occ_cutoff=1e-6),
         tin,
         tout,
-        psis,
-        es,
-        tau=TAU,
-        wIns=WIN,
-        wLoss=WLOSS,
-        delta1=D1,
-        delta2=D2,
-        basis=world_basis,
-        verbose=False,
-        slaterWeightMin=0.0,
+        WIN,
+        WLOSS,
+        D1,
+        D2,
         l_core=1,
         l_valence=2,
     )
@@ -831,19 +789,10 @@ def test_rixs_tensor_distributed_krylov_recycler_matches_dense(monkeypatch):
 
 @pytest.mark.mpi
 @pytest.mark.skipif(MPI.COMM_WORLD.size == 1, reason="needs a color of more than one rank")
-def test_rixs_tensor_r3_csr_branch_on_a_multirank_color_matches_dense(monkeypatch):
-    """R3's array ``block_Green`` on its CSR branch, on one color spanning every rank.
-
-    That branch (taken from 500 determinants up, forced here on a model far too small to reach
-    it) crashed on every color of more than one rank -- ``could not broadcast (970,9) into
-    (273,9)`` -- because it handed the kernel a global-row product (review ledger M1; the CoO
-    RIXS map at 128 ranks). One state at one incoming energy is a single unit, so the color is
-    the whole communicator; with more units each rank would get its own color and the branch
-    would run serially.
-    """
-    from impurityModel.ed import gf_solvers
-
-    monkeypatch.setattr(gf_solvers, "_GF_ARRAY_DENSE_MAX", 0)
+def test_rixs_tensor_final_states_on_a_multirank_color_match_dense(monkeypatch):
+    """The final-state resolvent on one color spanning every rank (an empty rank at -n 3), without the dense sector
+    cache. One state at one incoming energy is a single unit, so the color is the whole communicator; with more units
+    each rank would get its own color and the solve would run serially."""
     monkeypatch.setenv("GF_SECTOR_DENSE_MAX", "0")
     monkeypatch.setenv("GF_RIXS_WIN_CHUNK", "1")
     comm = MPI.COMM_WORLD
@@ -860,19 +809,13 @@ def test_rixs_tensor_r3_csr_branch_on_a_multirank_color_matches_dense(monkeypatc
     (ground,) = basis.redistribute_psis(ground)
     tin, tout = _tin_tout()
     C = spectra.calc_tensor_map(
-        op,
+        ThermalStates(op, [ground.to_states()[0]], [es[0]], TAU, basis, occ_cutoff=1e-6),
         tin,
         tout,
-        [ground.to_states()[0]],
-        [es[0]],
-        tau=TAU,
-        wIns=WIN[:1],
-        wLoss=WLOSS,
-        delta1=D1,
-        delta2=D2,
-        basis=basis,
-        verbose=False,
-        slaterWeightMin=0.0,
+        WIN[:1],
+        WLOSS,
+        D1,
+        D2,
         l_core=1,
         l_valence=2,
     )
@@ -935,19 +878,13 @@ def test_rixs_solver_counts_are_not_multiplied_by_the_ranks_per_color(monkeypatc
     (ground,) = basis.redistribute_psis(ground)
     tin, tout = _tin_tout()
     spectra.calc_map(
-        op,
+        ThermalStates(op, [ground.to_states()[0]], [es[0]], TAU, basis, occ_cutoff=1e-6),
         tin,
         tout,
-        [ground.to_states()[0]],
-        [es[0]],
-        tau=TAU,
-        wIns=WIN[:1],
-        wLoss=WLOSS,
-        delta1=D1,
-        delta2=D2,
-        basis=basis,
-        verbose=False,
-        slaterWeightMin=0.0,
+        WIN[:1],
+        WLOSS,
+        D1,
+        D2,
         l_core=1,
         l_valence=2,
     )
@@ -970,22 +907,15 @@ def test_rixs_windows_use_the_callers_occupation_cutoff(monkeypatch):
     psis, es, dets, _states, _vecs = _thermal_states(op, 2)
     tin, tout = _tin_tout()
     spectra.calc_map(
-        op,
+        ThermalStates(op, psis[:1], es[:1], TAU, _basis(dets), occ_cutoff=1e-12),
         tin,
         tout,
-        psis[:1],
-        es[:1],
-        tau=TAU,
-        wIns=WIN[:1],
-        wLoss=WLOSS,
-        delta1=D1,
-        delta2=D2,
-        basis=_basis(dets),
-        verbose=False,
-        slaterWeightMin=0.0,
+        WIN[:1],
+        WLOSS,
+        D1,
+        D2,
         l_core=1,
         l_valence=2,
-        occ_cutoff=1e-12,
     )
     assert seen == [1e-12], seen
 

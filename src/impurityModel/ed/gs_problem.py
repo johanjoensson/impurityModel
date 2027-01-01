@@ -10,6 +10,7 @@ import time
 from dataclasses import dataclass, replace
 
 from impurityModel.ed import config
+from impurityModel.ed.cap_policy import resolve_cap_policy
 from impurityModel.ed.groundstate import GS_DE2_MIN, GS_E_PT2_TOL
 from impurityModel.ed.gs_connectivity import solver_basis_connectivity
 from impurityModel.ed.gs_report import ReportFiles
@@ -20,7 +21,6 @@ from impurityModel.ed.gs_stage import (
     OrbitalLayout,
     solve_ground_state_stage,
 )
-from impurityModel.ed.memory_estimate import resolve_cap_policy
 from impurityModel.ed.sector_ensemble import resolve_mixed_valence
 from impurityModel.ed.solver_basis import solver_basis_for
 from impurityModel.ed.utils import V_RESULT, V_SUMMARY, Reporter
@@ -29,7 +29,7 @@ from impurityModel.ed.utils import V_RESULT, V_SUMMARY, Reporter
 def valence_spec(basis, solver, cap_policy, mixed_valence):
     """The :class:`GroundStateSpec` of a valence problem from its ``BasisOptions``/``SolverOptions``.
 
-    ``cap_policy`` is :func:`~impurityModel.ed.memory_estimate.resolve_cap_policy`'s policy (not a bare number,
+    ``cap_policy`` is :func:`~impurityModel.ed.cap_policy.resolve_cap_policy`'s policy (not a bare number,
     so the solves know whether memory may hold the basis below it); ``mixed_valence`` the resolved switch.
     """
     return GroundStateSpec(
@@ -85,14 +85,15 @@ class ValenceContext:
     ``sb`` is the derived :class:`~impurityModel.ed.solver_basis.SolverBasis` (one-body ``h0_solve``, block
     structure, groups); ``basis_options`` the run's ``BasisOptions`` (the second stage reads only its GF-side
     values: ``occ_cutoff``, ``dN``, ``slater_weight_min``, ``tau``); ``memory_budget`` what
-    :func:`~impurityModel.ed.memory_estimate.resolve_cap_policy` logged, for the predicted-vs-measured peak line;
-    ``cluster_label`` the run's label.
+    :func:`~impurityModel.ed.cap_policy.resolve_cap_policy` logged, for the predicted-vs-measured peak line;
+    ``cluster_label`` the run's label and ``report_dir`` the folder of its files (``None``: the current one).
     """
 
     sb: object
     basis_options: object
     memory_budget: object
     cluster_label: str
+    report_dir: object = None
 
 
 def solve_valence_ground_state(
@@ -107,14 +108,17 @@ def solve_valence_ground_state(
     report_dir=None,
     log="always",
     cap_label=None,
+    restart=None,
 ) -> GroundStateResult:
     """The first stage of a valence calculation: derive the solver basis, size the cap, solve the ground state.
 
     Collective on ``comm``. Prints the ground-state report and writes ``ground_state-<label>.{txt,json}`` (into
     ``report_dir``) before it returns. The model's ``operators`` (its spin ladder) reach the spin layout through
     :func:`~impurityModel.ed.solver_basis.solver_basis_for`. ``log``, ``cap_label`` and ``cap_ledger`` go to
-    :func:`~impurityModel.ed.memory_estimate.resolve_cap_policy` (``cap_label`` defaults to ``cluster_label``).
-    The result's ``problem.context`` is a :class:`ValenceContext`.
+    :func:`~impurityModel.ed.cap_policy.resolve_cap_policy` (``cap_label`` defaults to ``cluster_label``).
+    With a ``restart`` (:class:`~impurityModel.ed.restart.RestartFolder`) the ground state is taken from there when
+    it holds the one of this calculation, else solved and stored there. The result's ``problem.context`` is a
+    :class:`ValenceContext`.
     """
     config.assert_uniform(comm)  # collective: a rank-divergent env knob is an error, not a deadlock
     rank = comm.rank if comm is not None else 0
@@ -125,7 +129,7 @@ def solve_valence_ground_state(
     sb = solver_basis_for(model, basis, comm=comm, verbosity=verbosity)
     # Resolve the basis cap: None means "as many determinants as fit in RAM". Collective on comm
     # (provenance broadcast + memory probe), so unconditional on every rank; only the printing is
-    # verbosity-gated. An auto cap is sized on the ground-state path alone, exactly as the
+    # verbosity-gated. An auto cap is sized exactly as the
     # double-counting search sizes it, so the dc a search found and the ground state solved here
     # at that dc use the same determinant budget; the GF units size themselves at GF entry. The
     # policy, not a bare number, travels down so the solves know whether memory may hold the
@@ -134,7 +138,7 @@ def solve_valence_ground_state(
         basis.truncation_threshold,
         sb.n_spin_orbitals,
         comm=comm,
-        verbose=verbosity > 0,
+        verbose=verbosity,
         label=cluster_label if cap_label is None else cap_label,
         log=log,
         connectivity=solver_basis_connectivity(sb, comm),
@@ -143,11 +147,21 @@ def solve_valence_ground_state(
     # What decides which state is found, explicit (A1): the run's values, built as every valence driver builds them.
     problem = replace(
         build_valence_problem(sb, basis, solver, cap_policy=cap_policy, mixed_valence=mixed_valence, comm=comm),
-        context=ValenceContext(sb=sb, basis_options=basis, memory_budget=memory_budget, cluster_label=cluster_label),
+        context=ValenceContext(
+            sb=sb,
+            basis_options=basis,
+            memory_budget=memory_budget,
+            cluster_label=cluster_label,
+            report_dir=report_dir,
+        ),
     )
+
+    def solve():
+        return solve_ground_state_stage(
+            problem, verbose=verbosity, report_files=ReportFiles.for_label(cluster_label, report_dir)
+        )
+
     t_phase = time.perf_counter()
-    result = solve_ground_state_stage(
-        problem, verbose=verbosity, report_files=ReportFiles.for_label(cluster_label, report_dir)
-    )
-    report(f"Wall time: ground state {time.perf_counter() - t_phase:.1f} s", level=V_SUMMARY, flush=True)
+    result = solve() if restart is None else restart.ground_state(problem, basis.truncation_threshold, solve)
+    report(f"Wall time: ground state {time.perf_counter() - t_phase:.1f} s", level=V_SUMMARY)
     return result

@@ -2,9 +2,11 @@
 
 Pinned: the pruned recurrence is the exact resolvent of ``H`` on what the rule kept (the restart makes it so); the
 error in ``G`` is inside the budget when the frontier is scored every block; a vanishing budget reaches the closure;
-the cap is filled by score; the retained set does not depend on the rank count; and a unit with no real-frequency
-window falls back to the amplitude rule instead of failing.
+the cap is filled by score; the retained set does not depend on the rank count; a unit with no real-frequency window
+scores over the spectrum its seeds see; and a short memory takes points from the mesh before it ends the growth.
 """
+
+import types
 
 import numpy as np
 import pytest
@@ -12,9 +14,13 @@ from mpi4py import MPI
 
 from impurityModel.ed import gf_growth_score
 from impurityModel.ed.gf_convergence import _gf_eval_meshes
-from impurityModel.ed.gf_growth_score import GrowthScorer, pt2_mesh
-from impurityModel.ed.gf_solvers import block_Green_sparse
+from impurityModel.ed.gf_growth_score import PT2_FEWEST_POINTS, GrowthScorer, SeedWindow, pt2_mesh
+from impurityModel.ed.gf_primitives import SupportDecisions
+from impurityModel.ed.gf_recurrence import block_Green
 from impurityModel.ed.greens_function import calc_G
+from impurityModel.ed.manybody_basis import Basis
+from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant
+from impurityModel.ed.node_memory import MemoryLimit
 from impurityModel.test.gf.test_gf_truncation import _redistribute_as_width1
 from impurityModel.test.support.gf_oracles import DELTA, MATSUBARA, OMEGA, _dense_G_on, _seed_basis, _seeds, _siam_6
 
@@ -27,29 +33,33 @@ def _knobs(monkeypatch):
     monkeypatch.setattr(gf_growth_score, "PT2_SCORE_EVERY", 1)
 
 
-def _run(pt2_tol, cap=np.inf, comm=None, meshes="real", **kwargs):
+def _coefficients(pt2_tol, cap=np.inf, comm=None, meshes="real", memory=None, **kwargs):
     basis = _seed_basis(cap=cap, comm=comm)
+    basis.memory_limit = memory
     full = _seeds()
     seeds = _redistribute_as_width1(basis, full if comm is None or comm.rank == 0 else None, len(full))
-    info = {}
     em = _gf_eval_meshes(None, OMEGA, 0, DELTA, [0.0]) if meshes == "real" else meshes
-    a, b, r = block_Green_sparse(
+    a, b, r, report = block_Green(
         _siam_6(),
         seeds,
         basis,
         DELTA,
         verbose=False,
-        cap_info=info,
-        prune_tol=kwargs.pop("prune_tol", 0.0),
         pt2_tol=pt2_tol,
         eval_meshes=em,
         **kwargs,
     )
+    info = vars(report)
+    return a, b, r, info
+
+
+def _run(pt2_tol, **kwargs):
+    a, b, r, info = _coefficients(pt2_tol, **kwargs)
     return calc_G(a, b, r, OMEGA, 0.0, DELTA), info
 
 
 def _keys(info, comm=None):
-    keys = info["proxy"].retained_keys()
+    keys = info["support"].retained_keys()
     if comm is not None:
         keys = [k for part in comm.allgather(keys) for k in part]
     return sorted(set(keys))
@@ -81,28 +91,59 @@ def test_a_cap_binds_under_the_rule():
     assert len(_keys(info)) <= 14
 
 
-def test_a_matsubara_only_unit_falls_back_to_the_amplitude_rule():
-    mats = [np.asarray(MATSUBARA, dtype=complex)]
-    g, info = _run(1e-3, meshes=mats)
-    g_amp, info_amp = _run(None, meshes=mats, prune_tol=1e-3)
-    assert _keys(info) == _keys(info_amp)
-    np.testing.assert_allclose(g, g_amp, atol=1e-12)
+def _exact(z):
+    return _dense_G_on(_keys(_run(1e-12)[1]), z)
 
 
-def test_the_two_rules_are_exclusive():
-    with pytest.raises(ValueError, match="replaces the amplitude rule"):
-        _run(1e-3, prune_tol=1e-3)
+@pytest.mark.parametrize("comm", [None, pytest.param(MPI.COMM_WORLD, marks=pytest.mark.mpi)], ids=["serial", "mpi"])
+@pytest.mark.parametrize("tau", [0.1, 1e-3])
+@pytest.mark.parametrize("which", ["matsubara", "none"])
+def test_a_unit_without_a_real_axis_is_pruned_within_its_budget(which, tau, comm):
+    """Its rows are scored on the line through the lowest Matsubara point, or at ``delta`` from the axis when nobody has
+    said where ``G`` is wanted."""
+    z = np.asarray(MATSUBARA, dtype=complex)
+    a, b, r, info = _coefficients(tau, meshes=[z] if which == "matsubara" else None, comm=comm)
+    kept = _keys(info, comm)
+    assert info["pt2"]["mesh_points"] == gf_growth_score.PT2_MESH_POINTS
+    exact = _exact(z)
+    np.testing.assert_allclose(calc_G(a, b, r, z, 0.0, 0.0), _dense_G_on(kept, z), atol=1e-9)
+    assert abs(_dense_G_on(kept, z) - exact).max() / abs(exact).max() <= 3 * tau
+    assert info["passes"]["growth_rule"] == f"second-order rule (gf_pt2_tol {tau:g})"
 
 
-def test_the_mesh_spans_the_union_of_the_states_windows_and_needs_a_real_axis():
+def test_the_mesh_spans_the_union_of_the_states_windows():
     z1 = np.linspace(-2, 2, 9) + 0.1j
     z2 = np.linspace(-1, 5, 9) + 0.1j
-    zs, why = pt2_mesh([np.concatenate([z1, z2])], 7)
-    assert why is None and len(zs) == 7
+    zs = pt2_mesh([np.asarray(MATSUBARA), np.concatenate([z1, z2])], 0.3, 7)
+    assert len(zs) == 7
     assert zs.real.min() == -2 and zs.real.max() == 5 and np.allclose(zs.imag, 0.1)
-    assert pt2_mesh([np.asarray(MATSUBARA)])[0] is None
-    assert pt2_mesh(None)[0] is None
-    assert pt2_mesh([np.array([0.1j, 0.2j + 1.0])])[0] is None  # too few points
+
+
+def test_a_unit_without_a_real_axis_is_scored_over_the_spectrum_of_its_seeds():
+    window = pt2_mesh([np.array([0.3j, 0.1j, 0.2j]) + 0.5], 0.7, 5)
+    assert isinstance(window, SeedWindow) and window.im == 0.1 and window.reals == [0.5, 0.5]
+    alpha, beta = np.array([[0.0, 1.0j], [-1.0j, 0.0]]), np.diag([0.5, 0.25])
+    np.testing.assert_allclose(window.points(alpha, beta), np.linspace(-2, 2, 5) + 0.1j)
+    np.testing.assert_allclose(window.points(alpha, np.zeros((0, 2))), np.linspace(-1, 1, 5) + 0.1j)
+    far = pt2_mesh([np.array([-0.1j + 9.0, -0.2j - 7.0])], 0.7, 3)
+    np.testing.assert_allclose(far.points(alpha, beta), np.linspace(-7, 9, 3) - 0.1j)
+    for nothing in (None, [], [np.array([1.0, 2.0])]):
+        assert pt2_mesh(nothing, np.array([0.7, 0.7])).im == 0.7
+    with pytest.raises(ValueError, match="off the real axis"):
+        pt2_mesh(None, 0.0)
+
+
+def test_the_first_block_sets_the_mesh_of_a_window():
+    """The memory may have taken points from it before."""
+    window = SeedWindow(0.1)
+    sc = GrowthScorer(window, 1e-3, None)
+    sc.thin()
+    alpha, beta = np.diag([1.0, -1.0]).astype(complex), 0.5 * np.eye(2, dtype=complex)
+    for _block in range(gf_growth_score.PT2_SCORE_EVERY + 1):
+        sc.stash(np.ones((4, 2), dtype=complex))
+        sc.fold(alpha, beta)
+    sc.scores(np.arange(4), np.zeros(4))
+    np.testing.assert_allclose(sc.acc.zs, np.linspace(-2, 2, 31)[::2] + 0.1j)
 
 
 def test_the_mesh_drop_removes_points_that_never_carry_mass():
@@ -124,6 +165,30 @@ def test_the_retained_set_does_not_depend_on_the_rank_count(tau):
     g, info = _run(tau, comm=comm)
     assert _keys(info, comm) == _keys(serial)
     np.testing.assert_allclose(g, _run(tau)[0], atol=1e-9)
+
+
+def test_a_row_that_the_present_block_does_not_reach_is_scored_by_the_blocks_before_it():
+    """On a chain two ranks left out the two rows of highest score: their amplitude in the block that was decided on is
+    zero, to the last bit there and to rounding on one rank. They came in a scoring later, G changed by 3e-4."""
+    from impurityModel.ed.gf_recurrence import _Admission
+
+    seen = []
+    scorer = types.SimpleNamespace(
+        acc=object(),
+        due=lambda: True,
+        scores=lambda slots, diag: (seen.append(list(slots)) or np.array([0.5, 0.0, 0.1]), np.ones(1)),
+        cutoff=lambda s: 0.05,
+        note_mass=lambda mass: None,
+        note_decision=seen.append,
+    )
+    matrix = types.SimpleNamespace(k_diagonal=lambda: np.zeros(9))
+    d = SupportDecisions(None, cap=100, global_count=7)
+    support = types.SimpleNamespace(
+        decisions=d, scorer=scorer, matrix=matrix, prunes=True, _shell_admitted=True, _shell_pending=False
+    )
+    wf = np.array([[0.0, 0.0], [1.0, 0.0], [1e-9, 0.0]])
+    admitted = _Admission(support, 1e-6)._decide(np.array([4, 5, 8]), wf, None)
+    assert list(admitted) == [4, 8] and seen == [[4, 5, 8], 2] and d.global_count == 9
 
 
 @pytest.mark.parametrize("tau", [1e-3, 1e-12])
@@ -211,7 +276,7 @@ def test_the_unit_reports_where_its_rows_came_from(capsys):
     assert rec["rule_rows"] > 0 and rec["stop"] == "closed"
     n_seed = len({k for seed in _seeds() for k in seed.keys()})
     assert rec["first_shell_rows"] + rec["rule_rows"] + n_seed == CLOSURE
-    assert "pt2" not in _run(None, prune_tol=1e-3)[1]
+    assert _run(None)[1]["pt2"] is None
 
 
 def test_a_unit_that_never_grew_is_not_cut_by_the_quiet_stop(monkeypatch):
@@ -225,9 +290,9 @@ def test_a_unit_that_never_grew_is_not_cut_by_the_quiet_stop(monkeypatch):
     def run(pt2):
         basis = Basis(O._IMP, O._BATHS, initial_basis=closure, truncation_threshold=np.inf, comm=None, verbose=False)
         em = _gf_eval_meshes(None, OMEGA, 0, DELTA, [0.0])
-        a, b, r = block_Green_sparse(
-            _siam_6(), _seeds(), basis, DELTA, verbose=False, cap_info={}, prune_tol=0.0 if pt2 else 1e-3,
-            pt2_tol=pt2, eval_meshes=em,
+        a, b, r, _report = block_Green(
+            _siam_6(), _seeds(), basis, DELTA, verbose=False, pt2_tol=pt2,
+            eval_meshes=em,
         )  # fmt: skip
         return calc_G(a, b, r, OMEGA, 0.0, DELTA)
 
@@ -258,6 +323,27 @@ def test_a_breakdown_off_the_scoring_cadence_is_scored_before_it_ends_the_growth
     np.testing.assert_allclose(g4, g1, atol=1e-9)
 
 
+def test_a_step_that_is_redone_goes_on_with_the_rows_it_has_admitted(monkeypatch):
+    """A chain of four orbitals with a weak link, the seed on the first and ``P`` starting as the first two. The second
+    step meets the first determinant outside, over the weak link, and admits it as the first shell, though the residual
+    there is below what a breakdown is. The step is redone on the larger ``P``."""
+    monkeypatch.setattr(gf_growth_score, "PT2_SCORE_EVERY", 4)
+    hops = {(0, 0): 1.0, (0, 1): 0.7, (1, 1): -0.5, (1, 2): 1e-12, (2, 2): 0.3, (2, 3): 0.6, (3, 3): 0.2}
+    terms = {((i, "c"), (j, "a")): t for (a, b), t in hops.items() for i, j in {(a, b), (b, a)}}
+    dets = [SlaterDeterminant.from_bytes(bytes([1 << (7 - orb)]).ljust(8, b"\0")) for orb in range(4)]
+    basis = Basis({0: [[0]]}, ({0: [[1, 2, 3]]}, {0: []}), initial_basis=dets[:2], comm=None, verbose=False)
+    em = _gf_eval_meshes(None, OMEGA, 0, DELTA, [0.0])
+    seed = ManyBodyState({dets[0]: 1.0}, width=1)
+    a, b, r, report = block_Green(
+        ManyBodyOperator(terms), [seed], basis, DELTA, verbose=False, pt2_tol=1e-3, eval_meshes=em
+    )
+    info = vars(report)
+    assert set(info["support"].retained_keys()) > set(dets[:2])
+    h = np.array([[hops.get((min(i, j), max(i, j)), 0.0) for j in range(4)] for i in range(4)])
+    exact = [np.linalg.inv((w + 1j * DELTA) * np.eye(4) - h)[0, 0] for w in OMEGA]
+    np.testing.assert_allclose(calc_G(a, b, r, OMEGA, 0.0, DELTA)[:, 0, 0], exact, atol=1e-9)
+
+
 def test_a_finished_growth_releases_the_accumulator(monkeypatch):
     made = []
     real = GrowthScorer.__init__
@@ -271,101 +357,131 @@ def test_a_finished_growth_releases_the_accumulator(monkeypatch):
     assert made and all(sc.acc is None and sc._stash is None and not sc._queue and not sc._alphas for sc in made)
 
 
-def _stub_support(budget, n_k, n_z=31):
-    import types
+def test_the_accumulators_price_is_what_it_takes():
+    """Before the first fold it is priced for blocks as wide as the seeds, afterwards at the width they have."""
+    from impurityModel.ed.gf_shift_recycling import ShiftedGalerkin
 
-    return types.SimpleNamespace(
-        decisions=types.SimpleNamespace(memory_budget=budget),
-        scorer=types.SimpleNamespace(zs=np.zeros(n_z), kept=np.arange(n_z)),
-    ), types.SimpleNamespace(n_k_local=n_k, comm=None)
-
-
-def test_the_accumulator_is_priced_on_the_measured_k_and_gives_way_mesh_first(monkeypatch):
-    """Whole mesh inside MATRIX_MEMORY_SAFETY of the guard's budget, else the halved mesh (16 of 31 points) inside that
-    room, else the halved mesh inside the whole budget, else no rule."""
-    from impurityModel.ed import gf_recurrence
-
-    monkeypatch.setattr(gf_recurrence, "resident_set_bytes", lambda: 1000)
-    support, matrix = _stub_support(None, 10**6)
-    assert gf_recurrence._pt2_accumulator_fits(support, matrix, 2)[0] == "full", "no budget: the guard is off"
-    per_point = gf_recurrence.REFINE_SKEW * 2 * 10**6 * np.dtype(gf_growth_score.PT2_ACC_DTYPE).itemsize
-    full, thin = int(per_point * 31), int(per_point * 16)
-    safety = gf_recurrence.MATRIX_MEMORY_SAFETY
-
-    def verdict(budget, n_k=10**6):
-        support, matrix = _stub_support(budget, n_k)
-        return gf_recurrence._pt2_accumulator_fits(support, matrix, 2)
-
-    v, got, rss, _b = verdict((1000 + full) / safety + 10)
-    assert (v, got, rss) == ("full", full, 1000)
-    assert verdict((1000 + full) / safety - 10)[0] == "thin"
-    assert verdict((1000 + thin) / safety + 10)[0] == "thin"
-    assert verdict((1000 + thin) / safety - 10)[0] == "thin", "the halved mesh may use the whole budget"
-    assert verdict(1000 + thin + 10)[0] == "thin"
-    assert verdict(1000 + thin - 10)[0] == "decline"
-    assert verdict(1000 + thin + 10, 2 * 10**6)[0] == "decline", "the same budget, twice the measured K"
+    sc = GrowthScorer(np.linspace(-1, 1, 31) + 0.1j, 1e-3, None)
+    sc.scored = 1  # what a decision needs beside it is the next test's
+    assert sc.bytes_for(1000, 3) == 1000 * 31 * (3 + 3) * 8 and sc.held_bytes == 0
+    sc.thin()
+    assert sc.bytes_for(1000, 3) == 1000 * 16 * (3 + 3) * 8
+    sc.acc = ShiftedGalerkin(sc.zs, 100, dtype=gf_growth_score.PT2_ACC_DTYPE)
+    rng = np.random.default_rng(0)
+    alpha, beta = np.eye(3, dtype=complex), np.eye(3, dtype=complex)[:2]
+    sc.acc.step(rng.standard_normal((100, 3)) + 0j, alpha)
+    assert (
+        sc.held_bytes == sc.acc.nbytes == sc.bytes_for(100, 77)
+    ), "the width of a recurrence yet to start is no matter"
+    sc.acc.step(rng.standard_normal((100, 2)) + 0j, alpha[:2, :2], beta)
+    assert sc.held_bytes == sc.acc.nbytes == 100 * 16 * (3 + 2) * 8, "a column has gone"
 
 
-def test_thinning_keeps_every_other_point_and_the_ends():
+def test_the_first_decision_takes_what_it_is_priced_at():
+    """Its rows are those of all determinants reached, eight times the seeds of a large SrMnO3 unit, and nothing has
+    shown yet what it takes. The products of the blocks since the last decision wait for it; then come its own ones."""
+    from impurityModel.ed.manybody_basis import collective_mass_cutoff
+    from impurityModel.test.support.memory import resident_peak
+
+    rows, width = 400_000, 2
+    sc = GrowthScorer(np.linspace(-1, 1, 16) + 0.1j, 1e-3, None, every=4)
+    price = sc.bytes_for(rows, width)
+    rng = np.random.default_rng(0)
+    products = [rng.standard_normal((rows, 2 * width)) for _ in range(3)]
+    alpha, beta = np.eye(width, dtype=complex), 0.5 * np.eye(width, dtype=complex)
+    slots = np.arange(rows)
+
+    def decide():
+        for block in range(4):
+            sc.stash(products[block % 3].view(complex).copy())
+            if block < 3:
+                sc.fold(alpha, beta)
+        diagonal = np.ones(rows, dtype=complex)
+        sc.fold(alpha, beta)
+        s, _mass = sc.scores(slots, diagonal.real[slots])
+        return (s > collective_mass_cutoff(s, 0.5 * s.sum(), None)) & (s > 0.0)
+
+    chosen, taken = resident_peak(decide)
+    assert chosen.any() and not chosen.all()
+    # The product the decision is about is not in the price: what the growth has taken so far has one like it.
+    assert 0.8 * price < taken - 16 * width * rows < price, (taken / rows, price / rows)
+    sc.note_decision(0)
+    assert sc.bytes_for(rows, width) == sc.held_bytes, "from now on it is measured"
+
+
+def test_the_diagonal_of_K_takes_little_more_than_itself(monkeypatch):
+    from impurityModel.ed import DistributedSparseMatrix as dsm
+    from impurityModel.test.support.memory import resident_peak
+
+    matrix = dsm.DistributedSparseMatrix(
+        ManyBodyOperator({((o, "c"), (o, "a")): 0.1 * o for o in range(64)}), 1, window=None
+    )
+    keys = np.unique(np.random.default_rng(0).integers(0, 2**63, 600_000, dtype=np.uint64))
+    matrix._slots_of_packed(keys)
+    diagonal, taken = resident_peak(matrix.k_diagonal)
+    assert len(diagonal) == len(keys) and np.count_nonzero(diagonal) == len(keys)
+    assert taken < 34 * len(keys), taken / len(keys)
+
+
+@pytest.mark.parametrize("exists", [False, True])
+def test_thinning_keeps_every_other_point_and_the_ends(exists, monkeypatch):
+    from impurityModel.ed.gf_shift_recycling import ShiftedGalerkin
+
+    handed_back = []
+    monkeypatch.setattr(gf_growth_score, "release_freed_heap", lambda: handed_back.append(1))
     sc = gf_growth_score.GrowthScorer(np.linspace(-1, 1, 31) + 0.1j, 1e-3, None)
+    if exists:
+        sc.acc = ShiftedGalerkin(sc.zs, 4)
+    sc._live[[0, 3, 4]] = True
     sc.thin()
     assert sc.thinned and sc.kept.size == 16 and sc.kept[0] == 0 and sc.kept[-1] == 30
     np.testing.assert_array_equal(sc.zs, np.linspace(-1, 1, 31)[::2] + 0.1j)
-    assert sc._live.size == 16
+    assert list(np.flatnonzero(sc._live)) == [0, 2], "what is known of the points that stay"
+    assert len(handed_back) == exists
+    if exists:
+        np.testing.assert_array_equal(sc.acc.zs, sc.zs)
+
+
+def test_thinning_ends_at_a_few_points_with_the_ends_among_them():
+    sc = GrowthScorer(np.linspace(-1, 1, 31) + 0.1j, 1e-3, None)
+    sizes = []
+    while sc.thin():
+        sizes.append(sc.kept.size)
+        assert sc.kept[0] == 0 and sc.kept[-1] == 30 and len(sizes) < 9
+    assert sizes == [16, 8, PT2_FEWEST_POINTS]
+    np.testing.assert_array_equal(sc.zs, sc.zs0[sc.kept])
+    assert not sc.thin() and sc.kept.size == PT2_FEWEST_POINTS
+
+
+PLENTY = MemoryLimit(2**60)
+
+
+def _memory_answers(monkeypatch, *answers):
+    """A unit under the limit :data:`PLENTY` asks for memory and is told these numbers, then that all it wants fits."""
+    left = list(answers)
+    monkeypatch.setattr(SupportDecisions, "note_memory", lambda self, apart=0: None)
+    monkeypatch.setattr(SupportDecisions, "memory_for", lambda self, n, *more: left.pop(0) if left else n)
+    return left
 
 
 def test_a_halved_mesh_keeps_the_rule_and_says_so(monkeypatch):
-    from impurityModel.ed import gf_recurrence
-
-    monkeypatch.setattr(gf_recurrence, "_pt2_accumulator_fits", lambda support, matrix, width: ("thin", 0, 0, 0))
-    _g, info = _run(1e-3)
-    assert "declined" not in info["pt2"] and info["pt2"]["mesh_thinned"]
-    assert info["pt2"]["mesh_points_kept"] <= 16
-    assert info["passes"]["growth_rule"] == "second-order rule (gf_pt2_tol 0.001, mesh halved to fit the memory)"
+    left = _memory_answers(monkeypatch, 0)
+    _g, info = _run(1e-3, memory=PLENTY)
+    assert not left and not info["cap_hit"] and info["pt2"]["mesh_points_kept"] <= 16
+    said = f"scored at {info['pt2']['mesh_points_kept']} frequencies to fit the memory"
+    assert info["passes"]["growth_rule"] == f"second-order rule (gf_pt2_tol 0.001, {said})"
 
 
-@pytest.mark.mpi
-def test_an_accumulator_that_does_not_fit_hands_the_unit_to_the_amplitude_rule_in_the_same_mode(monkeypatch):
-    """The verdict is taken at the first fold from the measured K; a refusal drops the scorer and the unit grows by
-    the amplitude rule at its default: the rows and G of a unit that asked for it, with the reason on the record."""
-    from impurityModel.ed import gf_recurrence
-    from impurityModel.ed.options import DEFAULT_GF_PRUNE_TOL
-
-    calls = []
-
-    def refuse(support, matrix, width):
-        calls.append(width)
-        return "decline", 123, 456, 789
-
-    monkeypatch.setattr(gf_recurrence, "_pt2_accumulator_fits", refuse)
-    comm = MPI.COMM_WORLD
-    g, info = _run(1e-3, comm=comm if comm.size > 1 else None)
-    g_amp, info_amp = _run(None, comm=comm if comm.size > 1 else None, prune_tol=DEFAULT_GF_PRUNE_TOL)
-    assert len(calls) == 1, "decided once, at the first fold"
-    assert "123.0 B" in info["pt2"]["declined"] and "456.0 B" in info["pt2"]["declined"]
-    assert "declined" in info["pt2"] and "pt2" not in info_amp
-    # The unit summary (the one line every unit gets on rank 0's output) says which rule it grew by, and why.
-    assert info["passes"]["growth_rule"].startswith(f"amplitude rule {DEFAULT_GF_PRUNE_TOL:g}, not gf_pt2_tol 0.001: ")
-    assert "123.0 B" in info["passes"]["growth_rule"] and "growth_rule" not in info_amp["passes"]
-    np.testing.assert_allclose(g, g_amp, atol=1e-12)
-    c = comm if comm.size > 1 else None
-    assert _keys(info, c) == _keys(info_amp, c)
-
-
-def test_an_accumulator_that_fits_keeps_the_rule_and_is_priced_on_both_block_widths(monkeypatch):
-    from impurityModel.ed import gf_recurrence
-
-    widths = []
-
-    def fits(support, matrix, width):
-        widths.append(width)
-        return "full", 0, 0, 0
-
-    monkeypatch.setattr(gf_recurrence, "_pt2_accumulator_fits", fits)
-    _g, info = _run(1e-12)
-    assert "declined" not in info["pt2"] and info["pt2"]["rule_rows"] > 0
-    assert info["passes"]["growth_rule"] == "second-order rule (gf_pt2_tol 1e-12)"
-    assert widths == [2 * len(_seeds())], "ShiftedGalerkin holds (rows, n_z, p) and (rows, n_z, w): the sum of the two"
+@pytest.mark.parametrize("comm", [None, pytest.param(MPI.COMM_WORLD, marks=pytest.mark.mpi)], ids=["serial", "mpi"])
+def test_a_unit_whose_scores_fit_at_no_mesh_stops_growing_and_is_exact_on_what_it_has(comm, monkeypatch):
+    comm = comm if comm is not None and comm.size > 1 else None
+    left = _memory_answers(monkeypatch, 0, 0, 0, 0)
+    g, info = _run(1e-3, comm=comm, memory=PLENTY)
+    assert not left, "asked with 31, 16, 8 and 4 points"
+    assert info["cap_hit"] and info["support"].memory_frozen
+    kept = _keys(info, comm)
+    assert len(kept) < len(_keys(_run(1e-3)[1]))
+    np.testing.assert_allclose(g, _dense_G_on(kept, OMEGA + 1j * DELTA), atol=1e-9)
 
 
 def test_the_diagonal_of_K_is_computed_once_per_determinant_and_equals_the_uncached_one():
@@ -454,41 +570,45 @@ def test_the_dropped_frontier_restart_is_bitwise_unchanged_on_every_rank(tau, mo
 
 @pytest.mark.parametrize("comm", [None, pytest.param(MPI.COMM_WORLD, marks=pytest.mark.mpi)], ids=["serial", "mpi"])
 @pytest.mark.parametrize("cap", [np.inf, 12, 4], ids=["converged", "capped", "capped at the start"])
-@pytest.mark.parametrize("rule", ["second order", "declined", "amplitude"])
+@pytest.mark.parametrize("rule", ["second order", "short of memory", "none"])
 def test_a_unit_with_plans_stores_no_columns_while_it_grows(comm, cap, rule, monkeypatch):
     """``MATVEC_APPLY_PLAN``: the matrix stays without columns until the growth is over, whichever rule it grows by, and
-    the memory guard is told how much will come. Rows and G are those of a unit that stores them."""
-    from impurityModel.ed import DistributedSparseMatrix as dsm
-    from impurityModel.ed import gf_recurrence
+    whoever asks for memory is told how much will come. Rows and G are those of a unit that stores them."""
+    from impurityModel.ed import gf_recurrence, memory_estimate
 
     comm = comm if comm is not None and comm.size > 1 else None
-    tolerances = dict(pt2_tol=None, prune_tol=1e-3) if rule == "amplitude" else dict(pt2_tol=1e-3)
-    if rule == "declined":
-        monkeypatch.setattr(gf_recurrence, "_pt2_accumulator_fits", lambda *args: ("decline", 1, 2, 3))
-    monkeypatch.setattr(dsm, "_ELEMENT_BYTES", 10**4)  # the accumulator is larger than so few columns are
-    seen, credited = [], []
+    monkeypatch.setattr(
+        memory_estimate, "MATRIX_ELEMENT_BYTES", 10**4
+    )  # columns so small take no more than the plan they replace
+    seen, to_come = [], []
     real = gf_recurrence._Admission.decide
 
     def spy(self, *args):
         matrix, scorer = self.support.matrix, self.support.scorer
         seen.append((matrix.columns_pending, matrix.nnz, scorer is not None))
-        first_goes = 0 if scorer is None else scorer.nbytes
-        assert self._to_come() == max(0, matrix.pending_bytes - first_goes)
-        credited.append(first_goes and self._to_come())
+        to_come.append(matrix.pending_bytes)
         return real(self, *args)
 
     monkeypatch.setattr(gf_recurrence._Admission, "decide", spy)
+
+    def run():
+        with pytest.MonkeyPatch.context() as mp:
+            if rule == "short of memory":
+                _memory_answers(mp, 0, 0)
+            return _run(None if rule == "none" else 1e-3, cap=cap, comm=comm, memory=PLENTY)
+
     monkeypatch.setenv("MATVEC_APPLY_PLAN", "0")
-    g, info = _run(cap=cap, comm=comm, **tolerances)
-    assert all(not pending for pending, _nnz, _scorer in seen)
+    g, info = run()
+    assert all(not pending for pending, _nnz, _scorer in seen) and not any(to_come)
     n_steps = len(seen)
     monkeypatch.setenv("MATVEC_APPLY_PLAN", "1")
-    g_plans, info_plans = _run(cap=cap, comm=comm, **tolerances)
+    g_plans, info_plans = run()
     with_plans = seen[n_steps:]
     assert len(with_plans) == n_steps
     assert all(pending and nnz == 0 for pending, nnz, _scorer in with_plans)
     assert cap == 4 or with_plans
-    if cap == np.inf and rule == "second order":
-        assert any(credited), "no step at which the accumulator makes room for the columns to come"
+    if cap != 4:
+        assert ("frequencies to fit" in info["passes"].get("growth_rule", "")) == (rule == "short of memory")
+        assert (comm.allreduce(sum(to_come)) if comm is not None else sum(to_come)) > 0
     assert _keys(info_plans, comm) == _keys(info, comm)
     np.testing.assert_allclose(g_plans, g, atol=1e-12)

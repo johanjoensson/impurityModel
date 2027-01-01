@@ -7,6 +7,9 @@ causality check, the per-frequency BiCGSTAB/GMRES-fallback surface, plus the rep
 and the deferred peak-check placeholder.
 """
 
+import json
+from dataclasses import replace
+
 import numpy as np
 import pytest
 
@@ -28,11 +31,11 @@ def test_sum_rule_pass_and_fail():
     # occupations n=[0.3,0.8] -> addition seed weights 1-n, removal seed weights n; sum = 2.
     r_ips = np.diag(np.sqrt([0.7, 0.2])).astype(complex)
     r_ps = np.diag(np.sqrt([0.3, 0.8])).astype(complex)
-    ok = gd.check_spectral_sum_rule([r_ips, r_ips], [r_ps, r_ps], [0.0, 0.4], 0.0, 0.5, block_dim=2)
+    ok = gd.check_spectral_sum_rule([r_ips, r_ips], [r_ps, r_ps], block_dim=2)
     assert ok.severity == gd.Severity.OK and ok.value < 1e-12
 
     r_bad = (r_ips * 1.3).copy()  # un-normalized seed -> sum != block_dim
-    bad = gd.check_spectral_sum_rule([r_bad], [r_ps], [0.0], 0.0, 0.5, block_dim=2)
+    bad = gd.check_spectral_sum_rule([r_bad], [r_ps], block_dim=2)
     assert bad.severity == gd.Severity.FAIL and bad.value > 1e-2
 
 
@@ -111,49 +114,26 @@ def test_integrated_weight_removal_sign_robust():
 
 
 # --------------------------------------------------------------------------- #
-# thermal-ensemble truncation                                                  #
-# --------------------------------------------------------------------------- #
-
-
-def test_thermal_cutoff_truncated_vs_complete():
-    tau = 0.5
-    # Truncated: solver returned exactly as many as wanted, highest still weighty.
-    trunc = gd.check_thermal_weight_cutoff([0.0, 0.05, 0.1], 0.0, tau, n_returned=10, num_wanted=10)
-    assert trunc.severity == gd.Severity.WARN and trunc.needs_more_states
-
-    # Complete (energy cut bound): solver returned fewer than wanted.
-    complete = gd.check_thermal_weight_cutoff([0.0, 1.0, 5.0], 0.0, tau, n_returned=3, num_wanted=10)
-    assert complete.severity == gd.Severity.OK and not complete.needs_more_states
-
-
-def test_thermal_cutoff_unknown_num_wanted_is_safe():
-    # No num_wanted (e.g. a T=0 single ground state) must never be flagged as truncated.
-    d = gd.check_thermal_weight_cutoff([0.0], 0.0, 0.5, n_returned=1, num_wanted=None)
-    assert d.severity == gd.Severity.OK and not d.needs_more_states
-
-
-# --------------------------------------------------------------------------- #
 # lanczos convergence + causality                                              #
 # --------------------------------------------------------------------------- #
 
 
 def test_lanczos_convergence_flag():
     ok = gd.check_lanczos_convergence(True, 1e-9, 12, 1e-9)
-    assert ok.severity == gd.Severity.OK and not ok.needs_more_iterations
+    assert ok.severity == gd.Severity.OK
     assert "max_iter" not in ok.message and "max_iter" not in ok.suggestion
     bad = gd.check_lanczos_convergence(False, 4.8e-2, 50, 1e-9)
-    assert bad.severity == gd.Severity.WARN and bad.needs_more_iterations
+    assert bad.severity == gd.Severity.WARN
     assert "max_iter" not in bad.message and "max_iter" not in bad.suggestion
 
 
 def test_lanczos_band_resolution_flag():
     # Converged on the caller's own mesh (the "lanczos" check) does not imply the whole Ritz
-    # band is resolved -- this is the complementary, informational check, and never asks for
-    # more iterations even when it warns.
+    # band is resolved -- this is the complementary, informational check.
     ok = gd.check_lanczos_band_resolution(7.465e-10, 1e-9)
-    assert ok.severity == gd.Severity.OK and not ok.needs_more_iterations
+    assert ok.severity == gd.Severity.OK
     bad = gd.check_lanczos_band_resolution(6.081e-05, 1e-9)
-    assert bad.severity == gd.Severity.WARN and not bad.needs_more_iterations
+    assert bad.severity == gd.Severity.WARN
 
 
 def test_causality_sign_convention():
@@ -171,16 +151,13 @@ def test_causality_sign_convention():
 
 def test_report_aggregation_and_render():
     rep = gd.DiagnosticReport()
-    sr = gd.check_spectral_sum_rule([np.eye(1, dtype=complex)], [np.zeros((1, 1), complex)], [0.0], 0.0, 1.0, 1)
+    sr = gd.check_spectral_sum_rule([np.eye(1, dtype=complex)], [np.zeros((1, 1), complex)], 1)
     rep.add("[0,1]", sr)
-    rep.add("[0,1]", gd.check_thermal_weight_cutoff([0.0, 0.05], 0.0, 0.5, n_returned=10, num_wanted=10))
     rep.add("[2]", gd.check_lanczos_convergence(False, 0.1, 50, 1e-9))
 
-    assert rep.needs_more_states is True
-    assert rep.needs_more_iterations is True
     assert rep.worst_severity == gd.Severity.WARN
     text = rep.render()
-    assert "diagnostics" in text and "thermal_cut" in text and "[2]" in text
+    assert "diagnostics" in text and "sum_rule" in text and "lanczos" in text and "[2]" in text
     # only_problems hides OK rows
     assert "sum_rule" not in rep.render(only_problems=True)
 
@@ -267,24 +244,19 @@ def test_the_kms_check_is_not_applicable_to_one_member_and_never_raises():
     omega, add, rem = _grand_canonical_poles(tau, sector_scale=3.0)
     d = gd.kms_pole_check(omega, add, omega, rem, tau, n_members=1)
     assert d.severity == gd.Severity.OK and "not applicable" in d.message
-    with pytest.raises(NotImplementedError, match="kms_pole_check"):
-        gd.addition_removal_peak_check()
 
 
 def test_basis_truncation_check():
-    """Cap not reached -> OK; frozen -> WARN that must NOT trigger the thermal retry
-    (needs_more_states flags a truncated ensemble, which a re-run cannot widen the basis for)."""
+    """Cap not reached -> OK; frozen -> WARN that names the size and the option to raise."""
     ok = gd.check_basis_truncation(False, 1234, float("inf"))
     assert ok.severity == gd.Severity.OK
     warn = gd.check_basis_truncation(True, 5000, 5000)
     assert warn.severity == gd.Severity.WARN
-    assert not warn.needs_more_states and not warn.needs_more_iterations
     assert "5,000" in warn.message
     assert "truncation_threshold" in warn.suggestion
     report = gd.DiagnosticReport()
     report.add("block", warn)
     assert report.worst_severity == gd.Severity.WARN
-    assert not report.needs_more_states
 
 
 def test_basis_truncation_names_a_solve_frozen_at_its_seeds():
@@ -305,10 +277,9 @@ def test_ground_state_truncation_check():
     held = {"memory_bound": True, "cap_hit": True, "retained": 350_000, "residual_pt2": -3e-4}
     warn = gd.check_ground_state_truncation(held, {"residual_pt2": -3e-4, "residual_is_current": True})
     assert warn.severity == gd.Severity.WARN
-    assert "350,000" in warn.message and "memory guard" in warn.message
+    assert "350,000" in warn.message and "memory limit" in warn.message
     assert "at most ~6.00e-04" in warn.message, warn.message
     assert "<= 350,000" in warn.suggestion
-    assert not warn.needs_more_states
     # A cap hit is the same asymmetry (the GF units are sized separately), so it warns too.
     capped = {"memory_bound": False, "cap_hit": True, "retained": 2000, "threshold": 2000, "residual_pt2": 1e-5}
     cap_warn = gd.check_ground_state_truncation(capped, {"residual_pt2": 1e-5, "residual_is_current": True})
@@ -324,23 +295,31 @@ def test_ground_state_truncation_check():
     assert "held at" not in trim_warn.message
 
 
-def test_the_self_energy_report_carries_the_ground_state_row():
-    """Source-level pin: the row is added where the report is rendered, on the path that decides
-    the retry, so a memory-bound ground state is visible in the one table users read."""
-    from pathlib import Path
-
-    from impurityModel.ed import selfenergy
-
-    src = Path(selfenergy.__file__).read_text()
-    assert "check_ground_state_truncation(truncation, convergence)" in src
-
-
 def test_a_unit_record_names_the_unit_in_words():
     record = gd.UnitRecord(
         unit=4, block=0, side="removal", states=(1,), e_minus_e0=(0.0,), boltzmann=(1 / 3,), seed_weight=0.22,
         retained=1_014, n_blocks=48, cap_hit=False, memory_frozen=False,
     )  # fmt: skip
     assert record.describe() == "unit 4, removal, state 1 (E-E0 0.000, weight 0.33, seed 0.22 e)"
+
+
+def test_what_the_output_file_says_about_a_unit():
+    record = gd.UnitRecord(
+        unit=4, block=1, side="removal", states=(np.int64(1), 2), e_minus_e0=(0.0, 0.1), boltzmann=(0.5, 0.25),
+        seed_weight=0.22, retained=np.int64(1_014), n_blocks=48, cap_hit=False, memory_frozen=False, seeds=300,
+    )  # fmt: skip
+    said = record.summary([[0], np.array([3, 4])])
+    assert json.loads(json.dumps(said)) == said
+    assert said == {
+        "orbitals": [3, 4], "side": "removal", "states": [1, 2], "weight": 0.75, "n_seeds": 300,
+        "n_determinants": 1_014, "converged": True, "stopped_by": None,
+    }  # fmt: skip
+    capped = replace(record, cap_hit=True, converged=False).summary([[0], [3, 4]])
+    assert "determinant cap" in capped["stopped_by"] and capped["converged"] is False
+    # A unit that the memory stopped is marked as capped too: the memory was the cap.
+    assert "memory" in replace(record, cap_hit=True, memory_frozen=True).summary([[0], [3, 4]])["stopped_by"]
+    untracked = replace(record, retained=None, seeds=None).summary([[0], [3, 4]])
+    assert untracked["n_determinants"] is None and untracked["n_seeds"] is None
 
 
 def test_a_blocks_convergence_numbers_come_from_its_unconverged_units():

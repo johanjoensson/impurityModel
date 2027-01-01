@@ -19,28 +19,13 @@ Two frequencies are measured because they bracket the conditioning the driver wi
 Marked ``benchmark`` (skipped by default),
 mirroring ``test_selfenergy_perf.py`` / ``test_rixs_tensor_perf.py``::
 
-    pytest -s -m benchmark src/impurityModel/test/test_bicgstab_perf.py
-    mpiexec -n 2 pytest -s -m benchmark --with-mpi \
-        src/impurityModel/test/test_bicgstab_perf.py
+    pytest -s -m benchmark src/impurityModel/test/linear_solvers/test_bicgstab_perf.py
+    mpiexec -n 2 python -m pytest -s -m benchmark --with-mpi \
+        src/impurityModel/test/linear_solvers/test_bicgstab_perf.py
 
-Set ``BICG_BENCH_PROFILE=1`` to also dump a ``cProfile`` table of the solve. On the baseline
-(50 bath, width 5, 3863 determinants, 5 iterations, 0.77 s) that profile reads:
+``--bench-opt BICG_BENCH_PROFILE=1`` also dumps a ``cProfile`` table of the solve.
 
-===========================================  ========  =====
-frame                                        tottime      %
-===========================================  ========  =====
-``cg.py:212 <genexpr>``  (``not in`` scan)     0.477 s    62
-``ManyBodyOperator.apply_block`` (12 calls)    0.223 s    29
-everything else                                0.067 s     9
-===========================================  ========  =====
-
-The top frame is ``state not in basis.local_basis`` -- a linear scan of a Python *list*, run
-once per determinant of the support, twice per iteration. It costs twice what all twelve
-matvecs cost together, and it grows quadratically with the basis. The ``seen_states`` hash set
-and the ``support_keys`` materialization, by contrast, are a few percent at this size: their
-case is memory, not time.
-
-Sizing knobs (environment):
+Sizing knobs (``--bench-opt KEY=VALUE``):
     BICG_NBATHS   which ``h0/h0_NiO_<n>bath.pickle`` to load (default 50)
     BICG_TRUNC    CIPSI basis-size cap (default 200000)
     BICG_DE2_MIN  CIPSI Epstein-Nesbet selection threshold (default 1e-12)
@@ -61,10 +46,12 @@ import numpy as np
 import pytest
 from mpi4py import MPI
 
+from impurityModel.ed.basis_restrictions import ShellChanges
 from impurityModel.ed.BiCGSTAB import block_bicgstab
 from impurityModel.ed.eigensolvers import Lowest
 from impurityModel.ed.greens_function import _build_excited_restrictions
-from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, applyOp, inner
+from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, OccupationWindow, applyOp, inner
+from impurityModel.ed.thermal_states import ThermalStates
 from impurityModel.test.support.bench_opts import bench_opt
 
 pytestmark = [
@@ -152,7 +139,7 @@ class RssSampler:
 class CountingOperator:
     """Pass-through wrapper counting ``apply_block`` matvecs.
 
-    ``block_bicgstab`` only ever touches ``set_restrictions`` and ``apply_block`` on the
+    ``block_bicgstab`` only ever touches ``apply_block`` on the
     sparse path, so this is enough to recover the iteration count without editing the
     solver: one matvec for the initial residual, then two per iteration.
     """
@@ -161,12 +148,9 @@ class CountingOperator:
         self.op = op
         self.n_apply = 0
 
-    def set_restrictions(self, restrictions):
-        self.op.set_restrictions(restrictions)
-
-    def apply_block(self, block, cutoff=0.0, keep=None):
+    def apply_block(self, block, cutoff=0.0, keep=None, window=None):
         self.n_apply += 1
-        return self.op.apply_block(block, cutoff, keep)
+        return self.op.apply_block(block, cutoff, keep, window)
 
     @property
     def iterations(self):
@@ -200,7 +184,7 @@ def gf_workload():
     psi0 = psis.to_states()[int(np.argmin(es))]
 
     excited_restrictions, excited_weighted = _build_excited_restrictions(
-        basis, h, [psi0], [e0], dN=DN, occ_cutoff=1e-12
+        ThermalStates(h, [psi0], [e0], 1.0, basis), ShellChanges.within(DN, basis.impurity_orbitals)
     )
     # Addition (c^dag) seeds, ranked by seed norm. The NiO d8 ground state fills one spin
     # channel of the d shell completely, so c^dag annihilates those orbitals outright and a
@@ -242,12 +226,9 @@ def _solve(workload, width, z, sample_rss=True):
 
     excited_basis = basis.clone(
         initial_basis={state for p in seeds for state in p},
-        restrictions=workload["excited_restrictions"],
-        weighted_restrictions=workload["excited_weighted"],
+        window=OccupationWindow(workload["excited_restrictions"], workload["excited_weighted"]),
         verbose=False,
     )
-    if excited_basis.weighted_restrictions is not None:
-        h.set_weighted_restrictions(excited_basis.weighted_restrictions)
 
     shift = z + workload["e0"]
     a_op = CountingOperator(shift - h)
@@ -273,11 +254,12 @@ def _residual_norm(workload, excited_basis, z, x, y):
 
     ``applyOp`` is rank-local: a rank's amplitudes scatter contributions onto determinants
     other ranks own. Those must be summed (``redistribute_psis``) *before* the per-determinant
-    residual is squared, or the norm double-counts partial contributions.
+    residual is squared, or the norm double-counts partial contributions. The operator is applied inside the
+    basis's occupation limits, as the solver does: what leaves them is not part of the system it solved.
     """
     shift = z + workload["e0"]
     a_op = shift - workload["h"]
-    ax = excited_basis.redistribute_psis(*[applyOp(a_op, xi, SLATER_WEIGHT_MIN) for xi in x])
+    ax = excited_basis.redistribute_psis(*[applyOp(a_op, xi, SLATER_WEIGHT_MIN, excited_basis.window) for xi in x])
     total = sum((axi - yi).norm2() for axi, yi in zip(ax, y))
     if excited_basis.comm is not None:
         total = excited_basis.comm.allreduce(total, op=MPI.SUM)
@@ -362,9 +344,9 @@ def test_block_bicgstab_bench(gf_workload, axis):
 
 
 def test_block_bicgstab_profile(gf_workload):
-    """Function-level attribution of one solve. Opt-in via ``BICG_BENCH_PROFILE=1``."""
+    """Function-level attribution of one solve. Opt-in via ``--bench-opt BICG_BENCH_PROFILE=1``."""
     if not PROFILE:
-        pytest.skip("Set BICG_BENCH_PROFILE=1 to profile the solve.")
+        pytest.skip("Give --bench-opt BICG_BENCH_PROFILE=1 to profile the solve.")
     comm = gf_workload["comm"]
     width = max(WIDTHS)
     z = 0.0 + 1j * DELTA

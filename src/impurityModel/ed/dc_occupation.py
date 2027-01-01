@@ -10,6 +10,7 @@ import numpy as np
 from impurityModel.ed import config, dc_record, solver_trace
 from impurityModel.ed.average import thermal_average_scale_indep
 from impurityModel.ed.basis_restrictions import build_weighted_restrictions
+from impurityModel.ed.cap_policy import CapPolicy, resolve_cap_policy
 from impurityModel.ed.dc_reference import (
     _SATURATION_ADVICE,
     _noninteracting_impurity_occupation,
@@ -29,7 +30,7 @@ from impurityModel.ed.dc_sector_context import (
     _active_shift,
     _calibrate_cap,
     _check_active_shells,
-    _ctx_spec,
+    _ctx_model,
     _dump_dc_matrices,
     _mu_tol_effective,
     _reject_if_memory_bound,
@@ -40,20 +41,19 @@ from impurityModel.ed.dc_static import with_bathless_shells_at_nominal_fll
 from impurityModel.ed.density_matrices import occupation_moments
 from impurityModel.ed.gs_connectivity import solver_basis_connectivity
 from impurityModel.ed.lie_algebra import extract_tensors, tensors_to_operator
-from impurityModel.ed.memory_estimate import CapPolicy, resolve_cap_policy
 from impurityModel.ed.sector_ensemble import resolve_mixed_valence
 from impurityModel.ed.sector_solver import SectorPlanStore
 from impurityModel.ed.solver_basis import solver_basis_for
 from impurityModel.ed.truncation_flags import cap_ever_hit
+from impurityModel.ed.utils import V_RESULT, Reporter
 
 
 @dataclass
 class _OccupationContext:
     """The mu-independent setup a fixed-occupation evaluation needs, shared between
-    :func:`fixed_occupation_dc`'s search and the single-mu diagnostic
-    :func:`occupation_and_energy_at_mu` (B2's convergence sweep,
-    ``test/support/dc_diagnostics.py``): the solver-basis layout, symmetry
-    generators, the derived determinant cap, and the weighted restrictions. Building this once
+    :func:`fixed_occupation_dc`'s search and the tests' evaluation at one ``mu``
+    (``test/support/dc_diagnostics.py``): the solver-basis layout, the derived determinant cap,
+    and the weighted restrictions. Building this once
     and evaluating many ``mu`` against it (the search) or one ``mu`` (the diagnostic) keeps both
     on the identical code path -- the diagnostic is not a reimplementation of the search's setup.
     """
@@ -67,7 +67,7 @@ class _OccupationContext:
     tau: float
     chain_restrict: bool
     dense_cutoff: int
-    slaterWeightMin: float
+    slater_weight_min: float
     truncation_threshold: int
     #: As :class:`_SectorContext`: only a cap that defaulted may be recalibrated against the
     #: search's tolerance, and the memory-derived value is kept as the parity reference.
@@ -96,17 +96,14 @@ class _OccupationContext:
     #: this holds a rank-replicated fact rather than one rank's view of its own solver -- the same
     #: contract :class:`_SectorContext` states for ``sector_at``.
     #:
-    #: Recorded on the context rather than returned, because the public
-    #: :func:`occupation_and_energy_at_mu` has a documented ``(n, E0, sector)`` return and this is
-    #: not part of the answer -- it qualifies it.
+    #: Recorded on the context rather than returned: it is not part of the answer, it qualifies it.
     #: The resolved ``mixed_valence``: off measures the winning charge sector alone, on the grand-canonical
     #: ensemble of the sectors inside the thermal window.
     mixed_valence: bool = False
     #: ``mu -> (intra, inter)``: the variance of the impurity occupation inside the members and between them.
     ensemble_variance_at: dict | None = None
-    #: The memory sample the cap was resolved against: every sector solve's policy carries it
-    #: (``dc_sector_context._ctx_cap_policy``), so the RSS guard is the self-energy's backstop.
-    memory_budget: object = None
+    #: The :class:`~impurityModel.ed.node_memory.MemoryLimit` the cap was sized to: every sector solve keeps to it.
+    memory: object = None
     #: ``mu -> reason``: trial points whose ensemble was refused (replicated). Such a point carries the winning
     #: sector alone and is flagged through ``cap_bound_at``; it is reported once per search, not per trial.
     refused_at: dict | None = None
@@ -123,7 +120,7 @@ class _OccupationContext:
     spin_layout: object = None
     #: As :class:`_SectorContext`.
     seed_window: object = None
-    #: As :class:`_SectorContext`: where the cap ladder records the cap it settled on (P10).
+    #: As :class:`_SectorContext`.
     cap_ledger: object = None
 
     def __post_init__(self):
@@ -144,11 +141,8 @@ class _OccupationContext:
 def _prepare_occupation_context(model, basis, solver, *, comm, verbosity=0, cap_ledger=None):
     """Build the :class:`_OccupationContext` for a fixed-occupation evaluation.
 
-    Verbatim extraction of the setup :func:`fixed_occupation_dc` used to build inline: the same
-    solver-basis derivation, symmetry-generator computation, and determinant-cap
-    derivation :func:`groundstate.calc_gs` uses, so a fixed-mu diagnostic built on this context
-    measures on exactly the variational space the production search would have used at that
-    ``mu`` -- not an approximation of it.
+    The solver basis and the determinant cap are derived as for the ground state of a self-energy, so an
+    evaluation at one ``mu`` runs on the variational space the search itself would use there.
 
     **Collective on** ``comm`` (required), as :func:`dc_sector_context._prepare_sector_context`: every
     evaluation against the returned context runs its collectives on ``ctx.comm``.
@@ -159,9 +153,8 @@ def _prepare_occupation_context(model, basis, solver, *, comm, verbosity=0, cap_
     mixed_valence, _mv_note = resolve_mixed_valence(basis.mixed_valence, driver_default="on")
     tau = basis.tau
     chain_restrict = basis.chain_restrict
-    slaterWeightMin = basis.slater_weight_min
     dense_cutoff = solver.dense_cutoff
-    verbose = verbosity > 0
+    verbose = verbosity
 
     # Derive the same solver-basis layout calc_selfenergy uses (the DC search must measure its
     # observable on the same sector/basis the downstream selfenergy solve will use, or "fixed"
@@ -186,9 +179,8 @@ def _prepare_occupation_context(model, basis, solver, *, comm, verbosity=0, cap_
     # solves (review J1; see the module warning).
 
     truncation_threshold = basis.truncation_threshold
-    # As `_prepare_sector_context`: provenance decides whether the cap may be recalibrated.
-    # Recalibration (the cap ladder) is only for a cap the caller left to memory; `unlimited` and
-    # a set number are instructions. Broadcast, though derived from a replicated input.
+    # As in `_prepare_sector_context`: only a cap left to memory is calibrated; `unlimited` and a set number
+    # are instructions. Broadcast, though derived from a replicated input.
     cap_from_memory = comm.bcast(CapPolicy.coerce(truncation_threshold).source == "auto", root=0)
     # The one resolver every driver uses: the same ground-state-only sizing, safety and
     # GS_NUM_WANTED as calc_selfenergy, so the dc is found at the determinant budget the
@@ -228,11 +220,11 @@ def _prepare_occupation_context(model, basis, solver, *, comm, verbosity=0, cap_
         tau=tau,
         chain_restrict=chain_restrict,
         dense_cutoff=dense_cutoff,
-        slaterWeightMin=slaterWeightMin,
+        slater_weight_min=basis.slater_weight_min,
         truncation_threshold=truncation_threshold,
         memory_cap=memory_cap,
         cap_from_memory=cap_from_memory,
-        memory_budget=policy.budget,
+        memory=policy.memory,
         cap_ledger=cap_ledger,
         spin_layout=sb.spin_layout,
         plan_store=SectorPlanStore(active_orbitals=sb.active_impurity_indices),
@@ -242,7 +234,7 @@ def _prepare_occupation_context(model, basis, solver, *, comm, verbosity=0, cap_
             cost_budget=basis.cost_budget,
             h_op=h_op_i,
             impurity_orbitals=impurity_orbitals,
-            slater_weight_min=slaterWeightMin,
+            slater_weight_min=basis.slater_weight_min,
         ),
         impurity_indices=impurity_indices,
         shift_input=shift_input,
@@ -277,9 +269,9 @@ class _OccupationVisitor:
         )
 
 
-def _evaluate_occupation_and_energy_at_mu(ctx, mu, verbose, rank):
+def _evaluate_occupation_and_energy_at_mu(ctx, mu, verbose):
     """Evaluate the true, re-expanding occupation observable at one ``mu``: the identical
-    HF-seed-then-walk :func:`groundstate.find_ground_state_sector` search, refinement, and thermal
+    HF-seed-then-walk :func:`sector_search.find_ground_state_sector` search, refinement, and thermal
     average :func:`fixed_occupation_dc` performs per trial shift -- not a cheaper approximation.
     Returns ``(n, E0, sector)``: the achieved thermal impurity occupation, the lowest eigenvalue
     found, and the *walk's* winning sector total (``sum(mb_basis.ground_state_occupation.values())``
@@ -298,23 +290,13 @@ def _evaluate_occupation_and_energy_at_mu(ctx, mu, verbose, rank):
     # bracket's evaluation order.
     with solver_trace.timed("expand", stage="dc_refine"):
         result = solve_charge_sector_ensemble(
-            h_op,
-            ctx.impurity_orbitals,
-            ctx.bath_states,
+            _ctx_model(ctx, h_op, mu),
             ctx.N0,
             # A trial point whose ensemble is refused is a flagged point (a re-ranked one is only printed),
             # not a failed search. The refusal reason is replicated, so every rank flags the point alike.
             mixed_valence=ctx.mixed_valence,
             visitor=_OccupationVisitor(ctx),
-            slaterWeightMin=ctx.slaterWeightMin,
-            comm=ctx.comm,
             verbose=verbose,
-            weighted_restrictions=ctx.weighted_restrictions,
-            **_ctx_spec(ctx).solve_kwargs(),
-            plan_store=ctx.plan_store,
-            shift=mu,
-            spin_layout=ctx.spin_layout,
-            frozen_occupations=ctx.seed_window,
             announce_refusal=False,
             warn_neighbours=False,
         )
@@ -357,39 +339,219 @@ def _member_flip_collapse(ctx, bracket):
     return all(ctx.members_at[mu] >= 2 and mu not in ctx.refused_at for mu in ends)
 
 
-def occupation_and_energy_at_mu(model, basis, solver, mu, *, comm, verbosity=0):
-    """Evaluate the true occupation observable at **one fixed** ``mu`` -- no search.
+def _target_occupation(ctx, occupation, n_spin_orbitals, occ_tol):
+    """The occupation to reach: the requested one, or the DFT reference when it is ``None``, which is then checked."""
+    if occupation is None:
+        rank = ctx.comm.rank
+        # The E_F = 0 convention underpins both the reference filling below and every sector
+        # comparison the occupation walk makes; it is asserted throughout and was never checked.
+        _warn_if_not_fermi_referenced(ctx.h0_op, n_spin_orbitals, rank=rank)
+        # Saturation is the more specific diagnosis, so it wins when both would fire; the
+        # nominal-gap check catches the reference that is grossly wrong *without* being pinned at
+        # a shell edge, which the saturation test alone lets through (a runaway CSC iterate
+        # reporting n0 = 1.54 against a nominal 8 converged silently to a 43 eV shift).
+        advice = _SATURATION_ADVICE["search"]
+        if not _warn_if_reference_saturated(ctx.n0, ctx.total_impurity_orbitals, advice, occ_tol=occ_tol, rank=rank):
+            _warn_if_reference_far_from_nominal(ctx.n0, ctx.nominal_active, advice, rank=rank)
+        occupation = ctx.n0
+    # The margin absorbs the roundoff of a target that is itself a sum of Fermi occupations.
+    if not -1e-9 <= occupation <= ctx.total_impurity_orbitals + 1e-9:
+        raise ValueError(f"Requested impurity occupation {occupation} outside [0, {ctx.total_impurity_orbitals}].")
+    return occupation
 
-    This is the per-``mu`` core of :func:`fixed_occupation_dc`, exposed standalone for B2's
-    convergence diagnostic (``test/support/dc_diagnostics.py``'s ``occupation_convergence``
-    mode): does the achieved occupation and ground-state energy drift with
-    ``BasisOptions.truncation_threshold``/``chain_restrict`` at a fixed
-    ``mu``? If ``n`` is not converged with respect to the ED's own variational truncation, the
-    search absorbs that drift into ``dc`` rather than into physics -- a fixed-``mu`` sweep across
-    the cap ladder is the cheap way to check, since it needs no search at all (Haule 2015's
-    truncation-as-fitting-parameter pathology).
 
-    Parameters
-    ----------
-    mu : float
-        The fixed trial shift; ``H(mu) = H(0) - mu * N_imp``.
-    comm : MPI.Comm
-        The communicator every collective runs on (required: ``None`` would mean a serial solve on
-        every rank one layer down). Collective on ``comm``.
+def _unreachable_occupation(ctx, self_consistent, max_shift):
+    """The message of a failed search; ``{target}``, ``{value}`` and ``{mu}`` are filled in by the search."""
+    if self_consistent:
+        wanted = f"Could not reach the DFT reference occupation N0 = {ctx.n0:.4f} with |mu| <= {max_shift}: "
+    else:
+        wanted = "Could not bracket the requested impurity occupation {target} with " + f"|mu| <= {max_shift}: "
+    if ctx.mixed_valence:
+        advice = (
+            " mixed_valence already averages over the charge sectors it could weight; where it refused "
+            "the ensemble (see the refusal note) the occupation steps with the winning sector."
+        )
+    else:
+        advice = (
+            " mixed_valence = true measures the thermal ensemble over charge sectors, where the occupation "
+            "can vary continuously with the shift."
+        )
+    reached = "the occupation reached {value:.4f} at mu = {mu:.3f}. "
+    return wanted + reached + "The target may be unreachable with the available bath states." + advice
 
-    Returns
-    -------
-    (n, E0, sector) : tuple
-        Achieved thermal impurity occupation, the lowest eigenvalue, and the walk's winning
-        sector total at this ``mu`` (see :func:`_evaluate_occupation_and_energy_at_mu`).
+
+class _OccupationSearch:
+    """The impurity occupation at each shift of one :func:`fixed_occupation_dc` search, and its record.
+
+    All methods that solve are collective on the context's communicator; every value stored is the same on all ranks.
     """
-    config.assert_uniform(comm)  # collective: a rank-divergent env knob is an error, not a deadlock
-    # The search does not shift a bath-less shell: it takes FLL at the nominal occupations (rank-local).
-    model = with_bathless_shells_at_nominal_fll(model, basis.nominal_occ, rank=comm.rank)
-    rank = comm.rank
-    verbose = verbosity > 0
-    ctx = _prepare_occupation_context(model, basis, solver, comm=comm, verbosity=verbosity)
-    return _evaluate_occupation_and_energy_at_mu(ctx, mu, verbose, rank)
+
+    def __init__(self, ctx, target, unreachable, record, *, occ_tol, initial_step, max_shift, verbose):
+        self.ctx, self.target, self.unreachable, self.record = ctx, target, unreachable, record
+        self.occ_tol, self.initial_step, self.max_shift, self.verbose = occ_tol, initial_step, max_shift, verbose
+        self.rank = ctx.comm.rank
+        self.say = Reporter(verbose, self.rank)
+        self.width_tol = bracket_width_tol(ctx.tau)
+        #: Whether ``n(mu)`` is searched as one continuous function instead of inside one charge state.
+        self.continuous = False
+        #: ``{mu: occupation}`` and ``{mu: total of the sector with the lowest energy}``.
+        self.occupation_at = {}
+        self.sector_at = {}
+
+    def observable(self, mu):
+        """The thermal impurity occupation at the shift ``mu``."""
+        with solver_trace.labelled(mu=mu), solver_trace.timed("dc_evaluation") as evaluation_fields:
+            n, _e0, sector = _evaluate_occupation_and_energy_at_mu(self.ctx, mu, self.verbose)
+            self.occupation_at[mu], self.sector_at[mu] = n, sector
+            self.say(f"mu={mu:.6f} n={n:.6f} n0={self.ctx.n0:.6f}")
+            evaluation_fields["n"] = n
+            return n
+
+    def _forget(self):
+        ctx = self.ctx
+        caches = (self.occupation_at, self.sector_at, ctx.plan_store, ctx.refused_at, ctx.members_at)
+        for cache in (*caches, ctx.ensemble_variance_at):
+            if cache is not None:
+                cache.clear()
+
+    def calibrate_cap(self):
+        """Choose the determinant cap by the tolerance on the occupation, unless the caller gave one."""
+        if self.ctx.cap_from_memory:
+            _calibrate_cap(
+                self.ctx,
+                lambda: _evaluate_occupation_and_energy_at_mu(self.ctx, 0.0, self.verbose)[0],
+                self._forget,
+                self.occ_tol,
+                self.record,
+                verbose=self.verbose,
+                rank=self.rank,
+            )
+            self._forget()  # an evaluation stores nothing that could be reused: the search solves mu = 0 itself
+
+    def _solve(self):
+        # Inside one charge state, with the nominal one preferred: a root at another sector cannot win by being nearer
+        # to mu = 0. Continuous: n(mu) is the grand-canonical average, smooth across a change of sector.
+        return _solve_dc_shift(
+            self.observable,
+            self.target,
+            tol=self.occ_tol,
+            width_tol=self.width_tol,
+            initial_step=max(10 * self.ctx.tau, self.initial_step),
+            max_shift=self.max_shift,
+            plateau_ok=True,
+            unreachable_message=self.unreachable,
+            rank=self.rank,
+            sector_of=None if self.continuous else self.sector_at.get,
+            nominal_sector=None if self.continuous else sum(self.ctx.N0.values()),
+            # dn/dmu >= 0: a positive mu lowers the impurity level and raises its occupation.
+            # No analytic magnitude here -- chi is precisely what the plateau/gap question is
+            # about, and assuming a value for it is how a search talks itself past a flat region.
+            slope_sign=1,
+            report=self.record.search,
+            verbose=self.verbose,
+            comm=self.ctx.comm,
+        )
+
+    def solve(self):
+        """The shift that gives the target occupation. It is always a shift that has been evaluated."""
+        try:
+            try:
+                return self._solve()
+            except DoubleCountingUnreachable:
+                if not _member_flip_collapse(self.ctx, self.record.search.get("collapsed_bracket")):
+                    raise
+            return self._solve_continuously()
+        except DoubleCountingUnreachable:
+            # The likeliest outcome of refused ensembles, where n(mu) steps with the winning sector: say how many.
+            self._record_refusals()
+            raise
+
+    def _solve_continuously(self):
+        """Search again over the step between two formed ensembles.
+
+        The step is another member becoming the dominant one, not a change of charge state, and the grand-canonical
+        ``n(mu)`` is continuous across it (review H-MV12). Every rank comes here together: what decides it is
+        broadcast."""
+        report = self.record.search
+        if self.say.enabled(V_RESULT):
+            lo, hi = report["collapsed_bracket"]
+            self.say(
+                f"fixed_occupation_dc: the occupation steps between mu = {lo:.6f} and {hi:.6f} where the "
+                "dominant ensemble member changes; searching the grand-canonical n(mu) continuously.",
+                level=V_RESULT,
+            )
+        # n(mu) is smooth over ~tau here, so a bracket as wide as tau would read a steep but continuous step as a
+        # discontinuity: resolve mu to the accuracy that pins n to occ_tol.
+        self.continuous, self.width_tol = True, max(self.width_tol * self.occ_tol, 1e-6)
+        # Recorded before the search, so that it is visible also when this one fails too.
+        self.record["continuous_fallback"] = True
+        report.pop("collapsed_bracket", None)
+        report["width_tol"] = self.width_tol
+        evaluations = int(report.get("evaluations", 0))
+        try:
+            return self._solve()
+        finally:
+            report["evaluations"] = evaluations + int(report.get("evaluations", 0))
+
+    def _record_refusals(self):
+        """Record the trial shifts whose ensemble was refused: ``(their number, the reasons)``."""
+        refused = self.ctx.refused_at
+        reasons = sorted(set(refused.values()))
+        if refused:
+            self.record.update(ensemble_refused_points=len(refused), ensemble_refusal_reasons=reasons)
+        return len(refused), reasons
+
+    def record_answer(self, mu):
+        """Record the occupation at the shift found and how firmly it fixes that shift, from solves already made."""
+        # The slope is recorded always, not only for a miss: a converged occupation with a small slope still leaves dc
+        # essentially undetermined. It is a difference inside one charge state, so that neither a collapsed bracket
+        # at a sector boundary nor a step across one is read as a slope (`_dc_chi`).
+        in_sector = None if self.continuous else (lambda trial: self.sector_at.get(trial) == self.sector_at.get(mu))
+        chi, chi_span = _dc_chi(self.occupation_at, mu, width_tol=self.width_tol, in_sector=in_sector)
+        self.record.update(n_gs=self.occupation_at[mu], chi=chi, chi_span=chi_span)
+        # `None`: converged in one evaluation. A slope of exactly 0 is a plateau, which is a measurement.
+        if chi is not None:
+            self.record["mu_tol_effective"] = _mu_tol_effective(self.occ_tol, chi)
+        self._warn_about_the_sector(mu)
+        self._record_the_ensembles(mu)
+
+    def _warn_about_the_sector(self, mu):
+        """The self-energy will find the sector of the returned shift. Following the search into another charge state is
+        allowed here (unlike in the peak criterion), and a thermal average need not equal the winner's total."""
+        sector, nominal_total = self.sector_at[mu], sum(self.ctx.N0.values())
+        if sector != nominal_total and not self.continuous:
+            self.say.warn(
+                f"fixed_occupation_dc found mu = {mu:.6f} (dc = dc_guess + mu), but the "
+                f"walk's winning sector there totals {sector}, not the nominal occupation "
+                f"{nominal_total}. calc_selfenergy will find this same sector at the returned dc."
+            )
+
+    def _record_the_ensembles(self, mu):
+        """Record, and warn about, trial shifts at which the weights of the charge sectors are not reliable."""
+        ctx, record = self.ctx, self.record
+        flagged = [iv for iv in ctx.interval_at.values() if iv[1] - iv[0] > config.ENSEMBLE_WEIGHT_ERROR_MAX]
+        if flagged:
+            widest = max(flagged, key=lambda iv: iv[1] - iv[0])
+            record.update(ensemble_weight_interval=[round(x, 4) for x in widest], ensemble_flagged_points=len(flagged))
+        n_refused, reasons = self._record_refusals()
+        if n_refused:
+            self.say.warn(
+                f"fixed_occupation_dc: the charge-sector ensemble was refused at {n_refused} of "
+                f"{len(self.occupation_at)} trial shifts ({'; '.join(reasons)}). Those points use the winning sector "
+                "alone, so n(mu) is not the grand-canonical average there and the result is flagged."
+            )
+        variance = (ctx.ensemble_variance_at or {}).get(mu)
+        if variance is None:
+            return
+        within, between = variance
+        record.update(var_n_intra_sector=within, var_n_inter_sector=between)
+        if between > within:
+            self.say.warn(
+                f"at the double-counting shift the fluctuation of the impurity occupation is mostly "
+                f"between charge sectors (Var N = {between:.3g} between, {within:.3g} within): the bath "
+                "lacks states near E_F to screen a charge change, so the occupation is set by the sector "
+                "energies' alignment and this dc is only as good as that gap."
+            )
 
 
 def fixed_occupation_dc(
@@ -441,25 +603,16 @@ def fixed_occupation_dc(
     target with no solution must be signalled as such to the caller, not merely narrated and
     silently approximated).
 
-    Unlike :func:`fixed_peak_dc`, the sector this search measures the occupation on is **not**
-    fixed at the input ``model.impurity_orbitals``/``model.bath_states``: at every trial ``mu``
-    it derives the same solver-basis layout :func:`calc_selfenergy` uses
-    (:func:`solver_basis.prepare_solver_basis` -- the impurity/bath grouping, the bath valence/
-    conduction split from ``model.bath_states`` (the filled-bath occupation rule when it is ``None``),
-    and any symmetry-adapted rotation), then determines the ground-state sector by calling
-    :func:`groundstate.find_ground_state_sector` itself -- the identical HF-seed-then-walk search
-    :func:`groundstate.calc_gs` uses for the selfenergy/spectra solve, not a cheaper
-    approximation of it. A dc measured on a sector different from the one calc_selfenergy later
-    finds would not just be imprecise: it would lock the downstream calculation onto the wrong
-    charge state, so this search pays the full per-trial cost of walking rather than caching a
-    single Hartree-Fock seed across mu. This is what makes the "fixed" occupation the same
-    quantity :func:`groundstate.find_ground_state_sector` finds for the selfenergy/spectra solve
-    at the returned ``dc`` -- the point of this whole search. The search follows wherever that
-    walk leads, including across a change in total electron number (matching
-    ``find_ground_state_sector``'s own grand-canonical-style sector search); the reachable
-    occupations are limited by the bath, and a tight
-    ``BasisOptions.chain_restrict`` can itself make a requested occupation
-    unreachable, or reachable only via a sector the un-walked search could never have found.
+    Unlike :func:`fixed_peak_dc`, the sector this search measures the occupation on is **not** fixed at the input
+    ``model.impurity_orbitals``/``model.bath_states``: at every trial ``mu`` the search derives the solver-basis layout
+    :func:`calc_selfenergy` uses (:func:`solver_basis.prepare_solver_basis`: the impurity/bath grouping and the bath
+    valence/conduction split, from ``model.bath_states`` or, when that is ``None``, the filled-bath occupation rule) and
+    finds the ground-state sector with :func:`sector_search.find_ground_state_sector`, the search the ground-state stage
+    uses, not a cheaper approximation of it. A ``dc`` measured on another sector than the one ``calc_selfenergy`` later
+    finds would put the calculation that follows into the wrong charge state, so this search pays for a walk per trial
+    shift instead of keeping one Hartree-Fock seed. It follows wherever the walk leads, also across a change of the
+    total electron number; the occupations it can reach are limited by the bath, and a tight
+    ``BasisOptions.chain_restrict`` can itself make a requested occupation unreachable.
 
     Parameters other than the following match :func:`fixed_peak_dc` (``model``, ``basis``,
     ``solver``, ``comm``, ``verbosity``); neither function requires ``model.bath_states`` (the
@@ -500,280 +653,31 @@ def fixed_occupation_dc(
     # The search does not shift a bath-less shell: it takes FLL at the nominal occupations (rank-local).
     model = with_bathless_shells_at_nominal_fll(model, basis.nominal_occ, rank=comm.rank)
     with dc_record.recording("occupation", rank=comm.rank, report=report) as dc_rec:
-        n_imp = len(model.impurity_indices)
-        dc_guess = extract_tensors(model.dc or {}, n_orb=n_imp, two_body=False)[0]
-        rank = comm.rank
-        verbose = verbosity > 0
-
         ctx = _prepare_occupation_context(model, basis, solver, comm=comm, verbosity=verbosity, cap_ledger=cap_ledger)
-
-        self_consistent = occupation is None
-        if self_consistent:
-            occupation = ctx.n0
-            # Only when N0 is the *target*: with an explicit target a saturated reference is merely
-            # logged, not acted on.
-            # The E_F = 0 convention underpins both the reference filling below and every sector
-            # comparison the occupation walk makes; it is asserted throughout and was never checked.
-            _warn_if_not_fermi_referenced(ctx.h0_op, model.n_spin_orbitals, rank=rank)
-            # Saturation is the more specific diagnosis, so it wins when both would fire; the
-            # nominal-gap check catches the reference that is grossly wrong *without* being pinned at
-            # a shell edge, which the saturation test alone lets through (a runaway CSC iterate
-            # reporting n0 = 1.54 against a nominal 8 converged silently to a 43 eV shift).
-            if not _warn_if_reference_saturated(
-                ctx.n0, ctx.total_impurity_orbitals, _SATURATION_ADVICE["search"], occ_tol=occ_tol, rank=rank
-            ):
-                _warn_if_reference_far_from_nominal(ctx.n0, ctx.nominal_active, _SATURATION_ADVICE["search"], rank=rank)
-        # Tolerance absorbs the roundoff of a target derived elsewhere the same way
-        # _noninteracting_impurity_occupation is (a sum of Fermi occupations, each in [0, 1]).
-        if not -1e-9 <= occupation <= ctx.total_impurity_orbitals + 1e-9:
-            raise ValueError(f"Requested impurity occupation {occupation} outside [0, {ctx.total_impurity_orbitals}].")
-
-        occupation_at = {}
-        # The walk's winning sector at each evaluated mu (M1): the sector at the RETURNED mu is the
-        # number this whole branch exists to establish -- DC <-> GS parity is a statement about which
-        # charge state the downstream calc_selfenergy will find. find_ground_state_sector already
-        # returns it (.ground_state_occupation), previously discarded here.
-        sector_at = {}
-
-        def occupation_observable(mu):
-            with solver_trace.labelled(mu=mu), solver_trace.timed("dc_evaluation") as evaluation_fields:
-                n_out, _e0, sector = _evaluate_occupation_and_energy_at_mu(ctx, mu, verbose, rank)
-                occupation_at[mu] = n_out
-                sector_at[mu] = sector
-                if verbose and rank == 0:
-                    # The sector itself is reported by find_ground_state_sector's own verbose output
-                    # above ("Ground state occupation"), evaluated fresh at this mu.
-                    print(f"mu={mu:.6f} n={n_out:.6f} n0={ctx.n0:.6f}")
-                evaluation_fields["n"] = n_out
-                return n_out
-
-        # The same bracket-collapse resolution _solve_dc_shift uses below (width_tol); computed once
-        # so the trace's chi report filters against the identical value, not a second copy of it.
-        continuous = False  # sector-first; the continuous search is the fallback below
-        # Continuous mode: n(mu) is smooth over ~tau, so a bracket as wide as tau would read a steep but
-        # continuous step as a discontinuity. Resolve mu to the accuracy that pins n to occ_tol.
-        continuous_width_tol = max(bracket_width_tol(ctx.tau) * occ_tol, 1e-6)
-        occ_width_tol = continuous_width_tol if continuous else bracket_width_tol(ctx.tau)
-
-        target = occupation
-        if self_consistent:
-            unreachable = (
-                f"Could not reach the DFT reference occupation N0 = {ctx.n0:.4f} with |mu| <= "
-                f"{max_shift}: " + "the occupation reached {value:.4f} at mu = {mu:.3f}. "
-                "The target may be unreachable with the available bath states."
-            )
-        else:
-            unreachable = (
-                "Could not bracket the requested impurity occupation {target} with "
-                f"|mu| <= {max_shift}: " + "the occupation reached {value:.4f} at mu = {mu:.3f}. "
-                "The target may be unreachable with the available bath states."
-            )
-        unreachable += (
-            # on already forms the ensemble where the sectors are thermally mixed: "use on" would be no advice
-            " mixed_valence already averages over the charge sectors it could weight; where it refused "
-            "the ensemble (see the refusal note) the occupation steps with the winning sector."
-            if ctx.mixed_valence
-            else " mixed_valence = true measures the thermal ensemble over charge sectors, where the occupation "
-            "can vary continuously with the shift."
+        target = _target_occupation(ctx, occupation, model.n_spin_orbitals, occ_tol)
+        search = _OccupationSearch(
+            ctx,
+            target,
+            _unreachable_occupation(ctx, occupation is None, max_shift),
+            dc_rec,
+            occ_tol=occ_tol,
+            initial_step=initial_step,
+            max_shift=max_shift,
+            verbose=verbosity,
         )
-        # Held by the record so the emit in its `finally` can read the search's own verdict even on
-        # the path where the raise skips past every line that would have projected it.
-        search_report = dc_rec.search = {}
+        # Held by the record, so that its emit can read the search's own verdict after a failure too.
+        dc_rec.search = {}
         dc_rec.certification = ctx.plan_store
-        dc_rec["target"] = target
-        dc_rec["tol"] = occ_tol
-        dc_rec["n_ref"] = ctx.n0
-        dc_rec["de2_min"] = ctx.de2_min
-        dc_rec["e_pt2_tol"] = ctx.e_pt2_tol
-        with _dc_search_trace("fixed-occupation", comm, rank, width_tol=occ_width_tol, report=search_report):
-            # Same calibration as the gap criterion, against this criterion's own tolerance. Only
-            # when the cap defaulted -- an explicit truncation_threshold is the caller's
-            # instruction. Measured on nio_5peeled, this criterion's answer was identical to six
-            # decimals across caps 500/2000/8000, so it should settle on the first rung -- the
-            # ladder costs a couple of cheap evaluations to establish that rather than assuming it.
-            if ctx.cap_from_memory:
+        dc_rec.update(target=target, tol=occ_tol, n_ref=ctx.n0, de2_min=ctx.de2_min, e_pt2_tol=ctx.e_pt2_tol)
+        with _dc_search_trace("fixed-occupation", comm, comm.rank, width_tol=search.width_tol, report=dc_rec.search):
+            search.calibrate_cap()
+            mu = search.solve()
 
-                def _clear_occupation_caches():
-                    occupation_at.clear()
-                    sector_at.clear()
-                    ctx.plan_store.clear()
-                    ctx.refused_at.clear()
-                    ctx.members_at.clear()
-                    if ctx.ensemble_variance_at is not None:
-                        ctx.ensemble_variance_at.clear()
-
-                _calibrate_cap(
-                    ctx,
-                    lambda: _evaluate_occupation_and_energy_at_mu(ctx, 0.0, verbose, rank)[0],
-                    _clear_occupation_caches,
-                    occ_tol,
-                    dc_rec,
-                    verbose=verbose,
-                    rank=rank,
-                )
-                # Cleared unconditionally, unlike the gap criterion's cache-reuse fix -- there is
-                # nothing here to keep. `_evaluate_occupation_and_energy_at_mu` holds no cache of
-                # its own (every call is a fresh `solve_ground_state`), and `occupation_at`/
-                # `sector_at` are written only by `occupation_observable`, which the ladder calls
-                # directly and bypasses. So the rung's ground state is already gone by the time
-                # this runs regardless of what these two dicts hold; left open deliberately
-                # (91109b8), since closing it would mean seeding `_solve_dc_shift`'s own cache
-                # with the ladder's last rung -- an API change on the search all three criteria
-                # share, not a decision local to this loop.
-                _clear_occupation_caches()
-
-            def search(width_tol, continuous):
-                return _solve_dc_shift(
-                    occupation_observable,
-                    target,
-                    tol=occ_tol,
-                    width_tol=width_tol,
-                    initial_step=max(10 * ctx.tau, initial_step),
-                    max_shift=max_shift,
-                    plateau_ok=True,
-                    unreachable_message=unreachable,
-                    rank=rank,
-                    # Sector-first, and the nominal occupation is what "prefer the user's nominal" means:
-                    # the criterion is solved inside the mu-interval where the walk lands on that charge
-                    # state, so a root at another sector cannot win by sitting nearer mu = 0.
-                    # Continuous fallback (mixed_valence on): n(mu) is the grand-canonical average, smooth across a
-                    # sector change, so there is no sector boundary to solve inside -- a plain bracketed root.
-                    sector_of=None if continuous else sector_at.get,
-                    nominal_sector=None if continuous else sum(ctx.N0.values()),
-                    # dn/dmu >= 0: a positive mu lowers the impurity level and raises its occupation.
-                    # No analytic magnitude here -- chi is precisely what the plateau/gap question is
-                    # about, and assuming a value for it is how a search talks itself past a flat region.
-                    # Direction only; the walk finds the scale.
-                    slope_sign=1,
-                    report=search_report,
-                    verbose=verbose,
-                    # The same communicator the observable's collectives run on, so the residual is
-                    # broadcast where the branch decisions are taken.
-                    comm=comm,
-                )
-
-            try:
-                try:
-                    mu = search(occ_width_tol, continuous)
-                except DoubleCountingUnreachable:
-                    if not _member_flip_collapse(ctx, search_report.get("collapsed_bracket")):
-                        raise
-                    # auto: the bracket collapsed between two formed ensembles. The step is the dominant member
-                    # changing, not a charge-sector step, and the grand-canonical n(mu) is continuous across it, so
-                    # the search is rerun as under 'on' (review H-MV12). The collapse check is replicated: both
-                    # dicts are written from broadcast plans, so every rank takes this branch together.
-                    if rank == 0:
-                        lo, hi = search_report["collapsed_bracket"]
-                        print(
-                            f"fixed_occupation_dc: the occupation steps between mu = {lo:.6f} and {hi:.6f} where the "
-                            "dominant ensemble member changes; searching the grand-canonical n(mu) continuously.",
-                            flush=True,
-                        )
-                    continuous, occ_width_tol = True, continuous_width_tol
-                    # Recorded before the rerun, so a fallback that also fails is visible in the record; the
-                    # first search's collapsed bracket is not this answer's.
-                    dc_rec["continuous_fallback"] = True
-                    search_report.pop("collapsed_bracket", None)
-                    search_report["width_tol"] = occ_width_tol
-                    first_evaluations = int(search_report.get("evaluations", 0))
-                    try:
-                        mu = search(occ_width_tol, continuous)
-                    finally:
-                        search_report["evaluations"] = first_evaluations + int(search_report.get("evaluations", 0))
-            except DoubleCountingUnreachable:
-                # An unreachable target is the likeliest outcome of a refused ensemble (n(mu) then steps with the
-                # winning sector): the record must still say how many trial points were flagged.
-                if ctx.refused_at:
-                    dc_rec.update(
-                        ensemble_refused_points=len(ctx.refused_at),
-                        ensemble_refusal_reasons=sorted(set(ctx.refused_at.values())),
-                    )
-                raise
-
-        # mu is always a point _solve_dc_shift actually evaluated (the mu=0 fast path, a direct scan
-        # hit, or a refined bracket point), so occupation_observable(mu) ran and cached it here.
-        n = occupation_at[mu]
-        sector = sector_at[mu]
+        search.record_answer(mu)
+        dc_guess = extract_tensors(model.dc or {}, n_orb=len(model.impurity_indices), two_body=False)[0]
         dc = dc_guess + mu * ctx.shift_input
-
-        # M1: the sector at the RETURNED mu is the number this whole branch exists to establish -- DC
-        # <-> GS parity is a statement about which charge state calc_selfenergy will find at this same
-        # dc. Warn, not raise: unlike fixed_peak_dc, following the walk across sectors here is
-        # deliberate (the module docstring), and the thermally averaged N need not equal the walk's
-        # winning sector total near a crossing -- that disagreement is itself worth surfacing, not an
-        # error. Unconditional on rank 0, matching the other reference-quality warnings in this module.
-        nominal_total = sum(ctx.N0.values())
-        if rank == 0 and sector != nominal_total and not continuous:
-            print(
-                f"WARNING: fixed_occupation_dc found mu = {mu:.6f} (dc = dc_guess + mu), but the "
-                f"walk's winning sector there totals {sector}, not the nominal occupation "
-                f"{nominal_total}. calc_selfenergy will find this same sector at the returned dc.",
-                flush=True,
-            )
-
-        # chi is recorded unconditionally, not only on a miss: a *converged* occupation with a small
-        # chi still leaves dc essentially undetermined (delta_mu = delta_residual / chi), which is
-        # exactly the case a miss-only report would hide (review correction 5). occupation_at holds
-        # every mu the TRUE, re-expanding observable actually visited, so this is free -- no frozen
-        # space, no extra solve -- and it is strictly better evidence than a frozen-space surrogate
-        # would be. width_tol matches _solve_dc_shift's own bracket resolution and the sector
-        # predicate keeps the difference inside one charge state, so neither a collapsed bracket at a
-        # sector boundary nor a step across one is read as a slope (see _dc_chi).
-        occ_chi, occ_chi_span = _dc_chi(
-            occupation_at,
-            mu,
-            width_tol=occ_width_tol,
-            in_sector=(None if continuous else (lambda trial: sector_at.get(trial) == sector_at.get(mu))),
-        )
-        dc_rec.update(
-            n_gs=n,
-            chi=occ_chi,
-            chi_span=occ_chi_span,
-        )
-        flagged = {m: iv for m, iv in ctx.interval_at.items() if iv[1] - iv[0] > config.ENSEMBLE_WEIGHT_ERROR_MAX}
-        if flagged:
-            widest = max(flagged.values(), key=lambda iv: iv[1] - iv[0])
-            dc_rec.update(ensemble_weight_interval=[round(x, 4) for x in widest], ensemble_flagged_points=len(flagged))
-        if ctx.refused_at:
-            # One note per search (the reasons are replicated, so every rank agrees): at these trial shifts the
-            # sector energies did not fix the occupation weights well enough, so the point carries the winning
-            # sector alone and the result is flagged cap-bound.
-            reasons = sorted(set(ctx.refused_at.values()))
-            dc_rec.update(ensemble_refused_points=len(ctx.refused_at), ensemble_refusal_reasons=reasons)
-            if rank == 0:
-                print(
-                    f"WARNING: fixed_occupation_dc: the charge-sector ensemble was refused at {len(ctx.refused_at)} of "
-                    f"{len(occupation_at)} trial shifts ({'; '.join(reasons)}). Those points use the winning sector "
-                    "alone, so n(mu) is not the grand-canonical average there and the result is flagged.",
-                    flush=True,
-                )
-        variance = (ctx.ensemble_variance_at or {}).get(mu)
-        if variance is not None:
-            dc_rec.update(var_n_intra_sector=variance[0], var_n_inter_sector=variance[1])
-            if variance[1] > variance[0] and rank == 0:
-                print(
-                    f"WARNING: at the double-counting shift the fluctuation of the impurity occupation is mostly "
-                    f"between charge sectors (Var N = {variance[1]:.3g} between, {variance[0]:.3g} within): the bath "
-                    "lacks states near E_F to screen a charge change, so the occupation is set by the sector "
-                    "energies' alignment and this dc is only as good as that gap.",
-                    flush=True,
-                )
-        # The same error bar the gap criterion reports (see its own comment on this field), so a
-        # caller reading the record programmatically gets one for both. This criterion has no
-        # `delta_sum` -- it is a sector-energy quantity, and this one is not -- so it comes from
-        # `chi`, the secant, which is `None` exactly when the search converged in one evaluation.
-        #
-        # `is not None`, not truthiness, matching the gap criterion's own fix: `occ_chi == 0.0` is
-        # a genuine plateau (this same function's `plateau_ok=True` treats it as a real, expected
-        # case, not an error) -- a measured zero slope, not a missing measurement -- see
-        # `_mu_tol_effective`.
-        if occ_chi is not None:
-            dc_rec["mu_tol_effective"] = _mu_tol_effective(occ_tol, occ_chi)
         dc_rec["dc_trace"], dc_rec["dc_level"] = dc_record.dc_levels(dc)
         dc_rec["dc_spread"] = dc_record.dc_spread(dc)
-        # No "achieved occupation misses the target" line (B3): _solve_dc_shift only returns via a
-        # path where |n - target| <= occ_tol -- a miss beyond that raises DoubleCountingUnreachable
-        # instead, so the record's n_gs never has a genuine miss hidden in it.
-        _dump_dc_matrices(dc_guess, dc, rank)
-        _reject_if_memory_bound(ctx, dc_rec, rank=rank, allow_memory_bound=allow_memory_bound)
-        return (dc, sector) if return_sector else dc
+        _dump_dc_matrices(dc_guess, dc, comm.rank)
+        _reject_if_memory_bound(ctx, dc_rec, rank=comm.rank, allow_memory_bound=allow_memory_bound)
+        return (dc, search.sector_at[mu]) if return_sector else dc

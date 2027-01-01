@@ -7,7 +7,7 @@ A frontier determinant ``f`` (discovered, not yet in ``P``) gets
     s_f = \max_k \sum_{c} \frac{|\rho_{fc}(z_k)|^2}{|z_k - H_{ff}|\,\|G_P(z_k)\|},
     \qquad \rho = H X(z),\quad X = (z - H_{PP})^{-1} Q_1,
 
-over a uniform mesh ``z_k`` across the unit's own real-frequency evaluation window at the run's own broadening:
+over a uniform mesh ``z_k`` along a line at a fixed distance from the real axis (:func:`pt2_mesh`):
 the coherent second-order weight of ``f`` in the resolvent, normalised by the size of ``G`` at that frequency, so
 the summed score of the rows left out is a budget on the relative error of ``G``. See
 ``doc/plans/pt2_growth_rule.md`` for the measurements.
@@ -28,10 +28,14 @@ from mpi4py import MPI
 from impurityModel.ed.gf_primitives import calc_G
 from impurityModel.ed.gf_shift_recycling import ShiftedGalerkin
 from impurityModel.ed.manybody_basis import collective_mass_cutoff
+from impurityModel.ed.node_memory import release_freed_heap
 from impurityModel.ed.SparseScatter import pt2_scores
 
-#: Points of the uniform scoring mesh over the unit's real-frequency window.
+#: Points of the uniform scoring mesh, and the fewest that are left when the memory is short
+#: (:meth:`GrowthScorer.thin`). On cubic SrMnO3 (3 baths) the largest error of the self-energy is 7.5e-4 with 31
+#: points, 1.5e-3 with 16, 2.1e-3 with 8 and 3.9e-3 with 4.
 PT2_MESH_POINTS = 31
+PT2_FEWEST_POINTS = 4
 #: Score the frontier on every this-many-th block (the accumulator is stepped on every block regardless). Scoring every
 #: block keeps the relative error of ``G`` inside ``gf_pt2_tol`` on everything measured; every 4th block is about
 #: twice as cheap in growth and reaches 1.6 times it on paramagnetic NiO.
@@ -44,6 +48,9 @@ PT2_FOLD_BATCH = 8
 #: cadences) are those of ``complex128`` to within 9 rows of 14,243 and ``G`` is the same to three digits, at half the
 #: accumulator's memory. (A test that checks the accumulator against dense algebra sets ``complex``.)
 PT2_ACC_DTYPE = np.complex64
+#: What a decision holds for every row beside the accumulator: the diagonal element (16 B), and the row's number, score
+#: and energy, with copies of them while the cut is looked for.
+_DECISION_BYTES_PER_ROW = 70
 #: A mesh point whose share of the frontier's score mass is below this on each of the first
 #: :data:`PT2_DROP_BLOCKS` scored blocks that carry mass is dropped from the accumulator (``0``: never drop).
 PT2_DROP_SHARE = 1e-3
@@ -65,29 +72,50 @@ PT2_QUIET_BLOCKS = 16
 PT2_ACTIVE_MASS = 2.0
 
 
-def pt2_mesh(eval_meshes, n_points=PT2_MESH_POINTS):
-    """``(zs, why)``: the scoring mesh in the frame of the recurrence's coefficients, or ``(None, reason)`` when the
-    unit has no real-frequency window to score over.
+class SeedWindow:
+    """A scoring mesh for a unit that is not asked for a stretch of the real axis: ``n_points`` along the line
+    ``Im z = im``, over the spectrum that the seeds see.
+
+    ``G`` is analytic between that line and infinity, so its error anywhere above it (the Matsubara points, for the line
+    through the lowest of them) is at most the largest on the line. Scored at the Matsubara points themselves the growth
+    stops far too soon: there a determinant's weight is small beside that of the poles near the Fermi level, whatever it
+    does to the self-energy. The spectrum is guessed from the first step of the recurrence: a chain that went on as it
+    begins, with ``alpha`` and ``beta``, would have the bands ``alpha -+ 2 beta``. The real parts in ``reals`` (where
+    ``G`` will be evaluated) are always inside."""
+
+    def __init__(self, im, reals=(), n_points=PT2_MESH_POINTS):
+        self.im, self.reals, self.size = float(im), [float(x) for x in reals], int(n_points)
+
+    def points(self, alpha, beta):
+        centres = np.linalg.eigvalsh(0.5 * (alpha + alpha.conj().T))
+        reach = 2.0 * np.linalg.norm(beta, 2) if beta.size else 0.0
+        reals = [centres[0] - reach, centres[-1] + reach, *self.reals]
+        return np.linspace(min(reals), max(reals), self.size) + 1j * self.im
+
+
+def pt2_mesh(eval_meshes, delta, n_points=PT2_MESH_POINTS):
+    """The scoring mesh in the frame of the recurrence's coefficients: an array, or a :class:`SeedWindow`.
 
     ``eval_meshes`` is :func:`~impurityModel.ed.gf_convergence._gf_eval_meshes`'s result: one array per requested
     axis, already in the coefficients' frame (``+e`` for every stacked thermal state). The real axis is the one whose
     points all share one nonzero imaginary part and sit at three or more distinct real parts (a Matsubara axis has
     ``Im z`` varying with the point). The mesh is uniform from the smallest to the largest real part over **all** the
-    states' windows, at that imaginary part: nothing is invented, and a Matsubara-only unit has no mesh.
+    states' windows, at that imaginary part. Without one, it is the line through the evaluation points nearest to the
+    real axis, or at ``delta`` from it when there are none, over the :class:`SeedWindow`.
     """
-    if not eval_meshes:
-        return None, "the unit evaluates no frequency mesh"
-    for mesh in eval_meshes:
-        z = np.asarray(mesh, dtype=complex).reshape(-1)
-        if z.size < 3:
-            continue
+    meshes = [np.asarray(mesh, dtype=complex).reshape(-1) for mesh in eval_meshes or ()]
+    for z in meshes:
         im = z.imag
-        if not (np.ptp(im) <= 1e-12 * max(1.0, float(np.abs(im).max())) and im[0] != 0.0):
+        if z.size < 3 or np.ptp(im) > 1e-12 * max(1.0, float(np.abs(im).max())) or im[0] == 0.0:
             continue
-        if len(np.unique(np.round(z.real, 12))) < 3:
-            continue
-        return np.linspace(z.real.min(), z.real.max(), int(n_points)) + 1j * im[0], None
-    return None, "the unit has no real-frequency evaluation mesh"
+        if len(np.unique(np.round(z.real, 12))) >= 3:
+            return np.linspace(z.real.min(), z.real.max(), int(n_points)) + 1j * im[0]
+    z = np.concatenate(meshes) if meshes else np.zeros(0, dtype=complex)
+    z = z[z.imag != 0.0]
+    im = z.imag[np.argmin(np.abs(z.imag))] if z.size else float(np.ravel(delta)[0])
+    if im == 0.0:
+        raise ValueError("the second-order growth rule needs a frequency off the real axis: no mesh and delta = 0")
+    return SeedWindow(im, [z.real.min(), z.real.max()] if z.size else (), n_points)
 
 
 class GrowthScorer:
@@ -95,8 +123,8 @@ class GrowthScorer:
 
     Parameters
     ----------
-    zs : array
-        The scoring mesh (:func:`pt2_mesh`), in the recurrence's frame.
+    zs : array or SeedWindow
+        The scoring mesh (:func:`pt2_mesh`), in the recurrence's frame. A window has its points from the first fold on.
     tau : float
         The budget of the score mass left out by one admission (the option ``gf_pt2_tol``).
     comm : MPI.Comm or None
@@ -105,7 +133,8 @@ class GrowthScorer:
     """
 
     def __init__(self, zs, tau, comm, every=None, drop=None, drop_blocks=None):
-        self.zs0 = np.asarray(zs, dtype=complex).reshape(-1)
+        self._window = zs if isinstance(zs, SeedWindow) else None
+        self.zs0 = np.zeros(zs.size, dtype=complex) if self._window else np.asarray(zs, dtype=complex).reshape(-1)
         self.tau = float(tau)
         self.comm = comm if comm is not None and comm.size > 1 else None
         # Read at construction, not at definition: a test (or a study) can set the module constants.
@@ -133,7 +162,7 @@ class GrowthScorer:
         #: Mesh points still in the accumulator, as indices into the full mesh.
         self.kept = np.arange(self.zs0.size)
         self.dropped = False
-        #: Whether the mesh was halved to fit the memory (:meth:`thin`).
+        #: Whether the memory was too short for the whole mesh (:meth:`thin`).
         self.thinned = False
         #: Per kept point: whether it carried a share of the mass on a scored block (the mesh drop's mask).
         self._live = np.zeros(self.zs0.size, dtype=bool)
@@ -143,24 +172,28 @@ class GrowthScorer:
         #: Retained size at the start of the growth: a unit that has not grown past it has nothing to restart on, so
         #: its recurrence must run to its own convergence, never be cut by the quiet stop.
         self.n_start = None
-        #: Why the rule was dropped mid-growth (the accumulator did not fit the measured K), or ``None``.
-        self.declined = None
         #: The next decision scores whatever the cadence says (:meth:`force_due`; replicated).
         self._forced = False
 
     def thin(self):
-        """Keep every other mesh point (31 -> 16, the ends kept), before the accumulator exists: half its memory,
-        measured on SMO unit 7 at twice the error of ``G`` for 9 % fewer rows (``pt2-accumulator-efficiency``).
-        Replicated; the caller decides it collectively."""
-        if self.acc is not None:
-            raise RuntimeError("the scoring mesh can only be thinned before the accumulator is allocated")
-        self.kept = self.kept[::2]
-        self._live = np.zeros(self.kept.size, dtype=bool)
+        """Keep every other mesh point, the ends among them (31, 16, 8, 4): half the accumulator's memory. The points
+        that stay carry on as if nothing had happened. Returns whether there were any to give up: not below
+        :data:`PT2_FEWEST_POINTS`. Replicated; the caller decides it collectively."""
+        n = self.kept.size
+        if n <= PT2_FEWEST_POINTS:
+            return False
+        stays = np.zeros(n, dtype=bool)
+        stays[np.round(np.linspace(0, n - 1, max(PT2_FEWEST_POINTS, (n + 1) // 2))).astype(int)] = True
+        self._keep(stays)
         self.thinned = True
+        return True
 
-    def has_stash(self):
-        """Whether a matvec output is waiting to be folded (replicated: set on every unfrozen apply)."""
-        return self._stash is not None
+    def _keep(self, stays):
+        """Go on with the mesh points of the mask ``stays`` alone, and give back the memory of the others."""
+        if self.acc is not None:
+            self.acc.keep(stays)
+            release_freed_heap()
+        self.kept, self._live = self.kept[stays], self._live[stays]
 
     @property
     def zs(self):
@@ -180,6 +213,8 @@ class GrowthScorer:
         if w is None:
             return
         if self.acc is None:
+            if self._window:
+                self.zs0 = self._window.points(alpha, beta)
             self.acc = ShiftedGalerkin(self.zs, w.shape[0], dtype=PT2_ACC_DTYPE)
         self._alphas.append(np.array(alpha, dtype=complex))
         self._queue.append((w, self._alphas[-1], self._beta_prev))
@@ -254,8 +289,7 @@ class GrowthScorer:
         if self._seen >= self.drop_blocks:
             self.dropped = True
             if not self._live.all():
-                self.acc.keep(self._live)
-                self.kept = self.kept[self._live]
+                self._keep(self._live)
 
     def quiet(self, retained=None):
         """Whether the growth is over (replicated): the blocks since the last activity (an admission from a frontier
@@ -267,10 +301,21 @@ class GrowthScorer:
         last = max(self.last_active or 0, self.last_rise or 0)
         return self.blocks - last >= max(PT2_QUIET_BLOCKS, last)
 
+    def bytes_for(self, n_rows, width):
+        """What scoring takes for ``n_rows`` rows of this rank: the accumulator (before it exists, for a recurrence that
+        starts with blocks of ``width`` columns) and, until a decision has shown it, what a decision needs beside it:
+        its own arrays and the products that wait for it."""
+        first = 0 if self.scored else n_rows * (_DECISION_BYTES_PER_ROW + 16 * width * (self.every - 1))
+        return self._accumulator_bytes(n_rows, width) + first
+
+    def _accumulator_bytes(self, n_rows, width=0):
+        columns = 2 * width if self.acc is None else self.acc.columns
+        return n_rows * self.kept.size * columns * np.dtype(PT2_ACC_DTYPE).itemsize
+
     @property
-    def nbytes(self):
-        """What the accumulator holds on this rank."""
-        return 0 if self.acc is None else self.acc.nbytes
+    def held_bytes(self):
+        """What the accumulator holds on this rank: the rows in use."""
+        return 0 if self.acc is None else self._accumulator_bytes(self.acc.n_rows)
 
     def release(self):
         """Drop the accumulator, the stash, the queue and the coefficient lists (GBs on a large unit); the counters

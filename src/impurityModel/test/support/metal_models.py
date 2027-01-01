@@ -25,8 +25,9 @@ from pathlib import Path
 
 import numpy as np
 
-from impurityModel.ed.h0_format import RY_TO_EV, write_h0_file
+from impurityModel.ed.h0_format import RY_TO_EV
 from impurityModel.test.support.aim_fixtures import semicircle_star
+from impurityModel.test.support.h0_writer import write_h0_file
 
 #: The TOML input :func:`write_metal` fills in; ``{{ }}`` is a literal brace pair for ``str.format``.
 TOML_TEMPLATE = """\

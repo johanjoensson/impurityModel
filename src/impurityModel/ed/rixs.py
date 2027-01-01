@@ -15,22 +15,25 @@ layer; :mod:`spectra` re-exports the two public drivers so the spectra technique
 """
 
 import sys
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from math import ceil
+from typing import Any
 
 import numpy as np
 from mpi4py import MPI
 
 import impurityModel.ed.greens_function as gf
-from impurityModel.ed import config, gf_shift_recycling, gf_solvers
-from impurityModel.ed.average import ThermalEnsemble
+from impurityModel.ed import config, gf_solvers
 from impurityModel.ed.basis_restrictions import (
     build_excited_restrictions,
     floor_weighted_restrictions,
     intersect_sector_window,
 )
+from impurityModel.ed.gf_convergence import _gf_eval_meshes
 from impurityModel.ed.gf_solvers import _freeze_bicgstab_support, solve_shifted_block
-from impurityModel.ed.ManyBodyUtils import ManyBodyState
-from impurityModel.ed.ManyBodyUtils import applyOp as applyOp_test
+from impurityModel.ed.ManyBodyUtils import ManyBodyState, OccupationWindow, applyOp
+from impurityModel.ed.mpi_root import collective_finally
 from impurityModel.ed.rational_sampling import barycentric_eval, greedy_next_samples, set_valued_aaa
 from impurityModel.ed.symmetries import (
     conserved_subset_charges,
@@ -38,6 +41,8 @@ from impurityModel.ed.symmetries import (
     transition_sector_restrictions,
     widen_weighted_restrictions,
 )
+from impurityModel.ed.thermal_states import ThermalStates
+from impurityModel.ed.utils import V_SUMMARY, Reporter
 
 
 def _rixs_win_chunk(n_eigen: int, n_win: int, comm_size: int) -> int:
@@ -112,6 +117,7 @@ def _rixs_map_adaptive(map_fn, wIns, comm, tol, verbose):
     each adaptive solve pays more bicgstab iterations than a dense-sweep point; the
     win is the ~5-10x reduction in the number of solves.
     """
+    say = Reporter.on(comm, verbose)
     wIns = np.asarray(wIns)
     n = len(wIns)
     root = comm is None or comm.rank == 0
@@ -196,12 +202,12 @@ def _rixs_map_adaptive(map_fn, wIns, comm, tol, verbose):
         recon = barycentric_eval(wIns[np.asarray(unsolved)], x_solved[support], weights, F_full[support])
         for k, idx in enumerate(unsolved):
             gs[:, :, idx, :] = recon[k].reshape(n_i, n_o, n_l)
-    if verbose:
-        print(
+    if say.enabled(V_SUMMARY):
+        say(
             f"Adaptive RIXS wIn sampling: solved {len(solved)}/{n} points in {n_rounds} rounds "
             f"({len(last_fit[0]) if unsolved else 0} support points; tol {tol:g})."
         )
-        print(f"  solved wIn: {np.array2string(np.sort(wIns[np.asarray(solved)]), precision=4, max_line_width=100)}")
+        say(f"  solved wIn: {np.array2string(np.sort(wIns[np.asarray(solved)]), precision=4, max_line_width=100)}")
     return gs
 
 
@@ -249,26 +255,26 @@ def _report_rixs_solver_stats(stats, comm, verbose):
     r1_total = counts["r1_spectral"] + counts["r1_recycled"] + counts["r1_bicgstab"]
     r2_total = counts["r2_cache"] + counts["r2_lanczos"]
     n_unconverged = counts["r1_unconverged"] + counts["r2_unconverged"]
-    if verbose:
-        print(
+    say = Reporter(verbose)
+    if say.enabled(V_SUMMARY):
+        say(
             f"RIXS solver summary: R1 {r1_total} solves "
             f"({counts['r1_spectral']} spectral / {counts['r1_recycled']} recycled / "
             f"{counts['r1_bicgstab']} bicgstab ({counts['r1_frozen']} on a frozen P H P, "
             f"{counts['r1_frozen_fallbacks']} back to sparse) / {counts['r1_gmres']} gmres / "
             f"{counts['r1_unconverged']} unconverged); "
             f"R2 {r2_total} evals ({counts['r2_cache']} cache / {counts['r2_lanczos']} lanczos, "
-            f"{counts['r2_unconverged']} unconverged, worst d_g {worst_d_g:.2e})",
-            flush=True,
+            f"{counts['r2_unconverged']} unconverged, worst d_g {worst_d_g:.2e})"
         )
     elif n_unconverged > 0:
-        warning = (
-            f"WARNING: RIXS solver: {n_unconverged} of {r1_total + r2_total} solves did not "
+        text = (
+            f"RIXS solver: {n_unconverged} of {r1_total + r2_total} solves did not "
             f"reach the convergence tolerance (worst d_g {worst_d_g:.2e}); rerun with -v for "
             "the per-tier breakdown."
         )
         # stderr too: under the RSPt interface rank 0's stdout goes to a per-cluster file nobody reads when a job dies.
-        print(warning, flush=True)
-        print(warning, file=sys.__stderr__ or sys.stderr, flush=True)
+        say.warn(text)
+        print(f"WARNING: {text}", file=sys.__stderr__ or sys.stderr, flush=True)
 
 
 class _R1SolverChain:
@@ -291,7 +297,7 @@ class _R1SolverChain:
     it serves a point, so :func:`_report_rixs_solver_stats` can summarize the whole run.
     """
 
-    def __init__(self, r1_cache, eigenstate, counters=None, freeze=False, recycle_max_bytes=None):
+    def __init__(self, r1_cache, eigenstate, counters=None, freeze=False):
         self.r1_cache = r1_cache
         # the support freeze for the bicgstab tier: psi1_all is the same for every wIn of the chunk, so
         # once a solve admits nothing beyond its starting support the remaining points solve on the
@@ -300,9 +306,6 @@ class _R1SolverChain:
         self._frozen = None
         self.eigenstate = eigenstate  # for the unconverged-fallback warning message only
         self.counters = counters
-        # Per-rank byte cap of the recycled Krylov store, computed once by the caller on the PARENT communicator
-        # (this chain runs on a colour, which undercounts the ranks per node); ``None`` probes on the basis comm.
-        self._recycle_max_bytes = recycle_max_bytes
         self._recycled = None  # in-chunk wIn index -> shift-recycled solution
         self._recycle_declined = r1_cache is None
         # Largest intermediate-resolvent support this chain ran on, and whether any solve's
@@ -353,7 +356,6 @@ class _R1SolverChain:
                     atol=_RIXS_R1_ATOL,
                     verbose=verbose,
                     cap_info=recycle_cap_info,
-                    max_bytes=self._recycle_max_bytes,
                 )
                 if sols is not None:
                     # One recurrence serves every remaining shift of the chunk, so its support
@@ -412,9 +414,6 @@ class _R1SolverChain:
         psi2_all[:] = redistributed[n1:]
         rebuild_size = tmp_basis.size
         A_op = z - hOp
-        # `z - hOp` is a fresh operator without the weighted mask hOp carries (block_bicgstab sets only the
-        # occupation restrictions from the basis): install it, or the solve admits rows outside the window.
-        A_op.set_weighted_restrictions(tmp_basis.weighted_restrictions)
         # Warm-started resolvent solved as one block over all in-components, sharing a
         # single Krylov space / iteration (block_bicgstab deflates a rank-deficient block).
         # atol is relative to ||psi1_all|| (see _RIXS_R1_ATOL); the extra iterations are
@@ -455,23 +454,54 @@ class _R1SolverChain:
         return psi2_all
 
     def _warn_unconverged(self, info, win, comm):
-        if not info["converged"] and (comm is None or comm.rank == 0):
-            print(
-                f"warning: RIXS intermediate resolvent at wIn = {win:.6g} (eigenstate {self.eigenstate}) "
+        if not info["converged"]:
+            Reporter.on(comm).warn(
+                f"RIXS intermediate resolvent at wIn = {win:.6g} (eigenstate {self.eigenstate}) "
                 f"stopped unconverged at relative residual "
-                f"{info.get('rel_residual', float('nan')):.2e} (after GMRES escalation).",
-                flush=True,
+                f"{info.get('rel_residual', float('nan')):.2e} (after GMRES escalation)."
             )
+
+
+def _final_state_green(states, seeds, green_basis, w_loss, e_state, delta, solver_stats):
+    """``(G, support)``: the resolvent matrix ``<s_i| (w_loss + i delta + e_state - H)^-1 |s_j>`` over the final states
+    ``seeds``, and how many determinants its recurrence ran on.
+
+    Solved by the Green's-function engine every spectrum uses, grown by the second-order rule over ``w_loss``
+    (``states.gf_pt2_tol``). ``green_basis`` lends its communicator, restrictions and memory
+    limit; its determinants are replaced by the seeds'. Counts go to ``solver_stats``: this runs once per eigenstate,
+    incoming energy and operator, so the engine itself stays silent. **Collective** on ``green_basis.comm``.
+    """
+    # Summed over the ranks before their keys enter the basis (routing is by owner, not by membership): a row whose
+    # per-rank partials cancel is dropped, as a serial apply drops it.
+    seeds = green_basis.redistribute_psis(*seeds)
+    green_basis.clear()
+    for seed in seeds:
+        green_basis.add_states(seed.keys())
+    alphas, betas, r, report = gf.block_Green(
+        states.hOp,
+        seeds,
+        green_basis,
+        delta,
+        slaterWeightMin=states.slater_weight_min,
+        verbose=0,
+        warn=False,
+        eval_meshes=_gf_eval_meshes(None, w_loss, 0, delta, [e_state]),
+        pt2_tol=states.gf_pt2_tol,
+    )
+    solver_stats["r2_lanczos"] += 1
+    if not report.converged:
+        solver_stats["r2_unconverged"] += 1
+    if report.d_g is not None:
+        solver_stats["r2_worst_d_g"] = max(solver_stats["r2_worst_d_g"], report.d_g)
+    return gf.calc_G(alphas, betas, r, w_loss, e_state, delta), report.retained_size
 
 
 def _n_live_sector_caches(psis):
     """How many :class:`greens_function.SectorResolventCache` objects are alive at once.
 
-    One R1 cache per thermal eigenstate (``calc_map_cartesian``'s ``r1_caches``, keyed by
-    eigenstate and never evicted) plus the single R2 cache. It is the *size bound* that needs
-    this: each retained cache holds an ``(N, N)`` complex eigenvector matrix, and
-    :func:`gf_shift_recycling._sector_dense_max` derived that bound as if one cache existed --
-    under-counting the live set by exactly this factor (``doc/plans/dc_smo_memory.md``, round 9).
+    One R1 cache per thermal eigenstate (:func:`calc_tensor_map`'s ``r1_caches``, keyed by
+    eigenstate and never evicted) plus the single R2 cache. :func:`gf_shift_recycling._sector_dense_max`
+    bounds the size of one cache by it: each retained cache holds an ``(N, N)`` complex eigenvector matrix.
 
     One definition, used by both the owner and the per-eigenstate call site, so the two cannot
     disagree about how much memory the run is committed to.
@@ -491,11 +521,6 @@ def _chain_support(chain):
     return None if chain.support_untracked else chain.max_support
 
 
-def _new_basis_acc():
-    """Caller-owned accumulator for :func:`_rixs_map_flat`'s per-unit basis maxima."""
-    return {"intermediate": {}, "final": {}}
-
-
 def _report_rixs_unit_basis(label, basis_acc):
     """Print a completed RIXS map's per-unit basis maxima, one report per construction.
 
@@ -513,30 +538,41 @@ def _report_rixs_unit_basis(label, basis_acc):
         gf._report_max_unit_basis(heading, [(names[e].ljust(width), *acc[e]) for e in sorted(acc)])
 
 
-def _rixs_map_flat(
-    hOp,
-    in_ops,
-    psis,
-    Es,
-    tau,
-    wIns,
-    wLoss,
-    delta1,
-    delta2,
-    basis,
-    verbose,
-    slaterWeightMin,
-    n_i,
-    n_o,
-    eval_out,
-    r1_caches=None,
-    solver_stats=None,
-    basis_acc=None,
-    *,
-    l_core,
-    l_valence,
-    occ_cutoff=None,
-):
+@dataclass
+class _RixsSweep:
+    """What :func:`_rixs_map_flat` calculates, whatever the incoming energies: one RIXS map of ``states``.
+
+    ``in_ops`` excite the core shell ``l_core`` into the shell ``l_valence``; ``delta1`` broadens the intermediate
+    states.
+    ``eval_out(green_basis, psi2_all, E_e) -> (values, support)`` evaluates the out-transition Green's functions
+    (per-pair diagonal or full tensor contraction), ``values`` of ``shape = (n_i, n_o, number of energy losses)``.
+    ``r1_caches``, ``stats`` and the largest bases are kept over repeated calls (the rounds of the adaptive sampler).
+    """
+
+    states: ThermalStates
+    in_ops: list
+    delta1: float
+    eval_out: Callable
+    shape: tuple
+    l_core: Any
+    l_valence: Any
+    r1_caches: dict | None = None
+    stats: dict = field(default_factory=_new_rixs_solver_stats)
+    #: The largest basis each eigenstate's units ran on. The intermediate (core-excited) resolvent and the final states
+    #: are different constructions and get separate reports; collapsing them would invite comparing them.
+    max_intermediate: dict = field(default_factory=dict)
+    max_final: dict = field(default_factory=dict)
+
+    def report(self, label, done):
+        """Print the solver counts and, where the map is (``done``), the bases. Collective."""
+        _report_rixs_solver_stats(self.stats, self.states.comm, self.states.verbose)
+        if done:
+            _report_rixs_unit_basis(
+                f"{label}, core l={self.l_core}", {"intermediate": self.max_intermediate, "final": self.max_final}
+            )
+
+
+def _rixs_map_flat(sweep, wIns):
     r"""Shared flat-unit RIXS driver behind :func:`calc_map` and :func:`calc_tensor_map`.
 
     Work units = (eigenstate x contiguous wIn-chunk), distributed in ONE weighted split through
@@ -546,12 +582,9 @@ def _rixs_map_flat(
     before the split, so every rank holds the identical unit list.
 
     Each unit's kernel walks its wIn chunk in order: warm-started :func:`impurityModel.ed.BiCGSTAB.block_bicgstab`
-    for the intermediate resolvent (R1 sector confinement, R2 in-component block), then
-    ``eval_out(green_basis, psi2_all, E_e) -> (n_i, n_o, len(wLoss))`` evaluates the
-    out-transition Green's functions (per-pair diagonal or full tensor contraction).
+    for the intermediate resolvent (R1 sector confinement, R2 in-component block), then ``sweep.eval_out``.
 
-    ``r1_caches`` (dict, eigenstate index -> :class:`greens_function.SectorResolventCache`,
-    owned by the caller so it survives repeated invocations, e.g. adaptive-sampling rounds)
+    ``sweep.r1_caches`` (dict, eigenstate index -> :class:`greens_function.SectorResolventCache`)
     solves the intermediate resolvent spectrally on cacheable sectors -- exact and immune to
     the near-pole BiCGSTAB stagnation that silently poisoned solved columns (measured: a
     cold-started solve at the NiO L3 window edge returned relative residual 7.2 while
@@ -560,47 +593,35 @@ def _rixs_map_flat(
     per chunk serves every remaining wIn shift (the right-hand side is wIn-independent).
     Should that decline too (memory bound), the per-point ``block_bicgstab`` fallback runs,
     restarted while progressing and escalated to ``block_gmres`` when stagnated -- every tier
-    targets the same ``_RIXS_R1_ATOL``.
-
-    ``solver_stats`` (one of the caller's :func:`_new_rixs_solver_stats` dicts, likewise
-    owned across repeated invocations) accumulates rank-local per-tier solve counts as the
-    kernel runs; the caller reports it via :func:`_report_rixs_solver_stats` once the whole
-    map (every adaptive round, if any) is done.
+    targets the same ``_RIXS_R1_ATOL``. The kernel counts each tier's solves in ``sweep.stats``.
 
     Returns ``gs[i, o, wIn, wLoss] / Z`` (thermally averaged) on global rank 0 and in the
     serial path; ``None`` on other ranks.
     """
+    states, in_ops, l_core, l_valence = sweep.states, sweep.in_ops, sweep.l_core, sweep.l_valence
+    basis, comm, hOp, psis = states.basis, states.comm, states.hOp, states.psis
     excited_restrictions = build_excited_restrictions(
         basis,
         hOp,
         psis,
-        Es,
+        states.es,
         # Core-excited intermediate state: one hole in the core shell, and the valence shell
         # may take that electron or give one to the bath. Keyed by the shells the caller
         # named, never by the literal 1 and 2 of an L-edge model.
         imp_change={l_core: (1, 0), l_valence: (1, 1)},
         val_change={l_core: (0, 0), l_valence: (1, 0)},
         con_change={l_core: (0, 0), l_valence: (0, 1)},
-        slater_weight_min=slaterWeightMin,
-        # The caller's filled/empty bath classification cutoff (the spectra techniques pass the
-        # model's occ_cutoff, the one every other GF window uses); None keeps the builder's
-        # default. RIXS used to always take that default, 1e-6 against 1e-12 elsewhere, so its
-        # windows classified the same bath differently (review ledger C8).
-        **({} if occ_cutoff is None else {"cutoff": occ_cutoff}),
+        slater_weight_min=states.slater_weight_min,
+        cutoff=states.occ_cutoff,
     )
     # Weighted restrictions (e.g. the excitation bounds) for the core-excited / final bases:
     # widen the ground-state bounds by one orbital weight so a single transition operator stays
     # in-bounds, mirroring greens_function._build_excited_restrictions. None when the GS basis
-    # carries none (the clones below then get None explicitly: ``clone(weighted_restrictions=None)`` is unrestricted).
+    # carries none (the windows below then have none either).
     excited_weighted_restrictions = widen_weighted_restrictions(floor_weighted_restrictions(basis))
 
-    thermal = ThermalEnsemble(Es, tau)
-    Z = thermal.Z
-    comm = basis.comm
+    thermal = states.ensemble
     n_win = len(wIns)
-    # Collective on the parent communicator, here, before any split: every colour's recycler gets this same
-    # bound instead of probing node-local memory on its own (which differed by rank).
-    recycle_max_bytes = gf_shift_recycling._gf_krylov_recycle_max_bytes(comm)
 
     # Conserved-charge sector of the core-excited intermediate state: confines the resolvent solve
     # (R1). Computed per eigenstate on the full communicator (collective, lock-step) before the
@@ -608,7 +629,7 @@ def _rixs_map_flat(
     # leads to the same sector -- the components share one intermediate basis per unit, so a
     # sector read off in_ops[0] alone would prune the others' seeds (review ledger C7).
     charges = conserved_subset_charges(hOp, n_orb=basis.num_spin_orbitals)
-    psi1_per_e = [[applyOp_test(tin, psi_e) for tin in in_ops] for psi_e in psis]
+    psi1_per_e = [[applyOp(tin, psi_e) for tin in in_ops] for psi_e in psis]
     tmp_restrictions_per_e = []
     for psi_e in psis:
         tmp = excited_restrictions
@@ -625,10 +646,10 @@ def _rixs_map_flat(
     # Flat work units. Unit seeds are the eigenstate's in-component excitations (duplicated
     # across its wIn chunks -- core-excited seeds are small); the unit weight is the shared
     # cost model scaled by the chunk's wIn count (resolvent cost is linear in wIn points).
-    chunk_size = _rixs_win_chunk(len(Es), n_win, 1 if comm is None else comm.size)
+    chunk_size = _rixs_win_chunk(len(psis), n_win, 1 if comm is None else comm.size)
     unit_infos = []  # (eigenstate index, contiguous wIn indices) per unit
     unit_seeds = []
-    for e in range(len(Es)):
+    for e in range(len(psis)):
         for start in range(0, n_win, chunk_size):
             unit_infos.append((e, list(range(start, min(start + chunk_size, n_win)))))
             unit_seeds.append(psi1_per_e[e])
@@ -645,7 +666,7 @@ def _rixs_map_flat(
 
     def kernel(split_basis, u, seeds):
         e, w_chunk = unit_infos[u]
-        E_e = Es[e]
+        E_e = states.es[e]
         thermal_weight = thermal.weights[e]
         sub_comm = split_basis.comm
         # green_basis hosts the out-transition block-Green solves and accumulates states over
@@ -654,9 +675,8 @@ def _rixs_map_flat(
         if green_basis is None:
             green_basis = split_basis.clone(
                 initial_basis=[],
-                restrictions=excited_restrictions,
-                weighted_restrictions=excited_weighted_restrictions,
-                verbose=False,
+                window=OccupationWindow(excited_restrictions, excited_weighted_restrictions),
+                verbose=0,
                 comm=sub_comm.Clone() if sub_comm is not None else None,
             )
             green_basis_cache[id(split_basis)] = green_basis
@@ -664,35 +684,35 @@ def _rixs_map_flat(
             green_basis.clear()
         tmp_basis = split_basis.clone(
             initial_basis=[],
-            restrictions=tmp_restrictions_per_e[e],
-            weighted_restrictions=excited_weighted_restrictions,
-            verbose=False,
+            window=OccupationWindow(tmp_restrictions_per_e[e], excited_weighted_restrictions),
+            verbose=0,
             comm=sub_comm.Clone() if sub_comm is not None else None,
         )
-        try:
+        # The clone is freed with the unit, on an error every rank of the color shares too (review ledger M4).
+        # green_basis's clone outlives the unit (per-color cache) and is freed after run_units_distributed.
+        with collective_finally(sub_comm, tmp_basis.free_comm):
             psi1_all = list(seeds)
             # width=1: this cold-start placeholder can reach redistribute_psis/from_states
             # alongside genuinely-populated psi1_all (see _R1SolverChain.solve's fallback
             # tier), so it must not be the width-0 polymorphic zero.
             psi2_all = [ManyBodyState(width=1) for _ in in_ops]
             r1_cache = (
-                r1_caches.setdefault(e, gf.SectorResolventCache(n_live_caches=_n_live_sector_caches(psis)))
-                if r1_caches is not None
+                sweep.r1_caches.setdefault(e, gf.SectorResolventCache(n_live_caches=_n_live_sector_caches(psis)))
+                if sweep.r1_caches is not None
                 else None
             )
             # Every rank of a color runs this unit and increments the counters; they are SUM-reduced
             # over the whole communicator at the end, so only one rank per color may keep them, or
             # each solve counts ranks-per-color times (review ledger M5). Non-root ranks roll back
             # at the end of the unit.
-            stats_before = dict(solver_stats) if sub_comm is not None and sub_comm.rank != 0 else None
+            stats_before = dict(sweep.stats) if sub_comm is not None and sub_comm.rank != 0 else None
             chain = _R1SolverChain(
                 r1_cache,
                 eigenstate=e,
-                counters=solver_stats,
+                counters=sweep.stats,
                 freeze=gf_solvers._BICGSTAB_CLOSURE_FREEZE,
-                recycle_max_bytes=recycle_max_bytes,
             )
-            out = np.zeros((len(w_chunk), n_i, n_o, len(wLoss)), dtype=complex)
+            out = np.zeros((len(w_chunk), *sweep.shape), dtype=complex)
             wins = wIns[w_chunk]
             # `eval_out` reports the final-state basis it actually ran on rather than leaving the
             # caller to read `green_basis.size`: the tensor variant's out-resolvent cache serves a
@@ -701,63 +721,45 @@ def _rixs_map_flat(
             # the intermediate resolvent's recycler tier.
             final_support, final_untracked = None, False
             for k, win in enumerate(wins):
-                # Masks are sticky on the shared operator and cannot be read back, so each stage states the one it
-                # needs (as gf_engine does per unit): the intermediate resolvent's tiers (spectral, recycled and
-                # BiCGSTAB) apply `hOp` itself, then the out-resolvent runs on green_basis's window.
-                hOp.set_restrictions(tmp_basis.restrictions)
-                hOp.set_weighted_restrictions(tmp_basis.weighted_restrictions)
                 psi2 = chain.solve(
-                    tmp_basis, hOp, psi1_all, psi2_all, k, win, wins[k:], delta1, E_e, slaterWeightMin, verbose
+                    tmp_basis,
+                    hOp,
+                    psi1_all,
+                    psi2_all,
+                    k,
+                    win,
+                    wins[k:],
+                    sweep.delta1,
+                    E_e,
+                    states.slater_weight_min,
+                    states.verbose,
                 )
-                hOp.set_restrictions(green_basis.restrictions)
-                hOp.set_weighted_restrictions(green_basis.weighted_restrictions)
-                value, support = eval_out(green_basis, psi2, E_e)
+                value, support = sweep.eval_out(green_basis, psi2, E_e)
                 out[k] = value * thermal_weight
                 if support is None:
                     final_untracked = True
                 elif final_support is None or support > final_support:
                     final_support = int(support)
-        finally:
-            # Free the per-unit cloned sub-communicator collectively -- every rank of this color
-            # runs the same unit list in the same order -- on the error path too (review ledger
-            # M4). green_basis's clone outlives the unit (per-color cache) and is freed after
-            # run_units_distributed.
-            if sub_comm is not None:
-                tmp_basis.free_comm()
         if stats_before is not None:
-            solver_stats.clear()
-            solver_stats.update(stats_before)
-        # green_basis is cleared at the top of the NEXT unit on this colour, so its size is
-        # read here, while it still holds this unit's accumulated final-state support. Both
-        # eval_out variants either grow it through add_states + the array block_Green (which
-        # cannot leave its basis) or expand it to the sector closure, so it is measured, not
-        # inferred.
+            sweep.stats.clear()
+            sweep.stats.update(stats_before)
         return out, (_chain_support(chain), None if final_untracked else final_support)
 
     # Accumulate each unit's contribution into the preallocated output as it arrives, so
     # rank 0 never holds all unit results plus the assembled tensor simultaneously.
-    gs = np.zeros((n_i, n_win, n_o, len(wLoss)), dtype=complex)
-
-    # Largest basis each eigenstate's units ran on. RIXS units are (eigenstate, wIn chunk), so
-    # -- as elsewhere -- the sub-units of one eigenstate collapse into a single reported row.
-    # The intermediate (core-excited) resolvent and the final-state basis are different
-    # constructions and get separate reports; collapsing them would invite comparing them.
-    # `basis_acc` is owned by the caller and merged into across every call: the adaptive wIn
-    # sampler runs this driver once per refinement pass, and the report belongs to the finished
-    # map, not to each pass.
-    max_intermediate = {} if basis_acc is None else basis_acc["intermediate"]
-    max_final = {} if basis_acc is None else basis_acc["final"]
+    n_i, n_o, n_loss = sweep.shape
+    gs = np.zeros((n_i, n_win, n_o, n_loss), dtype=complex)
 
     def accumulate(u, res):
         e, w_chunk = unit_infos[u]
         out, (intermediate, final) = res
         for k, w_global in enumerate(w_chunk):
             gs[:, w_global, :, :] += out[k]
-        gf._merge_unit_basis(max_intermediate, e, intermediate, False)
-        gf._merge_unit_basis(max_final, e, final, False)
+        gf._merge_unit_basis(sweep.max_intermediate, e, intermediate, False)
+        gf._merge_unit_basis(sweep.max_final, e, final, False)
 
     got = gf.run_units_distributed(
-        basis, unit_seeds, unit_weights, kernel, verbose=verbose, reduce_fn=accumulate, hOp=hOp
+        basis, unit_seeds, unit_weights, kernel, verbose=states.verbose, reduce_fn=accumulate, hOp=hOp
     )
     # Collective on each color's clone: every rank of a color created (at most) one cached
     # green_basis and reaches this point after its unit loop.
@@ -767,28 +769,10 @@ def _rixs_map_flat(
     green_basis_cache.clear()
     if got is None:  # non-root rank of a distributed run
         return None
-    return np.transpose(gs, (0, 2, 1, 3)).copy() / Z
+    return np.transpose(gs, (0, 2, 1, 3)).copy() / thermal.Z
 
 
-def calc_map(
-    hOp,
-    tOpsIn,
-    tOpsOut,
-    psis,
-    Es,
-    tau,
-    wIns,
-    wLoss,
-    delta1,
-    delta2,
-    basis,
-    verbose,
-    slaterWeightMin,
-    *,
-    l_core,
-    l_valence,
-    occ_cutoff=None,
-):
+def calc_map(states, tOpsIn, tOpsOut, wIns, wLoss, delta1, delta2, *, l_core, l_valence):
     r"""
     Return RIXS Green's function for states.
 
@@ -804,7 +788,7 @@ def calc_map(
       solved as one block (:func:`impurityModel.ed.BiCGSTAB.block_bicgstab`), sharing a single Krylov space /
       iteration; the block solver deflates a rank-deficient in-component right-hand side.
     * **Out-component block Green (R3):** for a fixed in-operator all out-operators are run
-      through a single block-Lanczos (:func:`gf_solvers.block_Green`); the diagonal
+      through a single block-Lanczos (:func:`gf_recurrence.block_Green`); the diagonal
       ``(j, j)`` of the resulting block reproduces the per-out-operator Green's function.
 
     (A full polarization tensor with arbitrary in/out polarizations would require the rank-4
@@ -840,16 +824,12 @@ def calc_map(
 
     Parameters
     ----------
-    hOp : ManyBodyOperator
-        The Hamiltonian.
+    states : ThermalStates
+        The eigenstates, their Hamiltonian and the accuracy.
     tOpsIn : list of ManyBodyOperator
         Transition operators describing the core-hole excitation.
     tOpsOut : list of ManyBodyOperator
         Transition operators describing the filling of the core-hole.
-    psis : list of ManyBodyState
-        Thermal eigenstates.
-    Es : list of float
-        Total energies of the eigenstates.
     wIns : ndarray
         Real axis energy mesh for the incoming photon energy.
     wLoss : ndarray
@@ -858,10 +838,8 @@ def calc_map(
         Deviation from the real axis for the intermediate (core-excited) resolvent.
     delta2 : float
         Deviation from the real axis for the final (energy-loss) resolvent.
-    basis : Basis
-        The basis container (carries the communicator).
-    slaterWeightMin : float
-        Restrict the number of product states by looking at ``|amplitudes|^2``.
+    l_core, l_valence
+        The shells (groups of the impurity) an electron is excited from and to.
 
     Returns
     -------
@@ -869,96 +847,39 @@ def calc_map(
         ``gs[in, out, wIn, wLoss]`` (thermally averaged) on global rank 0 and in the serial
         path; ``None`` on other ranks.
     """
-    config.assert_uniform(basis.comm)  # collective: a rank-divergent env knob is an error, not a deadlock
-    n_in = len(tOpsIn)
-    n_out = len(tOpsOut)
-    solver_stats = _new_rixs_solver_stats()
+    config.assert_uniform(states.comm)  # collective: a rank-divergent env knob is an error, not a deadlock
+    shape = len(tOpsIn), len(tOpsOut), len(wLoss)
 
     def eval_out(green_basis, psi2_all, E_e):
-        out = np.zeros((n_in, n_out, len(wLoss)), dtype=complex)
-        for i in range(n_in):
-            # R3: build the final states for every out-component and run one block-Green over
-            # them; the diagonal (out-component j vs itself) reproduces the per-operator result.
-            # Summed over the ranks before their keys enter the basis (routing is by owner, not by
-            # membership): a row whose per-rank partials cancel is dropped, as a serial apply drops it.
-            psi3_all = green_basis.redistribute_psis(*[applyOp_test(tout, psi2_all[i]) for tout in tOpsOut])
-            for psi3 in psi3_all:
-                green_basis.add_states(psi3.keys())
-            r2_info = {}
-            # verbose=False regardless of the caller's own verbose flag: this runs once per
-            # (eigenstate, wIn, in-component) -- hundreds of times on a real map -- and its
-            # non-convergence warning is exactly what produced 309 near-identical lines on
-            # the NiO L3 validation run. solver_stats aggregates the same information once.
-            alphas, betas, r = gf.block_Green(
-                hOp,
-                psi3_all,
-                green_basis,
-                delta2,
-                False,
-                slaterWeightMin=slaterWeightMin,
-                verbose=False,
-                info=r2_info,
-            )
-            solver_stats["r2_lanczos"] += 1
-            if not r2_info.get("converged", True):
-                solver_stats["r2_unconverged"] += 1
-            if r2_info.get("d_g") is not None:
-                solver_stats["r2_worst_d_g"] = max(solver_stats["r2_worst_d_g"], r2_info["d_g"])
-            g_tensor = gf.calc_G(alphas, betas, r, wLoss, E_e, delta2)
-            for j in range(n_out):
-                out[i, j, :] = g_tensor[:, j, j]
-        # add_states above plus the array `block_Green` (which expands its basis and cannot
-        # leave it) make green_basis this solve's real support.
-        return out, int(green_basis.size)
+        out = np.zeros(shape, dtype=complex)
+        support = 0
+        for i, psi2 in enumerate(psi2_all):
+            # R3: the final states of every out-component in one block; the diagonal (out-component j vs itself)
+            # is the per-operator result.
+            seeds = [applyOp(tout, psi2) for tout in tOpsOut]
+            g, size = _final_state_green(states, seeds, green_basis, wLoss, E_e, delta2, sweep.stats)
+            support = max(support, size)
+            out[i] = np.einsum("wjj->jw", g)
+        return out, support
 
-    basis_acc = _new_basis_acc()
-    gs = _rixs_map_flat(
-        hOp,
-        tOpsIn,
-        psis,
-        Es,
-        tau,
-        wIns,
-        wLoss,
-        delta1,
-        delta2,
-        basis,
-        verbose,
-        slaterWeightMin,
-        n_i=n_in,
-        n_o=n_out,
-        eval_out=eval_out,
-        solver_stats=solver_stats,
-        basis_acc=basis_acc,
-        l_core=l_core,
-        l_valence=l_valence,
-        occ_cutoff=occ_cutoff,
-    )
-    _report_rixs_solver_stats(solver_stats, basis.comm, verbose)
-    if gs is not None:
-        _report_rixs_unit_basis(f"RIXS, core l={l_core}", basis_acc)
+    sweep = _RixsSweep(states, tOpsIn, delta1, eval_out, shape, l_core, l_valence)
+    gs = _rixs_map_flat(sweep, wIns)
+    sweep.report("RIXS", done=gs is not None)
     return gs
 
 
 def calc_tensor_map(
-    hOp,
+    states,
     in_component_ops,
     out_component_ops,
-    psis,
-    Es,
-    tau,
     wIns,
     wLoss,
     delta1,
     delta2,
-    basis,
-    verbose,
-    slaterWeightMin,
-    adaptive_wIn_tol=None,
     *,
     l_core,
     l_valence,
-    occ_cutoff=None,
+    adaptive_wIn_tol=None,
 ):
     r"""Full rank-4 Kramers-Heisenberg tensor over Cartesian in/out transition components.
 
@@ -978,7 +899,7 @@ def calc_tensor_map(
     :math:`C_{\alpha\alpha'\beta\beta'} = \langle s_{\alpha\beta} | R_2 | s_{\alpha'\beta'}
     \rangle` with the seeds :math:`s_{\alpha\beta} = T^\text{out}_\beta \psi^{(2)}_\alpha`, the
     tensor is exactly the resolvent matrix over the flattened seed block -- one block-Lanczos
-    (:func:`gf_solvers.block_Green`) yields every polarization cross term at once.
+    (:func:`gf_recurrence.block_Green`) yields every polarization cross term at once.
 
     This function computes and returns ``C`` itself (not a polarization contraction), so any
     number of in/out polarization pairs -- including ones chosen after the fact, e.g. for
@@ -992,8 +913,8 @@ def calc_tensor_map(
 
     Parameters
     ----------
-    hOp : ManyBodyOperator
-        The Hamiltonian.
+    states : ThermalStates
+        The eigenstates, their Hamiltonian and the accuracy.
     in_component_ops : list of ManyBodyOperator
         Cartesian in-transition (core-hole excitation) component operators, e.g. the three
         dipole components ``dipole_operators(nBaths, [[1,0,0],[0,1,0],[0,0,1]])``.
@@ -1013,7 +934,7 @@ def calc_tensor_map(
     ndarray
         ``C[in, out, in', out', wIn, wLoss]`` on rank 0, thermally averaged; empty elsewhere.
     """
-    config.assert_uniform(basis.comm)  # collective: a rank-divergent env knob is an error, not a deadlock
+    config.assert_uniform(states.comm)  # collective: a rank-divergent env knob is an error, not a deadlock
     n_in = len(in_component_ops)
     n_out = len(out_component_ops)
     n_pairs = n_in * n_out
@@ -1028,44 +949,24 @@ def calc_tensor_map(
     # cheaper option. What has to know about the count is the *size bound*: each retained cache
     # holds an (N, N) complex eigenvector matrix, so deriving that bound as if one cache existed
     # under-counts the live set by `len(psis) + 1` (round 9).
-    r1_caches = {}
-    r2_cache = gf.SectorResolventCache(n_live_caches=_n_live_sector_caches(psis))
-    solver_stats = _new_rixs_solver_stats()
+    r2_cache = gf.SectorResolventCache(n_live_caches=_n_live_sector_caches(states.psis))
 
     def eval_out(green_basis, psi2_all, E_e):
         # Flattened out-seed block s_{a,b} = Tout_b psi2_a; index kf = a * n_out + b. One
         # block-Green over all seeds gives the full resolvent matrix (every cross term).
-        seeds = [applyOp_test(out_component_ops[b], psi2_all[a]) for a in range(n_in) for b in range(n_out)]
+        seeds = [applyOp(out_component_ops[b], psi2_all[a]) for a in range(n_in) for b in range(n_out)]
         g_flat = r2_cache.try_eval(
-            green_basis, hOp, seeds, wLoss + 1j * delta2 + E_e, slaterWeightMin=slaterWeightMin, verbose=verbose
+            green_basis,
+            states.hOp,
+            seeds,
+            wLoss + 1j * delta2 + E_e,
+            slaterWeightMin=states.slater_weight_min,
+            verbose=states.verbose,
         )
         if g_flat is None:  # distributed or over the dense-size bound: per-seed block-Lanczos
-            # Summed before their keys enter the basis (see calc_map's eval_out).
-            seeds = green_basis.redistribute_psis(*seeds)
-            for s in seeds:
-                green_basis.add_states(s.keys())
-            r2_info = {}
-            # verbose=False regardless of the caller's own verbose flag -- see the matching
-            # comment in calc_map's eval_out: solver_stats aggregates this instead.
-            alphas, betas, r = gf.block_Green(
-                hOp,
-                seeds,
-                green_basis,
-                delta2,
-                False,
-                slaterWeightMin=slaterWeightMin,
-                verbose=False,
-                info=r2_info,
-            )
-            solver_stats["r2_lanczos"] += 1
-            if not r2_info.get("converged", True):
-                solver_stats["r2_unconverged"] += 1
-            if r2_info.get("d_g") is not None:
-                solver_stats["r2_worst_d_g"] = max(solver_stats["r2_worst_d_g"], r2_info["d_g"])
-            g_flat = gf.calc_G(alphas, betas, r, wLoss, E_e, delta2)
-            final_support = int(green_basis.size)
+            g_flat, final_support = _final_state_green(states, seeds, green_basis, wLoss, E_e, delta2, sweep.stats)
         else:
-            solver_stats["r2_cache"] += 1
+            sweep.stats["r2_cache"] += 1
             # Served from the cached sector, which `try_eval` does not regrow green_basis to:
             # the sector's own size is the basis this solve ran on.
             final_support = r2_cache.sector_size
@@ -1075,41 +976,16 @@ def calc_tensor_map(
         C5 = g_flat.reshape(len(wLoss), n_in, n_out, n_in, n_out)
         return np.moveaxis(C5, 0, -1).reshape(n_pairs, n_pairs, len(wLoss)), final_support
 
-    basis_acc = _new_basis_acc()
-
-    def map_fn(wIn_subset):
-        return _rixs_map_flat(
-            hOp,
-            in_component_ops,
-            psis,
-            Es,
-            tau,
-            wIn_subset,
-            wLoss,
-            delta1,
-            delta2,
-            basis,
-            verbose,
-            slaterWeightMin,
-            n_i=n_pairs,
-            n_o=n_pairs,
-            eval_out=eval_out,
-            r1_caches=r1_caches,
-            solver_stats=solver_stats,
-            basis_acc=basis_acc,
-            l_core=l_core,
-            l_valence=l_valence,
-            occ_cutoff=occ_cutoff,
+    sweep = _RixsSweep(
+        states, in_component_ops, delta1, eval_out, (n_pairs, n_pairs, len(wLoss)), l_core, l_valence, r1_caches={}
+    )
+    if adaptive_wIn_tol is not None and len(wIns) >= _RIXS_ADAPTIVE_MIN_GRID:
+        gs = _rixs_map_adaptive(
+            lambda subset: _rixs_map_flat(sweep, subset), wIns, states.comm, adaptive_wIn_tol, states.verbose
         )
-
-    tol = adaptive_wIn_tol
-    if tol is not None and len(wIns) >= _RIXS_ADAPTIVE_MIN_GRID:
-        gs = _rixs_map_adaptive(map_fn, wIns, basis.comm, tol, verbose)
     else:
-        gs = map_fn(np.asarray(wIns))
-    _report_rixs_solver_stats(solver_stats, basis.comm, verbose)
+        gs = _rixs_map_flat(sweep, np.asarray(wIns))
+    sweep.report("RIXS tensor", done=gs is not None)
     if gs is None:  # non-root rank of a distributed run
         return None
-    _report_rixs_unit_basis(f"RIXS tensor, core l={l_core}", basis_acc)
-    n_win = gs.shape[2]
-    return gs.reshape(n_in, n_out, n_in, n_out, n_win, len(wLoss))
+    return gs.reshape(n_in, n_out, n_in, n_out, gs.shape[2], len(wLoss))

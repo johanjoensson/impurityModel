@@ -1,144 +1,29 @@
-r"""Per-unit Green's-function resolvent kernels (block-Lanczos) and the shifted-solve helpers RIXS uses.
+"""The per-frequency solves of RIXS's intermediate states.
 
-This is the *kernel* half of the Green's-function machinery: given one already-built,
-already-seeded unit basis, these functions compute its block Green's function. The
-block-Lanczos recurrence (:func:`block_green_impl` / :func:`block_Green_sparse`, wrapped by
-:func:`block_Green`) serves the whole frequency mesh from one recurrence; :func:`solve_shifted_block`
-solves one shifted system for the RIXS R1 chain. The distribution engine that partitions work into units and calls
-these kernels lives in :mod:`impurityModel.ed.gf_units`; the top-level assembly drivers live
-in :mod:`impurityModel.ed.greens_function`.
+:func:`solve_shifted_block` solves one shifted system ``(z - H) X = Y``: BiCGSTAB, restarted while it makes progress,
+then GMRES. :class:`_FrozenShiftedSystem` does the same on a support that has stopped growing, with its stored matrix.
 """
-
-from typing import Optional
 
 import numpy as np
 from mpi4py import MPI
 
 from impurityModel.ed import basis_transcription, config
 from impurityModel.ed.basis_transcription import (
-    build_dense_matrix,
     build_sparse_matrix,
-    build_state,
-    build_vector,
     iter_local_operator_images,
 )
 from impurityModel.ed.BiCGSTAB import block_bicgstab
-from impurityModel.ed.BlockLanczosCore import apply_and_redistribute, block_lanczos
-from impurityModel.ed.DistributedSparseMatrix import DistributedSparseMatrix
-from impurityModel.ed.gf_convergence import (
-    _gf_monitor_tol,
-    _make_gf_convergence_monitor,
-    full_reort_fits,
-    krylov_exhausted,
-)
 from impurityModel.ed.gf_primitives import (
     FrozenColumnMatvec,
-    _distributed_seed_qr,
-    _sanitize_continued_fraction,
-    _trim_blocks,
     block_to_local_dense,
     boundary_residual,
-    build_qr,
-    calc_G,
     local_dense_to_block,
 )
 from impurityModel.ed.GMRES import block_gmres
 from impurityModel.ed.ManyBodyUtils import ManyBodyState
-from impurityModel.ed.memory_estimate import resident_set_bytes
+from impurityModel.ed.memory_estimate import MATRIX_BATCH_ELEMENT_BYTES, stored_columns_bytes
 from impurityModel.ed.mpi_comm import matvec_column_chunk_width
-from impurityModel.ed.TSQR import DEFLATE_TOL_SEEDS
-
-
-def block_Green(
-    hOp,
-    psi_arr,
-    basis,
-    delta,
-    reort,
-    slaterWeightMin=0,
-    verbose=True,
-    eval_meshes=None,
-    info=None,
-):
-    """
-    Calculate one block of the Greens function. This function builds the many body basis
-    iteratively, reducing memory requirements.
-
-    ``eval_meshes`` is the caller's evaluation mesh per axis (see :func:`_gf_eval_meshes`); ``None``
-    leaves the convergence monitor on its spectral-edge fallback.
-
-    ``info`` (optional dict) is filled with the last :func:`block_green_impl` call's
-    ``{"converged", "d_g", "n_blocks"}`` (diagnostics; e.g. the RIXS R2 solve summary
-    aggregates it across every call). A caller-supplied dict is mutated in place so a
-    unit's cumulative counters keep accumulating across a whole run.
-    """
-
-    n = len(psi_arr)
-
-    # alphas/betas stay padded (k, P, P) here so the cross-expansion elementwise
-    # diff below has matching shapes; they are trimmed to true block widths before
-    # any continued-fraction evaluation and at the final return.
-    alphas, betas, r, last_q, widths = block_green_impl(
-        basis, hOp, basis.redistribute_psis(*psi_arr), delta, reort, slaterWeightMin, verbose, eval_meshes, info
-    )
-    done = False
-    while not done:
-        old_size = basis.size
-        # Reachability probe: repeatedly apply H to the residual block to discover new
-        # determinants. The block shares its support, so the block matvec applies here too.
-        # The truncation_threshold check sits INSIDE the probe loop so the basis can
-        # overshoot the cap by at most one H-application batch (checking only after all
-        # five rounds used to blow past it by the full five-fold fanout). basis.size is
-        # replicated by add_states, so the break is collective-consistent.
-        # `last_q` is already the block `build_state` returned; `list()` on it would
-        # iterate determinant keys, not columns.
-        probe = last_q
-        capped = False
-        for _i in range(5):
-            # Cut on the summed rows, so the discovered set does not depend on the rank count.
-            probe = apply_and_redistribute(hOp, probe, basis, slaterWeightMin, basis.is_distributed)
-            basis.add_states(
-                {state for state in probe.support_keys(0.0) if not basis.contains_local(state)},
-            )
-            if basis.size > basis.truncation_threshold:
-                capped = True
-                break
-        if basis.size == old_size or capped:
-            break
-        if verbose and (basis.comm is None or basis.comm.rank == 0):
-            print(f"    expanded basis contains {basis.size} states")
-        alphas_prev = alphas
-        betas_prev = betas
-        widths_prev = widths
-        alphas, betas, r, last_q, widths = block_green_impl(
-            basis, hOp, basis.redistribute_psis(*psi_arr), delta, reort, slaterWeightMin, verbose, eval_meshes, info
-        )
-
-        if alphas.shape[1:] != alphas_prev.shape[1:]:
-            # The expanded basis changed the block width (a rank-deficient seed block gained a direction, e.g. a
-            # core-hole seed block of which only some components are non-zero in the first basis): the two
-            # recurrences are not comparable, so this pass has not converged yet.
-            done = False
-            continue
-        n_test = min(alphas.shape[0], alphas_prev.shape[0])
-        # relatively large changes in alpha and/or betas means we have not converged
-        if np.any(np.abs(alphas[:n_test] - alphas_prev[:n_test]) > 1e-12) or np.any(
-            np.abs(betas[:n_test] - betas_prev[:n_test]) > 1e-12
-        ):
-            done = False
-            continue
-
-        # alphas seem decently converged, check the Greens function to be sure
-        a_t, b_t = _trim_blocks(alphas, betas, widths)
-        ap_t, bp_t = _trim_blocks(alphas_prev, betas_prev, widths_prev)
-        ws = np.concatenate([np.diagonal(a) for a in a_t])[: n_test * n] if a_t else np.zeros(0, dtype=complex)
-        G_prev = calc_G(ap_t, bp_t, np.identity(n), ws, 0, delta)
-        G = calc_G(a_t, b_t, np.identity(n), ws, 0, delta)
-        done = (
-            np.all(np.diagonal(G.imag, axis1=1, axis2=2) * np.sign(delta) <= 0) and np.max(np.abs(G - G_prev)) < 1e-12
-        )
-    return _trim_blocks(alphas, betas, widths) + (r,)
-
+from impurityModel.ed.utils import V_DETAIL, Reporter
 
 # --- Shifted linear solves (RIXS R1 chain) -------------------------
 # The tunable parameters (atol, iteration bound, restarts, the GMRES fallback's restart
@@ -147,312 +32,29 @@ def block_Green(
 # slicing test once).
 
 
-#: The array Green's-function kernel builds the dense sector matrix below this many
-#: determinants and a CSR operator from here up. Deliberately *not* ``SolverOptions.dense_cutoff``:
-#: that one picks the ground-state eigensolver (dense ``eigh`` vs Lanczos), a different trade --
-#: a dense matvec is cheaper than CSR only for small sectors, while a dense eigensolve pays off
-#: much later. Named here so it is no longer an unexplained literal (review ledger C8).
-_GF_ARRAY_DENSE_MAX = 500
-
-
-def _gf_reort(reort):
-    """Resolve the GF ``reort`` argument to a bool; ``None`` is ``False`` (no reorthogonalization).
-
-    A float (which ``SolverOptions`` used to document as allowed) once reached the kernels
-    untranslated and silently matched no branch (review ledger C8): reject anything but a bool here.
-    """
-    if reort is None:
-        return False
-    if not isinstance(reort, (bool, np.bool_)):
-        raise TypeError(f"reort must be None or a bool, got {reort!r}")
-    return bool(reort)
-
-
 # A restart must shrink the reported residual by at least this factor to earn the next one, so
 # a genuinely stuck point stops early and is reported rather than looping.
 _GF_BICGSTAB_RESTART_PROGRESS = 0.5
 #: Test seam, not a user knob: the per-frequency (BiCGSTAB, RIXS R1) closure freeze is always on. A test turns it
 #: off here (``test/support/gf_switches.py``) to exercise the plain path it replaces.
 _BICGSTAB_CLOSURE_FREEZE = True
-#: Test/measurement seam: the matvec mode of the sparse-kernel GF's recurrence (``gf_recurrence``). ``"auto"``
-#: prices it per unit (``gf_recurrence.choose_matrix_mode``); ``"discovered"``, ``"retained"`` and ``"none"``
-#: force a mode. Measurements: ``doc/plans/gf_relevant_support.md``.
-_MATRIX_MODE = "auto"
 #: Restarts granted to a non-converged BiCGSTAB point (the current iterate warm-starts each) before the GMRES fallback.
 _GF_BICGSTAB_RESTARTS = 10
 #: Restart cycles GMRES gets before the point is reported as unconverged.
 _GF_GMRES_MAX_RESTARTS = 25
 
 
-def block_green_impl(basis, hOp, psi_arr, delta, reort, slaterWeightMin, verbose, eval_meshes=None, info=None):
-    """
-    Internal block Green's function implementation.
-
-    Parameters
-    ----------
-    basis : Basis
-        The many-body basis.
-    hOp : dict
-        Hamiltonian operator.
-    psi_arr : list of ManyBodyState
-        Input state vectors.
-    delta : float or ndarray
-        Imaginary part/mesh info.
-    reort : bool
-        Full reorthogonalization (the GF path passes ``False``).
-    slaterWeightMin : float
-        Slater determinant cutoff weight.
-    verbose : bool
-        Whether to print verbose output.
-    info : dict, optional
-        Filled with ``{"converged", "d_g", "n_blocks"}`` from the convergence monitor
-        (diagnostics/tests; e.g. the RIXS R2 solve summary).
-
-    Returns
-    -------
-    gs_matsubara : ndarray
-        Matsubara Green's function.
-    gs_realaxis : ndarray
-        Real axis Green's function.
-    r : ndarray
-        R matrix from QR.
-    psi_arr : list
-        Resulting states.
-    """
-    n = len(psi_arr)
-
-    dense = len(basis) < _GF_ARRAY_DENSE_MAX
-    if dense:
-        psi_dense = build_vector(basis, psi_arr, slaterWeightMin=0).T
-        psi_dense_local, r = build_qr(psi_dense)
-    else:
-        # 0, not `slaterWeightMin`: this branch has always built its seed block unpruned
-        # (unlike block_Green_sparse/KrylovShiftedResolvent, which prune it) -- preserved
-        # as-is here since this is a mechanical extraction, not a behaviour change.
-        psi_dense_local, r = _distributed_seed_qr(basis, psi_arr, 0)
-
-    if psi_dense_local.shape[1] == 0:
-        # A deflated-to-nothing seed block never runs the Lanczos recurrence at all --
-        # trivially converged (there is no continued fraction to be wrong), and set here
-        # so `info` never leaves this call with a missing key.
-        if info is not None:
-            info["converged"] = True
-            info["d_g"] = float("nan")
-            info["n_blocks"] = 0
-            info["tol"] = _gf_monitor_tol(slaterWeightMin, eval_meshes)
-        # `last_q` must be a block on EVERY return: `block_Green` feeds it straight into
-        # `apply_block`. `psi_arr` here is `redistribute_psis(*psi_arr)`, i.e. a list, so it
-        # needs wrapping -- only the other return was migrated.
-        return (
-            np.zeros((0, n, n), dtype=complex),
-            np.zeros((0, n, n), dtype=complex),
-            r,
-            psi_arr if isinstance(psi_arr, ManyBodyState) else ManyBodyState.from_states(list(psi_arr)),
-            [],
-        )
-
-    # The continued fraction only consumes alphas/betas plus the final residual block
-    # (q_last below), so with reort NONE skip the full Krylov-basis retention. A small sector is reorthogonalized
-    # whatever was asked (GF_FULL_REORT_MAX): it then ends on a genuine invariant subspace, exact, instead of on the
-    # rounding floor an unreorthogonalized run of |P| vectors reaches. ``basis.size`` is global, so the verdict is
-    # replicated.
-    resolved_reort = _gf_reort(reort) or full_reort_fits(basis.size)
-    alphas, betas, Q_list, widths = _array_block_lanczos(
-        basis, hOp, psi_dense_local, dense, delta, resolved_reort, slaterWeightMin, eval_meshes, info
-    )
-    probe = _expansion_probe_columns(Q_list, widths, tail_only=not resolved_reort)
-    return alphas, betas, r, build_state(basis, probe.T, slaterWeightMin=slaterWeightMin), widths
-
-
-def _array_operator(basis, hOp, dense):
-    """``(H, kernel_comm)`` for the array kernel on ``basis``: the small sector's matrix gathered onto every
-    rank and held undistributed, or this rank's columns of the distributed ``P H P``."""
-    if dense:
-        return DistributedSparseMatrix.from_dense(build_dense_matrix(basis, hOp)), None
-    # The (global_N, N_local) CSR goes to the kernel as-is, like the CIPSI ground state's:
-    # `local_indices` is the rank-contiguous range `offset + arange(N_local)`, which is the
-    # row layout the kernel's distributed matvec reduce-scatters into each rank's own rows.
-    # It used to be wrapped in a LinearOperator whose matmat returned all global_N rows
-    # (reduced to rank 0), which the kernel cannot store in its N_local-row buffer --
-    # "could not broadcast (970,9) into (273,9)" on every colour spanning two or more ranks
-    # (review ledger M1; RIXS R3 at 128 ranks on the cluster).
-    # Only this rank's columns are ever built, and kept as the build's column blocks
-    # (DistributedSparseMatrix): ~20 B per element instead of a CSR's ~50 at its peak, and no N + 1
-    # row pointer on every rank. The kernel multiplies by scattering columns (see
-    # DistributedSparseMatrix.py); _frozen_csr_fits budgets exactly this.
-    return build_sparse_matrix(basis, hOp), basis.comm
-
-
-def _finish_array_run(alphas, betas, widths, status, converged_flag, delta_min, last_dg, info, rank):
-    """Close an array-kernel run: its verdict, the non-convergence warning, ``info``, and the corrupted tail
-    dropped. Returns the padded ``(alphas, betas, widths)``."""
-    # An invariant subspace closes the Krylov space under H, so the continued fraction is
-    # exact: treat it as converged (same semantics as the sparse path) so it does not trip
-    # the non-convergence warning below.
-    if status == "invariant_subspace":
-        converged_flag[0] = True
-    if not converged_flag[0] and rank == 0:
-        why = (
-            "The Krylov space is used up without reorthogonalization, so the recurrence sits on its rounding "
-            "floor (last relative change {last}); the continued fraction is the one it reached."
-            if status == "exhausted"
-            else "The continued fraction uses the subspace built so far."
-        ).format(last="n/a" if last_dg[0] is None else f"{last_dg[0]:.1e}")
-        print(
-            f"warning: block Green's function did not reach the convergence tolerance "
-            f"{delta_min:.1e} in {len(alphas)} block(s). {why}",
-            flush=True,
-        )
-    if info is not None:
-        info["status"] = status
-        info["converged"] = converged_flag[0]
-        info["d_g"] = last_dg[0]
-        info["n_blocks"] = len(alphas)
-        info["tol"] = delta_min
-    # Keep alphas/betas padded (k, P, P) for the caller's elementwise cross-expansion diff;
-    # only drop a corrupted trailing tail (whole blocks + widths) so it never reaches the
-    # continued fraction. Norms of padded blocks equal those of the true blocks (zeros add
-    # nothing), so the scan is valid on the padded arrays.
-    keep = len(_sanitize_continued_fraction(list(alphas), list(betas), rank=rank)[0])
-    if keep < len(alphas):
-        alphas, betas, widths = alphas[:keep], betas[:keep], widths[:keep]
-    return alphas, betas, widths
-
-
-def _array_block_lanczos(
-    basis,
-    hOp,
-    psi_dense_local,
-    dense,
-    delta,
-    resolved_reort,
-    slaterWeightMin,
-    eval_meshes=None,
-    info=None,
-    initial_blocks=None,
-):
-    """The array-kernel block-Lanczos recurrence of ``hOp`` on ``basis`` from ``psi_dense_local``.
-
-    ``psi_dense_local`` is the orthonormal seed block's rows on this rank (``basis`` order);
-    ``dense`` picks the dense sector matrix over the distributed CSR. Returns the padded
-    ``(alphas, betas, Q_list, widths)`` with a corrupted tail dropped, and fills ``info`` like
-    :func:`block_green_impl`. Shared by :func:`block_green_impl` and the frozen-basis fallback
-    of :func:`block_Green_sparse`.
-
-    ``initial_blocks`` (default: enough to span the sector, ``ceil(N/p)``) is the first attempt's
-    block budget. The kernel preallocates its coefficient buffers at the budget, ``~32 N p`` bytes
-    at ``ceil(N/p)`` -- GiBs on a multi-million determinant frozen basis that converges in a few
-    hundred blocks -- so the fallback starts small and lets the doubling below raise it.
-    """
-    comm = basis.comm
-    rank = comm.rank if comm is not None else 0
-    H, kernel_comm = _array_operator(basis, hOp, dense)
-
-    # Run Lanczos on psi0^T* [wI - j*delta - H]^-1 psi0 until the continued fraction converges or
-    # the Krylov space closes. ceil(N/p) blocks span an N-dim sector only while every block keeps
-    # its full width p; a deflating block (stacked eigenstates, rank-deficient seeds) is narrower,
-    # so ceil(N/p) can stop at "max_iter" with the sector unspanned and the fraction silently
-    # truncated (review ledger C11: widths [4,4,2,2,2,2,2] span 20 of 28 dims, G off by 0.07).
-    # The kernel cannot resume without a stored Krylov basis (reort NONE keeps none) and it
-    # preallocates its coefficient buffers at max_iter, so the bound is not simply raised to N:
-    # the budget doubles, capped at N (at width >= 1, N blocks always close the sector), and the
-    # recurrence reruns. That happens only when blocks deflated, and costs at most ~2x the final
-    # run. The convergence monitor is stateful, so every attempt gets a fresh one.
-    n_dim = H.shape[0]
-    max_iter = -(-n_dim // psi_dense_local.shape[1])
-    if initial_blocks is not None:
-        max_iter = min(max_iter, max(1, int(initial_blocks)))
-    while True:
-        converged, converged_flag, delta_min, last_dg = _make_gf_convergence_monitor(
-            delta, slaterWeightMin, eval_meshes
-        )
-        if not resolved_reort:
-            converged.arm_plateau()
-        alphas, betas, Q_list, widths, status = block_lanczos(
-            psi0=psi_dense_local,
-            h_op=H,
-            converged=converged,
-            reort=resolved_reort,
-            store_krylov=resolved_reort,
-            # The kernel's per-iteration print is off; the unit memory line reports instead.
-            verbose=False,
-            comm=kernel_comm,
-            return_widths=True,
-            return_status=True,
-            max_iter=max_iter,
-            # The seed block is the stacked transition operators of this unit; its
-            # symmetry-dependent components are what deflation has to remove, and they are
-            # zero only to their construction rounding. See DEFLATE_TOL_SEEDS in TSQR.pyx.
-            deflate_tol=DEFLATE_TOL_SEEDS,
-        )
-        if status == "max_iter" and not resolved_reort and krylov_exhausted(sum(widths), n_dim):
-            # n_dim vectors and no invariant subspace: without reorthogonalization the run is on its rounding
-            # floor (see krylov_exhausted). Doubling the block budget would only run it to p * n_dim vectors.
-            status = "exhausted"
-            break
-        if status != "max_iter" or max_iter >= n_dim:
-            break
-        # Doubled in blocks, but never past the vectors the space has left (width-p blocks reach n_dim after n_dim / p).
-        rem = max(n_dim - sum(widths), 1)
-        last_w = max(int(widths[len(widths) - 1]) if len(widths) else 1, 1)
-        max_iter = min(2 * max_iter, max_iter + -(-rem // last_w), n_dim)
-    alphas, betas, widths = _finish_array_run(
-        alphas, betas, widths, status, converged_flag, delta_min, last_dg, info, rank
-    )
-    if info is not None and converged.plateau_hit[0]:
-        info["status"] = "plateau"
-    return alphas, betas, Q_list, widths
-
-
-def _expansion_probe_columns(Q, widths, *, tail_only):
-    """The Lanczos vectors :func:`block_Green` grows its basis from.
-
-    The recurrence runs on H restricted to the current basis, so a column's chain can close
-    only because the basis truncates H: it deflates, and the determinants that chain was
-    missing lie next to its last vectors -- the block just before the width drop -- not next to
-    the final block. Probing from the final block alone (it used to be its last column only)
-    stopped the growth early and returned a silently wrong G (review ledger C12). So probe from
-    the final block and from every block that preceded a narrowing.
-
-    With the Krylov basis retained, ``Q`` holds the blocks in order (widths ``widths``, plus
-    possibly one trailing residual block) and they are sliced out. In tail-only mode the kernel
-    returns exactly those blocks already, pre-narrowing ones first.
-    """
-    if tail_only:
-        return Q
-    offsets = np.concatenate(([0], np.cumsum(widths, dtype=int)))
-    columns = [np.arange(offsets[i], offsets[i + 1]) for i in range(len(widths) - 1) if widths[i + 1] < widths[i]]
-    last = offsets[len(widths) - 1] if len(widths) > 0 else 0
-    columns.append(np.arange(last, Q.shape[1]))
-    return Q[:, np.concatenate(columns)]
-
-
 #: Local determinants whose ``H`` images estimate the frozen CSR's fan-out for the memory check.
 _CSR_FANOUT_SAMPLE = 256
-#: Upper bound on the bytes one stored matrix element of the frozen ``P H P`` costs, held as the
-#: build's column blocks (``DistributedSparseMatrix``: a 16 B value and a 4 B row). Measured by
-#: ``test_the_column_operator_peak_stays_below_its_budget`` (20.5 B resident, 22.3 at the serial
-#: build's peak); a CSR cost ~50 at its peak.
-_CSR_BYTES_PER_ELEMENT = 24
-#: Upper bound on the bytes one element of a build batch holds before its lookup: the bra's key
-#: object plus its column and value. Measured ~104 on the distributed build.
-_CSR_BATCH_BYTES_PER_ELEMENT = 160
-#: Lanczos blocks of ``N_local x width`` the array kernel holds at once at reort off (the
-#: current and previous block, the product, the next block).
-_CSR_KERNEL_VECTORS = 4
-#: Floor of the frozen-basis recurrence's first block budget (the measured SrMnO3 units converged
-#: in 174-429 blocks); the array kernel's doubling raises it when a unit needs more.
-_CSR_INITIAL_BLOCKS = 256
 
 
-def _frozen_matrix_need(n_local, fanout, n_global, n_ranks, width, work_blocks=_CSR_KERNEL_VECTORS):
-    """Upper bound on the bytes this rank needs for the frozen ``P H P`` recurrence.
+def _frozen_matrix_need(n_local, fanout, n_global, n_ranks, width, work_blocks):
+    """Upper bound on the bytes this rank needs for solves with the frozen ``P H P``.
 
-    The matrix (:data:`_CSR_BYTES_PER_ELEMENT` per element, ``n_local * fanout`` elements, plus its
-    int64 column pointers), and on top of it the larger of the two phases that follow each other:
+    The matrix (:func:`~impurityModel.ed.memory_estimate.stored_columns_bytes` of ``n_local * fanout`` elements), and on
+    top of it the larger of the two phases that follow each other:
     the build's batch transient, or the solver's working set -- ``work_blocks`` dense blocks
-    (:data:`_CSR_KERNEL_VECTORS` for the Lanczos recurrence; :func:`_bicgstab_work_blocks` for the
-    frozen BiCGSTAB/GMRES solves) and, on more than one rank, the graph exchange's send, receive and self buffers.
+    (:func:`_bicgstab_work_blocks`) and, on more than one rank, the graph exchange's send, receive and self buffers.
     Those are row-sized, not element-sized: up to every other rank's rows go out (``n_global -
     n_local``) and ``n_local`` rows come back from each other rank, ``w_c`` columns at a time, and
     ``w_c`` is at least one column whatever ``GS_MATVEC_EXCHANGE_BYTES`` says
@@ -460,8 +62,8 @@ def _frozen_matrix_need(n_local, fanout, n_global, n_ranks, width, work_blocks=_
     than the matrix's row pointer the column blocks removed.
     """
     elements = n_local * fanout
-    matrix = elements * _CSR_BYTES_PER_ELEMENT + 8 * (n_local + 1)
-    batch = min(basis_transcription._SPARSE_BUILD_BATCH, elements) * _CSR_BATCH_BYTES_PER_ELEMENT
+    matrix = stored_columns_bytes(n_local, elements)
+    batch = min(basis_transcription._SPARSE_BUILD_BATCH, elements) * MATRIX_BATCH_ELEMENT_BYTES
     working = work_blocks * 16 * n_local * width
     if n_ranks > 1:
         send_rows = max(n_global - n_local, 0)
@@ -471,126 +73,34 @@ def _frozen_matrix_need(n_local, fanout, n_global, n_ranks, width, work_blocks=_
     return matrix + max(batch, working)
 
 
-def _frozen_csr_fits(frozen_basis, hOp, memory_budget, comm, report=None, width=1, work_blocks=_CSR_KERNEL_VECTORS):
-    """Collective: does the frozen ``P H P`` CSR fit the GF memory budget on every rank?
-
-    No budget (the guard is off) always fits. Otherwise the per-rank cost
-    (:func:`_frozen_matrix_need`, for a seed block ``width`` wide) is estimated from the mean ``H``
-    image size of a strided sample of local determinants -- an upper bound on the in-``P``
-    nonzeros -- and compared with the budget left above the current RSS. Every rank enters the
-    reductions whatever its own count (an empty rank estimates 0).
-
-    ``report``, if a dict, is filled with the numbers the decision used, reduced over ``comm`` (the
-    maxima: the decision is taken on the worst rank): ``n_local``, ``fanout``, ``need``, ``rss``
-    and ``budget``. It adds one reduction, so it is passed or not identically on every rank.
+def mean_fanout(basis, hOp):
+    """How many determinants ``hOp`` reaches from one of ``basis`` on average: an upper bound on the elements of a
+    column of ``P H P``. From a strided sample of every rank's determinants (not its first ones: those share the
+    occupation of their leading orbitals). Replicated; **collective** on a distributed basis, whose ranks may be empty.
     """
-    if memory_budget is None:
-        return True
-    n_local = len(frozen_basis.local_basis)
-    # A stride over the sorted local basis, not its first states: those share their leading-orbital
-    # occupation, so their fan-out is not the basis's.
+    n_local = len(basis.local_basis)
     positions = ()
     if n_local:
         positions = np.unique(np.linspace(0, n_local - 1, min(_CSR_FANOUT_SAMPLE, n_local)).astype(np.int64))
-    sampled = elements = 0
-    for image in iter_local_operator_images(frozen_basis, hOp, 0, indices=positions):
-        sampled += 1
-        elements += len(image)
-    fanout = elements / sampled if sampled else 0.0
-    n_ranks = comm.size if comm is not None else 1
-    need = _frozen_matrix_need(n_local, fanout, frozen_basis.size, n_ranks, width, work_blocks)
-    rss = resident_set_bytes()
-    over = rss + need > memory_budget
-    if comm is not None and comm.size > 1:
-        over = comm.allreduce(bool(over), op=MPI.LOR)
-        if report is not None:
-            worst = np.array([n_local, fanout, need, rss], dtype=np.float64)
-            comm.Allreduce(MPI.IN_PLACE, worst, op=MPI.MAX)
-            n_local, fanout, need, rss = int(worst[0]), float(worst[1]), float(worst[2]), float(worst[3])
-    if report is not None:
-        report.update(n_local=n_local, fanout=fanout, need=need, rss=rss, budget=memory_budget)
-    return not over
+    counts = np.zeros(2, dtype=np.int64)
+    for image in iter_local_operator_images(basis, hOp, 0, indices=positions):
+        counts += (len(image), 1)
+    if basis.is_distributed:
+        basis.comm.Allreduce(MPI.IN_PLACE, counts, op=MPI.SUM)
+    return float(counts[0]) / max(int(counts[1]), 1)
 
 
-def _csr_continue_budget(start):
-    """First block budget of a continuation after ``start`` sparse blocks: the kernel preallocates its
-    coefficient buffers at it, and a run that spends it continues from its tail at twice the budget."""
-    return max(_CSR_INITIAL_BLOCKS, 2 * start)
-
-
-def block_Green_sparse(
-    hOp,
-    psi_arr,
-    basis,
-    delta,
-    reort: Optional[bool] = None,
-    slaterWeightMin=0,
-    verbose=True,
-    cap_info=None,
-    eval_meshes=None,
-    info=None,
-    memory_budget=None,
-    memory_policy="tighten",
-    prune_tol=None,
-    first_shell_tol=None,
-    pt2_tol=None,
-    refine=None,
-):
-    """
-    Calculate one block of the Greens function: the block-Lanczos recurrence on the determinants the seeds
-    reach, grown step by step (:func:`gf_recurrence.block_Green_discovered`, which this forwards to with the
-    matvec mode ``_MATRIX_MODE`` -- ``"auto"`` prices it per unit; a test forces one).
-
-    ``memory_budget``/``memory_policy`` switch on the measured memory guard (off by default; only meaningful
-    with a finite cap).
-
-    When the cap or the memory guard freezes the support, the recurrence carries on on the frozen ``P H P``
-    (the array kernel over its matrix in the ``"retained"`` mode) -- exact on ``P``.
-
-    ``basis.truncation_threshold`` caps the number of Slater determinants the recurrence may touch; ``np.inf``
-    (the ``Basis`` default) leaves the growth bounded only by ``slaterWeightMin`` and the restrictions. Pass a
-    dict as ``cap_info`` to receive the unit's record back (``cap_hit``, ``retained_size``, ``engine``, ``proxy``
-    -- the support policy -- and the rest of :func:`gf_recurrence.block_Green_discovered`'s keys).
-    ``retained_size`` is the global determinant count the recurrence ran on, ``0`` when there was no seed to run
-    one.
-
-    The Krylov store of a reorthogonalized run is complex128; the ``krylov_dtype=complex64`` store belongs to the
-    ManyBodyState block-Lanczos kernel (``BlockLanczos.block_lanczos``), which this GF no longer runs.
-
-    ``prune_tol`` / ``first_shell_tol``: importance-pruned growth (see :func:`gf_recurrence.block_Green_discovered`);
-    ``None``: no pruning, first shell kept whole. ``pt2_tol``: the second-order growth rule (replaces ``prune_tol``).
-
-    ``refine``: a :class:`gf_refinement.RefineSpec` with ``rounds > 0`` swap-refines a unit the cap froze; it needs
-    the discovered matrix, so ``"auto"`` keeps that mode when it fits.
-
-    ``eval_meshes`` is the caller's evaluation mesh per axis (see :func:`_gf_eval_meshes`), which
-    the convergence monitor tests ``G`` on. ``None`` leaves it on the spectral-edge fallback, which
-    converges the real-axis resolvent whether or not a real-axis mesh was asked for.
-
-    ``info`` (optional dict) is filled with ``{"converged", "d_g", "n_blocks", "tol"}`` -- the
-    runtime monitor's own verdict, mirroring the ``block_green_impl``/``block_Green`` contract.
-    """
-    from impurityModel.ed.gf_recurrence import block_Green_discovered
-
-    return block_Green_discovered(
-        hOp,
-        psi_arr,
-        basis,
-        delta,
-        reort=reort,
-        slaterWeightMin=slaterWeightMin,
-        verbose=verbose,
-        cap_info=cap_info,
-        eval_meshes=eval_meshes,
-        info=info,
-        memory_budget=memory_budget,
-        memory_policy=memory_policy,
-        matrix_mode=_MATRIX_MODE,
-        prune_tol=prune_tol,
-        first_shell_tol=first_shell_tol,
-        pt2_tol=pt2_tol,
-        refine=refine,
-    )
+def _frozen_matrix_fits(frozen_basis, hOp, width, work_blocks):
+    """Whether the ``P H P`` matrix of ``frozen_basis`` and a solve with a block ``width`` wide on it
+    (:func:`_frozen_matrix_need`) fit in the memory that is left (``frozen_basis.memory_limit``; without one it always
+    fits). Replicated; **collective** when there is a limit."""
+    memory = frozen_basis.memory_limit
+    if memory is None:
+        return True
+    comm = frozen_basis.comm if frozen_basis.is_distributed else None
+    n_ranks = 1 if comm is None else comm.size
+    n_local, fanout = len(frozen_basis.local_basis), mean_fanout(frozen_basis, hOp)
+    return memory.fits(comm, _frozen_matrix_need(n_local, fanout, frozen_basis.size, n_ranks, width, work_blocks))
 
 
 def solve_shifted_block(A_op, x0, rhs, basis, slaterWeightMin, atol, rtol=0.0, max_iter=None, info=None):
@@ -756,10 +266,6 @@ class _FrozenShiftedSystem:
         ``slaterWeightMin`` is relative to ``||Y||``, and so is the cut here: an absolute cut is lax for
         small seeds and strict for large ones (measured: seeds scaled by 1e-3 and 1e3 froze 0 and 9 of
         the same points)."""
-        if hasattr(A_op, "set_restrictions"):
-            A_op.set_restrictions(self.basis.restrictions)
-        if hasattr(A_op, "set_weighted_restrictions"):
-            A_op.set_weighted_restrictions(self.basis.weighted_restrictions)
         cutoff = slaterWeightMin * float(np.max(self.seed_norms)) if len(self.seed_norms) else 0.0
         b = boundary_residual(A_op, X_block, self.basis, self.n_cols, cutoff, self.comm)
         return b / np.maximum(self.seed_norms, np.finfo(float).tiny)
@@ -782,17 +288,13 @@ def _freeze_bicgstab_support(tmp_basis, hOp, seeds, n_cols, verbose):
     comm = tmp_basis.comm
     frozen_basis = tmp_basis.clone_from_keys(tmp_basis._keys)
     tmp_basis.clear()
-    budget = getattr(tmp_basis, "gf_csr_memory_budget", None)
-    if budget is None:
-        budget = getattr(tmp_basis, "gf_memory_budget", None)
-    report = {}
-    fits = _frozen_csr_fits(
-        frozen_basis, hOp, budget, comm, report=report, width=n_cols, work_blocks=_bicgstab_work_blocks()
-    )
-    if verbose and (comm is None or comm.rank == 0):
+    fits = _frozen_matrix_fits(frozen_basis, hOp, width=n_cols, work_blocks=_bicgstab_work_blocks())
+    say = Reporter.on(comm, verbose)
+    if say.enabled(V_DETAIL):
         verdict = "fits" if fits else "would not fit; the solves stay sparse"
-        print(
-            f"BiCGSTAB support stalled at {frozen_basis.size:,} determinants: the P H P matrix {verdict}.", flush=True
+        say(
+            f"BiCGSTAB support stalled at {frozen_basis.size:,} determinants: the P H P matrix {verdict}.",
+            level=V_DETAIL,
         )
     if not fits:
         return None

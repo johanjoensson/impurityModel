@@ -12,7 +12,7 @@ of ``basis.comm``.
 import itertools
 from dataclasses import dataclass
 from math import ceil, comb
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import numpy as np
 import scipy as sp
@@ -49,10 +49,9 @@ from impurityModel.ed.symmetries import coupling_edge_weights, weighted_parts
 #     ``a(o) = exp(-dist(o))`` from :func:`_impurity_coupling_distance` (``dist`` accumulates
 #     ``-log(|h_ij|/h_max)`` along the chain, so ``a(o)`` is the product of couplings from the
 #     impurity to ``o`` -- built from the block off-diagonal hopping terms): a strongly-coupled
-#     HEAD (``a >= free_cutoff``, unrestricted), an INTERMEDIATE band capped at
+#     HEAD (``a >= coupling_cutoff``, unrestricted), an INTERMEDIATE band capped at
 #     ``CHAIN_INTERMEDIATE_MAX_EXCITATIONS`` excitations, and a DEEP zone (``a < freeze_cutoff``)
-#     capped at ``CHAIN_DEEP_MAX_EXCITATIONS``. ``free_cutoff`` is ``COUPLING_CUTOFF_DEFAULT``
-#     (today's freeze boundary); ``freeze_cutoff`` is auto-calibrated to the amplitude cutoff as
+#     capped at ``CHAIN_DEEP_MAX_EXCITATIONS``. ``freeze_cutoff`` is auto-calibrated to the amplitude cutoff as
 #     ``slater_weight_min ** CHAIN_FREEZE_WEIGHT_EXPONENT``. The GF/Lanczos path has no amplitude
 #     ranking of the determinants it generates, so this a-priori pruning is what keeps the deep
 #     chain out of its basis; see doc/plans/restrictions_redux.md.
@@ -394,7 +393,7 @@ class ChainZone:
     """The zones of one chain's filled or empty far sites, read off the windows :func:`build_excited_restrictions`
     emitted for them.
 
-    ``block`` is the impurity block the chain hangs from (every block, with ``collapse_chains``); ``kind`` is
+    ``block`` is the impurity block the chain hangs from; ``kind`` is
     ``"filled"`` (sites at the reference occupation 1, windowed on holes) or ``"empty"`` (occupation 0, windowed on
     electrons). ``head`` are the chain's sites near the impurity (no window), ``intermediate`` and ``deep`` the sites
     of the emitted windows (capped at ``CHAIN_INTERMEDIATE_MAX_EXCITATIONS`` / ``CHAIN_DEEP_MAX_EXCITATIONS``
@@ -421,10 +420,6 @@ class ChainZone:
     @property
     def p_intermediate(self):
         return sum(self.excitation_weight[o] for o in self.intermediate)
-
-    @property
-    def p_deep(self):
-        return sum(self.excitation_weight[o] for o in self.deep)
 
 
 def _zone_sites(zone, group):
@@ -502,6 +497,22 @@ def _record_chain_zones(zones_out, meta, emitted, dist_matrix, dist_cutoff, dist
                 graded=bool(graded),
             )
         )
+
+
+class ShellChanges(NamedTuple):
+    """How far the occupation of each impurity group and of its baths may move from the ground state's:
+    ``{group: (most electrons removed, most added)}``. ``None``, for a group or for all, is no limit."""
+
+    imp: Optional[dict] = None
+    val: Optional[dict] = None
+    con: Optional[dict] = None
+
+    @classmethod
+    def within(cls, dN, groups):
+        """``dN`` electrons on or off the impurity, out of the filled bath or into the empty one."""
+        if dN is None:
+            return cls()
+        return cls(dict.fromkeys(groups, (dN, dN)), dict.fromkeys(groups, (dN, 0)), dict.fromkeys(groups, (0, dN)))
 
 
 def build_excited_restrictions(
@@ -685,20 +696,6 @@ def build_excited_restrictions(
                 empty_states = frozenset(sorted(empty_valence_states + empty_conduction_states))
                 filled_bath_states.append(filled_states)
                 empty_bath_states.append(empty_states)
-
-            if basis.collapse_chains:
-                chain_meta = [
-                    (
-                        tuple(o for m in chain_meta for o in m[0]),
-                        tuple(o for m in chain_meta for o in m[1]),
-                        tuple(o for m in chain_meta for o in m[2]),
-                        {o: n for m in chain_meta for o, n in m[3].items()},
-                    )
-                ]
-                filled_bath_states = [
-                    frozenset(sorted(orbs for filled_orbs in filled_bath_states for orbs in filled_orbs))
-                ]
-                empty_bath_states = [frozenset(sorted(orbs for empty_orbs in empty_bath_states for orbs in empty_orbs))]
         else:
             empty_bath_states = [frozenset()]
             filled_bath_states = [frozenset()]
@@ -776,7 +773,7 @@ def excitation_budget_restriction(bath_states, budget, cost_fn=None, extra_orbit
     :math:`E = C + \sum_o w_o n_o` with :math:`w_o = -c_o` on valence, :math:`+c_o` on
     conduction and :math:`C = \sum_{\text{val}} c_o`, the constraint ``0 <= E <= budget``
     is exactly the integer weighted restriction ``(w, (-C, budget - C))`` consumed by
-    :meth:`ManyBodyOperator.set_weighted_restrictions`. It composes (AND) with any other
+    :class:`~impurityModel.ed.ManyBodyUtils.OccupationWindow`. It composes (AND) with any other
     weighted restriction (e.g. ``S_z``) and, on a Green's-function sector, widens correctly
     through :func:`symmetries.widen_weighted_restrictions` (max ``|weight|`` = max cost).
 
@@ -1045,7 +1042,7 @@ def build_weighted_restrictions(
 
     The optional hopping-cost budget (see :func:`cost_budget_restriction`), returned as a *list* so more
     weighted restrictions can be appended later and so it matches
-    :meth:`ManyBodyOperator.set_weighted_restrictions`' contract. Returns ``None`` when nothing is requested
+    :class:`~impurityModel.ed.ManyBodyUtils.OccupationWindow`'s contract. Returns ``None`` when nothing is requested
     (the drivers then leave ``Basis.weighted_restrictions`` unset). There is no excitation budget here: the
     bath-excitation bounds are derived from the converged ground state (see
     :func:`get_effective_excitation_bounds`) and appended by ``solve_member``.

@@ -1,6 +1,6 @@
 Fork the project from github. Create a topic branch, issue a pull request, and wait for review.
 
-Before committing, install the git hooks once so Black and cython-lint run on every commit:
+Before committing, install the git hooks once so Black runs on every commit:
 
     pip install pre-commit
     pre-commit install

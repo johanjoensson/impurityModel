@@ -6,7 +6,7 @@
 # MBS kernel's retention IS this store, it backs every reort mode's Q.
 
 cdef void _scatter_block_rows(
-    krylov_t[:, :] Qv,
+    double complex[:, :] Qv,
     ManyBodyBlockState_cpp* b,
     const int* rows,
     Py_ssize_t nrow,
@@ -15,9 +15,7 @@ cdef void _scatter_block_rows(
 ) noexcept:
     """Copy a shared-support block's coefficients into ``Qv[:, base:base+ncol]``.
 
-    ``rows[r]`` is the store row that block row ``r`` was registered to. Compiled once per
-    ``krylov_t`` so a complex64 store scatters without a complex128 staging buffer; the
-    narrowing conversion happens element-wise here and nowhere else.
+    ``rows[r]`` is the store row that block row ``r`` was registered to.
     """
     cdef Py_ssize_t r, ci
     cdef ManyBodyBlockState_cpp.Row src
@@ -55,33 +53,13 @@ cdef class SparseKrylovDense:
     cdef int n_rows
     cdef int n_cols
     cdef int _rows_hint
-    cdef object _dtype      # chunk dtype: complex128 (default) or complex64
-    cdef bint _single       # True iff _dtype is complex64
 
-    def __cinit__(self, dtype=None):
+    def __cinit__(self):
         self.n_rows = 0
         self.n_cols = 0
         self._rows_hint = 0
         self._chunks = []
         self._used = []
-        self._dtype = np.dtype(complex if dtype is None else dtype)
-        if self._dtype not in (np.dtype(np.complex64), np.dtype(np.complex128)):
-            raise ValueError(f"SparseKrylovDense dtype must be complex64 or complex128, got {self._dtype}")
-        self._single = self._dtype == np.dtype(np.complex64)
-
-    @property
-    def dtype(self):
-        """Storage dtype of the Krylov coefficients (``complex128`` or ``complex64``).
-
-        ``complex64`` halves the store at the cost of representing each basis vector to
-        ~6e-8 relative accuracy. That is the same order as the semi-orthogonality target
-        ``REORT_TOL = sqrt(EPS) ~ 1.5e-8`` the reorthogonalization is aiming for, so the
-        projection quality is essentially unchanged; the overlaps and the residual are
-        still accumulated in complex128. Do not use it where the Krylov basis is read to
-        *reconstruct* a vector (eigenvectors on the ground-state path) — only to project
-        against.
-        """
-        return self._dtype
 
     def reserve_rows(self, Py_ssize_t n):
         """Row-capacity hint for future chunks (e.g. the local basis size, an upper
@@ -131,7 +109,7 @@ cdef class SparseKrylovDense:
         # chunked design has none — so fixed chunks minimize capacity slack (~one
         # chunk's worth) where geometric chunk sums doubled the steady-state footprint.
         cdef int cols = max(ncol, 32)
-        arr = np.zeros((rows, cols), dtype=self._dtype)
+        arr = np.zeros((rows, cols), dtype=complex)
         self._chunks.append(arr)
         self._used.append(0)
         return arr
@@ -166,14 +144,7 @@ cdef class SparseKrylovDense:
         chunk = self._chunk_for_append(<int>ncol)
         cdef Py_ssize_t li = len(self._used) - 1
         cdef int base = self._used[li]
-        cdef float complex[:, :] Qv32
-        cdef double complex[:, :] Qv64
-        if self._single:
-            Qv32 = chunk
-            _scatter_block_rows(Qv32, &block.b, rows_v.data(), nrow, ncol, base)
-        else:
-            Qv64 = chunk
-            _scatter_block_rows(Qv64, &block.b, rows_v.data(), nrow, ncol, base)
+        _scatter_block_rows(chunk, &block.b, rows_v.data(), nrow, ncol, base)
         self._used[li] = base + <int>ncol
         self.n_cols += <int>ncol
 
@@ -215,18 +186,14 @@ cdef class SparseKrylovDense:
     def reort(self, ManyBodyState wp, object cols, int n_passes, object comm):
         """``n_passes`` of CGS2: ``O = Q[:,cols]^H wp`` (Allreduced); ``wp -= Q[:,cols] O``.
 
-        ``cols`` is a list of column indices (the flagged bad blocks) or ``None`` for all
+        ``cols`` is a list of column indices or ``None`` for all
         columns. Returns ``(out, O_last)``: the cleaned ``wp`` as a ``ManyBodyState``
-        and the FINAL pass's measured (Allreduced) overlap matrix ``(len(cols) x p)`` — an
-        upper bound on the residual overlap left after the projection, which the caller
-        uses as the honest post-reorthogonalization W-estimate (``None`` when nothing was
+        and the FINAL pass's measured (Allreduced) overlap matrix ``(len(cols) x p)``, an
+        upper bound on the residual overlap left after the projection (``None`` when nothing was
         done).
 
         Both gemms stream over the column chunks (:meth:`_plan_selection`) rather than
-        gathering ``Q[:, cols]`` into one dense buffer: the old ``_gather_columns`` +
-        ``np.conj(Qsel.T)`` pair held *two* ``(n_rows x len(cols))`` copies at once —
-        measured at 1.85x the whole store for a FULL sweep, which is the dominant
-        avoidable peak on the Green's-function path. The transient here is bounded by
+        gathering ``Q[:, cols]`` into one dense buffer. The transient here is bounded by
         ``n_rows * p`` (the residual ``Wd``) plus one chunk's columns.
 
         ``O`` is accumulated as ``conj(Q_c^T conj(Wd))`` so the large operand enters the
@@ -363,8 +330,7 @@ cdef class SparseKrylovDense:
 
         One gemm per chunk, accumulating partial sums (the chunk partition splits the
         column sum, so the floating-point accumulation order differs from a single-buffer
-        gemm — tolerance-equivalent). Accumulation is complex128 even for a complex64
-        store.
+        gemm — tolerance-equivalent).
         """
         cdef Py_ssize_t bb = self.n_cols if b is None else <Py_ssize_t>b
         Ya = np.ascontiguousarray(Y, dtype=complex)

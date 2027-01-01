@@ -13,7 +13,7 @@ import random
 import numpy as np
 import pytest
 
-from impurityModel.ed.ManyBodyUtils import ManyBodyOperator
+from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, OccupationWindow
 
 from .apply_reference import (
     assert_matches,
@@ -37,16 +37,13 @@ def _coeff(rng):
 
 
 def _check(op, terms, states, n_chunks, restrictions=None, weighted=None):
-    if restrictions:
-        op.set_restrictions(restrictions)
-    if weighted:
-        op.set_weighted_restrictions(weighted)
+    window = OccupationWindow(restrictions, weighted)
     block = block_from_orbital_sets(states, n_chunks)
-    for key, value in zip(block.keys(), op.diagonal(block), strict=True):
+    for key, value in zip(block.keys(), op.diagonal(block, window), strict=True):
         occ = orbitals_from_chunks(tuple(key))
         alone = reference_apply(terms, {occ: np.ones(1, dtype=complex)}, n_chunks, restrictions, weighted)
         np.testing.assert_allclose(value, alone[occ][0] if occ in alone else 0.0, atol=1e-13)
-    got = block_to_orbital_sets(op.apply_block(block, 0.0))
+    got = block_to_orbital_sets(op.apply_block(block, 0.0, None, window))
     ref = reference_apply(terms, states, n_chunks, restrictions, weighted)
     assert ref, "the fixture produces nothing, so it tests nothing"
     assert_matches(got, ref)

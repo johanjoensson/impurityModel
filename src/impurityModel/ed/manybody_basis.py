@@ -1,40 +1,27 @@
 import heapq
 import itertools
 from collections.abc import Iterable, Iterator, Sequence
-from math import ceil
 from typing import overload
 
 import numpy as np
 from mpi4py import MPI
 
-from impurityModel.ed.basis_generation import generate_initial_basis
+from impurityModel.ed.basis_generation import SpinOrbitals, generate_initial_basis
 from impurityModel.ed.ManyBodyUtils import (
     ManyBodyOperator,
     ManyBodyState,
+    OccupationWindow,
     SlaterDeterminant,
-)
-from impurityModel.ed.ManyBodyUtils import (
-    applyOp as applyOp_test,
+    applyOp,
 )
 from impurityModel.ed.mpi_comm import (
-    distribute_determinants,
+    ask_owners,
     forget_comm,
-    graph_alltoall,
     graph_alltoall_block,
     routed_index_lookup,
 )
-
-
-def collective_amplitude_cutoff(scores, k, comm):
-    """The raw cutoff above which the whole near-tie groups of the global top ``k`` lie.
-
-    ``score > cutoff`` admits at most ``k`` entries: every near-tie group (:func:`_tie_bins`) that
-    fits, none of the group that would overflow ``k``. Selection code should use
-    :func:`collective_top_k_bounds` instead, which also fills the remaining slots from that group
-    in a rank-invariant key order; this is its first return value, kept for callers that only need
-    an under-filling cut. **Collective on** ``comm``: call unconditionally on all ranks.
-    """
-    return collective_top_k_bounds(scores, k, comm)[0]
+from impurityModel.ed.packed_keys import PackedKeys
+from impurityModel.ed.utils import V_DEBUG, Reporter
 
 
 def collective_top_k_bounds(scores, k, comm):
@@ -135,7 +122,7 @@ def _bisect_count_cutoff(scores, k, comm):
     return hi
 
 
-#: Mantissa bits a score keeps when ties are decided (:func:`collective_amplitude_cutoff`). Bins
+#: Mantissa bits a score keeps when ties are decided (:func:`collective_top_k_bounds`). Bins
 #: are 2**-32 ~ 2.3e-10 relative: far wider than summation-order rounding (~1e-16), so near-ties
 #: share a bin unless they straddle an edge (odds ~1e-16 * 2**32 ~ 5e-7 per group), and far
 #: narrower than any importance difference a truncation should act on.
@@ -196,10 +183,19 @@ def _tie_bins(scores):
     return np.ldexp(np.floor(mantissa * 2.0**_TIE_BITS + 0.5) / 2.0**_TIE_BITS, exponent)
 
 
-def collective_mass_cutoff(scores, budget, comm):
-    """Largest cutoff whose tail ``sum(score <= cutoff)`` stays within ``budget``, across all ranks.
+#: Scores this close (relative) to the smallest one above a :func:`collective_mass_cutoff` are above it too.
+#: Determinants that a symmetry of ``H`` maps onto each other score the same up to the accuracy of the state, about
+#: 1e-5 for the eigensolver's. Cut by rounding, two, three or four of such a four were kept depending on the number of
+#: ranks: the basis lost the symmetry, and one symmetry class of NiO (10 baths) converged to states 0.1 Ry apart on
+#: 1 and on 2 ranks. Far below any difference that a selection should act on.
+_TIE_WIDTH = 1e-4
 
-    The mass-weighted sibling of :func:`collective_amplitude_cutoff`: where that one bounds the
+
+def collective_mass_cutoff(scores, budget, comm):
+    """A cutoff whose tail ``sum(score <= cutoff)`` stays within ``budget``, across all ranks: the largest that does
+    not separate equal scores (:data:`_TIE_WIDTH`).
+
+    The mass-weighted sibling of :func:`collective_top_k_bounds`: where that one bounds the
     *number* of entries above the cutoff, this bounds the *summed importance* of the entries at or
     below it. Retaining everything strictly above the returned cutoff therefore leaves out a set
     whose global score sum is at most ``budget`` -- the error bound a CIPSI selection round
@@ -249,27 +245,10 @@ def collective_mass_cutoff(scores, budget, comm):
             lo = mid
         else:
             hi = mid
-    return lo
-
-
-class PackedKeys(Sequence):
-    """Determinants as an array, ``words[i]`` the ``uint64`` words of the ``i``-th. An object is made of one when it is
-    asked for, which is for few of the millions that a selection round looks at."""
-
-    __slots__ = ("words",)
-
-    def __init__(self, words):
-        self.words = words
-
-    def __len__(self):
-        return len(self.words)
-
-    def __getitem__(self, i):
-        return SlaterDeterminant(tuple(self.words[i].tolist()))
-
-    def take(self, rows):
-        """Those at ``rows`` (indices or a mask)."""
-        return PackedKeys(self.words[rows])
+    first = np.searchsorted(positive, lo, side="right")
+    above = float(positive[first]) if first < positive.size else np.inf
+    smallest_kept = comm.allreduce(above, op=MPI.MIN) if mpi else above
+    return min(lo, smallest_kept * (1.0 - _TIE_WIDTH))
 
 
 class _LocalBasisView:
@@ -287,7 +266,7 @@ class _LocalBasisView:
     retained nothing still paid a full materialization at its peak -- measured at 83-96
     B/det on a 400k-determinant basis, against 0 for the streaming walk, which is also
     faster (26.1 ms vs 30.9 ms) because building the list is itself work. That cost landed
-    on every site that walks the basis: ``build_local_operator_list``,
+    on every site that walks the basis: ``iter_local_operator_images``,
     ``build_distributed_vector``, the restriction scan, the GF unit split and CIPSI's
     cold-start block.
 
@@ -306,14 +285,14 @@ class _LocalBasisView:
     It is also **not symmetric across ranks**, which is the sharper half. Distributed
     ``add_states`` calls ``merge_keys`` only when that rank actually received new local
     determinants, so one rank can raise while another does not -- and every ``local_basis``
-    walk in this repo is followed by a collective (``basis_restrictions.py:114`` walks, then
-    ``:125`` allreduces). The raising rank would unwind past the collective and the others
+    walk in this repo is followed by a collective (the restriction scan walks, then
+    allreduces). The raising rank would unwind past the collective and the others
     would block: a hang, not a crash. That is the failure shape CLAUDE.md's MPI rules exist
     to prevent, so **do not rely on this check in anything collective**; it is a developer
     tripwire for the common in-place case, not a contract.
 
-    No production site mutates a basis while a walk is suspended (``expand_basis`` takes an
-    eager ``set`` on both sides; ``build_sparse_matrix`` and ``iter_local_operator_images``
+    No production site mutates a basis while a walk is suspended (:meth:`Basis.expand` takes an
+    eager ``set``; ``build_sparse_matrix`` and ``iter_local_operator_images``
     only read), which is why this is documented rather than made collective.
     """
 
@@ -356,8 +335,7 @@ class _Inherit:
         return "INHERIT"
 
 
-#: :meth:`Basis.clone` default for ``restrictions`` / ``weighted_restrictions``: keep the parent's
-#: window. Distinct from ``None``, which means unrestricted.
+#: :meth:`Basis.clone` default for ``window``: keep the parent's. Distinct from ``None``, which means unrestricted.
 INHERIT = _Inherit()
 
 
@@ -372,137 +350,73 @@ class Basis:
         self,
         impurity_orbitals,
         bath_states,
-        nominal_impurity_occ=None,
-        total_charge_slack=0,
-        initial_basis=None,
-        restrictions=None,
-        weighted_restrictions=None,
-        split_threshold=1.0,
-        delta_valence_occ=None,
-        delta_conduction_occ=None,
-        delta_impurity_occ=None,
-        frozen_occupations=None,
+        initial_basis,
+        *,
+        window=None,
         truncation_threshold=np.inf,
+        cap_policy=None,
+        memory_limit=None,
         tau=0,
         chain_restrict=False,
-        collapse_chains=False,
+        split_threshold=1.0,
         comm=None,
-        verbose=False,
-        debug=False,
+        verbose=0,
     ):
-        """Initialize the Basis class.
+        """The basis of the given determinants; :meth:`from_occupation` makes one from an impurity occupation.
 
         Parameters
         ----------
         impurity_orbitals : dict
-            Impurity orbitals.
+            ``{group: blocks of spin orbitals}`` of the impurity.
         bath_states : tuple of dict
-            Valence and conduction bath states.
-        nominal_impurity_occ : dict, optional
-            Nominal impurity occupations.
-        total_charge_slack : int, optional
-            Half-width of the *total charge* window; ``0`` (the default) keeps the basis a
-            single charge sector. See
-            :func:`impurityModel.ed.basis_generation.generate_initial_basis`.
-        initial_basis : list of SlaterDeterminant or bytes, optional
-            Predefined initial states.
-        restrictions : dict, optional
-            Initial occupation restrictions.
-        delta_valence_occ : dict, optional
-            Allowed valence occupation variations.
-        delta_conduction_occ : dict, optional
-            Allowed conduction occupation variations.
-        delta_impurity_occ : dict, optional
-            Allowed impurity occupation variations.
-        frozen_occupations : set, optional
-            Orbital-set keys whose impurity occupation is pinned at exactly
-            ``nominal_impurity_occ[i]`` during basis generation (e.g. a bath-less core
-            shell); see :func:`impurityModel.ed.basis_generation.generate_initial_basis`.
+            The same for the valence and for the conduction baths.
+        initial_basis : iterable of SlaterDeterminant or bytes, or PackedKeys
+            The determinants. They may come from any rank and in any number of copies.
+        window : OccupationWindow, optional
+            Which determinants an operator may reach from this basis; ``None``: all.
         truncation_threshold : float, default np.inf
-            Global cap on the number of Slater determinants (``np.inf`` = uncapped). The
-            container itself only *stops growing* at the cap (``expand`` rejects a batch
-            that would overflow); importance-based truncation is the solvers' job (CIPSI
-            for the ground state, the capped GF drivers for spectra). ``None`` is
-            normalized to ``np.inf``; drivers derive RAM-fitted values via
-            :mod:`impurityModel.ed.memory_estimate`.
+            Global cap on the number of determinants (``None`` is the same as ``np.inf``: no cap). The basis itself
+            only *stops growing* at the cap (:meth:`expand` rejects a batch that would overflow); which determinants
+            are the important ones is decided by the solvers.
+        cap_policy : CapPolicy, optional
+            The caps of the calculation this basis belongs to, and who has set them.
+        memory_limit : MemoryLimit, optional
+            What solves that grow a copy of this basis keep to; ``None``: they check nothing.
         tau : float, default 0
-            Tau parameter.
+            The temperature, in the unit of the energies.
         chain_restrict : bool, default False
-            Whether to restrict chain states.
-        collapse_chains : bool, default False
-            Whether to collapse chains.
+            Whether excited bases are restricted along the bath chains.
+        split_threshold : float, default 1.0
+            How eagerly work on this basis is given to groups of ranks: the number of groups is held near the
+            participation ratio of the costs times this. ``0``: never split.
         comm : MPI.Comm, optional
-            MPI communicator.
-        verbose : bool, default False
-            Whether to print info.
-        debug : bool, default False
-            Debug flag.
+            The communicator the determinants are spread over by their hash; ``None``: serial.
+        verbose : int, default 0
+            How much solves in this basis print (:class:`~impurityModel.ed.utils.Reporter`).
         """
-        assert (
-            impurity_orbitals is not None
-        ), "You need to supply the number of impurity orbitals in each set in impurity_orbitals"
-        assert bath_states is not None, "You need to supply the number of bath states for each l quantum number"
-
-        self.num_spin_orbitals = sum(
-            sum(len(orbs) for orbs in impurity_orbitals[i])
-            + sum(len(orbs) for orbs in bath_states[0][i])
-            + sum(len(orbs) for orbs in bath_states[1][i])
-            for i in bath_states[0]
-        )
-        slater_det = SlaterDeterminant.from_bytes(b"\x00")
-        self.type = type(slater_det)
-        self.n_bytes = int(ceil(ceil(self.num_spin_orbitals / 8) / len(slater_det)) * len(slater_det))
-
+        #: The impurity and bath orbitals (:class:`~impurityModel.ed.basis_generation.SpinOrbitals`).
+        self.orbitals = SpinOrbitals(impurity_orbitals, bath_states)
+        self.num_spin_orbitals = self.orbitals.total
+        self.n_bytes = self.orbitals.n_bytes
+        self.type = SlaterDeterminant
+        #: Everything that works in the basis applies operators inside this window. Replace it as a whole to change
+        #: it. A thermal ground-state solve (``gs_ensemble.solve_member``) adds the bath-excitation bounds it
+        #: observed, and the excited bases widen it.
+        self.window = OccupationWindow() if window is None else window
         self.truncation_threshold = np.inf if truncation_threshold is None else truncation_threshold
-        self.is_distributed = comm is not None and comm.size > 1
+        self.cap_policy = cap_policy
+        self.memory_limit = memory_limit
         self.tau = tau
-
-        if initial_basis is not None:
-            assert nominal_impurity_occ is None
-            assert delta_valence_occ is None
-            assert delta_conduction_occ is None
-            assert delta_impurity_occ is None
-            initial_basis = [self._as_determinant(state) for state in initial_basis]
-        else:
-            assert nominal_impurity_occ is not None
-            initial_basis, _num_spin_orbitals = generate_initial_basis(
-                impurity_orbitals=impurity_orbitals,
-                bath_states=bath_states,
-                delta_valence_occ=delta_valence_occ,
-                delta_conduction_occ=delta_conduction_occ,
-                delta_impurity_occ=delta_impurity_occ,
-                nominal_impurity_occ=nominal_impurity_occ,
-                n_bytes=self.n_bytes,
-                # generate_initial_basis is deliberately comm-free (pure, rank-deterministic);
-                # gate the rank here so its prints don't fire nranks times.
-                verbose=verbose and (comm is None or comm.rank == 0),
-                frozen_occupations=frozen_occupations,
-                total_charge_slack=total_charge_slack,
-            )
-        self.impurity_orbitals = impurity_orbitals
-        self.bath_states = bath_states
         self.chain_restrict = chain_restrict
-        self.collapse_chains = collapse_chains
-        self.verbose = verbose
-        self.debug = debug
-        self.comm = comm
-        self.restrictions = restrictions
-        # Weighted-sum restrictions (e.g. S_z), list of (weights, (q_min, q_max)); see
-        # ManyBodyOperator.set_weighted_restrictions. None = none. A thermal ground-state solve
-        # (groundstate.solve_member) appends the three bath-excitation bounds it observed (valence
-        # holes, conduction electrons, total) to this list, which the excited bases then inherit (+1).
-        self.weighted_restrictions = weighted_restrictions
-        # Adaptive MPI split policy (Phase 7): cap the number of split colors near the
-        # participation ratio of the block costs, scaled by split_threshold. Larger =>
-        # split more aggressively; 0 => never split (unified communicator). 1.0 keeps the
-        # legacy max-split behaviour for equally-weighted blocks.
         self.split_threshold = split_threshold
+        self.verbose = int(verbose)
+        self.comm = comm
+        self.is_distributed = comm is not None and comm.size > 1
 
         # Distributed determinant storage:
         # the rank-local sorted determinant list, its state -> global-index dict, and the
         # rank-partition bookkeeping. States are hash-distributed across ranks; lookups and
-        # retrievals use sparse point-to-point communication (graph_alltoall).
-        self.rng = np.random.default_rng()
+        # retrievals use sparse point-to-point communication (ask_owners).
         self._keys = ManyBodyState(width=0)
         self.offset = 0
         self.size = 0
@@ -510,64 +424,107 @@ class Basis:
         self.generation = 0
         self.local_indices = range(0, 0)
         self.index_bounds = [None] * comm.size if self.is_distributed else [None]
-        self.state_bounds = [None] * comm.size if self.is_distributed else [None]
         self.add_states(initial_basis)
 
-    def clone(self, initial_basis=None, restrictions=INHERIT, weighted_restrictions=INHERIT, verbose=None, comm=None):
-        """Create a new Basis instance, optionally overriding initial_basis and restrictions.
-
-        If initial_basis is None, the new basis will start with self.local_basis.
-        ``restrictions`` / ``weighted_restrictions``: :data:`INHERIT` (the default) keeps this
-        basis's window; ``None`` means **unrestricted** -- the meaning every window helper
-        (:func:`basis_restrictions.union_windows` and friends) gives it. ``None`` used to mean
-        "inherit", so a Green's-function unit whose excited window had nothing to confine ran
-        under the (unwidened) ground-state window instead (review ledger C4).
-        If comm is None, the new basis will inherit self.comm.
-        """
-        return self._carry_cap_settings(
-            Basis(
-                impurity_orbitals=self.impurity_orbitals,
-                bath_states=self.bath_states,
-                initial_basis=initial_basis if initial_basis is not None else list(self.local_basis),
-                restrictions=self.restrictions if restrictions is INHERIT else restrictions,
-                weighted_restrictions=(
-                    self.weighted_restrictions if weighted_restrictions is INHERIT else weighted_restrictions
-                ),
-                split_threshold=self.split_threshold,
-                truncation_threshold=self.truncation_threshold,
-                tau=self.tau,
-                chain_restrict=self.chain_restrict,
-                collapse_chains=self.collapse_chains,
-                comm=comm if comm is not None else self.comm,
-                verbose=verbose if verbose is not None else self.verbose,
-                debug=self.debug,
-            )
+    @classmethod
+    def from_occupation(
+        cls, impurity_orbitals, bath_states, nominal_impurity_occ, *, frozen_occupations=None, **settings
+    ):
+        """The seed basis of an impurity occupation: every arrangement of ``nominal_impurity_occ`` electrons, with
+        full valence and empty conduction baths (:func:`~impurityModel.ed.basis_generation.generate_initial_basis`).
+        ``settings`` are those of the constructor."""
+        determinants = generate_initial_basis(
+            SpinOrbitals(impurity_orbitals, bath_states),
+            nominal_impurity_occ,
+            frozen_occupations=frozen_occupations,
+            say=Reporter.on(settings.get("comm"), settings.get("verbose", 0)),
         )
+        return cls(impurity_orbitals, bath_states, determinants, **settings)
 
-    def clone_from_keys(self, keys):
-        """A clone of this basis (window, settings, communicator) holding exactly ``keys``.
+    @property
+    def impurity_orbitals(self):
+        """``{group: blocks of spin orbitals}`` of the impurity."""
+        return self.orbitals.impurity
+
+    @property
+    def bath_states(self):
+        """The same as :attr:`impurity_orbitals` for the ``(valence, conduction)`` baths."""
+        return self.orbitals.bath
+
+    @property
+    def restrictions(self):
+        """The window's plain bounds, ``{orbitals: (min, max)}`` or ``None``."""
+        return self.window.restrictions
+
+    @property
+    def weighted_restrictions(self):
+        """The window's weighted bounds, ``[({orbital: weight}, (min, max)), ...]`` or ``None``."""
+        return self.window.weighted_restrictions
+
+    @property
+    def say(self):
+        """The :class:`~impurityModel.ed.utils.Reporter` of the ranks this basis is on."""
+        return Reporter.on(self.comm, self.verbose)
+
+    def clone(self, initial_basis=None, *, window=INHERIT, verbose=None, comm=None):
+        """A new basis with the settings of this one.
+
+        ``initial_basis`` ``None``: it holds the same determinants. ``window``: :data:`INHERIT` (the default) keeps
+        this basis's window, while ``None`` means **unrestricted**, as everywhere else. ``verbose`` and ``comm``
+        ``None``: this basis's own.
+        """
+        settings = self.settings()
+        if window is not INHERIT:
+            settings["window"] = window
+        if verbose is not None:
+            settings["verbose"] = verbose
+        new = Basis(
+            initial_basis=initial_basis if initial_basis is not None else [],
+            comm=comm if comm is not None else self.comm,
+            **settings,
+        )
+        if initial_basis is None and (comm is None or comm is self.comm):  # each is with its owner already
+            new._keys = self._keys.copy()
+            new._refresh_partition()
+        elif initial_basis is None:
+            new.add_states(self.packed_keys())
+        return new
+
+    def settings(self):
+        """The constructor arguments of this basis except its determinants and its communicator."""
+        return {
+            name: getattr(self, name)
+            for name in (
+                "impurity_orbitals",
+                "bath_states",
+                "window",
+                "truncation_threshold",
+                "cap_policy",
+                "memory_limit",
+                "tau",
+                "chain_restrict",
+                "split_threshold",
+                "verbose",
+            )
+        }
+
+    @property
+    def key_block(self):
+        """This rank's determinants as a ``ManyBodyState`` of width 0, not a copy."""
+        return self._keys
+
+    def clone_from_keys(self, keys, comm=None):
+        """A clone of this basis (window, settings, communicator unless ``comm`` is another) holding exactly ``keys``.
 
         ``keys`` is a sorted ``ManyBodyState`` key block holding the determinants **this rank
-        owns** (``routing_hash() % comm.size``), e.g. a :class:`_CappedBasisProxy` retained mask,
+        owns** (``routing_hash() % comm.size``), e.g. a :class:`SupportPolicy` retained mask,
         which is grown only from ``redistribute_block`` output. It is copied in as the key
         store with no per-determinant Python objects and no redistribution, which is what
         makes adopting a multi-million determinant set cheap. Collective on a distributed basis.
         """
-        new = self.clone(initial_basis=[])
+        new = self.clone(initial_basis=[], comm=comm)
         new._keys = keys.copy()
         new._refresh_partition()
-        return new
-
-    #: Attributes a solve hangs on a basis that describe *who may cap it and how memory is
-    #: guarded* (the resolved ``CapPolicy``; the Green's-function guard's budget and policy, and the
-    #: frozen-CSR decision's budget),
-    #: carried to every clone and copy so a kernel sees them whichever basis it was handed.
-    _CAP_SETTINGS = ("cap_policy", "gf_memory_budget", "gf_memory_policy", "gf_csr_memory_budget")
-
-    def _carry_cap_settings(self, new):
-        for name in self._CAP_SETTINGS:
-            if name in self.__dict__:
-                setattr(new, name, self.__dict__[name])
         return new
 
     def free_comm(self):
@@ -581,11 +538,6 @@ class Basis:
             forget_comm(self.comm)
             self.comm.Free()
             self.comm = None
-
-    @staticmethod
-    def _point2point(send_list, comm):
-        """Sparse point-to-point MPI exchange of per-rank data lists."""
-        return graph_alltoall(send_list, comm)
 
     @property
     def local_basis(self):
@@ -604,8 +556,12 @@ class Basis:
         return (self.n_bytes + 7) // 8
 
     def packed_keys(self):
-        """This rank's determinants in order, packed back to back (a copy)."""
-        return self._keys.packed_keys(self.chunks_per_state)
+        """This rank's determinants in order (a copy)."""
+        return self.as_packed(self._keys.packed_keys(self.chunks_per_state))
+
+    def as_packed(self, flat):
+        """Determinants packed back to back as :class:`PackedKeys`."""
+        return PackedKeys(flat.reshape(-1, self.chunks_per_state))
 
     def _as_determinant(self, state):
         """Convert ``state`` to this basis's determinant type at its canonical width.
@@ -625,12 +581,8 @@ class Basis:
             return state
         if len(state) > self.n_bytes:
             # Over-wide input is accepted only when the excess carries no occupation, which
-            # makes the trim lossless. This is not hypothetical: `SlaterDeterminant.to_bytearray`
-            # returns eight bytes per chunk-byte (`_slater_state.pxi:44` allocates
-            # `8 * n_bytes * len(self)` and fills an eighth of it), so any caller that
-            # round-trips `from_bytes(to_bytearray())` hands us a determinant eight times too
-            # wide -- which, unnormalized, is a key that compares unequal to the same
-            # occupation built any other way.
+            # makes the trim lossless. It occurs: `SlaterDeterminant.to_bytearray` returns whole
+            # 8-byte words, and `n_bytes` need not be a multiple of 8.
             if any(state[self.n_bytes :]):
                 raise ValueError(
                     f"determinant of {len(state)} bytes exceeds this basis's width of "
@@ -640,43 +592,36 @@ class Basis:
             state = state[: self.n_bytes]
         return self.type.from_bytes(state.ljust(self.n_bytes, b"\x00"))
 
-    def add_states(self, new_states: Iterable[bytes], unique_sorted=False) -> None:
+    def add_states(self, new_states) -> None:
+        """Extend the basis by ``new_states``: :class:`PackedKeys`, or any iterable of determinants or byte strings.
+
+        They may come from any rank and in any number of copies. **Collective** on a distributed basis.
         """
-        Extend the current basis by adding the new_states to it.
-        """
-        new_states = [self._as_determinant(state) for state in new_states]
-        if not self.is_distributed:
-            unique_new = [s for s in sorted(set(new_states)) if not self._contains_local(s)]
-            if unique_new:
-                self._keys.merge_keys(ManyBodyState.from_keys(unique_new))
-                self._refresh_partition()
+        if not isinstance(new_states, PackedKeys):
+            block = ManyBodyState.from_keys([self._as_determinant(state) for state in new_states])
+            new_states = self.as_packed(block.packed_keys(self.chunks_per_state))
+        new = self.missing(new_states)
+        n_new = len(new)
+        if self.is_distributed:
+            n_new = self.comm.allreduce(n_new, op=MPI.SUM)
+        if n_new == 0:
             return
-
-        unique_new_states = list(set(new_states))
-        received_list = distribute_determinants(unique_new_states, self.n_bytes, self.comm)
-
-        all_received = []
-        for r_data in received_list:
-            if r_data:
-                all_received.extend(r_data)
-
-        unique_received = sorted(set(all_received))
-        unique_new = [s for s in unique_received if not self._contains_local(s)]
-
-        local_added = len(unique_new)
-        any_added = self.comm.allreduce(local_added, op=MPI.SUM)
-        if any_added == 0:
-            return
-
-        if unique_new:
-            self._keys.merge_keys(ManyBodyState.from_keys(unique_new))
+        self._keys.merge_keys(ManyBodyState.from_packed_keys(new.flat, self.chunks_per_state)[0])
         self._refresh_partition()
+
+    def missing(self, keys):
+        """Those of ``keys`` (:class:`PackedKeys`, from any rank and in any number of copies) that the basis does not
+        hold, each once and on the rank that owns it. **Collective** on a distributed basis."""
+        words = self.chunks_per_state
+        block, _rows = ManyBodyState.from_packed_keys(keys.flat, words)
+        flat = self.redistribute_block(block).packed_keys(words)
+        return self.as_packed(flat).take(self._keys.find_rows_packed(flat, words) >= len(self._keys))
 
     def _refresh_partition(self) -> None:
         """Recompute the global size and this rank's index range from the local key store.
 
-        Collective on a distributed basis (one ``allgather`` plus the boundary lookup); every
-        rank must call it together, whatever its own key count.
+        Collective on a distributed basis (one ``allgather``): every rank must call it together,
+        whatever its own key count.
         """
         self.generation += 1
         if not self.is_distributed:
@@ -690,16 +635,6 @@ class Basis:
         self.offset = np.sum(size_arr[: self.comm.rank])
         self.local_indices = range(self.offset, self.offset + len(self._keys))
         self.index_bounds = [np.sum(size_arr[: r + 1]) if size_arr[r] > 0 else None for r in range(self.comm.size)]
-        state_bounds = list(self._getitem_sequence([i for i in self.index_bounds if i is not None and i < self.size]))
-        self.state_bounds = state_bounds + [None] * (self.comm.size - len(state_bounds))
-        self.state_bounds = [
-            (
-                self.state_bounds[r]
-                if r < self.comm.size - 1 and self.state_bounds[r] != self.state_bounds[r + 1]
-                else None
-            )
-            for r in range(self.comm.size)
-        ]
 
     def redistribute_psis(self, *blocks):
         """Redistribute one or more ``ManyBodyState`` blocks across MPI ranks by
@@ -815,10 +750,6 @@ class Basis:
         """
         if isinstance(op, dict):
             op = ManyBodyOperator(op)
-        op.set_restrictions(self.restrictions)
-        # Unconditional (like set_restrictions): passing None clears any stale weighted
-        # mask left on a reused operator object.
-        op.set_weighted_restrictions(self.weighted_restrictions)
 
         def global_count(n):
             return self.comm.allreduce(n, op=MPI.SUM) if self.is_distributed else n
@@ -832,7 +763,7 @@ class Basis:
             for _ in range(max_inner_loops):
                 images = set()
                 for state in frontier:
-                    images.update(applyOp_test(op, ManyBodyState({state: 1}), cutoff=slaterWeightMin).keys())
+                    images.update(applyOp(op, ManyBodyState({state: 1}), slaterWeightMin, self.window).keys())
                 fresh = self.new_owned_keys(images, exclude=pending)
                 if global_count(len(fresh)) == 0:
                     break
@@ -842,8 +773,7 @@ class Basis:
             if n_new_states == 0 or self.size + n_new_states > self.truncation_threshold:
                 break
             self.add_states(pending)
-        if self.verbose and (self.comm is None or self.comm.rank == 0):
-            print(f"After expansion, the basis contains {self.size} elements.")
+        self.say(f"After expansion, the basis contains {self.size} elements.", level=V_DEBUG)
 
     def index(self, val: SlaterDeterminant | bytes | Iterable[SlaterDeterminant | bytes]) -> int | Iterator[int]:
         """Find the global index of a Slater determinant in the basis.
@@ -1026,30 +956,18 @@ class Basis:
         if not self.is_distributed:
             return (self._keys.key_at(i) for i in l)
 
-        l = np.fromiter((i if i >= 0 else self.size + i for i in l), dtype=int)
+        wanted = np.fromiter((i if i >= 0 else self.size + i for i in l), dtype=np.int64)
+        # The end of each rank's share; an empty rank ends where the one before it does, so no index falls to it.
+        ends = np.maximum.accumulate([0 if end is None else end for end in self.index_bounds])
+        if len(wanted) and (wanted.min() < 0 or wanted.max() >= self.size):
+            raise IndexError(f"index out of range for a basis of {self.size} determinants")
 
-        send_list: list[list[int]] = [[] for _ in range(self.comm.size)]
-        send_to_ranks = np.empty((len(l)), dtype=int)
-        send_to_ranks[:] = self.size
-        for idx, i in enumerate(l):
-            for r in range(self.comm.size):
-                if self.index_bounds[r] is not None and i < self.index_bounds[r]:
-                    send_list[r].append(int(i))
-                    send_to_ranks[idx] = r
-                    break
-        send_order = np.argsort(send_to_ranks, kind="stable")
+        def answer(asked):
+            keys = PackedKeys.of([self._keys.key_at(i - self.offset) for i in asked.tolist()], self.chunks_per_state)
+            return keys.words
 
-        queries = Basis._point2point(send_list, self.comm)
-
-        results: list[list[SlaterDeterminant]] = [[] for _ in range(self.comm.size)]
-        for r in range(len(queries)):
-            for query in queries[r]:
-                if query >= self.offset and query < self.offset + len(self._keys):
-                    results[r].append(self._keys.key_at(query - self.offset))
-
-        result = [state for r_results in Basis._point2point(results, self.comm) for state in r_results]
-
-        return (result[i] for i in np.argsort(send_order))
+        words = ask_owners(self.comm, np.searchsorted(ends, wanted, side="right"), wanted, answer)
+        return iter(PackedKeys(words))
 
     def _local_index(self, state) -> int:
         """Global index of ``state`` if this rank owns it, else the miss sentinel ``self.size``.
@@ -1089,10 +1007,9 @@ class Basis:
 
         # `n_bytes` counts BYTES per determinant, not 64-bit words: `Basis.__init__` derives it
         # as ceil(num_spin_orbitals / 8) rounded up to whole chunks, so a 10-spin-orbital basis
-        # has n_bytes = 2. The chunk count is ceil(n_bytes / 8) -- the spelling
-        # `distribute_determinants` already uses. `n_bytes // 8` is 0 for every basis under 64
-        # spin-orbitals, which sends zero bytes while still counting determinants.
-        chunks_per_state = (self.n_bytes + 7) // 8
+        # has n_bytes = 2. The chunk count is ceil(n_bytes / 8); `n_bytes // 8` is 0 for every basis
+        # under 64 spin-orbitals, which sends zero bytes while still counting determinants.
+        chunks_per_state = self.chunks_per_state
 
         def _resolve(buf):
             """Answer the determinants this rank owns, without unpacking them into objects."""
@@ -1138,30 +1055,6 @@ class Basis:
             return (self._contains_local(item) for item in items)
         return (index < self.size for index in self._index_sequence(items))
 
-    def copy(self) -> "Basis":
-        """Create a copy of this Basis.
-
-        Returns
-        -------
-        Basis
-            A new Basis object with identical states and parameters.
-        """
-        return self._carry_cap_settings(
-            Basis(
-                self.impurity_orbitals,
-                self.bath_states,
-                initial_basis=self.local_basis,
-                restrictions=self.restrictions,
-                weighted_restrictions=self.weighted_restrictions,
-                split_threshold=self.split_threshold,
-                chain_restrict=self.chain_restrict,
-                collapse_chains=self.collapse_chains,
-                comm=self.comm,
-                truncation_threshold=self.truncation_threshold,
-                verbose=self.verbose,
-            )
-        )
-
     def clear(self) -> None:
         """Clear all states from the basis."""
         self.generation += 1
@@ -1170,22 +1063,4 @@ class Basis:
         self.size = 0
         self.local_indices = range(0, 0)
         self.index_bounds = [None] * self.comm.size if self.is_distributed else [None]
-        self.state_bounds = [None] * self.comm.size if self.is_distributed else [None]
         self.add_states([])
-
-    @property
-    def impurity_spin_orbital_indices(self):
-        """Flat list of all impurity spin-orbital indices in *group order* (not globally sorted)."""
-        return [orb for blocks in self.impurity_orbitals.values() for block in blocks for orb in block]
-
-    @property
-    def valence_spin_orbital_indices(self):
-        """Flat list of all valence-bath spin-orbital indices."""
-        valence_baths, _conduction_baths = self.bath_states
-        return [orb for blocks in valence_baths.values() for block in blocks for orb in block]
-
-    @property
-    def conduction_spin_orbital_indices(self):
-        """Flat list of all conduction-bath spin-orbital indices."""
-        _valence_baths, conduction_baths = self.bath_states
-        return [orb for blocks in conduction_baths.values() for block in blocks for orb in block]

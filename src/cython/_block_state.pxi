@@ -418,19 +418,6 @@ cdef class ManyBodyState:
             self.b.key_store().find_many(&buf[0], <size_t>n, chunks_per_state, &view[0])
         return out
 
-    def find_rows_in(self, ManyBodyState other):
-        """Row of each of this block's determinants in ``other``, ``other.rows()`` for a miss (``int64``).
-
-        The key-object-free form of ``other.find_rows(self.keys())``: no ``SlaterDeterminant`` is created
-        per row, which for a multi-million-row matvec output is the difference of hundreds of MiB."""
-        cdef Py_ssize_t n = <Py_ssize_t>self.b.rows()
-        out = np.empty(n, dtype=np.int64)
-        cdef int64_t[::1] view = out
-        cdef Py_ssize_t r
-        for r in range(n):
-            view[r] = <int64_t>other.b.find_row(self.b.key(<size_t>r))
-        return out
-
     def key_at(self, Py_ssize_t i):
         """The determinant at row ``i`` in sorted order.
 
@@ -1004,9 +991,8 @@ cdef class ManyBodyState:
 
     def combine_columns(self, Y):
         """New block ``OUT = self @ Y`` on the same support: ``out[det, k] =
-        sum_j self[det, j] * Y[j, k]``. The j-ascending accumulation matches
-        ``add_scaled_multi`` bit-for-bit. Used for the Cholesky-QR normalization
-        ``q_next = wp @ beta_inv`` (the output width may shrink under deflation)."""
+        sum_j self[det, j] * Y[j, k]``, accumulated in ascending j. The output width may
+        differ from the block's."""
         Ya = np.ascontiguousarray(Y, dtype=complex)
         if Ya.ndim == 1:
             Ya = Ya[:, np.newaxis]

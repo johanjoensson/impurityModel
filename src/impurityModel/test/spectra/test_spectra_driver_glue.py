@@ -4,11 +4,8 @@ from collections import OrderedDict
 
 from impurityModel.ed import spectra
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator
-from impurityModel.ed.symmetries import (
-    impurity_block_structure,
-    impurity_symmetry_rotation,
-    rotate_hamiltonian,
-)
+from impurityModel.ed.symmetries import impurity_block_structure
+from impurityModel.test.support.basis_rotation import impurity_eigenbasis, rotate_operator
 
 
 def test_pes_ips_groups_collapse_nio_d_shell_to_four_classes():
@@ -18,8 +15,7 @@ def test_pes_ips_groups_collapse_nio_d_shell_to_four_classes():
     kw = build_selfenergy_inputs(nBaths=10, verbose=False)
     op = ManyBodyOperator(dict(kw["h0"]))
     d_indices = list(range(10))
-    W, _ = impurity_symmetry_rotation(op, d_indices, n_orb=30)
-    op_rot = rotate_hamiltonian(op, W, tol=1e-8)
+    op_rot = rotate_operator(op, impurity_eigenbasis(op, d_indices, 30), tol=1e-8)
     bs = impurity_block_structure(op_rot, d_indices, n_orb=30)
 
     nBaths = OrderedDict({2: 0})

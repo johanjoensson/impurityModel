@@ -232,8 +232,8 @@ def test_the_lowest_and_the_thermal_manifold_agree_on_the_ground_state_energy():
 
     from impurityModel.ed.dc_sector_context import _prepare_sector_context
     from impurityModel.ed.eigensolvers import Within
-    from impurityModel.ed.groundstate import calc_energy, solve_sector
     from impurityModel.ed.solver_basis import _per_group_occupation
+    from impurityModel.test.support.sectors import calc_energy, solve_sector
 
     kwargs, _dc_guess = common_kwargs(v=0.01, tau=1e-3, dc_scale=DC)
     ctx = _prepare_sector_context(

@@ -16,12 +16,11 @@ from impurityModel.test.support.testtol import ORACLE_E_PT2_TOL
 
 @pytest.fixture(autouse=True)
 def _restore_what_the_rig_sets(monkeypatch):
-    """``freeze_replay.run`` sets process-wide state (the causality tolerance, the prune rule, the matrix mode):
+    """``freeze_replay.run`` sets process-wide state (the causality tolerance):
     undo it after each test, or the self-energy tests that run later see a causality tolerance of 1e9."""
-    from impurityModel.ed import gf_solvers, selfenergy
+    from impurityModel.ed import selfenergy
 
     monkeypatch.setattr(selfenergy, "DEFAULT_CAUSALITY_TOL", selfenergy.DEFAULT_CAUSALITY_TOL)  # the rig sets 1e9
-    monkeypatch.setattr(gf_solvers, "_MATRIX_MODE", gf_solvers._MATRIX_MODE)
 
 
 def test_the_h0_matrix_is_a_semicircular_star_per_orbital():
@@ -82,11 +81,10 @@ def test_two_finite_caps_are_final():
     assert (policy.gs, policy.gf, policy.from_memory) == (300, 900, False)
 
 
-def test_the_toml_overrides_carry_the_pruning_options():
-    assert fr._solver_overrides(1e-3, None, None, None, None) == {"gf_prune_tol": 1e-3}
-    assert fr._solver_overrides(None, None, None, None, None) == {}
-    assert fr._solver_overrides(None, 0.1, 3, 0.2, 0.05) == {
-        "gf_first_shell_tol": 0.1,
+def test_the_toml_overrides_carry_the_growth_options():
+    assert fr._solver_overrides(1e-4, None, None, None) == {"gf_pt2_tol": 1e-4}
+    assert fr._solver_overrides(None, None, None, None) == {}
+    assert fr._solver_overrides(None, 3, 0.2, 0.05) == {
         "gf_refine_rounds": 3,
         "gf_refine_tol": 0.2,
         "gf_refine_swap": 0.05,
@@ -103,11 +101,11 @@ def test_the_replay_overrides_reach_the_options_built_from_a_toml_input(tmp_path
         swm=1e-6,
         cap=policy,
         cost_budget=None,
-        solver_overrides=fr._solver_overrides(1e-3, None, 2, None, None),
+        solver_overrides=fr._solver_overrides(1e-4, 2, None, None),
     )
     assert basis.truncation_threshold is policy
     assert basis.slater_weight_min == 1e-6
-    assert solver.gf_prune_tol == 1e-3 and solver.gf_refine_rounds == 2
+    assert solver.gf_pt2_tol == 1e-4 and solver.gf_refine_rounds == 2
     assert label == "m"
 
 
@@ -148,7 +146,7 @@ def test_a_gf_cap_binds_the_units_and_leaves_the_ground_state_alone(tmp_path, ca
     gs = fr.run(str(toml), str(tmp_path / "gs"), verbosity=1, gs_cap=300)
     out = capfd.readouterr().out
     assert "GS basis stopped at 300 determinants" in out
-    assert "determinant cap: GF unlimited per unit" in out
+    assert "determinant cap: GF none" in out
     assert not np.allclose(gs["gs_energies"], full["gs_energies"], atol=1e-6)
 
 
@@ -161,7 +159,7 @@ def test_derived_excitation_bounds_leave_a_metal_self_energy_alone(tmp_path, mon
     must exclude part of the space (``max_total < n_valence + n_conduction``), or the comparison is vacuous.
     """
     import impurityModel.ed.greens_function as gf_module
-    import impurityModel.ed.groundstate as gs_module
+    import impurityModel.ed.gs_ensemble as gs_module
 
     toml = write_metal(
         tmp_path,

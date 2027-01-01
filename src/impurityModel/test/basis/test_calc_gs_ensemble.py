@@ -5,9 +5,9 @@ import pytest
 from mpi4py import MPI
 
 from impurityModel.ed.block_structure import BlockStructure
-from impurityModel.ed.gs_calc import calc_gs
 from impurityModel.ed.gs_report import ReportFiles
 from impurityModel.test.support.comms import COMMS
+from impurityModel.test.support.ground_state import calc_gs
 from impurityModel.test.support.gs_oracle import exact_spectra, pinned_model
 
 TAU = 0.15
@@ -128,13 +128,13 @@ def test_a_refused_auto_ensemble_keeps_the_dominant_member_and_names_it(comm, tm
         return plans[-1]
 
     def refusing(member, truncation, convergence, comm):
-        return f"the N_imp = {member.total} member's thermal solve is held by the measured-memory guard"
+        return f"the N_imp = {member.total} member's thermal solve is held by the memory limit"
 
     monkeypatch.setattr(gs_ensemble, "plan_ensemble", recording)
     monkeypatch.setattr(gs_ensemble, "member_refusal", refusing)
     (_, _, _, _, info), _, _ = _run(3, comm, "auto", tmp_path)
     final = plans[-1]
-    assert len(final.members) > 1 and "measured-memory guard" in info["ensemble"]["refused_reason"]
+    assert len(final.members) > 1 and "memory limit" in info["ensemble"]["refused_reason"]
     assert len(info["ensemble"]["members"]) == 1
     out = capsys.readouterr().out
     if comm is None or comm.rank == 0:
@@ -150,16 +150,15 @@ def test_a_member_whose_thermal_solve_is_held_by_the_memory_guard_is_not_merged(
     verdict is forced cap-bound here, since what is under test is the ensemble's refusal of such a member."""
     from impurityModel.ed import sector_solver
 
-    real = sector_solver._solve_window_per_label
+    real = sector_solver._ThermalWindow._merge_blocks
 
-    def cap_bound_blocks(*args, **kwargs):
-        merged, solver, es, psis, info = real(*args, **kwargs)
-        solver.truncation_report = dict(
-            solver.truncation_report or {"cap_hit": True}, cap_bound=True, memory_bound=True
+    def cap_bound_blocks(window, blocks):
+        real(window, blocks)
+        window.solver.truncation_report = dict(
+            window.solver.truncation_report or {"cap_hit": True}, cap_bound=True, memory_bound=True
         )
-        return merged, solver, es, psis, info
 
-    monkeypatch.setattr(sector_solver, "_solve_window_per_label", cap_bound_blocks)
+    monkeypatch.setattr(sector_solver._ThermalWindow, "_merge_blocks", cap_bound_blocks)
     h_op, setup, bs, rot, _, _ = _setup(3, comm, True)
     setup["truncation_threshold"] = 10
     measured = _measured(monkeypatch)
@@ -167,7 +166,7 @@ def test_a_member_whose_thermal_solve_is_held_by_the_memory_guard_is_not_merged(
         h_op, setup, bs, rot, 0, slaterWeightMin=1e-12, report_files=ReportFiles(json=str(tmp_path / "gs.json"))
     )
     ens = info["ensemble"]
-    assert "held by the measured-memory guard" in ens["refused_reason"]
+    assert "held by the memory limit" in ens["refused_reason"]
     assert [m["total"] for m in ens["members"]] == [1] and ens["members"][0]["weight"] == 1.0
     assert measured == [1]
     assert set(ens["state_sector"]) == {1}
@@ -237,7 +236,7 @@ def test_only_a_bound_basis_or_a_current_large_residual_refuses_a_member(comm, s
     got = member_refusal(SimpleNamespace(total=2), solver.truncation_report, solver.convergence_report, comm)
     assert (got is not None) == refused
     if refused:
-        assert "N_imp = 2" in got and "memory guard" in got
+        assert "N_imp = 2" in got and "memory limit" in got
     elif state.get("converged") is False and (comm is None or comm.rank == 0):
         assert "is not converged" in capsys.readouterr().out
 

@@ -315,8 +315,8 @@ def test_get_block_Lanczos_matrices_and_GS_mpi(reort_mode):
 
 @pytest.mark.mpi
 def test_get_block_Lanczos_array_matvec_survives_an_empty_rank():
-    """The array kernel's MPI matvec is a row-chunked reduce-scatter (BlockLanczosArray.pyx +
-    _block_ops.pxi's block_apply, one `Reduce` per destination rank's own row range) -- a
+    """The array kernel's MPI matvec is a row-chunked reduce-scatter (_block_ops.pxi's
+    block_apply, one `Reduce` per destination rank's own row range) -- a
     pattern with no history of running against a rank owning zero local determinants, unlike
     the sparse/ManyBodyState kernel (see the "Empty-rank edge cases" note in CLAUDE.md). The
     test above never exercises this: 6 determinants over up to 3 ranks never leaves one empty.
@@ -356,12 +356,8 @@ def test_get_block_Lanczos_array_matvec_survives_an_empty_rank():
 
 @pytest.mark.mpi
 def test_get_block_Lanczos_array_sparse_matvec_survives_an_empty_rank():
-    """Same as the dense-kernel test above, but through the *sparse* branch
-    (``apply_sparse_csr_nogil`` in ``BlockLanczosArray.pyx``) -- the kernel Phase 1 actually
-    rewrote (``row_begin``/``row_count`` row-chunked reduce-scatter). The dense test above never
-    reaches this code path: ``block_lanczos`` takes a ``DistributedSparseMatrix``, and
-    it is the sparse/CSR path production runs (``cipsi-partial-runs-array-kernel``).
-    """
+    """Same as the dense test above, but on a ``DistributedSparseMatrix``, which is what
+    production runs."""
     comm = MPI.COMM_WORLD
     if comm.size < 3:
         pytest.skip("needs >= 3 ranks to guarantee an empty rank with 2 determinants")

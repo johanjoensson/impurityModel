@@ -28,7 +28,7 @@ from impurityModel.test.support.lanczos_fixtures import _contiguous_counts_with_
 
 def dest_flags_from_csr_indptr(indptr, counts, offsets):
     """Which destination ranks a ``(global_N, N_local)`` CSR's rows reach, read from its row pointers
-    (a test oracle for the flags ``DistributedSparseMatrix.owner_flags`` reads off the column blocks)."""
+    (a test oracle for the flags ``DistributedSparseMatrix`` reads off its column blocks)."""
     indptr = np.asarray(indptr)
     counts = np.asarray(counts, dtype=np.int64)
     offsets = np.asarray(offsets, dtype=np.int64)
@@ -93,7 +93,7 @@ def test_dest_flags_all_skips_empty_ranks():
 
 def test_plan_on_a_single_rank_has_no_neighbours():
     comm = MPI.COMM_SELF
-    plan = MatvecExchangePlan(comm, [GLOBAL_N], [0], dest_flags_all([GLOBAL_N]), WIDTH, 16)
+    plan = MatvecExchangePlan(comm, [GLOBAL_N], dest_flags_all([GLOBAL_N]), WIDTH, 16)
     assert plan.destinations == [] and plan.sources == []
     assert plan.need_max == 0 and plan.w_c == WIDTH
     assert plan.column_rounds(WIDTH) == [(0, WIDTH)]
@@ -131,6 +131,11 @@ def _block_tridiagonal(counts, seed=3):
     return H + H.conj().T
 
 
+def _send_slot(plan, i, w):
+    """The rows of the send buffer that go to destination ``i``."""
+    return plan.send_buffer(w)[int(plan.send_row_offsets[i]) : int(plan.send_row_offsets[i + 1])]
+
+
 def _run_plan(comm, counts, budget, width=WIDTH):
     """Build the plan for this rank's column slice of ``H`` and run the exchange for a random
     ``X``; return ``(plan, got, want)`` with ``want`` the rows this rank owns of ``H @ X``."""
@@ -147,13 +152,13 @@ def _run_plan(comm, counts, budget, width=WIDTH):
     x_global = np.concatenate(comm.allgather(x_local), axis=0)
     want = (H @ x_global)[c0:c1]
 
-    plan = MatvecExchangePlan(comm, counts, offsets, dest_flags_from_csr_indptr(indptr, counts, offsets), width, budget)
+    plan = MatvecExchangePlan(comm, counts, dest_flags_from_csr_indptr(indptr, counts, offsets), width, budget)
     got = np.empty((counts[rank], width), dtype=complex)
     for a, b in plan.column_rounds(width):
         w = b - a
         for i, d in enumerate(plan.destinations):
             rows = slice(offsets[d], offsets[d] + counts[d])
-            plan.send_slot(i, w)[...] = h_local[rows, :] @ x_local[:, a:b]
+            _send_slot(plan, i, w)[...] = h_local[rows, :] @ x_local[:, a:b]
         plan.self_slot(w)[...] = h_local[c0:c1, :] @ x_local[:, a:b]
         plan.exchange(w)
         plan.accumulate(got[:, a:b], w)
@@ -215,10 +220,9 @@ def test_plan_width_disagreement_raises_on_every_rank():
     if comm.size < 2:
         pytest.skip("needs two ranks to disagree")
     counts = _balanced_counts(GLOBAL_N, comm.size)
-    offsets = np.concatenate(([0], np.cumsum(counts)))[:-1]
     width = 2 if comm.rank == 0 else 3
     with pytest.raises(RuntimeError, match="width disagrees"):
-        MatvecExchangePlan(comm, counts, offsets, dest_flags_all(counts), width, 2**30)
+        MatvecExchangePlan(comm, counts, dest_flags_all(counts), width, 2**30)
 
 
 @pytest.mark.mpi
@@ -242,13 +246,13 @@ def test_plan_with_a_row_partition_that_differs_from_the_column_partition(budget
     want = (A @ x_global)[row_off[rank] : row_off[rank + 1]]
     a_local = A[:, col_off[rank] : col_off[rank + 1]]
 
-    plan = MatvecExchangePlan(comm, col_counts, col_off[:-1], row_counts > 0, WIDTH, budget, row_counts=row_counts)
+    plan = MatvecExchangePlan(comm, col_counts, row_counts > 0, WIDTH, budget, row_counts=row_counts)
     assert plan.n_local == row_counts[rank]
     got = np.empty((row_counts[rank], WIDTH), dtype=complex)
     for a, b in plan.column_rounds(WIDTH):
         w = b - a
         for i, d in enumerate(plan.destinations):
-            plan.send_slot(i, w)[...] = a_local[row_off[d] : row_off[d + 1]] @ x_local[:, a:b]
+            _send_slot(plan, i, w)[...] = a_local[row_off[d] : row_off[d + 1]] @ x_local[:, a:b]
         plan.self_slot(w)[...] = a_local[row_off[rank] : row_off[rank + 1]] @ x_local[:, a:b]
         plan.exchange(w)
         plan.accumulate(got[:, a:b], w)

@@ -1,8 +1,4 @@
-"""Shared NiO d-shell workload builder for the self-energy benchmarks / golden tests.
-
-Factored out of ``test_selfenergy_perf.py`` so the performance harness, the Phase 0
-golden-baseline regression, and the Phase 5 symmetric-vs-spherical benchmark all build
-the *same* ``calc_selfenergy`` inputs from the ``h0/h0_NiO_<n>bath.pickle`` files.
+"""The NiO d shell of ``h0/h0_NiO_<n>bath.pickle`` as a ``calc_selfenergy`` input, for benchmarks and tests.
 
 Not a test module (leading underscore): it exposes helpers only.
 """
@@ -21,8 +17,7 @@ def build_selfenergy_inputs(
     n0imp=8,
     n_omega=2000,
     dense_cutoff=100000,
-    # Explicit (not None): the golden baselines were generated at this cap; the
-    # RAM-derived default would make them machine-dependent.
+    # Explicit (not None): a cap sized from the free memory would make the results machine-dependent.
     truncation_threshold=1000,
     *,
     rank=0,
@@ -41,10 +36,6 @@ def build_selfenergy_inputs(
     Gpd=(0.0, 5.0, 0.0, 2.8),
 ):
     """Construct the ``calc_selfenergy`` keyword arguments for the NiO d-shell workload.
-
-    Mirrors the input construction inside ``selfenergy.get_selfenergy`` but calls
-    ``get_noninteracting_hamiltonian_operator`` with the correct keyword arguments
-    (``get_selfenergy`` currently mis-calls it with a stale positional order).
 
     Parameters
     ----------
@@ -162,7 +153,6 @@ def build_selfenergy_inputs(
         truncation_threshold=truncation_threshold,
         slaterWeightMin=slaterWeightMin,
         dN=dN,
-        sparse_green=True,
     )
 
 
@@ -171,7 +161,7 @@ def as_calc_selfenergy_args(inputs):
 
     ``calc_selfenergy`` takes an :class:`~impurityModel.ed.model.ImpurityModel` plus the
     :class:`~impurityModel.ed.model.Meshes` / :class:`~impurityModel.ed.model.BasisOptions` /
-    :class:`~impurityModel.ed.model.SolverOptions` option groups; the benchmark/golden helper
+    :class:`~impurityModel.ed.model.SolverOptions` option groups; :func:`build_selfenergy_inputs`
     still produces the flat workload dict (its keys are also read individually elsewhere), so
     this adapter builds the grouped objects. Use as
     ``calc_selfenergy(**as_calc_selfenergy_args(inputs), comm=comm)``.
@@ -198,7 +188,6 @@ def as_calc_selfenergy_args(inputs):
     )
     solver = SolverOptions(
         dense_cutoff=inputs["dense_cutoff"],
-        sparse_green=inputs["sparse_green"],
     )
     return dict(
         model=model,
@@ -245,15 +234,11 @@ def build_ground_state_workload(
         pointed at ``basis``.
     """
     from impurityModel.ed import atomic_physics
-    from impurityModel.ed.groundstate import solve_ground_state
+    from impurityModel.ed.lie_algebra import extract_tensors
     from impurityModel.ed.ManyBodyUtils import ManyBodyOperator
     from impurityModel.ed.selfenergy import _per_group_occupation
-    from impurityModel.ed.symmetries import (
-        classify_bath_occupation,
-        extract_tensors,
-        group_orbitals_by_blocks,
-        impurity_block_structure,
-    )
+    from impurityModel.ed.symmetries import classify_bath_occupation, group_orbitals_by_blocks, impurity_block_structure
+    from impurityModel.test.support.ground_state import solve_ground_state
 
     inputs = build_selfenergy_inputs(nBaths=nBaths, truncation_threshold=truncation_threshold, verbose=verbose)
 
@@ -290,6 +275,4 @@ def build_ground_state_workload(
         de2_min=de2_min,
     )
     basis, solver = ground_state.basis, ground_state.solver
-    if basis.restrictions is not None:
-        h.set_restrictions(basis.restrictions)
     return {"h": h, "basis": basis, "solver": solver, "tau": tau, "comm": comm}

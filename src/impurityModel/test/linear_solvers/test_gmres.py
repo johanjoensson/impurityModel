@@ -12,11 +12,12 @@ import numpy as np
 import pytest
 from mpi4py import MPI
 
-from impurityModel.ed.basis_transcription import build_sparse_matrix, build_vector
+from impurityModel.ed.basis_transcription import build_sparse_matrix
 from impurityModel.ed.BiCGSTAB import block_bicgstab
 from impurityModel.ed.GMRES import block_gmres
 from impurityModel.ed.manybody_basis import Basis
-from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant
+from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, OccupationWindow, SlaterDeterminant
+from impurityModel.test.support.dense_vectors import build_vector
 from impurityModel.test.support.gf_oracles import _capped_solve_with, _dense_G_on
 
 
@@ -353,7 +354,7 @@ def test_block_gmres_mpi_matches_dense():
     # Dense reference in dist_basis's OWN global ordering (hash distribution orders
     # determinants by owner, not lexicographically -- a serial basis would permute the
     # rows). build_sparse_matrix populates only the local kets' columns per rank, so
-    # the full matrix is the SUM over ranks (the same reduction block_green_impl does).
+    # the full matrix is the SUM over ranks.
     H_part = np.ascontiguousarray(build_sparse_matrix(dist_basis, op).toarray())
     H_mat = np.zeros_like(H_part) if comm.rank == 0 else None
     comm.Reduce(H_part, H_mat, op=MPI.SUM, root=0)
@@ -382,3 +383,39 @@ def test_every_matvec_answers_the_gf_unit_queue(monkeypatch, solver, dense):
         solver(H, ManyBodyState(width=2), ys, basis=basis, slaterWeightMin=0.0, info=info)
     assert info["iterations"] > 0, "premise: the solve iterated"
     assert len(pokes) >= info["iterations"], f"{len(pokes)} pokes for {info['iterations']} iterations"
+
+
+@pytest.mark.parametrize("solve", [block_gmres, block_bicgstab])
+def test_a_solve_stays_inside_the_basis_window(solve):
+    """The solution of ``(z - H) x = y`` is that of the determinants the window admits, plain and weighted bounds
+    alike. A bound on the shifted operator itself used to be lost with the shift."""
+    n_orb = 6
+    hops = {((i, "c"), (i + 1, "a")): -1.0 - 0.1 * i for i in range(n_orb - 1)}
+    h = ManyBodyOperator(
+        {**hops, **{(a, b): v for ((j, _), (i, _)), v in hops.items() for a, b in [((i, "c"), (j, "a"))]}}
+    )
+    window = OccupationWindow({frozenset(range(3)): (1, 2)}, [({0: 1, 1: -1, 4: 1}, (0, 1))])
+    dets = {}
+    for occ in itertools.combinations(range(n_orb), 3):
+        n = [int(i in occ) for i in range(n_orb)]
+        if 1 <= sum(n[:3]) <= 2 and 0 <= n[0] - n[1] + n[4] <= 1:
+            dets[SlaterDeterminant((sum(1 << (63 - i) for i in occ),))] = len(dets)
+    assert 5 < len(dets) < 15
+    z, matrix = 0.3 + 0.4j, np.zeros((len(dets), len(dets)), dtype=complex)
+    left = 0
+    for det, j in dets.items():
+        for key, row in h(ManyBodyState({det: 1.0}), 0).items():
+            if key in dets:
+                matrix[dets[key], j] = row[0]
+            left += key not in dets
+    assert left, "nothing to keep out"
+    exact = np.linalg.solve(z * np.eye(len(dets)) - matrix, np.eye(len(dets))[:, 0])
+
+    seed = next(iter(dets))
+    basis = Basis({0: [[0, 1, 2]]}, ({0: [[3, 4, 5]]}, {0: [[]]}), initial_basis=[seed], comm=None)
+    basis.window = window
+    x = solve(z - h, ManyBodyState(width=1), ManyBodyState({seed: 1.0}), basis, 0.0, atol=1e-12)
+    got = np.zeros(len(dets), dtype=complex)
+    for key, row in x.items():
+        got[dets[key]] = row[0]
+    np.testing.assert_allclose(got, exact, atol=1e-10)

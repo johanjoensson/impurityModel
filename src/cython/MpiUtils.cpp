@@ -2,66 +2,8 @@
 #include <algorithm>
 #include <cstring>
 #include <numeric>
-#include <unordered_set>
 
 namespace mpi_utils {
-
-void pack_determinants(const std::vector<SlaterDeterminant<uint64_t>> &dets,
-                       int comm_size, std::vector<int64_t> &send_counts,
-                       std::vector<uint64_t> &state_buf) {
-
-  send_counts.assign(comm_size, 0);
-  if (dets.empty())
-    return;
-
-  size_t chunks_per_state = dets[0].size();
-
-  // Group determinants by destination rank
-  std::vector<std::vector<const SlaterDeterminant<uint64_t> *>> rank_dets(
-      comm_size);
-  // Determine unique states and their target ranks
-  std::unordered_set<SlaterDeterminant<uint64_t>> unique_dets(dets.begin(),
-                                                              dets.end());
-  for (const auto &det : unique_dets) {
-    int rank = det.routing_hash() % comm_size;
-    rank_dets[rank].push_back(&det);
-    send_counts[rank]++;
-  }
-
-  // Pack into flat buffer
-  size_t total_states = unique_dets.size();
-  state_buf.reserve(total_states * chunks_per_state);
-  state_buf.clear();
-
-  for (int r = 0; r < comm_size; r++) {
-    for (const auto *det : rank_dets[r]) {
-      state_buf.insert(state_buf.end(), det->begin(), det->end());
-    }
-  }
-}
-
-std::vector<std::vector<SlaterDeterminant<uint64_t>>>
-unpack_determinants(int comm_size, const std::vector<int64_t> &recv_counts,
-                    const std::vector<uint64_t> &state_buf,
-                    size_t chunks_per_state) {
-
-  std::vector<std::vector<SlaterDeterminant<uint64_t>>> result(comm_size);
-  size_t offset = 0;
-
-  for (int r = 0; r < comm_size; r++) {
-    int64_t count = recv_counts[r];
-    result[r].reserve(count);
-    for (int64_t i = 0; i < count; i++) {
-      SlaterDeterminant<uint64_t> det;
-      det.reserve(chunks_per_state);
-      for (size_t c = 0; c < chunks_per_state; c++) {
-        det.push_back(state_buf[offset++]);
-      }
-      result[r].push_back(det);
-    }
-  }
-  return result;
-}
 
 void pack_block_count(const ManyBodyBlockState &block, int comm_size,
                       std::vector<int64_t> &send_counts,

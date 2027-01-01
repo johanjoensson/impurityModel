@@ -114,7 +114,7 @@ def test_one_step_gives_the_same_alpha_for_an_array_block_and_its_manybodystate_
     betas2 = np.zeros((1, P, P), dtype=complex)
     basis = MockBasis(n)
     _qn2, alpha_mbs, _beta2, norm_mbs, k_mbs, broke2 = lanczos_step(
-        lambda q: apply_and_redistribute(h_op, q, basis, 0.0, False, 1),
+        lambda q: apply_and_redistribute(h_op, q, basis, 0.0, False, None),
         ManyBodyState(width=P),
         q_mbs,
         None,
@@ -162,7 +162,7 @@ def test_the_locked_vectors_are_projected_out_in_both_representations(representa
 
         basis = MockBasis(n)
         q_next, *_ = lanczos_step(
-            lambda q: apply_and_redistribute(h_op, q, basis, 0.0, False, 1),
+            lambda q: apply_and_redistribute(h_op, q, basis, 0.0, False, None),
             ManyBodyState(width=P),
             ManyBodyState.from_states(_seed_states(basis_states, start)),
             None,
@@ -211,7 +211,7 @@ def test_add_scaled_in_place_matches_numpy_on_awkward_inputs():
         block_add_scaled(base.copy(), W, alpha[:1])
 
 
-def test_the_dense_krylov_store_grows_adopts_and_projects():
+def test_the_dense_krylov_store_grows_and_projects():
     rng = np.random.default_rng(11)
     n = 30
     blocks = [rng.standard_normal((n, 2)) + 1j * rng.standard_normal((n, 2)) for _ in range(9)]
@@ -221,13 +221,6 @@ def test_the_dense_krylov_store_grows_adopts_and_projects():
     full = np.concatenate(blocks, axis=1)
     assert len(store) == full.shape[1]
     np.testing.assert_array_equal(store.array(), full)
-
-    # Adopting a caller's array never writes to it: the first append reallocates.
-    mine = full.copy()
-    adopted = DenseKrylovStore.from_array(mine)
-    adopted.append_block(blocks[0])
-    np.testing.assert_array_equal(mine, full)
-    assert len(adopted) == full.shape[1] + 2
 
     # Reorthogonalization against all columns, and against a subset.
     Q, _ = np.linalg.qr(full)
@@ -250,6 +243,8 @@ def test_block_lanczos_rejects_options_of_the_other_representation():
     with pytest.raises(ValueError, match="ManyBodyState blocks only"):
         block_lanczos(psi0, h, converged=never, slaterWeightMin=1e-6)
     with pytest.raises(ValueError, match="array blocks only"):
-        block_lanczos([], {}, converged=never, return_tail=True)
+        block_lanczos([], {}, converged=never, krylov_store=DenseKrylovStore(4))
+    with pytest.raises(ValueError, match="ManyBodyState blocks only"):
+        block_lanczos(psi0, h, converged=never, alphas_init=np.zeros((1, 1, 1)), Q_init=psi0)
     with pytest.raises(TypeError, match="converged"):
         block_lanczos(psi0, h)

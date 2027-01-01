@@ -11,6 +11,8 @@ import pytest
 from mpi4py import MPI
 
 from impurityModel.ed.greens_function import get_Greens_function
+from impurityModel.ed.options import Meshes
+from impurityModel.ed.thermal_states import ThermalStates
 from impurityModel.test.support.aim_fixtures import (
     N_IMP,
     block_krylov_basis,
@@ -91,23 +93,11 @@ def test_the_charge_transfer_weight_grows_with_the_hybridization():
 def _driver_G(aim, matsubara, omega, delta=0.3):
     basis = aim.basis(sorted(aim.gs.keys()), comm=MPI.COMM_SELF)
     mat, real, _report = get_Greens_function(
+        ThermalStates(aim.hOp, [aim.gs], [aim.e0], 1e-3, basis, occ_cutoff=0.0),
+        Meshes(matsubara, omega, delta),
+        [aim.imp],
         gf_tol=ORACLE_GF_TOL,
-        matsubara_mesh=matsubara,
-        omega_mesh=omega,
-        psis=[aim.gs],
-        es=[aim.e0],
-        tau=1e-3,
-        basis=basis,
-        hOp=aim.hOp,
-        delta=delta,
-        blocks=[aim.imp],
-        verbose=False,
-        verbose_extra=False,
         reort=True,
-        dN=None,
-        occ_cutoff=0.0,
-        slaterWeightMin=0.0,
-        sparse=True,
     )
     return mat, real
 

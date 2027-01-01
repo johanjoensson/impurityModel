@@ -36,12 +36,12 @@ calc_thermally_averaged_G + ThermalEnsemble + combine_sides (G+ - G-^T)/Z
 ```
 
 The modules split the work cleanly. `gf_units` owns distribution: units, weights, the
-determinant caps and memory guard, and the split. `gf_engine` owns what a unit computes and
+determinant caps and memory limit, and the split. `gf_engine` owns what a unit computes and
 how results are put back together. `average.ThermalEnsemble` holds the Boltzmann weights and
 `Z`.
 
 A **unit** is the atom of parallel work. `run_units_distributed` splits the basis's
-communicator into colors sized to fit the memory budget (`basis_split.py`), gives each color
+communicator into colors, as many as have the memory for a unit of the expected size (`basis_split.py`), gives each color
 its own sub-communicator and its own clone of the basis, redistributes the seed states onto
 the rebuilt basis, and calls the caller's `kernel`. The distribution is identical for a
 self-energy run, an XAS spectrum and a RIXS map; only the kernel and the assembly differ. RIXS
@@ -55,14 +55,14 @@ enumerates its own units, (eigenstate x chunk of incoming energies), and uses it
 **Occupation windows.** Each unit runs under an excited-sector occupation window, built by
 `basis_restrictions.build_excited_restrictions` and combined with
 `union_windows`/`intersect_windows`. `None` means unrestricted everywhere, and
-`Basis.clone(restrictions=...)` inherits the parent's window only on its explicit `INHERIT`
-default. Every consumer states the mask it needs on the shared Hamiltonian (`None` clears), and
-the moments clear it: masks are sticky on the operator object and cannot be read back.
+`Basis.clone(window=...)` inherits the parent's window only on its explicit `INHERIT`
+default. The window belongs to the basis (`basis.window`) and is an argument of every operator
+application; the operator itself holds none. The moments are applied without one.
 
 ## Self-energy estimators (`sigma_estimators.py`)
 
-`calc_selfenergy` asks a `SelfEnergyEstimator` (picked by `SolverOptions.sigma_method`) three
-things:
+`selfenergy_from_ground_state` asks a `SelfEnergyEstimator` (`make_estimator`, from
+`SolverOptions.sigma_method`) three things:
 
 - **`operator_families(block, solver_basis)`** returns `(X^dag, X)`, the operators the
   pipeline resolves for one block. `get_Greens_function(operator_families=...)` builds one
@@ -71,42 +71,36 @@ things:
   `c`, and the anticommutator sum rule is checked on those columns.
 - **`impurity_gf(g_family, block)`** returns the impurity `G` inside the family's `G`: the
   leading block.
-- **`sigma(mesh, g_families, ...)`** returns the self-energy read off the family's `G`.
+- **`sigma(mesh, g_families, ...)`** returns the self-energy read off the family's `G`, and the
+  terms it was computed from. The check for causality allows for their rounding errors.
 
-`DysonEstimator` is the production estimator: `X = c` and `Σ = G0^-1 - G^-1` (`sigma.get_sigma`).
-The symmetric improved estimator plugs in here. It resolves `X = [c, q]` with
-`q = [c, H_int]`, a `2n`-wide family, taking `H_int` from `SolverBasis.h_int` (`h - h0_solve`,
-built lazily, so the Dyson path never pays for a copy of the Coulomb operator). The
-test-only stub in `test/gf/test_gf_operator_families.py` checks two things:
-- the stub family's full `2n x 2n` `G` against the exact Lehmann oracle, on every kernel;
-- its seed-Gram cross block `<{q_a, c_b^dag}>` against production's `sigma_static`.
+`DysonEstimator` is the default: `X = c` and `Σ = G0^-1 - G^-1` (`sigma.get_sigma`).
+
+`ImprovedEstimator` resolves `X = [c, q']` with `q' = [c, H_int] - Σ_HF c`, a `2n`-wide family, and its
+self-energy is causal whatever is left out ([theory](greens_function_theory.md), section 6.1). It
+takes `H_int` from `SolverBasis.h_int` (`h - h0_solve`, built lazily, so the Dyson path never pays
+for a copy of the Coulomb operator) and `Σ_HF` from the moments, which are therefore computed
+before the Green's functions. A block whose Dyson self-energy fails the check is solved a second
+time with it (`_Calculation.repair`), for all charge sectors, because one block cannot mix
+families of different width.
 
 ## Resolvent kernel
 
 Every interacting Green's function unit is one block-Lanczos recurrence, whose continued fraction serves the
-**whole frequency mesh** at once (`get_Greens_function` -> `_block_green_group` -> `block_green_impl` (array) /
-`block_Green_sparse` (state)). There is no kernel switch: the per-frequency BiCGSTAB driver and its `gf_method`,
-`gf_admission` and `gf_admit_tol` options were removed. An input that still carries them is refused by the
-reader (TOML), the CLI parser and `SolverOptions`; the archive replay rig lists them as retired attributes and
-ignores them. The per-frequency BiCGSTAB/GMRES solvers survive only for the
+**whole frequency mesh** at once (`get_Greens_function` -> `_block_green_group` ->
+`gf_recurrence.block_Green`). The final states of a RIXS map use it too. The per-frequency solvers BiCGSTAB and GMRES are used only for the
 frequency-dependent right-hand sides of RIXS (`solve_shifted_block`, below).
 
-The basis a unit runs on is chosen by amplitude-pruned growth (`gf_prune_tol`, default `1e-3` for every caller;
-`gf_prune_tol = 0` is the explicit unpruned path that fills up to the cap). See `doc/gf_support_pipeline.md`.
+The basis a unit runs on is chosen by pruned growth, by the second-order rule (`gf_pt2_tol`, default `1e-3`).
+`gf_pt2_tol = 0` grows until nothing is left to add or the cap is reached. See `doc/gf_support_pipeline.md`.
 The bath basis matters more than the solver: a chain-like geometry (e.g. the linked chain) shrinks the required
 basis by several times, but the closure of an unrestricted calculation does not change with it.
 
-Orthogonal switches on the default Lanczos path:
+What else shapes a unit:
 
-- **`sparse`** — `block_Green_sparse` operates on the `ManyBodyState` representation (the
-  matrix is never formed; the sparse hash-distributed Lanczos kernel `BlockLanczosCore.pyx`), vs
-  `block_green_impl` which forms a CSR sector (`DistributedSparseMatrix`) and runs the same
-  `lanczos_step` on `ndarray` blocks (`block_lanczos` on `ndarray` blocks). Rule of thumb: array kernel for small/dense sectors, sparse when
-  the matrix cannot be formed. See `architecture_overview.md` ("which one to use").
 - **Eigenstate grouping** (`gf_units._EIGENSTATE_GROUP`) — stack several thermal eigenstates
-  into one wide block recurrence sharing a Krylov space. (The former operator split,
-  `GF_OPERATOR_SPLIT`, is retired: `doc/reviews/gf_review.md`, row S3.)
-- **Truncation capping** (`truncation_threshold`) — `_CappedBasisProxy` freezes basis growth
+  into one wide block recurrence sharing a Krylov space.
+- **Truncation capping** (`truncation_threshold`) — `gf_primitives.SupportPolicy` freezes basis growth
   at a global determinant cap; the post-freeze recurrence is exact Lanczos of the projected
   `PHP` (see `doc/plans/truncation_reliability.md`).
 
@@ -114,8 +108,8 @@ Orthogonal switches on the default Lanczos path:
 
 | word | mechanism | lossy? | where it shows |
 |---|---|---|---|
-| **frozen at the cap** | `truncation_threshold` reached | yes | `basis_truncation` WARN, `-- frozen at the cap` |
-| **held by the memory guard** | measured RSS reached the GF budget | yes | `GF basis held at N ... by the measured-memory guard` |
+| **frozen at the cap** | `truncation_threshold` reached | yes | `basis_cap` WARN, `-- frozen at the cap` |
+| **held by the memory limit** | the ranks hold as much as they may (`node_memory.MemoryLimit`) | yes | `GF basis held at N ... by the memory limit` |
 | **deep zone** | chain-window site beyond `a < slater_min**0.5` capped at one excitation | restricts the basis a priori | `Chain windows:` line at `-v` |
 
 ## Convergence monitoring
@@ -123,10 +117,10 @@ Orthogonal switches on the default Lanczos path:
 The Lanczos path does not run a fixed number of blocks; it watches the resolvent stop moving.
 `gf_convergence.py` owns this:
 
-- `_make_gf_convergence_monitor(...)` — the runtime gate. It rebuilds the block continued
-  fraction on a subsampled mesh and stops when the relative change falls below
-  `slaterWeightMin²` (floored). This rebuild is the single largest cost of the recurrence
-  (~53% at `reort=NONE`), so it is sampled every `gf_convergence._GF_CHECK_EVERY` blocks during the
+- `ConvergenceMonitor` — the runtime gate. It rebuilds the block continued
+  fraction on a subsampled mesh and stops when the relative change stays below `gf_tol`
+  (`gf_real_tol` on the real axis; default `max(slaterWeightMin², 1e-6)`) twice in a row. This rebuild was
+  the single largest cost of the recurrence (~53%), so it is sampled every `gf_convergence._GF_CHECK_EVERY` blocks during the
   long approach and every block once within `gf_convergence._GF_NEAR_FACTOR × tol` of convergence.
 - `_lanczos_convergence_summary(...)` — the post-hoc counterpart feeding the diagnostics.
 
@@ -155,7 +149,7 @@ falling back to the next when it declines:
         │  stagnates near a pole
         ▼
 4. gmres.block_gmres                # minimizes the residual; has no r0-stagnation mode
-   (via gf.solve_shifted_block)     #   (config.GF_GMRES_RESTART / _MAX_RESTARTS)
+   (via gf.solve_shifted_block)     #   (config.GF_GMRES_RESTART, gf_solvers._GF_GMRES_MAX_RESTARTS)
 ```
 
 Every tier is collective-consistent: the decline/escalation decisions derive from
@@ -186,21 +180,16 @@ builders); `rixs.py` owns the whole RIXS half.
 
 ## Unit-loop timing summary
 
-`run_units_distributed` records, for every unit, its colour and its start/end offsets from a common
+`run_units_distributed` records, for every unit, its group of ranks and its start/end offsets from a common
 `t0` (taken after a barrier right before the loop). The records are gathered on every rank and rank 0
-prints one tail summary: the measured makespan, the busy share of each colour, and the longest unit
-with its share of the makespan. With `verbose` it adds one line per unit. Use it to tell a load-balance
-problem (one colour busy, the others idle, as in SMO3 at 1M) from a uniformly slow loop.
-
-Levers for the next plan (not built): longest-processing-time scheduling with a mode-aware cost model,
-queue mode with on-demand seed streaming, hysteresis on the retained/discovered matvec choice, and
-re-splitting idle colours onto the tail unit. The GF cap is never lowered to what the CSR fits.
+prints one tail summary: the measured makespan, the busy share of each group, and the longest unit
+with its share of the makespan, then one line per unit (from `-v` on). Use it to tell a load-balance
+problem (one group busy, the others idle, as in SMO3 at 1M) from a uniformly slow loop.
 
 ## Diagnostics
 
-`gf_diagnostics.py` runs representation-independent checks on the assembled `G` (thermal
-cutoff, mesh density, causality) plus solver-specific records (Lanczos convergence, BiCGSTAB
-residuals, basis truncation). Thresholds are derived from the value actually used
+`gf_diagnostics.py` checks the assembled `G` (sum rule, mesh density, causality) and what the solver
+recorded about each unit (Lanczos convergence, basis truncation). Thresholds are derived from the value actually used
 (`config` / `slaterWeightMin`), never re-hardcoded, so a diagnostic can never disagree with
 the solve it is judging.
 
@@ -212,7 +201,7 @@ the solve it is judging.
   (`gf_shift_recycling.py`).
 - A new distribution/parallelism concern → `gf_units.run_units_distributed` and
   `basis_split.py`; read [`mpi_model.md`](mpi_model.md) first.
-- A new self-energy estimator → `sigma_estimators.py` (the protocol, `DysonEstimator`, the
-  registry); the family reaches the engine through `get_Greens_function(operator_families=...)`.
+- A new self-energy estimator → `sigma_estimators.py` (the protocol and `make_estimator`) and
+  `config.SIGMA_METHODS`; the family reaches the engine through `get_Greens_function(operator_families=...)`.
 - A new unit kind → `gf_engine.py` (the unit kernel and reassembly) and
   `gf_units.enumerate_gf_units` (operator groups of any width).

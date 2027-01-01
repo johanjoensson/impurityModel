@@ -30,9 +30,10 @@ import numpy as np
 from mpi4py import MPI
 
 from impurityModel.ed import label_symmetries
-from impurityModel.ed.manybody_basis import PackedKeys
-from impurityModel.ed.ManyBodyUtils import ManyBodyState, SlaterDeterminant
-from impurityModel.ed.mpi_root import on_root
+from impurityModel.ed.ManyBodyUtils import KeyIndex, ManyBodyState
+from impurityModel.ed.mpi_comm import routed_index_lookup
+from impurityModel.ed.mpi_root import from_root
+from impurityModel.ed.packed_keys import PackedKeys
 from impurityModel.ed.spin_pairs import _spin_symmetric, bath_spin_pairs, impurity_spin_pairs
 from impurityModel.ed.spin_pairs import spin_layout as resolve_spin_layout
 from impurityModel.ed.symmetries import PARITY_TERM_TOL, conserves_sz, weighted_parts
@@ -43,6 +44,9 @@ GROUP_CAP = 4096
 
 #: Most determinants one orbit may generate; a larger one is cut to its first arrangements (and noted).
 ORBIT_CAP = 1 << 20
+
+#: Determinants looked at together: few enough for the cache, and for the memory of a rank with millions of candidates.
+_AT_ONCE = 4096
 
 _HASH_WEIGHTS = np.random.RandomState(20261031).randint(1, 2**62, size=1 << 14, dtype=np.int64).astype(np.uint64) | 1
 
@@ -59,12 +63,17 @@ def _bits(dets, n_orb):
 
 
 def _keys_of(bits, n_bytes):
-    """``SlaterDeterminant`` per row of the 0/1 matrix ``bits``."""
-    if not len(bits):
-        return []
+    """The determinants, :class:`PackedKeys`, of the rows of the 0/1 matrix ``bits``."""
     packed = np.packbits(bits, axis=1)
-    packed = np.pad(packed, ((0, 0), (0, n_bytes - packed.shape[1])))
-    return [SlaterDeterminant.from_bytes(bytes(row)) for row in packed]
+    raw = np.zeros((len(bits), (n_bytes + 7) // 8 * 8), dtype=np.uint8)
+    raw[:, : packed.shape[1]] = packed
+    return PackedKeys(raw.view(">u8").astype(np.uint64))
+
+
+def _parts(n, at_once=None):
+    """``range(n)`` as slices of ``at_once`` (:data:`_AT_ONCE` unless given)."""
+    step = at_once or _AT_ONCE
+    return [slice(lo, min(n, lo + step)) for lo in range(0, n, step)]
 
 
 def _group_closure(generators, n_cols):
@@ -124,13 +133,17 @@ class Orbits:
         self.weighted_restrictions = list(weighted_restrictions or [])
         self.notes = list(notes)
         #: Optional ``bits -> bool mask``: a generated member that fails it is not a member. Restricts the orbits to
-        #: one hard label's block (`sector_solver._solve_window_per_label`), where the group maps it onto others.
+        #: one hard label's block (`sector_solver._ThermalWindow`), where the group maps it onto others.
         self.det_filter = None
         self.n_cols = self.group.shape[1]
-        self._weights = _HASH_WEIGHTS[: self.n_cols] if self.n_cols <= len(_HASH_WEIGHTS) else None
-        if self._weights is None:
+        if self.n_cols > len(_HASH_WEIGHTS):
             raise ValueError("too many pattern columns for the orbit hash")
-        self._arr = {}
+        #: ``(C, G)``: the hash of the image of a pattern under each element of the group is ``pattern @ this``. Image
+        #: ``g`` has ``pattern[group[g, c]]`` in column ``c``, which weighs ``_HASH_WEIGHTS[c]``.
+        self._image_weights = np.empty((self.n_cols, len(self.group)), dtype=np.uint64)
+        self._image_weights[self.group.T, np.arange(len(self.group))] = _HASH_WEIGHTS[: self.n_cols, None]
+        self._arr = {}  # how many spin arrangements a number of open pairs has, and which
+        self._choices = {}
 
     # -- patterns ---------------------------------------------------------------------------------------
     @property
@@ -146,21 +159,14 @@ class Orbits:
 
     def canonical(self, patterns):
         """``(rep, n_images)``: the canonical image of every pattern and how many distinct images it has."""
-        n = len(patterns)
-        if n == 0:
-            return patterns.copy(), np.zeros(0, dtype=np.int64)
         rep = np.empty_like(patterns)
-        n_images = np.empty(n, dtype=np.int64)
-        chunk = max(1, int(2e7 // max(1, self.group.shape[0] * self.n_cols)))
-        for lo in range(0, n, chunk):
-            block = patterns[lo : lo + chunk]
-            images = block[:, self.group]  # (m, G, C)
-            with np.errstate(over="ignore"):
-                codes = (images.astype(np.uint64) * self._weights).sum(axis=2, dtype=np.uint64)
-            best = np.argmin(codes, axis=1)
-            rep[lo : lo + chunk] = images[np.arange(len(block)), best]
-            ordered = np.sort(codes, axis=1)
-            n_images[lo : lo + chunk] = 1 + np.count_nonzero(ordered[:, 1:] != ordered[:, :-1], axis=1)
+        n_images = np.empty(len(patterns), dtype=np.int64)
+        for part in _parts(len(patterns), max(1, min(_AT_ONCE, (1 << 20) // len(self.group)))):
+            block = patterns[part]
+            codes = block.astype(np.uint64) @ self._image_weights  # (m, G), modulo 2**64
+            rep[part] = np.take_along_axis(block, self.group[np.argmin(codes, axis=1)], axis=1)
+            codes.sort(axis=1)
+            n_images[part] = 1 + np.count_nonzero(codes[:, 1:] != codes[:, :-1], axis=1)
         return rep, n_images
 
     def size(self, rep, n_images):
@@ -168,8 +174,8 @@ class Orbits:
         if self.pairs is None:
             return n_images.astype(np.int64)
         singles = np.count_nonzero(rep == 1, axis=1)
-        arr = np.array([self._count(int(k)) for k in singles], dtype=np.int64)
-        return n_images * arr
+        arrangements = np.array([self._count(k) for k in range(singles.max(initial=0) + 1)], dtype=np.int64)
+        return n_images * arrangements[singles]
 
     def _count(self, k):
         if k not in self._arr:
@@ -200,35 +206,32 @@ class Orbits:
             keep &= self.det_filter(bits)
         return keep
 
-    def _spin_choices(self, k, two_sz_max):
-        """``(m, k)`` 0/1 up-flags of the arrangements of ``k`` open pairs with ``|2 S_z| <= two_sz_max``."""
-        rows = []
-        for u in range(k + 1):
-            if abs(2 * u - k) > two_sz_max:
-                continue
-            for up in combinations(range(k), u):
-                flags = np.zeros(k, dtype=np.uint8)
-                flags[list(up)] = 1
-                rows.append(flags)
-        return np.array(rows, dtype=np.uint8).reshape(len(rows), k)
+    def _spin_choices(self, k):
+        """``(m, k)`` 0/1 up-flags of the arrangements of ``k`` open pairs with ``|2 S_z| <= M``."""
+        if k not in self._choices:
+            rows = []
+            for u in range(k + 1):
+                if abs(2 * u - k) > self.two_sz_max:
+                    continue
+                for up in combinations(range(k), u):
+                    flags = np.zeros(k, dtype=np.uint8)
+                    flags[list(up)] = 1
+                    rows.append(flags)
+            self._choices[k] = np.array(rows, dtype=np.uint8).reshape(len(rows), k)
+        return self._choices[k]
 
-    def members(self, rep_rows, two_sz_max=None, cap_orbits=True):
-        """The members of the orbits with patterns ``rep_rows``, filtered by the restrictions: ``(m, n_orb)`` bits.
-
-        ``two_sz_max=None`` uses ``M``; a larger value (truncation passes the pair count) takes every arrangement.
-        """
-        limit = self.two_sz_max if two_sz_max is None else two_sz_max
+    def members(self, rep_rows):
+        """The members of the orbits with patterns ``rep_rows``, filtered by the restrictions: ``(m, n_orb)`` bits."""
+        if self.pairs is None:
+            bits = np.unique(rep_rows[:, self.group].reshape(-1, self.n_cols), axis=0).astype(np.uint8)
+            return bits[self._satisfies(bits)]
         out = []
         for rep in rep_rows:
-            images = np.unique(rep[self.group], axis=0)  # distinct image patterns
-            for image in images:
-                if self.pairs is None:
-                    out.append(image[None, :].astype(np.uint8))
-                    continue
+            for image in np.unique(rep[self.group], axis=0):  # distinct image patterns
                 singles = np.flatnonzero(image == 1)
                 doubles = np.flatnonzero(image == 2)
-                choices = self._spin_choices(len(singles), limit)
-                if cap_orbits and len(choices) > ORBIT_CAP:
+                choices = self._spin_choices(len(singles))
+                if len(choices) > ORBIT_CAP:
                     choices = choices[:ORBIT_CAP]
                     if "an orbit of open pairs was cut at ORBIT_CAP" not in self.notes:
                         self.notes.append("an orbit of open pairs was cut at ORBIT_CAP")
@@ -243,55 +246,66 @@ class Orbits:
         bits = np.vstack(out)
         return bits[self._satisfies(bits)]
 
-    # -- collective primitives --------------------------------------------------------------------------
-    def _owned_orbits(self, basis, dets, columns):
-        """Route ``columns`` (float arrays aligned with ``dets``) to the owners of the dets' orbit representatives.
+    def member_keys(self, rep_rows):
+        """The determinants of :meth:`members`, :class:`PackedKeys`."""
+        words = [np.empty((0, (self.n_bytes + 7) // 8), dtype=np.uint64)]
+        words += [_keys_of(self.members(rep_rows[part]), self.n_bytes).words for part in _parts(len(rep_rows), 64)]
+        return PackedKeys(np.concatenate(words))
 
-        Returns ``(reps, sums)``: the patterns of the orbits this rank owns and the summed columns, summed over
-        every rank's contribution. Collective; an empty rank contributes an explicit empty block.
+    # -- collective primitives --------------------------------------------------------------------------
+    def _orbits_here(self, dets, words):
+        """``(index, orbit_of)``: the representatives of the orbits ``dets`` (:class:`PackedKeys`) are in, numbered by
+        a :class:`KeyIndex`, and the number of each one's. Rank-local."""
+        index = KeyIndex(words)
+        orbit_of = np.empty(len(dets), dtype=np.int64)
+        for part in _parts(len(dets)):
+            rep, _n = self.canonical(self.pattern(_bits(dets.take(part), self.n_orb)))
+            orbit_of[part] = index.add(self.representative_det(rep).flat)
+        return index, orbit_of
+
+    def owned_orbits(self, basis, dets, columns):
+        """The orbits of the ranks' ``dets`` (:class:`PackedKeys`) that this rank owns, by their representatives:
+        ``(keys, patterns, sums)``, see :meth:`_owned_orbits`. Collective."""
+        return self._owned_orbits(basis, *self._orbits_here(dets, basis.chunks_per_state), columns)
+
+    def _owned_orbits(self, basis, index, orbit_of, columns):
+        """The orbits of :meth:`_orbits_here` whose representatives this rank owns, with ``columns`` (float arrays, an
+        entry for each determinant) summed over the members on all ranks: ``(keys, patterns, sums)``.
+
+        ``keys`` is the key-only block of the representatives, ``patterns`` theirs and ``sums`` ``(orbits, columns)``.
+        Collective; a rank without determinants takes part.
         """
-        comm = basis.comm if basis.is_distributed else None
-        patterns = self.pattern(_bits(dets, self.n_orb))
-        rep, _n = self.canonical(patterns)
-        if len(rep):
-            uniq, inverse = np.unique(rep, axis=0, return_inverse=True)
-            inverse = inverse.reshape(-1)
-            summed = [np.bincount(inverse, weights=np.asarray(c, dtype=float), minlength=len(uniq)) for c in columns]
-        else:
-            uniq, summed = rep, [np.zeros(0) for _ in columns]
-        keys = self.representative_det(uniq)
-        states = [ManyBodyState(dict(zip(keys, map(complex, s))), width=1) for s in summed]
-        block = ManyBodyState.from_states(states)
-        routed = basis.redistribute_block(block)
-        routed_keys = routed.keys()
-        amps = np.array(routed) if len(routed_keys) else np.zeros((0, len(columns)), dtype=complex)
-        patterns = self.pattern(_bits(routed_keys, self.n_orb))
-        del comm
-        return patterns, np.real(amps)
+        words = basis.chunks_per_state
+        here, at = ManyBodyState.from_packed_keys(index.take(np.arange(len(index))), words)
+        sums = np.empty((len(index), len(columns)), dtype=complex)
+        for i, column in enumerate(columns):
+            sums[at, i] = np.bincount(orbit_of, weights=column, minlength=len(index))
+        owned = basis.redistribute_block(ManyBodyState.from_keys_and_amps(here, sums))
+        flat = owned.packed_keys(words)
+        keys, _rows = ManyBodyState.from_packed_keys(flat, words)
+        patterns = np.empty((len(owned), self.n_cols), dtype=np.uint8)
+        for part in _parts(len(owned)):
+            patterns[part] = self.pattern(_bits(basis.as_packed(flat).take(part), self.n_orb))
+        return keys, patterns, np.array(owned).real.reshape(len(owned), len(columns))
 
     def select_new(self, basis, dets, scores, preselect, max_new):
         """Admit whole orbits: ``(new_keys, stats)``. Collective.
 
-        ``dets``/``scores``/``preselect`` are this rank's candidates (determinants outside the basis that ``H``
-        reaches, their importances, and the pre-selection mask). An orbit is a candidate when some member passes
-        the pre-selection; it is ranked by the sum of all its members' scores. With ``max_new`` the orbits are
-        taken best first while their sizes (upper bounds on what they add) fit ``max_new``; a tie group goes in
-        whole or not at all, and the budget may be left under-filled. ``new_keys`` are the determinants this rank
-        owns that the basis does not hold yet. ``stats`` has the keys of ``CIPSISolver._admit_top``.
+        ``dets`` (:class:`PackedKeys`)/``scores``/``preselect`` are this rank's candidates (determinants outside the
+        basis that ``H`` reaches, their importances, and the pre-selection mask). An orbit is a candidate when some
+        member passes the pre-selection; it is ranked by the sum of all its members' scores. With ``max_new`` the
+        orbits are taken best first while their sizes (upper bounds on what they add) fit ``max_new``; a tie group
+        goes in whole or not at all, and the budget may be left under-filled. ``new_keys`` (:class:`PackedKeys`) are
+        the determinants this rank owns that the basis does not hold yet. ``stats`` has the keys of
+        ``CIPSISolver._admit_top``.
         """
         comm = basis.comm if basis.is_distributed else None
         scores = np.asarray(scores, dtype=float)
         preselect = np.asarray(preselect, dtype=bool)
-        passes = preselect.astype(float)
-        reps, sums = self._owned_orbits(basis, dets, [scores, passes])
+        _keys, rep, sums = self.owned_orbits(basis, dets, [scores, preselect.astype(float)])
         total, candidate = sums[:, 0], sums[:, 1] > 0.5
-        rep, n_images = self.canonical(reps)
-        sizes = self.size(rep, n_images)
-        selected = _select_by_budget(total, sizes, candidate, max_new, comm)
-        chosen = rep[selected]
-        bits = self.members(chosen)
-        keys = _keys_of(bits, self.n_bytes)
-        new_keys = basis.new_owned_keys(keys)
+        selected = _select_by_budget(total, self.size(rep, self.canonical(rep)[1]), candidate, max_new, comm)
+        new_keys = basis.missing(self.member_keys(rep[selected]))
         n_candidates = _allreduce(comm, int(np.count_nonzero(preselect)))
         everything = _allreduce(comm, float(scores.sum()))
         admitted_mass = _allreduce(comm, float(total[selected].sum()))
@@ -307,7 +321,8 @@ class Orbits:
         return new_keys, stats
 
     def retain(self, basis, dets, importance, target):
-        """The subset of this rank's ``dets`` kept when the basis is cut to about ``target`` determinants. Collective.
+        """Which of this rank's ``dets`` (:class:`PackedKeys`) are kept when the basis is cut to about ``target``
+        determinants, as a mask. Collective.
 
         Orbits (the present members of each pattern class) are ranked by the sum of their members'
         ``importance`` and kept best first while their present sizes fit ``target``; a tie group goes in whole
@@ -315,10 +330,10 @@ class Orbits:
         importance at all fill the room left, in hash order.
         """
         comm = basis.comm if basis.is_distributed else None
-        importance = np.asarray(importance, dtype=float)
-        reps, sums = self._owned_orbits(basis, dets, [importance, np.ones(len(dets))])
+        words = basis.chunks_per_state
+        index, orbit_of = self._orbits_here(dets, words)
+        keys, rep, sums = self._owned_orbits(basis, index, orbit_of, [importance, np.ones(len(dets))])
         total, present = sums[:, 0], np.rint(sums[:, 1]).astype(np.int64)
-        rep, _n = self.canonical(reps)
         selected = _select_by_budget(total, present, np.ones(len(total), dtype=bool), target, comm)
         # Fill to the target. An orbit whose members all carry zero importance is dropped by the ranking above,
         # which deletes support the cap had room for (measured: 163,974 -> 47,200 determinants on FeO). The room
@@ -327,17 +342,23 @@ class Orbits:
         room = int(target) - _allreduce(comm, int(present[selected].sum()))
         if room > 0:
             filler = ~selected & (total <= 0.0)
-            hashed = np.array([d.get_hash() / 2.0**64 + 2.0**-64 for d in self.representative_det(rep)], dtype=float)
+            hashed = self.representative_det(rep).hashes() / 2.0**64 + 2.0**-64
             selected = selected | _select_by_budget(hashed, present, filler, room, comm)
-        # Every arrangement, not only |2 S_z| <= M: a present determinant must be found by its own pattern.
-        bits = self.members(rep[selected], two_sz_max=self.n_cols if self.pairs is not None else 0, cap_orbits=False)
-        routed = basis.redistribute_block(
-            ManyBodyState(dict.fromkeys(_keys_of(bits, self.n_bytes), 1.0), width=1)
-            if len(bits)
-            else ManyBodyState({}, width=1)
-        )
-        members = set(routed.keys()) if basis.is_distributed else set(_keys_of(bits, self.n_bytes))
-        return {d for d in dets if d in members}
+        # The owner of its representative says for each orbit here whether it is kept.
+        kept = np.append(selected, False)  # the last one for a representative that is not found
+
+        def is_kept(flat):
+            return kept[keys.find_rows_packed(flat, words)]
+
+        asked = index.take(np.arange(len(index)))
+        answer = is_kept(asked) if comm is None else routed_index_lookup(asked, words, is_kept, comm)
+        return np.asarray(answer, dtype=bool)[orbit_of]
+
+
+def no_symmetry(basis):
+    """The :class:`Orbits` of a problem without symmetries: every determinant is one of its own."""
+    n_bits = 8 * basis.n_bytes
+    return Orbits(n_bits, basis.n_bytes, np.arange(n_bits)[None, :], None, 0)
 
 
 def _allreduce(comm, value):
@@ -451,15 +472,11 @@ def build_orbits(h_op, basis, *, spin_layout=None, comm=None):
             group = np.arange(columns, dtype=np.int64)[None, :]
         return (group, pair_array if closed else None, n_orb, notes)
 
-    # A rank-0 failure is raised on every rank before the broadcast of the result.
-    head = on_root(comm, _detect)
-    if comm is not None:
-        head = comm.bcast(head, root=0)
-    group, pair_array, n_orb, notes = head
+    group, pair_array, n_orb, notes = from_root(comm, _detect)
     two_sz_max = 0
     if pair_array is not None:
         # The largest |2 S_z| of the seed bounds the 2 S of every multiplet the solve holds.
-        sz = _bits(list(basis.local_basis), n_orb).astype(np.int64)
+        sz = _bits(basis.packed_keys(), n_orb).astype(np.int64)
         local = int(np.max(np.abs((sz[:, pair_array[:, 1]] - sz[:, pair_array[:, 0]]).sum(axis=1)))) if len(sz) else 0
         two_sz_max = local if comm is None else int(comm.allreduce(local, op=MPI.MAX))
     orbits = Orbits(

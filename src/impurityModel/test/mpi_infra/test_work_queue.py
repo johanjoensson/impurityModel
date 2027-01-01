@@ -7,11 +7,25 @@ import pytest
 from mpi4py import MPI
 
 from impurityModel.ed import work_queue
-from impurityModel.ed.work_queue import UnitQueue, queue_makespan, queue_order, queue_progress
+from impurityModel.ed.work_queue import UnitQueue, queue_order, queue_progress
 
 
 def test_queue_order_is_heaviest_first_with_stable_ties():
     assert queue_order([1.0, 5.0, 3.0, 5.0]).tolist() == [1, 3, 2, 0]
+
+
+def queue_makespan(walls, order, n_colors: int) -> float:
+    """Wall time of a pull queue that hands units out in ``order`` to ``n_colors`` identical colors.
+
+    Pure list scheduling: each unit goes to the color that frees up first. Used to judge an
+    ordering against measured per-unit walls without an MPI run.
+    """
+    walls = np.asarray(walls, dtype=float)
+    free_at = np.zeros(max(1, int(n_colors)))
+    for u in order:
+        c = int(np.argmin(free_at))
+        free_at[c] += walls[int(u)]
+    return float(free_at.max())
 
 
 def test_queue_makespan_is_list_scheduling():
@@ -124,24 +138,25 @@ def test_a_host_that_runs_out_first_answers_the_others_before_its_next_collectiv
 
 
 @pytest.mark.mpi
-@pytest.mark.skipif(MPI.COMM_WORLD.size == 1, reason="needs a client other than the counter host")
-def test_free_answers_a_client_still_fetching_when_every_rank_raises():
-    """The host's own unit raised before a client's first request arrived. The client still needs an
-    answer to reach its own unit, raise there, and join the collective free."""
+@pytest.mark.parametrize("failing", [work_queue.HOST, MPI.COMM_WORLD.size - 1], ids=["host", "client"])
+def test_after_a_stop_nobody_is_handed_more_work(failing):
+    """The unit of one client failed. The others must be told there is nothing left, whether they already wait for
+    an answer or ask later, and the host must not wait for the client that will not ask again."""
     comm = MPI.COMM_WORLD
-    queue = UnitQueue(comm, 100)
-    try:
-        if comm.rank != work_queue.HOST:
-            time.sleep(0.2)  # the host is already in free
-        got = queue.fetch()
-        raise RuntimeError("the unit failed")
-    except RuntimeError:
-        pass
-    finally:
-        queue.free()
+    limit = 1000
+    queue = UnitQueue(comm, limit)
+    mine = []
+    if comm.rank == failing:
+        queue.stop()
+    else:
+        while (k := queue.fetch()) < limit:
+            mine.append(k)
+            time.sleep(0.02)
+    queue.finish()
+    handed_out = comm.allreduce(len(mine))
+    queue.free()
+    assert handed_out < limit / 2, f"{handed_out} of {limit} units were still handed out after the failure"
     assert not work_queue._hosted
-    if comm.rank != work_queue.HOST:
-        assert got == UnitQueue.ABORTED, "a failing host handed out a real unit"
 
 
 @pytest.mark.mpi

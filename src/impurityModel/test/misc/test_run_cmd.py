@@ -184,39 +184,6 @@ def test_a_written_value_is_not_reported_as_a_default(tmp_path, capsys):
     assert lines and all("from the file" in line for line in lines)
 
 
-# ------------------------------------------------------------------- emit-toml
-
-
-@pytest.mark.parametrize("command", ["selfenergy", "susceptibility"])
-def test_emit_toml_covers_the_other_sub_commands(command, tmp_path):
-    from impurityModel.scripts import selfenergy as selfenergy_cmd
-    from impurityModel.scripts import susceptibility as susceptibility_cmd
-
-    module = {"selfenergy": selfenergy_cmd, "susceptibility": susceptibility_cmd}[command]
-    parser = argparse.ArgumentParser()
-    module.add_arguments(parser)
-    args = parser.parse_args(["h0.h0"])
-
-    path = tmp_path / f"{command}.toml"
-    path.write_text(run_cmd.emit_toml(command, args))
-    resolved = load_input(path)
-    assert resolved.calculation == command
-    # The two Matsubara meshes differ in statistics and convention, so each sub-command must
-    # emit its own table rather than a shared key.
-    assert f"{command}.matsubara" in resolved.tables
-
-
-@pytest.mark.parametrize("module_name", ["selfenergy", "susceptibility"])
-def test_every_sub_command_offers_the_flag(module_name):
-    import importlib
-
-    module = importlib.import_module(f"impurityModel.scripts.{module_name}")
-    parser = argparse.ArgumentParser()
-    module.add_arguments(parser)
-    assert parser.parse_args(["h0.h0", "--emit-toml"]).emit_toml is True
-    assert parser.parse_args(["h0.h0"]).emit_toml is False
-
-
 # ------------------------------------------------------------------------ outdir
 
 
@@ -243,6 +210,7 @@ def test_a_selfenergy_run_writes_every_output_under_outdir(tmp_path, monkeypatch
         "sigma_moment_2": np.eye(n_orb, dtype=complex),
         "thermal_rho": np.eye(n_orb),
         "gs_energies": np.zeros(1),
+        "improved_blocks": [[1]],
     }
     monkeypatch.setattr(gs_problem, "solve_valence_ground_state", lambda *args, **kwargs: _FakeGroundState())
     monkeypatch.setattr(selfenergy_module, "selfenergy_from_ground_state", lambda *args, **kwargs: result)
@@ -262,6 +230,7 @@ def test_a_selfenergy_run_writes_every_output_under_outdir(tmp_path, monkeypatch
     assert "selfenergy-c.h5" in written
     with h5py.File(outdir / "selfenergy-c.h5", "r") as f:
         assert json.loads(f["c"].attrs["ground state"]) == _FakeGroundState().summary()
+        assert json.loads(f["c"].attrs["improved estimator"]) == [[1]]
     assert "sigma_static-c.dat" in written
     for label in ("Sigma", "Gimp"):
         for axis in ("", "-realaxis"):
@@ -278,8 +247,8 @@ def _stub_stages(monkeypatch, gs_module, gs_name, consumer_module, consumer_name
     calls = []
     ground_state = _FakeGroundState()
 
-    def solve(*args, **kwargs):
-        calls.append("ground state")
+    def solve(*args, restart, **kwargs):
+        calls.append(("ground state", restart))
         return ground_state
 
     def consume(gs, *args, release=False, **kwargs):
@@ -338,8 +307,8 @@ def test_run_calls_the_ground_state_stage_then_the_calculation_on_it(calculation
         spectra=[],
         extra={"cluster_label": "c", "auto_block_structure": True},
     )
-    target = run_cmd._dispatch(SimpleNamespace(calculation=calculation), built, None, 0, str(tmp_path))
-    assert calls == ["ground state", ("consumer", True)]
+    target = run_cmd._dispatch(SimpleNamespace(calculation=calculation), built, None, 0, str(tmp_path), "a folder")
+    assert calls == [("ground state", "a folder"), ("consumer", True)]
     if calculation == "selfenergy":
         assert saved == [_FakeGroundState().summary()]  # the archive records the ground state
     else:
@@ -370,6 +339,86 @@ def test_run_executes_an_input_file_end_to_end(tmp_path, monkeypatch):
         record = f["provenance/input_toml"][()]
         assert (record.decode() if isinstance(record, bytes) else record) == path.read_text()
         assert json.loads(f["provenance/resolved"][()])
+
+
+_ONE_ORBITAL = """
+[format]
+version = [1, 0]
+[units]
+energy = "eV"
+[hamiltonian.blocks]
+h_imp = { real = [[-1.0, 0.0], [0.0, -1.0]] }
+v = { real = [[0.5, 0.0], [0.0, 0.5]] }
+h_bath = { real = [[-0.3, 0.0], [0.0, -0.3]] }
+[[shell]]
+l = 0
+role = "valence"
+n_bath = 2
+n_valence_bath = 2
+nominal_occupation = 1
+[interaction.slater]
+F_vv = [5.0]
+[run]
+outdir = "out"
+"""
+_SELFENERGY = """
+[double_counting.fixed_occupation]
+occupation = 1.05
+[selfenergy.real_axis]
+mesh = {min = -5.0, max = 5.0, n = 41}
+broadening = 0.3
+"""
+
+
+@pytest.mark.mpi
+@pytest.mark.parametrize("calculation", ["selfenergy", "susceptibility", "spectroscopy"])
+def test_a_stopped_run_continues_where_it_was(calculation, tmp_path, monkeypatch):
+    """The double counting and the ground state are finished when the run stops, and the self-energy has a unit too.
+    The second run does none of it again, and leaves no folder behind."""
+    from mpi4py import MPI
+
+    from impurityModel.ed import greens_function, susceptibility
+
+    comm = MPI.COMM_WORLD
+    tmp_path = comm.bcast(tmp_path, root=0)
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "in.toml"
+    if comm.rank == 0 and calculation == "spectroscopy":
+        _hubbard_i_input(tmp_path)
+    elif comm.rank == 0:
+        path.write_text(_ONE_ORBITAL + (_SELFENERGY if calculation == "selfenergy" else "[susceptibility]\n"))
+    comm.Barrier()
+
+    def stopped(*_args, **_kwargs):
+        raise TimeoutError("the time limit, say")
+
+    with monkeypatch.context() as patch:
+        if calculation == "selfenergy":
+            kernel_for = greens_function.lanczos_unit_kernel
+            done = []
+
+            def first_only(*args, **kwargs):
+                kernel = kernel_for(*args, **kwargs)
+                return lambda *unit: stopped() if done else done.append(kernel(*unit)) or done[0]
+
+            patch.setattr(greens_function, "lanczos_unit_kernel", first_only)
+        elif calculation == "susceptibility":
+            patch.setattr(susceptibility, "susceptibility_from_ground_state", stopped)
+        else:
+            patch.setattr("impurityModel.ed.spectroscopy.spectroscopy_from_ground_state", stopped)
+        with pytest.raises(Exception, match="the time limit"):
+            cli.main(["run", str(path)])
+    folder = tmp_path / "out" / f"restart-{calculation}-cluster"
+    kept = {name.name.split("-")[0] for name in folder.iterdir()}
+    assert kept == {"ground_state", "states"} | ({"double_counting", "unit"} if calculation == "selfenergy" else set())
+    comm.Barrier()
+
+    monkeypatch.setattr("impurityModel.ed.sector_search.find_ground_state_sector", stopped)
+    monkeypatch.setattr("impurityModel.ed.gs_ensemble.find_ground_state_sector", stopped)
+    assert cli.main(["run", str(path)]) == 0
+    comm.Barrier()
+    assert not folder.exists()
+    assert [f for f in (tmp_path / "out").iterdir() if f.suffix == ".h5"]
 
 
 @pytest.mark.parametrize("flag, expected", [("--check", "OK (spectroscopy"), ("--show-resolved", "spectroscopy")])

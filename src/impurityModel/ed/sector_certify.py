@@ -15,9 +15,9 @@ from impurityModel.ed.cipsi_solver import (
 )
 from impurityModel.ed.density_matrices import occupations as state_occupations
 from impurityModel.ed.eigensolvers import Lowest, Within
-from impurityModel.ed.ManyBodyUtils import ManyBodyState, SlaterDeterminant
-from impurityModel.ed.mpi_root import on_root
-from impurityModel.ed.sector_truncation import _aligned_weights
+from impurityModel.ed.ManyBodyUtils import SlaterDeterminant
+from impurityModel.ed.mpi_root import from_root
+from impurityModel.ed.orbits import _bits, _keys_of, _pair_closed
 from impurityModel.ed.spin_pairs import _spin_symmetric, bath_spin_pairs, impurity_spin_pairs
 from impurityModel.ed.spin_pairs import spin_layout as resolve_spin_layout
 from impurityModel.ed.symmetries import (
@@ -27,7 +27,9 @@ from impurityModel.ed.symmetries import (
     parity_labels,
     sz_weighted_restriction,
 )
+from impurityModel.ed.thermal_union import KeptClass, state_weights
 from impurityModel.ed.truncation_flags import is_cap_bound
+from impurityModel.ed.utils import V_DETAIL, Reporter
 
 #: A class expansion whose state has left its seed span (seed weight below
 #: :data:`seed_sectors.DRIFT_TOL`) stops once its energy has settled (:data:`LEAK_PLATEAU_TOL`) this
@@ -203,14 +205,6 @@ class CertificationPlan:
     sz_weights: dict | None = None
 
 
-def _bits(dets, n_orb):
-    """``(n, n_orb)`` 0/1 occupations of ``dets`` (``SlaterDeterminant``; MSB-first bytes)."""
-    if not dets:
-        return np.zeros((0, n_orb), dtype=np.uint8)
-    raw = np.frombuffer(b"".join(bytes(d.to_bytearray()) for d in dets), dtype=np.uint8).reshape(len(dets), -1)
-    return np.unpackbits(raw, axis=1)[:, :n_orb]
-
-
 def _respects_sz(sp, sign):
     """Whether the permutation maps the ``2 S_z`` sign vector onto itself (or, for a spin flip, its negative).
 
@@ -250,8 +244,6 @@ def certification_plan(h_op, basis, *, max_seed=1000, spin_layout=None):
     per-spin grouped impurity.
     """
     comm = basis.comm if basis.is_distributed else None
-    h_op.set_restrictions(basis.restrictions)
-    h_op.set_weighted_restrictions(basis.weighted_restrictions)
     if len(basis) == 0 or len(basis) > max_seed:
         # Dense seed matrices are what the plan is built from; above max_seed the sector is solved
         # by a single expansion and reported uncertified (``None``), never refused.
@@ -270,7 +262,13 @@ def certification_plan(h_op, basis, *, max_seed=1000, spin_layout=None):
         # The labels need one 2 S_z sign per orbital, not a pairing: a spin-polarised bath whose dn and up
         # chains differ in length is labelled although it cannot be paired (SpinLayout.two_sz).
         sz_ok = layout.labelled and conserves_sz(h_op, layout.sz_weights, PARITY_TERM_TOL)
-        su2 = sz_ok and layout.su2 and layout.paired and _spin_symmetric(h_op, layout.pairs)
+        su2 = (
+            sz_ok
+            and layout.su2
+            and layout.paired
+            and _spin_symmetric(h_op, layout.pairs)
+            and _pair_closed(layout.pairs, basis)  # a restriction on one orbital of a spin pair is not S^2-invariant
+        )
         # Only pairs that make H conserve S_z may label; at grade "none" the index pairs remain as the
         # spatial-orbital candidates of the label symmetries, which is_symmetry then verifies.
         pairs = list(layout.pairs) if sz_ok else index_imp + index_bath
@@ -307,12 +305,8 @@ def certification_plan(h_op, basis, *, max_seed=1000, spin_layout=None):
                 orbit_of = label_symmetries.label_orbits(needed, generators, parities)
         return (labels, needed, pairs, su2, orbit_of, layout, sz_weights)
 
-    # A rank-0 failure is raised on every rank before the broadcast of the result.
-    head = on_root(comm, _plan_head)
-    if comm is not None:
-        head = comm.bcast(head, root=0)
-    # Decided on rank 0 and broadcast: which labels are expanded must be identical on every rank.
-    labels, needed, pairs, su2, orbit_of, layout, sz_weights = head
+    # Decided on rank 0: which labels are expanded must be identical on every rank.
+    labels, needed, pairs, su2, orbit_of, layout, sz_weights = from_root(comm, _plan_head)
     mirrors = [lab for lab in needed if lab in orbit_of and orbit_of[lab][0] != lab]
     class_plans, jobs = {}, []
     for lab in needed:
@@ -321,7 +315,7 @@ def certification_plan(h_op, basis, *, max_seed=1000, spin_layout=None):
         # Collective: every rank builds the label's seed and its class plan, whatever its share.
         sub = basis.clone(
             initial_basis=_label_keys(labels, lab, basis),
-            weighted_restrictions=_label_window(basis, sz_weights, lab[0]),
+            window=basis.window.with_weighted(_label_window(basis, sz_weights, lab[0])),
         )
         plan = seed_sectors.seed_class_plan(h_op, sub, max_seed=max_seed)
         class_plans[lab] = plan
@@ -344,8 +338,6 @@ def certification_plan(h_op, basis, *, max_seed=1000, spin_layout=None):
         for k, job in [(k, job) for k, job in enumerate(jobs) if (job.two_sz, job.parity) == rep]:
             images[len(jobs)] = to_lab
             jobs.append(CertificationJob(lab[0], lab[1], job.seed_class, job.n_seed, image_of=k))
-    h_op.set_restrictions(basis.restrictions)
-    h_op.set_weighted_restrictions(basis.weighted_restrictions)
     return CertificationPlan(jobs, labels, pairs, su2, class_plans, images, layout, sz_weights)
 
 
@@ -449,6 +441,65 @@ def _job_keys(plan, job, basis):
     return seed_sectors.class_seed_keys(class_plan, class_plan.classes[job.seed_class], basis)
 
 
+class _ClassWatch:
+    """Looks at one class expansion after every cycle (the solver's ``cycle_hook``) and says when it can stop: when its
+    state has left the class, when its energy has settled enough to rank it, or at the ranking cap. Collective."""
+
+    def __init__(self, job, class_plan, finished, rank, ranking_cap):
+        self.class_plan = class_plan
+        self.cls = None if class_plan is None else class_plan.classes[job.seed_class]
+        # Only this label's: H conserves the label, so a state cannot leak into another label's.
+        self.reached = finished.get((job.two_sz, job.parity), ())
+        self.rank, self.ranking_cap = rank, ranking_cap  # the cap is `None` where it does not stop this expansion
+        self.energies = []
+        #: Rounds in a row that memory did not cut short.
+        self.uncut = 0
+        #: How far the energy may still fall; ``None`` while the class is not ranked.
+        self.remaining = None
+        #: ``"ranking cap"`` or ``"memory"``, for a class that one of them stopped.
+        self.stopped_by = None
+        #: How much of its state is in the class's seed states.
+        self.weight = 1.0
+        self.cap_pt2 = float("nan")
+
+    @property
+    def needed(self):
+        return self.cls is not None or self.rank
+
+    def __call__(self, solver, e_ref, psi_refs):
+        e0 = float(np.min(e_ref))
+        stop = False
+        if self.cls is not None:
+            self.weight = seed_sectors.class_weight(self.class_plan, self.cls, solver.basis, psi_refs)  # collective
+            previous = self.energies[len(self.energies) - 1] if self.energies else np.inf
+            stop = _has_leaked(self.weight, e0, previous, self.reached)
+        self.energies.append(e0)
+        self.uncut = 0 if _memory_cut(solver.last_selection) else self.uncut + 1
+        if stop or not self.rank:
+            return stop
+        self.remaining = _ranking_remaining(self.energies) if self.uncut >= RANK_PATIENCE else None
+        if self.remaining is None and self.ranking_cap is not None and solver.basis.size >= self.ranking_cap:
+            self.rank_as_it_is(solver.last_selection, "ranking cap")
+        return self.remaining is not None
+
+    def rank_as_it_is(self, selection, what):
+        """The class goes no further while it is ranked: bound it by its last selection round, a standard PT2
+        estimate of its basis, and continue it only if it can still win."""
+        self.remaining = _cap_tail(self.energies, selection)
+        self.cap_pt2 = abs(float((selection or {}).get("scored_pt2", (selection or {}).get("residual_pt2")) or 0.0))
+        self.stopped_by = what
+
+    def outcome(self, stopped_early):
+        """``(leaked, ranked, tail, bound_source)`` of the finished expansion."""
+        ranked = self.remaining is not None and (stopped_early or self.stopped_by == "memory")
+        # Left its class, whether or not the leak test stopped it: its energy is another class's state's.
+        # Only the first class to reach a state leaks into it unstopped -- nothing had finished there yet
+        # -- and which one that is depends on the order, so its energy bounds nothing at another shift.
+        leaked = (stopped_early and not ranked) or (self.cls is not None and self.weight < seed_sectors.DRIFT_TOL)
+        source = "leaked" if leaked else (self.stopped_by or "settled") if ranked else "converged"
+        return leaked, ranked, self.remaining if ranked else 0.0, source
+
+
 def _expand_job(
     h_op,
     basis,
@@ -482,9 +533,9 @@ def _expand_job(
     in the shift): the shift's own, the active shells'. ``None`` is the whole impurity.
     """
     class_basis = basis.clone(
-        initial_basis=_job_keys(plan, job, basis) if keys is None else list(keys.keys()),
-        weighted_restrictions=_label_window(
-            basis, plan.sz_weights if plan.sz_weights is not None else plan.pairs, job.two_sz
+        initial_basis=_job_keys(plan, job, basis) if keys is None else keys,
+        window=basis.window.with_weighted(
+            _label_window(basis, plan.sz_weights if plan.sz_weights is not None else plan.pairs, job.two_sz)
         ),
     )
     # A seed already at the ranking cap is ranked like any other: the cap would truncate it at once.
@@ -493,50 +544,18 @@ def _expand_job(
         class_basis.truncation_threshold = ranking_cap
     solver = CIPSISolver(class_basis)
     solver.stop_at_cap = capped
-    stopped_by = [None]  # "ranking cap" or "memory", for a class that one of them stopped
     # The penalty holds the expansion in its class, so the faster solver that stays in its start's
     # symmetry sector is the right one there (``eigensolvers._LOWEST_SOLVER = "auto"``). A whole-label job has no
     # penalty: it is a plain expansion inside the hard label, where spin and orbital traps remain
     # and only Lanczos growing the generic start vector escapes them.
     solver.davidson = job.seed_class is not None
-    class_plan = cls = None
+    class_plan = None
     if job.seed_class is not None:
         class_plan = plan.class_plans[(job.two_sz, job.parity)]
-        cls = class_plan.classes[job.seed_class]
-        solver.matrix_hook = seed_sectors.ClassPenalty(class_plan, cls)
-    energies = []
-    uncut = [0]  # rounds in a row that memory did not cut short
-    remaining = [None]
-    weight = [1.0]
-    cap_pt2 = [float("nan")]
-
-    def rank_as_it_is(selection, what):
-        """The class goes no further while it is ranked: bound it by its last selection round, a standard PT2
-        estimate of its basis, and continue it only if it can still win."""
-        remaining[0] = _cap_tail(energies, selection)
-        cap_pt2[0] = abs(float((selection or {}).get("scored_pt2", (selection or {}).get("residual_pt2")) or 0.0))
-        stopped_by[0] = what
-
-    def hook(sv, e_ref, psi_refs):
-        e0 = float(np.min(e_ref))
-        stop = False
-        if cls is not None:
-            weight[0] = seed_sectors.class_weight(class_plan, cls, sv.basis, psi_refs)  # collective
-            # Only this label's: H conserves the label, so a state cannot leak into another label's.
-            previous = energies[len(energies) - 1] if energies else np.inf
-            stop = _has_leaked(weight[0], e0, previous, finished.get((job.two_sz, job.parity), ()))
-        energies.append(e0)
-        uncut[0] = 0 if _memory_cut(sv.last_selection) else uncut[0] + 1
-        if not stop and rank:
-            remaining[0] = _ranking_remaining(energies) if uncut[0] >= RANK_PATIENCE else None
-            stop = remaining[0] is not None
-            if not stop and capped and sv.basis.size >= ranking_cap:
-                rank_as_it_is(sv.last_selection, "ranking cap")
-                stop = True
-        return stop
-
-    if cls is not None or rank:
-        solver.cycle_hook = hook
+        solver.matrix_hook = seed_sectors.ClassPenalty(class_plan, class_plan.classes[job.seed_class])
+    watch = _ClassWatch(job, class_plan, finished, rank, ranking_cap if capped else None)
+    if watch.needed:
+        solver.cycle_hook = watch
     with solver_trace.timed("class_expand", label=(job.two_sz, job.parity), seed_class=job.seed_class) as fields:
         solver.expand(h_op, Lowest(), memory_cap=memory_cap, **expand_kwargs)
         fields["n_dets"] = len(class_basis)
@@ -545,7 +564,7 @@ def _expand_job(
     report = solver.truncation_report or {}
     converged = (solver.convergence_report or {}).get("converged")
     if capped and not solver.stopped_early and report.get("memory_bound") and not converged:
-        rank_as_it_is(solver.last_selection, "memory")
+        watch.rank_as_it_is(solver.last_selection, "memory")
     solver.cycle_hook = None
     solver.stop_at_cap = False
     levels = ()
@@ -569,13 +588,8 @@ def _expand_job(
         impurity = list(occupation_orbitals)
     # Collective (one Allreduce), entered on every rank: `psis.width` is replicated.
     n_imp = float(state_occupations(class_basis, psis, impurity).sum(axis=1)[0]) if psis.width else float("nan")
-    # The hook's last verdict decided why the expansion stopped (rank 0's, broadcast by `expand`).
-    ranked = remaining[0] is not None and (bool(solver.stopped_early) or stopped_by[0] == "memory")
-    tail = remaining[0] if ranked else 0.0
-    # Left its class, whether or not the leak test stopped it: its energy is another class's state's.
-    # Only the first class to reach a state leaks into it unstopped -- nothing had finished there yet
-    # -- and which one that is depends on the order, so its energy bounds nothing at another shift.
-    leaked = (bool(solver.stopped_early) and not ranked) or (cls is not None and weight[0] < seed_sectors.DRIFT_TOL)
+    # The watch's last word decided why the expansion stopped (rank 0's, broadcast by `expand`).
+    leaked, ranked, tail, bound_source = watch.outcome(bool(solver.stopped_early))
     fields = (
         energy,
         residual + tail,
@@ -587,9 +601,9 @@ def _expand_job(
         ranked,
         energy - tail if ranked else float("nan"),
         levels,
-        None if stopped_by[0] is None else min(int(ranking_cap), len(class_basis)),
-        "leaked" if leaked else (stopped_by[0] or "settled") if ranked else "converged",
-        cap_pt2[0],
+        None if watch.stopped_by is None else min(int(ranking_cap), len(class_basis)),
+        bound_source,
+        watch.cap_pt2,
     )
     if comm is not None:
         fields = comm.bcast(fields, root=0)
@@ -605,11 +619,227 @@ def _class_window_levels(solver, h_op, within, dense_cutoff, slater_weight_min):
     with is not among them -- the limit of what a class expansion can see (review C7, oracle seed 1 m8).
     """
     es, _psis = solver.get_eigenvectors(
-        h_op, Within(float(within)), dense_cutoff=dense_cutoff, slaterWeightMin=slater_weight_min,
-        psi_refs=solver.psi_refs,
-    )  # fmt: skip
+        h_op, Within(float(within)), dense_cutoff=dense_cutoff, slaterWeightMin=slater_weight_min
+    )
     es = np.sort(np.real(np.asarray(es, dtype=complex)))
     return tuple(float(e) for e in es if e - es[0] <= within + 1e-12)
+
+
+class _Certification:
+    """The class expansions of one sector: two passes over the jobs of its plan. Collective.
+
+    Pass 1 (:meth:`rank`) expands every job until its energy has settled enough to rank it; pass 2
+    (:meth:`continue_contenders`) continues, from its own determinants, every class that can still win or lie in the
+    window. Only their determinants are held between the passes, and only the best solve so far is kept alive.
+    """
+
+    def __init__(self, h_op, basis, plan, within, verbose, ranking_cap, **settings):
+        self.h_op, self.basis, self.plan, self.within = h_op, basis, plan, within
+        self.reach = 0.0 if within is None else float(within)
+        self.ranking_cap = ranking_cap
+        #: What every expansion takes unchanged (:func:`_expand_job`).
+        self.settings = settings
+        self.comm = basis.comm if basis.is_distributed else None
+        self.say = Reporter.on(self.comm, verbose)
+        self.verdict_of = {}
+        #: Hard label -> the energies its classes reached.
+        self.finished = {}
+        #: The determinants of the classes that may be continued, or are in the window.
+        self.keys = {}
+        #: The weight of a class's lowest state on each of its ``keys``, kept only for a window solve: what the
+        #: thermal union's cut ranks its orbits by.
+        self.weights = {}
+        self.seconds = {}
+        #: The lowest solve so far: its job, and ``(es, psis, basis, solver)``.
+        self.best_job, self.best = None, None
+        #: The sector's lower bound, where it lies so high that no class was continued.
+        self.pruned_at = None
+
+    @property
+    def lowest(self):
+        return min(v.energy for v in self.verdict_of.values())
+
+    def _drop(self, k):
+        del self.keys[k]
+        self.weights.pop(k, None)
+
+    def _expand(self, k, start=None):
+        """Expand class ``k`` from its seed until it can be ranked, or from the determinants ``start`` to the end."""
+        ranking = start is None
+        job = self.plan.jobs[k]
+        t_class = time.perf_counter()
+        before, memory_cap = self.verdict_of.get(k), None
+        if not ranking:
+            if before.bound_source == "memory":
+                memory_cap = before.n_dets
+            if self.best_job == k:  # this solve replaces that one, whose states and basis only take room meanwhile
+                self.best = None
+        verdict, es, psis, class_basis, solver = _expand_job(
+            self.h_op,
+            self.basis,
+            self.plan,
+            job,
+            self.finished,
+            comm=self.comm,
+            rank=ranking,
+            keys=start,
+            window=self.within,
+            ranking_cap=self.ranking_cap if ranking else None,
+            memory_cap=memory_cap,
+            **self.settings,
+        )
+        # A pass-2 solve of the best job replaces it: the continued basis is the one at the full cap, and the
+        # variational energy cannot have risen beyond noise.
+        best = self.verdict_of.get(self.best_job)
+        self.verdict_of[k] = verdict
+        if best is None or verdict.energy < best.energy or (not ranking and self.best_job == k):
+            self.best_job, self.best = k, (es, psis, class_basis, solver)
+        self.seconds.setdefault(k, []).append(time.perf_counter() - t_class)
+        self.finished.setdefault((job.two_sz, job.parity), []).append(verdict.energy)
+        if verdict.ranked or self.within is not None:
+            self.keys[k] = class_basis.packed_keys()
+            if self.within is not None:
+                self.weights[k] = state_weights(class_basis, psis)
+        # Drop the keys of every class that can no longer reach the lowest energy (plus the window):
+        # the lowest energy only falls, so a class dropped here stays out. A class stopped at the ranking cap
+        # is decided once, between the passes (:func:`_ranking_contenders`): a class tied with a contender is
+        # continued with it even though its own bound does not reach the lowest energy.
+        lowest = self.lowest
+        for q in list(self.keys):
+            v = self.verdict_of[q]
+            if v.ranking_cap is None and _bound(v) - lowest > self.reach + _bound_error(v):
+                self._drop(q)
+        self._print_expansion(k, ranking)
+
+    def rank(self, only):
+        """Pass 1, over the jobs ``only`` (``None``: all). A mirror job is never expanded: asking for it asks for the
+        job it is the image of."""
+        jobs = self.plan.jobs
+        wanted = None if only is None else {k if jobs[k].image_of is None else jobs[k].image_of for k in only}
+        for k, job in enumerate(jobs):
+            if job.image_of is None and (wanted is None or k in wanted):
+                self._expand(k)
+
+    def prune(self, above):
+        """Skip pass 2 when no class can bring the sector to the energy ``above``."""
+        if above is None or not self.verdict_of:
+            return
+        bound = sector_lower_bound(self.verdict_of.values())
+        if bound > above:
+            self.pruned_at = bound
+            self.say(
+                f"  pass 2 skipped: the sector's lowest bound {bound:.8f} is "
+                f"{1e3 * (bound - above):.3f} mRy above the walk's lowest energy plus its window",
+                level=V_DETAIL,
+            )
+
+    def continue_contenders(self):
+        """Pass 2, most promising first."""
+        candidates = sorted(
+            (k for k, v in self.verdict_of.items() if v.ranked and not v.stopped_early and self.pruned_at is None),
+            key=lambda k: self.verdict_of[k].lower,
+        )
+        contenders = _ranking_contenders(self.verdict_of, candidates, self.reach)
+        for q in [q for q in self.keys if self.verdict_of[q].ranking_cap is not None and q not in contenders]:
+            self._drop(q)
+
+        def reaches(k):
+            # A class stopped at the ranking cap is a contender by the pass-1 verdicts; any other by the lowest
+            # energy found so far, which only falls: so this is asked again before each.
+            v = self.verdict_of[k]
+            if k not in self.keys:
+                return False
+            return (
+                k in contenders if v.ranking_cap is not None else v.lower - self.lowest <= self.reach + _bound_error(v)
+            )
+
+        if candidates and self.say.enabled(V_DETAIL):
+            n_in = sum(1 for k in candidates if reaches(k))
+            self.say(
+                f"  pass 2: {n_in} of {len(candidates)} ranked class(es) reach E_min + {self.reach:.4g} (+ their error "
+                f"bars); {len(candidates) - n_in} cut",
+                level=V_DETAIL,
+            )
+        for k in candidates:
+            if reaches(k):
+                self.weights.pop(k, None)
+                self._expand(k, self.keys.pop(k))
+
+    def mirror(self):
+        """Give every mirror job its verdict: under a verified symmetry its problem is its representative's."""
+        for k, job in enumerate(self.plan.jobs):
+            if job.image_of in self.verdict_of:
+                self.verdict_of[k] = replace(self.verdict_of[job.image_of], job=job)
+        if self.verdict_of and self.say.enabled(V_DETAIL):
+            self._print_table()
+
+    def classes_in_window(self):
+        """A :class:`~impurityModel.ed.thermal_union.KeptClass` for every class inside the window and each of its
+        images; ``None`` for a pruned sector. Takes the held determinants."""
+        if self.pruned_at is not None:
+            return None
+        jobs = self.plan.jobs
+        inside = _classes_in_window(self.verdict_of, self.keys, self.lowest, self.within)
+        n_orb, n_bytes = self.basis.num_spin_orbitals, self.basis.n_bytes
+        kept = []
+        for source in dict.fromkeys([self.best_job, *inside]):
+            keys, weights = self.keys[source], self.weights[source]
+            kept.append(KeptClass((jobs[source].two_sz, jobs[source].parity), source, keys, weights))
+            # The states of a mirror label are the images of its source's: without them the window solve would hold
+            # the source's half of a degenerate level only.
+            for k, job in enumerate(jobs):
+                if job.image_of == source:
+                    image = _keys_of(self.plan.images[k].map_bits(_bits(keys, n_orb)), n_bytes)
+                    kept.append(KeptClass((job.two_sz, job.parity), source, image, weights))
+        self.keys.clear()
+        self.weights.clear()
+        return kept
+
+    def winner(self):
+        """``(es, psis, basis, solver)`` of the lowest class."""
+        es, psis, basis, solver = self.best
+        if self.pruned_at is not None:
+            # The sector's error bar reaches down to its bound: `energy - residual_pt2` is what it may still fall to.
+            residual = float(self.verdict_of[self.best_job].energy - self.pruned_at)
+            solver.convergence_report = dict(
+                solver.convergence_report or {}, residual_pt2=residual, converged=False, pruned=True
+            )
+        # The winner carries the full cap whatever pass solved it: later users of its basis (the thermal window,
+        # the sector's state) grow it under the cap the caller asked for.
+        basis.truncation_threshold = self.basis.truncation_threshold
+        basis.window = self.basis.window
+        return es, psis, basis, solver
+
+    def _print_expansion(self, k, ranking):
+        verdict, job, seconds = self.verdict_of[k], self.plan.jobs[k], self.seconds[k]
+        label = f"2Sz={job.two_sz} parity={''.join(map(str, job.parity))}"
+        cls = "" if job.seed_class is None else f" class {job.seed_class}"
+        note = " (leaked)" if verdict.stopped_early else (" (ranked)" if verdict.ranked else "")
+        bound = ", memory-bound" if verdict.memory_bound else (", cap-bound" if verdict.cap_bound else "")
+        # A ranked class's error bar is a margin on what it may still fall by, not its PT2: say which.
+        error = (
+            f"bound {verdict.energy - verdict.lower:.1e} ({verdict.bound_source})"
+            if verdict.ranked
+            else f"PT2 {verdict.residual_pt2:.1e}"
+        )
+        self.say(
+            f"  [pass {1 if ranking else 2}] {label}{cls}: E = {verdict.energy:.8f} ({verdict.n_dets:,} "
+            f"determinants{bound}, {error}, {seconds[len(seconds) - 1]:.0f} s){note}",
+            level=V_DETAIL,
+        )
+
+    def _print_table(self):
+        self.say("  class table: label, class, E, E-E_min [mRy], dets, PT2, bound, passes, seconds", level=V_DETAIL)
+        for k in sorted(self.verdict_of):
+            v, job = self.verdict_of[k], self.plan.jobs[k]
+            tag = f"2Sz={job.two_sz} parity={''.join(map(str, job.parity))} class {job.seed_class}"
+            bound = "memory" if v.memory_bound else ("cap" if v.cap_bound else "-")
+            spent = self.seconds.get(job.image_of if k not in self.seconds else k, [])
+            self.say(
+                f"    {tag}: {v.energy:.8f}  {1e3 * (v.energy - self.lowest):9.3f}  {v.n_dets:>10,}  "
+                f"{v.residual_pt2:.1e}  {bound}  {len(spent)}  {sum(spent):.0f}",
+                level=V_DETAIL,
+            )
 
 
 def certify_sector(
@@ -639,8 +869,8 @@ def certify_sector(
     lowest energy found (plus ``within``): the classes that can win, or lie in the thermal window.
     Only their keys are held between the passes, and only the best solve so far is kept alive.
 
-    ``within`` (an energy window) also returns, as a sixth element, the determinant keys of every
-    class inside the window above the winner -- the winner's first (``None`` for a pruned sector).
+    ``within`` (an energy window) also returns, as a sixth element, a :class:`~impurityModel.ed.thermal_union.KeptClass`
+    for every class inside the window above the winner and for each of its images (``None`` for a pruned sector).
     ``only`` (job indices) restricts the expansions to those jobs (:meth:`SectorPlanStore.jobs_at`).
 
     ``ranking_cap`` (:func:`effective_ranking_cap`) ends a pass-1 expansion when its basis reaches that size,
@@ -658,206 +888,27 @@ def certify_sector(
     2026-12 replays a class's PT2 undershot its own remaining drop by up to 100x, while the sector's lowest class
     bound held in every sector (``debug/gs_uo2_2026-12/findings.md``, S0.2).
     """
-    comm = basis.comm if basis.is_distributed else None
-    rank = comm.rank if comm is not None else 0
-    best = None
-    frozen = set()
-    verdict_of = {}
-    finished = {}  # hard label -> energies its classes reached
-    keys = {}
-    #: class -> float32 weights aligned with ``list(keys[class].keys())`` (the class's own lowest state), kept
-    #: only for a window solve: what the thermal union's cut ranks the class's determinants by.
-    weights = {}
-    reach = 0.0 if within is None else float(within)
-
-    def e_min():
-        return min(v.energy for v in verdict_of.values())
-
-    timings = {}
-
-    def run(k, ranking, start=None):
-        nonlocal best
-        job = plan.jobs[k]
-        t_class = time.perf_counter()
-        memory_cap = None
-        if not ranking:
-            if verdict_of[k].bound_source == "memory":
-                memory_cap = verdict_of[k].n_dets
-            if best[1] == k:  # this solve replaces that one, whose states and basis only take room meanwhile
-                best = (best[0], k, None, None, None, None)
-        verdict, es, psis, class_basis, solver = _expand_job(
-            h_op, basis, plan, job, finished, expand_kwargs, dense_cutoff, slater_weight_min, comm,
-            rank=ranking, keys=start, window=within, occupation_orbitals=occupation_orbitals,
-            ranking_cap=ranking_cap if ranking else None, memory_cap=memory_cap,
-        )  # fmt: skip
-        verdict_of[k] = verdict
-        timings.setdefault(k, []).append(time.perf_counter() - t_class)
-        finished.setdefault((job.two_sz, job.parity), []).append(verdict.energy)
-        if verdict.ranked or within is not None:
-            keys[k] = class_basis._keys.copy()
-            if within is not None:
-                weights[k] = _aligned_weights(keys[k], psis)
-        # Drop the keys of every class that can no longer reach the lowest energy (plus the window):
-        # the lowest energy only falls, so a class dropped here stays out. A class stopped at the ranking cap
-        # is decided once, between the passes (:func:`_ranking_contenders`): a class tied with a contender is
-        # continued with it even though its own bound does not reach the lowest energy.
-        floor = e_min()
-        for q in [
-            q
-            for q in keys
-            if verdict_of[q].ranking_cap is None and _bound(verdict_of[q]) - floor > reach + _bound_error(verdict_of[q])
-        ]:
-            del keys[q]
-            weights.pop(q, None)
-        if verbose and rank == 0:
-            label = f"2Sz={job.two_sz} parity={''.join(map(str, job.parity))}"
-            cls = "" if job.seed_class is None else f" class {job.seed_class}"
-            note = " (leaked)" if verdict.stopped_early else (" (ranked)" if verdict.ranked else "")
-            bound = ", memory-bound" if verdict.memory_bound else (", cap-bound" if verdict.cap_bound else "")
-            # A ranked class's error bar is a margin on what it may still fall by, not its PT2: say which.
-            error = (
-                f"bound {verdict.energy - verdict.lower:.1e} ({verdict.bound_source})"
-                if verdict.ranked
-                else f"PT2 {verdict.residual_pt2:.1e}"
-            )
-            print(
-                f"  [pass {1 if ranking else 2}] {label}{cls}: E = {verdict.energy:.8f} ({verdict.n_dets:,} "
-                f"determinants{bound}, {error}, {timings[k][len(timings[k]) - 1]:.0f} s){note}",
-                flush=True,
-            )
-        # A pass-2 solve of the job whose pass-1 solve is `best` replaces it: the continued basis is the one at
-        # the full cap, and the variational energy cannot have risen beyond noise.
-        if best is None or verdict.energy < best[0] or (not ranking and best[1] == k):
-            best = (verdict.energy, k, es, psis, class_basis, solver)
-
-    # A mirror job is never expanded: asking for it asks for the job it is the image of.
-    wanted = None if only is None else {k if plan.jobs[k].image_of is None else plan.jobs[k].image_of for k in only}
-    for k in range(len(plan.jobs)):
-        if plan.jobs[k].image_of is None and (wanted is None or k in wanted):
-            run(k, ranking=True)
-    # Pruned: no class can bring the sector to `prune_above`, so none is continued.
-    pruned_at = None
-    if prune_above is not None and verdict_of:
-        lowest_bound = sector_lower_bound(verdict_of.values())
-        if lowest_bound > prune_above:
-            pruned_at = lowest_bound
-            if verbose and rank == 0:
-                print(
-                    f"  pass 2 skipped: the sector's lowest bound {lowest_bound:.8f} is "
-                    f"{1e3 * (lowest_bound - prune_above):.3f} mRy above the walk's lowest energy plus its window",
-                    flush=True,
-                )
-    # Pass 2, most promising first. The lowest energy only falls, so re-test before each.
-    candidates = sorted(
-        (k for k, v in verdict_of.items() if v.ranked and not v.stopped_early and pruned_at is None),
-        key=lambda k: verdict_of[k].lower,
+    run = _Certification(
+        h_op,
+        basis,
+        plan,
+        within,
+        verbose,
+        ranking_cap,
+        expand_kwargs=expand_kwargs,
+        dense_cutoff=dense_cutoff,
+        slater_weight_min=slater_weight_min,
+        occupation_orbitals=occupation_orbitals,
     )
-    frozen.update(_ranking_contenders(verdict_of, candidates, reach))
-    for q in [q for q in keys if verdict_of[q].ranking_cap is not None and q not in frozen]:
-        del keys[q]
-        weights.pop(q, None)
-
-    def reaches(k):
-        # A class stopped at the ranking cap is a contender by the pass-1 verdict (frozen); any other by the
-        # lowest energy found so far.
-        if verdict_of[k].ranking_cap is not None:
-            return k in frozen
-        return verdict_of[k].lower - e_min() <= reach + _bound_error(verdict_of[k])
-
-    if verbose and rank == 0 and candidates:
-        n_in = sum(1 for k in candidates if k in keys and reaches(k))
-        print(
-            f"  pass 2: {n_in} of {len(candidates)} ranked class(es) reach E_min + {reach:.4g} (+ their error bars); "
-            f"{len(candidates) - n_in} cut",
-            flush=True,
-        )
-    for k in candidates:
-        if k in keys and reaches(k):
-            start = keys.pop(k)
-            frozen.discard(k)
-            weights.pop(k, None)
-            run(k, ranking=False, start=start)
-    # A mirror's problem is its representative's under a verified symmetry: same verdict, its own job.
-    mirrored = {k: job.image_of for k, job in enumerate(plan.jobs) if job.image_of in verdict_of}
-    for k, source in mirrored.items():
-        verdict_of[k] = replace(verdict_of[source], job=plan.jobs[k])
-    verdicts = [verdict_of[k] for k in sorted(verdict_of)]
-    if verbose and rank == 0 and verdicts:
-        floor_e = min(v.energy for v in verdicts)
-        print("  class table: label, class, E, E-E_min [mRy], dets, PT2, bound, passes, seconds", flush=True)
-        for k in sorted(verdict_of):
-            v, job = verdict_of[k], plan.jobs[k]
-            tag = f"2Sz={job.two_sz} parity={''.join(map(str, job.parity))} class {job.seed_class}"
-            bound = "memory" if v.memory_bound else ("cap" if v.cap_bound else "-")
-            spent = timings.get(job.image_of if k not in timings else k, [])
-            print(
-                f"    {tag}: {v.energy:.8f}  {1e3 * (v.energy - floor_e):9.3f}  {v.n_dets:>10,}  {v.residual_pt2:.1e}  "
-                f"{bound}  {len(spent)}  {sum(spent):.0f}",
-                flush=True,
-            )
-    kept = None
-    if within is not None and pruned_at is not None:
-        keys.clear()
-        weights.clear()
-    elif within is not None:
-        floor = e_min()
-        inside = _classes_in_window(verdict_of, keys, floor, within)
-        winner = best[1]
-        # The mirror labels' rows of the window's states are the images of their sources' rows: without
-        # them the window solve would hold the representative's half of a degenerate level only. Each
-        # image follows its source, where the mirror's own (degenerate) class would have sorted, so the
-        # union's cap drops the same classes with and without the symmetry.
-        n_orb = basis.num_spin_orbitals
-        order = _thermal_union_order(winner, inside, mirrored)
-        kept = [
-            keys[source] if mirror is None else _image_keys(keys[source], plan.images[mirror], n_orb, basis.n_bytes)
-            for source, mirror in order
-        ]
-        win_v = verdict_of[winner]
-        position = {source: i for i, (source, mirror) in enumerate(order) if mirror is None}
-
-        def image_of_source(sp):
-            return lambda share: _image_keys(share, sp, n_orb, basis.n_bytes)
-
-        kept = KeptClasses(
-            kept,
-            [
-                abs(verdict_of[source].energy - win_v.energy)
-                <= _energy_error(verdict_of[source]) + _energy_error(win_v)
-                for source, _mirror in order
-            ],
-            # In the window by the class's *own* error bar, not through the margin that the largest residual
-            # of any class inflates: these are never dropped, only cut to a common share.
-            [verdict_of[source].energy - floor <= within + _energy_error(verdict_of[source]) for source, _m in order],
-            [
-                None if mirror is None else (position[source], image_of_source(plan.images[mirror]))
-                for source, mirror in order
-            ],
-            [
-                (
-                    plan.jobs[mirror if mirror is not None else source].two_sz,
-                    plan.jobs[mirror if mirror is not None else source].parity,
-                )
-                for source, mirror in order
-            ],
-            [weights.get(source) if mirror is None else None for source, mirror in order],
-        )
-        keys.clear()
-        weights.clear()
-    _energy, _k, es, psis, class_basis, solver = best
-    if pruned_at is not None:
-        # The sector's error bar reaches down to its bound: `energy - residual_pt2` is what it may still fall to.
-        solver.convergence_report = dict(
-            solver.convergence_report or {}, residual_pt2=float(_energy - pruned_at), converged=False, pruned=True
-        )
-    # The winner carries the full cap whatever pass solved it: later users of its basis (the thermal window,
-    # the sector's state) grow it under the cap the caller asked for.
-    class_basis.truncation_threshold = basis.truncation_threshold
-    class_basis.weighted_restrictions = basis.weighted_restrictions
-    h_op.set_weighted_restrictions(basis.weighted_restrictions)
-    if within is not None:
-        return es, psis, class_basis, solver, verdicts, kept
-    return es, psis, class_basis, solver, verdicts
+    run.rank(only)
+    run.prune(prune_above)
+    run.continue_contenders()
+    run.mirror()
+    verdicts = [run.verdict_of[k] for k in sorted(run.verdict_of)]
+    if within is None:
+        return *run.winner(), verdicts
+    kept = run.classes_in_window()
+    return *run.winner(), verdicts, kept
 
 
 def _ranking_contenders(verdict_of, candidates, reach):
@@ -896,67 +947,35 @@ def _ranking_contenders(verdict_of, candidates, reach):
 def _classes_in_window(verdict_of, keys, floor, within):
     """The job indices, lowest energy first, of the classes inside the thermal window that still hold keys.
 
-    A class is inside by its *own* error bar (``within`` plus :func:`_energy_error`): the largest residual of
-    any other class does not widen it (review B2), as that admitted classes the window does not contain.
+    A class is inside by what is known of *its* state (:func:`_state_bound`): the largest residual of any other class
+    does not widen the window (review B2), as that admitted classes it does not contain.
     """
     return sorted(
-        (k for k, v in verdict_of.items() if v.energy - floor <= within + _energy_error(v) and k in keys),
+        (k for k, v in verdict_of.items() if _state_bound(v, verdict_of.values()) - floor <= within and k in keys),
         key=lambda k: verdict_of[k].energy,
     )
 
 
-class KeptClasses(list):
-    """The key sets of the classes inside the thermal window, in the order the union adds them.
+def _state_bound(verdict, verdicts):
+    """The lowest energy the state that ``verdict``'s class ended in may still reach.
 
-    ``at_winning_level[i]`` is whether class ``i`` lies at the winning energy (within both error bars):
-    the classes whose states the window's lowest level is made of, which a binding cap must truncate
-    rather than drop.
+    A class that leaked ended in the state of another class of its hard label. Where that class was expanded too (it
+    did not leak, and lies at most :data:`LEAK_ENERGY_TOL` below), its error bar says more about the state than the
+    leaked one's, which is extrapolated from a trajectory that led from one state to another: on NiO 9 mRy, enough to
+    solve a whole symmetry block 4 mRy above the window.
     """
-
-    def __init__(self, classes=(), at_winning_level=(), in_window=(), derived=(), labels=(), importance=()):
-        super().__init__(classes)
-        #: ``None`` or float32 weights aligned with ``list(self[i].keys())``: the class's own lowest state's
-        #: ``|amplitude|^2`` per determinant (a mirror has none: it is the image of its source's share).
-        self.importance = list(importance) or [None] * len(self)
-        #: The hard label ``(2 S_z, parity)`` the rows of class ``i`` live in (a mirror's is its own, not its
-        #: source's): what the per-label window solve groups by. ``None`` when not recorded.
-        self.labels = list(labels) or [None] * len(self)
-        self.at_winning_level = list(at_winning_level)
-        #: Whether class ``i`` is inside the window by its own error bar (a class admitted only through the
-        #: window's inflated margin is not).
-        self.in_window = list(in_window) or [True] * len(self)
-        #: ``None`` for a class expanded itself; for a mirror, ``(position of its source, share -> image)``: a
-        #: mirror is the image of whatever share of its source is kept, never cut on its own.
-        self.derived = list(derived) or [None] * len(self)
-
-
-def _thermal_union_order(winner, inside, mirrored):
-    """``(source job, mirror job or None)`` in the order the thermal union adds them.
-
-    The winner first, then the other in-window classes by energy (``inside`` is sorted), each followed
-    at once by the images of its mirrors -- where those degenerate classes would have sorted had they
-    been expanded -- so a binding cap drops the same classes with the symmetry as without it.
-    """
-    order = []
-    for source in [winner] + [k for k in inside if k != winner]:
-        order.append((source, None))
-        order.extend((source, k) for k, s in mirrored.items() if s == source)
-    return order
-
-
-def _image_keys(keys, sp, n_orb, n_bytes):
-    """This rank's share of the determinants the signed permutation ``sp`` maps ``keys`` onto.
-
-    A width-0 block, like ``Basis._keys``, of determinants at the basis's canonical width ``n_bytes``
-    (``to_bytearray`` is eight times wider, so its length is not the width to rebuild at). Rank-local,
-    as :func:`_spin_partner_keys` is: ``add_states`` routes the images to their owners afterwards.
-    """
-    dets = list(keys.keys())
-    if not dets:
-        return ManyBodyState.from_keys([])
-    packed = np.packbits(sp.map_bits(_bits(dets, n_orb)), axis=1)
-    packed = np.pad(packed, ((0, 0), (0, n_bytes - packed.shape[1])))
-    return ManyBodyState.from_keys([SlaterDeterminant.from_bytes(bytes(row)) for row in packed])
+    own = verdict.energy - _energy_error(verdict)
+    if not verdict.stopped_early:
+        return own
+    label = (verdict.job.two_sz, verdict.job.parity)
+    hosts = [
+        v.energy - _energy_error(v)
+        for v in verdicts
+        if not v.stopped_early
+        and (v.job.two_sz, v.job.parity) == label
+        and 0.0 <= verdict.energy - v.energy < LEAK_ENERGY_TOL
+    ]
+    return max(own, min(hosts, default=own))
 
 
 def sector_lower_bound(verdicts):

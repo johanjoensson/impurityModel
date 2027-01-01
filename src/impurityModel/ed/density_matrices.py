@@ -7,7 +7,8 @@ needed is to bring every ``(d', k, amplitude)`` triple to one rank. :func:`build
 does exactly that in one sparse all-to-all and finishes with a sparse product per rank; the
 ``phi_k`` are never materialised as states, so nothing is ever dense over the union of their
 supports (the previous implementation fused them into one ``rows x n_orb`` block and ran out of
-memory on large states).
+memory on large states). The entries are made and sent in rounds that fit in the memory that is free, and the
+determinants are unpacked a few thousand at a time.
 
 Both public functions are collective on ``basis.comm`` when the basis is distributed.
 
@@ -23,10 +24,20 @@ import scipy.sparse as sp
 from mpi4py import MPI
 
 from impurityModel.ed.ManyBodyUtils import ManyBodyState
-from impurityModel.ed.mpi_comm import graph_alltoall
+from impurityModel.ed.mpi_comm import exchange_rows
+from impurityModel.ed.node_memory import settle_memory_limit
 
-_DEFAULT_MAX_BYTES = 256 * 1024**2
-_MASK = np.uint64(0xFFFFFFFFFFFFFFFF)
+#: The most a step of the report works with at once. More does not make it faster.
+_MOST_WORK_BYTES = 256 * 1024**2
+
+#: Determinants whose occupations are unpacked at a time: a byte for each spin orbital, eight where they are summed.
+_ROWS_AT_ONCE = 1 << 11
+
+
+def work_bytes(comm):
+    """How much memory a step that can be cut into pieces may work with on each rank: a quarter of what it may take now,
+    the same on all ranks. **Collective on** ``comm``, the communicator of the whole calculation."""
+    return int(min(_MOST_WORK_BYTES, settle_memory_limit(comm).growth / 4))
 
 
 def _as_block(psis):
@@ -35,23 +46,33 @@ def _as_block(psis):
     return ManyBodyState.from_states(list(psis))
 
 
-def _bit_matrix(block, n_orb):
-    """Key bytes ``(rows, n_bytes)`` and occupation bits ``(rows, n_orb)`` of a block's determinants."""
-    keys = block.keys()
-    if not keys:
-        return np.zeros((0, 0), dtype=np.uint8), np.zeros((0, n_orb), dtype=np.uint8)
-    key_bytes = np.frombuffer(b"".join(bytes(k.to_bytearray()) for k in keys), dtype=np.uint8).reshape(len(keys), -1)
-    bits = np.unpackbits(key_bytes, axis=1)[:, :n_orb]
-    return key_bytes, bits
+def key_words(block, n_orb):
+    """The determinants of a block, rows of ``uint64`` words. The first orbital is the highest bit of the first."""
+    words = -(-n_orb // 64)
+    return block.packed_keys(words).reshape(-1, words)
 
 
-def _amplitudes(block, rows, width):
+def occupied(words, n_orb):
+    """Whether each spin orbital is occupied in each of the determinants ``words``: ``(rows, n_orb)`` zeros and ones."""
+    as_bytes = np.ascontiguousarray(words.astype(">u8")).view(np.uint8).reshape(len(words), 8 * words.shape[1])
+    return np.unpackbits(as_bytes, axis=1, count=n_orb)
+
+
+def occupations_by_slices(words, n_orb):
+    """``(slice, occupied(words[slice]))`` for :data:`_ROWS_AT_ONCE` determinants after the other."""
+    for start in range(0, len(words), _ROWS_AT_ONCE):
+        rows = slice(start, min(start + _ROWS_AT_ONCE, len(words)))
+        yield rows, occupied(words[rows], n_orb)
+
+
+def amplitudes(block):
+    """The amplitudes of a block as they are stored, ``(rows, width)``; no copy."""
     amps = np.asarray(block)
-    if amps.ndim == 1:
-        amps = amps[:, np.newaxis]
-    if rows == 0:
-        return np.zeros((0, width), dtype=complex)
-    return amps.astype(complex, copy=False)
+    return amps[:, np.newaxis] if amps.ndim == 1 else amps
+
+
+def _norm2(amps):
+    return amps.real**2 + amps.imag**2
 
 
 def _global_width(block, comm):
@@ -88,10 +109,9 @@ def occupations(basis, psis, orbitals=None):
         # A determinant's amplitude can be split across ranks (a freshly applied state); |a|^2 of a
         # split amplitude is not the sum of the |a_r|^2, so make every determinant whole first.
         block = basis.redistribute_block(block)
-    _, bits = _bit_matrix(block, n_orb)
-    amps = _amplitudes(block, bits.shape[0], width)
-    weights = amps.real**2 + amps.imag**2  # (rows, width)
-    occ = weights.T @ bits[:, orbitals].astype(float) if bits.shape[0] else np.zeros((width, len(orbitals)))
+    occ, amps = np.zeros((width, len(orbitals))), amplitudes(block)
+    for rows, bits in occupations_by_slices(key_words(block, n_orb), n_orb):
+        occ += _norm2(amps[rows]).T @ bits[:, orbitals].astype(float)
     if comm is not None:
         comm.Allreduce(MPI.IN_PLACE, occ, op=MPI.SUM)
     return occ
@@ -111,14 +131,10 @@ def occupation_moments(basis, psis, orbitals):
     width = _global_width(block, comm)
     if comm is not None:
         block = basis.redistribute_block(block)
-    _, bits = _bit_matrix(block, n_orb)
-    amps = _amplitudes(block, bits.shape[0], width)
-    weights = amps.real**2 + amps.imag**2
-    out = np.zeros((2, width))
-    if bits.shape[0]:
-        count = bits[:, orbitals].astype(float).sum(axis=1)
-        out[0] = weights.T @ count
-        out[1] = weights.T @ count**2
+    out, amps = np.zeros((2, width)), amplitudes(block)
+    for rows, bits in occupations_by_slices(key_words(block, n_orb), n_orb):
+        count = bits[:, orbitals].sum(axis=1, dtype=float)
+        out += np.stack([count, count**2]) @ _norm2(amps[rows])
     if comm is not None:
         comm.Allreduce(MPI.IN_PLACE, out, op=MPI.SUM)
     return out[0], out[1]
@@ -130,33 +146,50 @@ def _splitmix(h):
     return h ^ (h >> np.uint64(31))
 
 
-def _group_rows(keys):
-    """Group id (``0..n_groups-1``) of each row of a ``(n, nbytes)`` uint8 key array; equal rows share an id.
+def hash_words(words):
+    """A hash of every row of ``uint64`` words, the same on every rank."""
+    h = np.zeros(len(words), dtype=np.uint64)
+    for column in words.T:
+        h = _splitmix(h + column + np.uint64(0x9E3779B97F4A7C15))
+    return h
 
-    ``np.unique(keys, axis=0)`` sorts the rows as opaque structured records, which measured at 12-18 s
-    of a 24 s ``build_density_matrices`` on the NiO 10-bath ground state.  Padding each row to whole
-    uint64 words and ``lexsort``ing the word columns gives the same partition (ids are in sorted-word
-    order, not byte order; the caller only sums over a group, so the numbering is immaterial).
+
+def group_rows(words):
+    """Group id (``0..n_groups-1``) of each row of a ``(n, words)`` uint64 array; equal rows share an id.
+
+    The ids are in the order of the sorted rows. ``np.unique(words, axis=0)`` sorts the rows as opaque structured
+    records, which measured at 12-18 s of a 24 s :func:`build_density_matrices` on the NiO 10-bath ground state.
     """
-    n, nbytes = keys.shape
+    n = len(words)
     if n == 0:
         return np.zeros(0, dtype=np.int64)
-    n_words = -(-nbytes // 8)
-    padded = np.zeros((n, n_words * 8), dtype=np.uint8)
-    padded[:, :nbytes] = keys
-    words = padded.view(np.uint64)
     order = np.lexsort(words.T[::-1])
-    sorted_words = words[order]
-    new = np.empty(n, dtype=bool)
-    new[0] = True
-    new[1:] = (sorted_words[1:] != sorted_words[:-1]).any(axis=1)
+    ordered = words[order]
+    new = np.ones(n, dtype=bool)
+    new[1:] = (ordered[1:] != ordered[:-1]).any(axis=1)
     group = np.empty(n, dtype=np.int64)
     group[order] = np.cumsum(new) - 1
     return group
 
 
+def _entries_of(words, amps, bits, used, entry_hash, chosen):
+    """The entries ``(d - k, k, amplitude, hash)`` of the determinants ``words`` for the orbitals ``k`` of ``used`` that
+    are ``chosen``, ``(rows, len(used))``; none at all for ``None``."""
+    if chosen is None:
+        chosen = np.zeros((0, len(used)), dtype=bool)
+        entry_hash = np.zeros((0, len(used)), dtype=np.uint64)
+    row, k = np.nonzero(chosen)
+    orb = used[k]
+    keys = words[row]
+    keys[np.arange(len(row)), orb // 64] ^= np.uint64(1) << (63 - orb % 64).astype(np.uint64)
+    # (-1)^(occupied orbitals below k)
+    odd = (np.bitwise_xor.accumulate(bits, axis=1) ^ bits)[row, orb]
+    values = amps[row] * (1.0 - 2.0 * odd)[:, None]
+    return keys, k.astype(np.int16), values, entry_hash[row, k]
+
+
 def build_density_matrices(
-    basis, psis, orbital_indices_left=None, orbital_indices_right=None, max_bytes=_DEFAULT_MAX_BYTES, rounds=None
+    basis, psis, orbital_indices_left=None, orbital_indices_right=None, max_bytes=None, rounds=None
 ):
     r"""Single-particle density matrices ``rho[n, i, j] = <psi_n| c_{right_j}^dagger c_{left_i} |psi_n>``.
 
@@ -167,9 +200,9 @@ def build_density_matrices(
         Rank-local states; a determinant's amplitude may be split across ranks (the pieces add).
     orbital_indices_left, orbital_indices_right : sequence of int, optional
         Each defaults independently to every spin-orbital. Any order, repeats allowed.
-    max_bytes : int
+    max_bytes : int, optional
         Budget for the transient per-rank entry arrays of one round; the scatter is cut into
-        hash-bucket rounds of the (N-1)-determinant so that a round fits.
+        hash-bucket rounds of the (N-1)-determinant so that a round fits. ``None``: :func:`work_bytes`.
     rounds : int, optional
         Force the number of rounds (tests); default is derived from ``max_bytes``.
 
@@ -191,74 +224,46 @@ def build_density_matrices(
     used_arr = np.asarray(used, dtype=np.int64)
     rho_used = np.zeros((width, n_used, n_used), dtype=complex)
 
-    key_bytes, bits = _bit_matrix(block, n_orb)
-    n_rows = bits.shape[0]
-    amps = _amplitudes(block, n_rows, width)
+    words = key_words(block, n_orb)
+    amps = amplitudes(block)
+    # The hash of d' = d - k is the hash of d minus k's weight: no key is built to route it.
+    weights = np.random.default_rng(20261016).integers(0, 2**63, size=n_orb, dtype=np.uint64) * np.uint64(2) + 1
+    row_hash = np.empty(len(words), dtype=np.uint64)
+    n_entries = 0
+    for rows, bits in occupations_by_slices(words, n_orb):
+        row_hash[rows] = bits @ weights
+        n_entries += int(np.count_nonzero(bits[:, used_arr]))
 
-    if n_rows:
-        # (-1)^(occupied orbitals below k), per row and used orbital.
-        below = np.cumsum(bits, axis=1, dtype=np.int16) - bits
-        sign = 1.0 - 2.0 * (below[:, used_arr] & 1)
-        occ_used = bits[:, used_arr].astype(bool)
-        weights = np.random.default_rng(20261016).integers(0, 2**63, size=n_orb, dtype=np.uint64) * np.uint64(2) + 1
-        row_hash = (bits.astype(np.uint64) * weights).sum(axis=1, dtype=np.uint64)
-        ent_row, ent_col = np.nonzero(occ_used)
-        del below
-        # The hash of d' = d - k is the hash of d minus k's weight: no key is built to route it.
-        ent_hash = _splitmix(row_hash[ent_row] - weights[used_arr[ent_col]])
-    else:
-        sign = np.zeros((0, n_used))
-        ent_row = ent_col = np.zeros(0, dtype=np.int64)
-        ent_hash = np.zeros(0, dtype=np.uint64)
-
-    entry_bytes = (key_bytes.shape[1] if n_rows else 1) + 2 + 16 * width
     if rounds is None:
-        n_entries = len(ent_row)
+        entry_bytes = 8 * words.shape[1] + 2 + 16 * width
+        max_bytes = work_bytes(comm) if max_bytes is None else int(max_bytes)
         if comm is not None:
             n_entries = comm.allreduce(n_entries, op=MPI.MAX)
         # x4: the send copy, the received copy, the concatenation and the sparse assembly.
-        rounds = max(1, ceil(4 * n_entries * entry_bytes / max(int(max_bytes), 1)))
-    rounds = int(rounds)
-    bucket = ((ent_hash >> np.uint64(32)) % np.uint64(rounds)).astype(np.int64)
-    dest = (ent_hash % np.uint64(size)).astype(np.int64)
+        rounds = max(1, ceil(4 * n_entries * entry_bytes / max(max_bytes, 1)))
 
-    for r in range(rounds):
-        sel = np.nonzero(bucket == r)[0]
-        rows_r, cols_r = ent_row[sel], ent_col[sel]
-        keys_r = key_bytes[rows_r].copy() if len(sel) else np.zeros((0, 1), dtype=np.uint8)
-        if len(sel):
-            orb = used_arr[cols_r]
-            keys_r[np.arange(len(sel)), orb // 8] &= ~(np.uint8(1) << (7 - orb % 8).astype(np.uint8))
-        payload = {
-            "key": keys_r,
-            "k": cols_r.astype(np.int16),
-            "amp": amps[rows_r] * sign[rows_r, cols_r][:, None] if len(sel) else np.zeros((0, width), dtype=complex),
-        }
+    for r in range(int(rounds)):
+        parts = [_entries_of(words[:0], amps[:0], np.zeros((0, n_orb), dtype=np.uint8), used_arr, row_hash[:0], None)]
+        for rows, bits in occupations_by_slices(words, n_orb):
+            entry_hash = _splitmix(row_hash[rows, None] - weights[used_arr])
+            bits_now = bits[:, used_arr] & ((entry_hash >> np.uint64(32)) % np.uint64(rounds) == r)
+            parts.append(_entries_of(words[rows], amps[rows], bits, used_arr, entry_hash, bits_now))
+        keys, ks, values, hashes = (np.concatenate(arrays) for arrays in zip(*parts))
+        del parts
         if comm is not None:
-            d_r = dest[sel]
-            send = [{name: arr[d_r == p] for name, arr in payload.items()} for p in range(size)]
-            del payload
-            received = [c for c in graph_alltoall(send, comm) if c and len(c["k"])]
-            del send
-            if received:
-                payload = {name: np.concatenate([c[name] for c in received]) for name in ("key", "k", "amp")}
-            else:
-                payload = {
-                    "key": np.zeros((0, 1), dtype=np.uint8),
-                    "k": np.zeros(0, np.int16),
-                    "amp": np.zeros((0, width), dtype=complex),
-                }
-            del received
-        n_ent = len(payload["k"])
-        if n_ent == 0:
+            dest = (hashes % np.uint64(size)).astype(np.int64)
+            order = np.argsort(dest, kind="stable")
+            counts = np.bincount(dest, minlength=size)
+            keys, ks, values = keys[order], ks[order], values[order]
+            keys, ks, values = exchange_rows(comm, counts, keys, ks, values)
+        if len(ks) == 0:
             continue
-        group = _group_rows(payload["key"])
+        group = group_rows(keys)
         n_groups = int(group.max()) + 1
         for n in range(width):
             # COO -> CSR sums duplicate (group, orbital) pairs: split rows of one determinant add.
-            a = sp.coo_matrix((payload["amp"][:, n], (group, payload["k"])), shape=(n_groups, n_used)).tocsr()
+            a = sp.coo_matrix((values[:, n], (group, ks)), shape=(n_groups, n_used)).tocsr()
             rho_used[n] += (a.T @ a.conj()).toarray()
-        del payload
 
     if comm is not None:
         comm.Allreduce(MPI.IN_PLACE, rho_used, op=MPI.SUM)

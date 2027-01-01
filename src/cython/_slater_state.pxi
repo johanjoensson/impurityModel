@@ -38,10 +38,12 @@ cdef class SlaterDeterminant:
 
     def to_bytearray(self):
         """
-        Convert SlaterDeterminant to bytearray.
+        The determinant's bytes, 8 per word: orbital 0 is the highest bit of the first byte.
+
+        :meth:`from_bytes` is the inverse.
         """
         cdef size_t n_bytes = sizeof(SlaterDeterminant_cpp[uint64_t].value_type)
-        res = bytearray(8*n_bytes*len(self))
+        res = bytearray(n_bytes*len(self))
         for i in range(len(self)):
             res[i*n_bytes:(i+1)*n_bytes] = self[i].to_bytes(n_bytes)
         return res

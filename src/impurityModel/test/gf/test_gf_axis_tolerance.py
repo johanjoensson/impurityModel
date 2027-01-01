@@ -18,15 +18,16 @@ import scipy.linalg as la
 from impurityModel.ed import gf_convergence
 from impurityModel.ed.BlockLanczosCore import block_lanczos
 from impurityModel.ed.gf_convergence import (
+    ConvergenceMonitor,
     EvalMeshes,
     _gf_axis_tols,
     _gf_eval_meshes,
     _gf_monitor_tol,
     _gf_rel_tol,
-    _make_gf_convergence_monitor,
 )
-from impurityModel.ed.greens_function import build_qr, calc_G
+from impurityModel.ed.greens_function import calc_G
 from impurityModel.ed.model import SolverOptions
+from impurityModel.test.support.lanczos_fixtures import build_qr
 
 _DELTA = 0.2
 _TAU = 0.002
@@ -102,14 +103,14 @@ def test_equal_axis_tolerances_reproduce_the_single_tolerance_monitor_bitwise():
     plain = _gf_eval_meshes(iw, w, side_i=0, delta=_DELTA, es=[0.0])
     tagged = _gf_eval_meshes(iw, w, side_i=0, delta=_DELTA, es=[0.0], axis_tols=_gf_axis_tols(0.0))
 
-    mon_plain, _f, tol_plain, dg_plain = _make_gf_convergence_monitor(_DELTA, 0.0, eval_meshes=plain)
-    mon_tagged, _f, tol_tagged, dg_tagged = _make_gf_convergence_monitor(_DELTA, 0.0, eval_meshes=tagged)
+    mon_plain = ConvergenceMonitor(_DELTA, 0.0, eval_meshes=plain)
+    mon_tagged = ConvergenceMonitor(_DELTA, 0.0, eval_meshes=tagged)
     a_p, b_p = _run(h, q0, mon_plain)
     a_t, b_t = _run(h, q0, mon_tagged)
 
-    assert tol_plain == tol_tagged
+    assert mon_plain.tol == mon_tagged.tol
     assert len(a_p) == len(a_t)
-    assert dg_plain[0] == dg_tagged[0], "the last measured change must be bit-identical"
+    assert mon_plain.last_change == mon_tagged.last_change is not None, "the last measured change must be bit-identical"
     for x, y in zip(a_p + b_p, a_t + b_t):
         assert np.array_equal(x, y)
 
@@ -125,16 +126,16 @@ def test_a_loose_real_axis_tolerance_stops_earlier_and_keeps_matsubara_converged
 
     def monitor(tols):
         meshes = _gf_eval_meshes(iw, w, side_i=0, delta=delta, es=[0.0], axis_tols=tols)
-        return _make_gf_convergence_monitor(delta, 0.0, eval_meshes=meshes)
+        return ConvergenceMonitor(delta, 0.0, eval_meshes=meshes)
 
-    mon_strict, _f, _t, _dg = monitor(strict_tols)
-    mon_loose, flag_loose, tol_loose, _dg = monitor(loose_tols)
+    mon_strict = monitor(strict_tols)
+    mon_loose = monitor(loose_tols)
     a_s, _b_s = _run(h, q0, mon_strict)
     a_l, b_l = _run(h, q0, mon_loose)
     a_x, b_x = _run(h, q0, lambda *args, **kwargs: False)  # exhaust the Krylov space
 
-    assert flag_loose[0], "the loose run must stop on convergence, not on exhaustion"
-    assert tol_loose == strict_tols[0], "the reference tolerance is the strictest axis"
+    assert mon_loose.converged, "the loose run must stop on convergence, not on exhaustion"
+    assert mon_loose.tol == strict_tols[0], "the reference tolerance is the strictest axis"
     assert len(a_l) < len(a_s), f"loose real axis used {len(a_l)} blocks against {len(a_s)}"
 
     g_l, g_x = calc_G(a_l, b_l, r, iw, 0.0, 0.0), calc_G(a_x, b_x, r, iw, 0.0, 0.0)
@@ -162,19 +163,17 @@ def test_solver_options_accept_and_validate_the_tolerances():
 
 def _monitor_tolerances(monkeypatch, env=None, **extra):
     """The ``EvalMeshes.tols`` every unit's monitor received during one ``get_Greens_function`` run."""
-    from impurityModel.ed import gf_recurrence, gf_solvers
+    from impurityModel.ed import gf_recurrence
     from impurityModel.test.support.gf_oracles import _run_driver
 
     seen = []
-    real = gf_solvers._make_gf_convergence_monitor
+    real = gf_recurrence.ConvergenceMonitor
 
-    def recording(delta, slaterWeightMin, eval_meshes=None):
+    def recording(delta, slater_weight_min, eval_meshes=None):
         seen.append(getattr(eval_meshes, "tols", None))
-        return real(delta, slaterWeightMin, eval_meshes)
+        return real(delta, slater_weight_min, eval_meshes)
 
-    # Each kernel imported the factory by name: the Lanczos GF's recurrence and the array kernels.
-    monkeypatch.setattr(gf_solvers, "_make_gf_convergence_monitor", recording)
-    monkeypatch.setattr(gf_recurrence, "_make_gf_convergence_monitor", recording)
+    monkeypatch.setattr(gf_recurrence, "ConvergenceMonitor", recording)
     for key, value in (env or {}).items():
         monkeypatch.setenv(key, value)
     _run_driver(None, extra=extra)
@@ -203,30 +202,30 @@ def _plateau_monitor(monkeypatch, arm):
     monkeypatch.setattr(gf_convergence, "_GF_PLATEAU_MIN_BLOCKS", 8)
     monkeypatch.setattr(gf_convergence, "_GF_CONSEC_CONVERGED", 10**6)  # the ordinary verdict must not end the run
     meshes = _gf_eval_meshes(_matsubara(32), None, side_i=0, delta=1.0, es=[0.0])  # smooth axis: settles early
-    mon, flag, _tol, _dg = _make_gf_convergence_monitor(1.0, 0.0, eval_meshes=meshes)
+    mon = ConvergenceMonitor(1.0, 0.0, eval_meshes=meshes)
     if arm:
         mon.arm_plateau()
-    return mon, flag
+    return mon
 
 
 def test_an_armed_monitor_stops_on_a_plateau_that_an_unarmed_one_runs_through(monkeypatch):
     h, q0, _r = _model(n=800)
-    mon_off, flag_off = _plateau_monitor(monkeypatch, arm=False)
-    mon_on, flag_on = _plateau_monitor(monkeypatch, arm=True)
+    mon_off = _plateau_monitor(monkeypatch, arm=False)
+    mon_on = _plateau_monitor(monkeypatch, arm=True)
     a_off, _b = _run(h, q0, mon_off)
     a_on, _b = _run(h, q0, mon_on)
-    assert mon_on.plateau_hit[0] and flag_on[0]
-    assert not mon_off.plateau_hit[0] and not flag_off[0]
+    assert mon_on.plateau_hit and mon_on.converged
+    assert not mon_off.plateau_hit and not mon_off.converged
     assert len(a_on) < len(a_off), "the plateau stop must end the run before the Krylov space is used up"
     assert len(a_on) >= 4 * 8, "three checkpoints at 8, 16, 32 blocks are needed before the rule can fire"
 
 
 def test_the_plateau_rule_is_off_at_factor_zero_and_never_fires_unarmed(monkeypatch):
     h, q0, _r = _model(n=800)
-    mon, flag = _plateau_monitor(monkeypatch, arm=True)
+    mon = _plateau_monitor(monkeypatch, arm=True)
     monkeypatch.setattr(gf_convergence, "_GF_PLATEAU_FACTOR", 0.0)
     _a, _b = _run(h, q0, mon)
-    assert not mon.plateau_hit[0] and not flag[0]
+    assert not mon.plateau_hit and not mon.converged
 
 
 def test_a_tighter_plateau_limit_fires_later_than_the_reference_one(monkeypatch):
@@ -234,12 +233,12 @@ def test_a_tighter_plateau_limit_fires_later_than_the_reference_one(monkeypatch)
     Matsubara axis) must not stop the run: a limit of 1e-12 waits for the changes to vanish, the 1e-4 reference
     stops at the first two quiet doublings."""
     h, q0, _r = _model(n=800)
-    mon_ref, _f = _plateau_monitor(monkeypatch, arm=True)
+    mon_ref = _plateau_monitor(monkeypatch, arm=True)
     a_ref, _b = _run(h, q0, mon_ref)
-    mon, _f = _plateau_monitor(monkeypatch, arm=True)
+    mon = _plateau_monitor(monkeypatch, arm=True)
     monkeypatch.setattr(gf_convergence, "_GF_PLATEAU_MAX_CHANGE", 1e-12)
     a, _b = _run(h, q0, mon)
-    assert mon_ref.plateau_hit[0] and len(a_ref) >= 3 * 8
+    assert mon_ref.plateau_hit and len(a_ref) >= 3 * 8
     assert len(a) > len(a_ref), (len(a), len(a_ref))
 
 
@@ -250,11 +249,11 @@ def test_finer_plateau_checkpoints_never_stop_later_and_can_stop_sooner_than_dou
     stops = {}
     for ratio in (2.0, 2.0**0.5, 1.25):
         for min_blocks in (8, 10, 12, 14):
-            mon, _f = _plateau_monitor(monkeypatch, arm=True)
+            mon = _plateau_monitor(monkeypatch, arm=True)
             monkeypatch.setattr(gf_convergence, "_GF_PLATEAU_RATIO", ratio)
             monkeypatch.setattr(gf_convergence, "_GF_PLATEAU_MIN_BLOCKS", min_blocks)
             a, _b = _run(h, q0, mon)
-            assert mon.plateau_hit[0]
+            assert mon.plateau_hit
             stops[ratio, min_blocks] = len(a)
     for min_blocks in (8, 10, 12, 14):
         assert stops[2.0**0.5, min_blocks] <= stops[2.0, min_blocks] + 8, stops

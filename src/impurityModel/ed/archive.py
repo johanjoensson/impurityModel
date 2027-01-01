@@ -6,7 +6,12 @@ the reader live together so they cannot drift apart, and the group carries :data
 group written by another version is refused rather than guessed at.  Iteration bookkeeping that is the
 embedding code's own (fit reuse, double-counting damping) is not part of this format; the caller adds
 its datasets and attributes to the same group.
+
+:func:`write_selfenergy_result` writes the other file: the results of one self-energy calculation.
 """
+
+import json
+import os
 
 import numpy as np
 
@@ -15,7 +20,14 @@ from impurityModel.ed.lie_algebra import tensors_to_operator
 from impurityModel.ed.model import ImpurityModel, _operator_from_matrix
 from impurityModel.ed.options import BasisOptions, Meshes, SolverOptions, options_from_attrs, options_to_attrs
 
-__all__ = ["ARCHIVE_VERSION", "load_selfenergy_archive", "read_archive_group", "write_selfenergy_group"]
+__all__ = [
+    "ARCHIVE_VERSION",
+    "load_selfenergy_archive",
+    "read_archive_group",
+    "selfenergy_filename",
+    "write_selfenergy_group",
+    "write_selfenergy_result",
+]
 
 #: Bumped when the datasets or attributes of a group change meaning.
 ARCHIVE_VERSION = 1
@@ -256,3 +268,52 @@ def load_selfenergy_archive(path, cluster=None, iteration=None):
         delta=raw["delta"],
     )
     return model, meshes, BasisOptions(**raw["basis_kwargs"]), SolverOptions(**raw["solver_kwargs"]), raw["label"]
+
+
+def selfenergy_filename(cluster_label, directory=None):
+    """Where the results of the self-energy calculation ``cluster_label`` go, in ``directory`` (default: here)."""
+    return os.path.join("." if directory is None else directory, f"selfenergy-{cluster_label}.h5")
+
+
+def write_selfenergy_result(path, cluster_label, result, meshes, *, ground_state=None, failed_check=None):
+    """Write the results of one self-energy calculation to the HDF5 file ``path``, replacing it. Rank 0 only.
+
+    ``result`` is :func:`~impurityModel.ed.selfenergy.selfenergy_from_ground_state`'s dict on ``meshes``; what is
+    missing from it (a mesh that was not asked for, or the self-energy of an unphysical Green's function) is left
+    out. ``ground_state`` (a :meth:`~impurityModel.ed.gs_stage.GroundStateResult.summary`) becomes the attribute
+    ``"ground state"`` of the group ``cluster_label``, as JSON. The attribute ``"improved estimator"`` lists the
+    inequivalent blocks of orbitals whose self-energy was computed with it. Results that did not pass their check carry
+    its message in the dataset ``"failed check"``. ``"Green's function units"`` tells, as JSON, how large each
+    Green's-function calculation was and what stopped it; like the ground state's sizes it is there to be read, no
+    calculation starts from it. The file appears under its name only when it is complete.
+    """
+    import h5py
+
+    units = result.get("gf_units")
+    datasets = {
+        "failed check": failed_check,
+        "Green's function units": json.dumps(units) if units else None,
+        "Sigma Static": result.get("sigma_static"),
+        # High-frequency self-energy moments: Sigma(z) = Sigma_Static + Moment1/z + Moment2/z^2 + ...
+        "Sigma Moment 1": result.get("sigma_moment_1"),
+        "Sigma Moment 2": result.get("sigma_moment_2"),
+        "thermal_rho": result.get("thermal_rho"),
+        "gs_energies": result.get("gs_energies"),
+        "iw": meshes.iw,
+        "Sigma Matsubara": result.get("sigma"),
+        "Gimp Matsubara": result.get("gs_matsubara"),
+        "w": meshes.w,
+        "Sigma real": result.get("sigma_real"),
+        "Gimp real": result.get("gs_realaxis"),
+    }
+    unfinished = f"{path}.part"
+    with h5py.File(unfinished, "w") as f:
+        group = f.create_group(cluster_label)
+        if ground_state is not None:
+            group.attrs["ground state"] = json.dumps(ground_state)
+        if result.get("improved_blocks"):
+            group.attrs["improved estimator"] = json.dumps(result["improved_blocks"])
+        for name, data in datasets.items():
+            if data is not None:
+                group.create_dataset(name, data=data)
+    os.replace(unfinished, path)

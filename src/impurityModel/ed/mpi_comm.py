@@ -3,24 +3,17 @@ This module contains help functions for MPI communication.
 """
 
 import hashlib
-import math
-import pickle
-import time
 from collections import OrderedDict
-from itertools import islice
 
 import numpy as np
 from mpi4py import MPI
 
 from impurityModel.ed.ManyBodyUtils import (
     ManyBodyState,
-    SlaterDeterminant,
     pack_block_fused_cy,
-    pack_determinants_cy,
     pack_determinants_ordered_cy,
     packed_owners,
     unpack_block_fused_cy,
-    unpack_determinants_cy,
 )
 
 # Cache of distributed-graph communicators for graph_alltoall_block. Building a dist_graph
@@ -108,10 +101,11 @@ class NodeGroup:
     usual Green's-function group makes no new one. Between nodes the ranks are paired: this rank sends its rows to one
     rank on every other node (``destinations``) and receives, for its whole node, the rows of ``sources``. A row then
     crosses to a node once, not once per rank that reads it. ``smallest`` is the least number of ranks on any node;
-    it and ``one_node`` are the same on every rank.
+    it and ``one_node`` are the same on every rank. The nodes are numbered: this rank's is ``index`` with its
+    ``ranks_here`` ranks, and ``ranks_on`` holds the number on each.
     """
 
-    __slots__ = ("destinations", "node", "one_node", "smallest", "sources")
+    __slots__ = ("destinations", "index", "node", "one_node", "ranks_here", "ranks_on", "smallest", "sources")
 
     def __init__(self, comm):
         node = _split_by_node(comm)
@@ -121,6 +115,10 @@ class NodeGroup:
         sizes = {int(lead): int(size) for lead, _index, size in table}
         self.smallest = min(sizes.values())
         self.one_node = len(sizes) == 1
+        leads = sorted(sizes)
+        self.index = leads.index(int(mine[0]))
+        self.ranks_here = int(mine[2])
+        self.ranks_on = np.array([sizes[lead] for lead in leads], dtype=np.int64)
         if self.one_node:
             node.Free()
             node = comm
@@ -129,6 +127,16 @@ class NodeGroup:
         rank_at = {(int(other), int(i)): r for r, (other, i, _size) in enumerate(table)}
         self.destinations = [rank_at[other, index % n] for other, n in sorted(sizes.items()) if other != lead]
         self.sources = [r for r, (other, i, _size) in enumerate(table) if other != lead and i % size == index]
+
+    def means(self, comm, values):
+        """For each node the mean over its ranks of ``values`` (this rank's whole numbers): ``(nodes, len(values))``.
+
+        **Collective on** ``comm``, the communicator the group was made from. The sums are exact, so every rank gets the
+        same means to the last digit."""
+        sums = np.zeros((len(self.ranks_on), len(values)), dtype=np.int64)
+        sums[self.index] = values
+        comm.Allreduce(MPI.IN_PLACE, sums, op=MPI.SUM)
+        return sums / self.ranks_on[:, None]
 
 
 def _split_by_node(comm):
@@ -167,273 +175,28 @@ def forget_comm(comm):
         entry[1].node.Free()
 
 
-def dict_chunks_from_one_MPI_rank(data, comm, chunk_maxsize=1 * 10**6, root=0):
+def ask_owners(comm, dest, questions, answer):
+    """The answer to every row of ``questions``, given by rank ``dest[i]`` for row ``i``, in the order of the questions.
+
+    ``answer`` is called once on every rank, with the questions it received (none, for some), and returns one row for
+    each. **Collective on** ``comm``, also for a rank that asks nothing.
     """
-    Divide up data in chunks for one MPI rank.
-
-    Yields chunks of data.
-    Each chunk will contain a maximum number of elements,
-    which is determined by the user.
-    The other MPI ranks yields the same number of chunks,
-    but each such chunk is equal to None.
-
-    Parameters
-    ----------
-    data : dict
-    comm : MPI.Comm
-        Communicator ``root`` belongs to. **Collective on** ``comm`` (the chunk count is broadcast).
-    chunk_maxsize : int
-    root : int
-
-    """
-    rank = comm.rank
-    if rank == root:
-        it = iter(data)
-        n_chunks = math.ceil(len(data) / chunk_maxsize)
-    else:
-        n_chunks = None
-    n_chunks = comm.bcast(n_chunks, root=root)
-    for _ in range(n_chunks):
-        if rank == root:
-            yield {k: data[k] for k in islice(it, chunk_maxsize)}
-        else:
-            yield None
-
-
-def allgather_dict(data, total, comm, chunk_maxsize=1 * 10**6):
-    """
-    Distribute data from all ranks to all ranks into variable total.
-
-    The function performs "Allgather".
-    However, since Allgather requires the same amount of data
-    for all MPI ranks, it's done through simpler communications.
-
-    Parameters
-    ----------
-    data : dict
-        Contains different information for each MPI rank.
-        Unique keys for each rank, i.e.
-        a key for rank r does not exist as a key in data
-        for any other rank other than rank r.
-        Neither does it exist in the variable total.
-    total : dict
-        Will be updated with data from all MPI ranks.
-    comm : MPI.Comm
-        Communicator to gather over. **Collective on** ``comm``.
-    chunk_maxsize : int
-        The maximum number of dictionary elements to send at once.
-
-    """
-    # Measure time for constructing H in matrix form
-    t0 = time.perf_counter()
-    rank = comm.rank
-    ranks = comm.size
-    # Number of elements for each rank.
-    n_ps_new = np.zeros(ranks, dtype=np.int64)
-    comm.Allgather(np.array([len(data)], dtype=np.int64), n_ps_new)
-    # Determine here if we can use a simple Allgather or need
-    # to send the data in chunks.
-    if max(n_ps_new) <= chunk_maxsize:
-        if rank == 0:
-            print("Allgather everything at once...")
-        for r in range(ranks):
-            total.update(comm.bcast(data, root=r))
-    else:
-        if rank == 0:
-            print("Allgather chunks...")
-        # MPI do not allow to messages bigger than about 2 GB.
-        # Therefore we send the data in chunks.
-        for r in range(ranks):
-            # Data in rank r is broadcasted in chunks to all the other ranks.
-            for chunk in dict_chunks_from_one_MPI_rank(data, comm, chunk_maxsize, r):
-                total.update(comm.bcast(chunk, root=r))
-    if rank == 0:
-        print("time(Allgather H_dict) = {:.5f} seconds.".format(time.perf_counter() - t0))
-
-
-def is_empty(x):
-    """
-    Check if a structure is empty.
-
-    A structure is considered empty if it is None, a zero-length list,
-    dict, or set, or a list containing only empty lists, dicts, or sets.
-
-    Parameters
-    ----------
-    x : Any
-        The object to check.
-
-    Returns
-    -------
-    bool
-        True if the object is empty, False otherwise.
-    """
-    if x is None:
-        return True
-    if isinstance(x, list):
-        if len(x) == 0:
-            return True
-        if all(isinstance(i, (dict, list, set)) for i in x):
-            return all(len(i) == 0 for i in x)
-        return False
-    if isinstance(x, (dict, set)):
-        return len(x) == 0
-    return False
-
-
-def empty_clone(x):
-    """
-    Create an empty clone of the given data structure.
-
-    Preserves the nested list/dict/set structure but strips the values.
-
-    Parameters
-    ----------
-    x : Any
-        The structure to clone.
-
-    Returns
-    -------
-    Any
-        An empty structure matching the container type of `x`.
-    """
-    if x is None:
-        return None
-    if isinstance(x, list):
-        if len(x) > 0 and all(isinstance(i, dict) for i in x):
-            return [{} for _ in x]
-        if len(x) > 0 and all(isinstance(i, list) for i in x):
-            return [[] for _ in x]
-        return []
-    if isinstance(x, dict):
-        return {}
-    if isinstance(x, set):
-        return set()
-    return None
-
-
-def graph_alltoall(send_list, comm):
-    """
-    Perform sparse all-to-all communication of Python objects.
-
-    Uses ``MPI_Dist_graph_create_adjacent`` (via
-    ``comm.Create_dist_graph_adjacent``) to build a neighbourhood
-    communicator that only connects ranks which actually exchange data.
-    The actual transfer is done with ``Neighbor_alltoallv`` over raw
-    bytes, so only participating pairs pay communication cost.
-
-    If the communicator has 0 or 1 ranks the list is returned unchanged.
-
-    Parameters
-    ----------
-    send_list : list[any]
-        List of length ``comm.size``.  Element ``r`` is the object to
-        send to rank ``r``.  Empty/None elements are skipped.
-    comm : MPI.Comm
-
-    Returns
-    -------
-    list[any]
-        List of length ``comm.size``.  Element ``r`` is the object
-        received from rank ``r``, or an empty clone of ``send_list[r]``
-        when nothing was received.
-    """
-    if comm is None or comm.size <= 1:
-        return send_list
-
-    size = comm.size
-
-    # ------------------------------------------------------------------
-    # Step 1 - serialise the non-empty payloads and record their sizes.
-    # ------------------------------------------------------------------
-    send_bytes = [None] * size
-    send_sizes = np.zeros(size, dtype=np.int64)
-    for r in range(size):
-        if not is_empty(send_list[r]):
-            send_bytes[r] = pickle.dumps(send_list[r])
-            send_sizes[r] = len(send_bytes[r])
-
-    # ------------------------------------------------------------------
-    # Step 2 - exchange sizes with a lean Alltoall so every rank learns
-    #           how many bytes it will receive from every other rank.
-    # ------------------------------------------------------------------
-    recv_sizes = np.empty(size, dtype=np.int64)
-    comm.Alltoall(send_sizes, recv_sizes)
-
-    # ------------------------------------------------------------------
-    # Step 3 - identify the sparse send/receive neighbourhood.
-    # ------------------------------------------------------------------
-    destinations = [r for r in range(size) if send_sizes[r] > 0]
-    sources = [r for r in range(size) if recv_sizes[r] > 0]
-
-    # ------------------------------------------------------------------
-    # Step 4 - build a distributed-graph communicator so that only the
-    #           actual (source, destination) pairs are represented.
-    #           MPI_Dist_graph_create_adjacent lets MPI optimise the
-    #           collective over this sparse neighbourhood.
-    # ------------------------------------------------------------------
-    graph_comm = comm.Create_dist_graph_adjacent(
-        sources,  # in-edges  (ranks that will send to me)
-        destinations,  # out-edges (ranks I will send to)
-        reorder=False,
-    )
-
-    # ------------------------------------------------------------------
-    # Step 5 - pack send buffer (bytes for each destination in order).
-    # ------------------------------------------------------------------
-    send_buf = bytearray().join(send_bytes[r] for r in destinations if send_bytes[r] is not None)
-    s_counts = np.array([int(send_sizes[r]) for r in destinations], dtype=np.int64)
-    s_displs = np.concatenate(([0], np.cumsum(s_counts[:-1]))) if len(s_counts) > 0 else np.array([], dtype=np.int64)
-
-    # ------------------------------------------------------------------
-    # Step 6 - allocate receive buffer.
-    # ------------------------------------------------------------------
-    r_counts = np.array([int(recv_sizes[r]) for r in sources], dtype=np.int64)
-    r_displs = np.concatenate(([0], np.cumsum(r_counts[:-1]))) if len(r_counts) > 0 else np.array([], dtype=np.int64)
-    recv_buf = bytearray(int(np.sum(r_counts)))
-
-    # ------------------------------------------------------------------
-    # Step 7 - neighbourhood all-to-all-v over the sparse graph.
-    # ------------------------------------------------------------------
-    graph_comm.Neighbor_alltoallv(
-        [send_buf, s_counts, s_displs, MPI.BYTE],
-        [recv_buf, r_counts, r_displs, MPI.BYTE],
-    )
-
-    # ------------------------------------------------------------------
-    # Step 8 - free the neighbourhood communicator.
-    # ------------------------------------------------------------------
-    graph_comm.Free()
-
-    # ------------------------------------------------------------------
-    # Step 9 - deserialise and build result list.
-    # ------------------------------------------------------------------
-    result = [None] * size
-    offset = 0
-    for r, cnt in zip(sources, r_counts):
-        result[r] = pickle.loads(recv_buf[offset : offset + cnt])
-        offset += cnt
-
-    for r in range(size):
-        if result[r] is None:
-            result[r] = empty_clone(send_list[r])
-
-    return result
+    # Stable, so that the questions keep their order on the way. (16-bit keys: numpy's stable sort is then linear.)
+    order = np.argsort(dest.astype(np.int16) if comm.size < 2**15 else dest, kind="stable")
+    send_counts = np.bincount(dest, minlength=comm.size).astype(np.int64)
+    recv_counts = _received_counts(comm, send_counts)
+    received = _send_rows(comm, questions[order], send_counts, recv_counts)
+    answers = np.asarray(answer(received))
+    if len(answers) != len(received):
+        raise ValueError(f"{len(answers)} answers to {len(received)} questions")
+    back = _send_rows(comm, answers, recv_counts, send_counts)
+    out = np.empty_like(back)
+    out[order] = back
+    return out
 
 
 def routed_index_lookup(keys, chunks_per_state, resolve, comm):
-    """Resolve every determinant in ``keys`` on its owning rank, over raw buffers.
-
-    The buffer-based counterpart of routing the same queries through
-    :func:`graph_alltoall`. That path ``pickle.dumps`` its payload, so a lookup pickles
-    ``SlaterDeterminant`` objects outbound, reconstructs them on the receiving rank, and
-    pickles a list of boxed Python ints back -- two object round trips per lookup. Measured on
-    a 484k-determinant basis at two ranks, that accounted for 596 MiB of
-    ``build_sparse_matrix``'s ~783 MiB peak.
-
-    Here the queries travel as packed ``uint64`` chunks, are looked up without ever becoming
-    Python objects on the far side (``ManyBodyState.find_rows_packed``), and the answers come
-    back as ``int64``.
+    """Resolve every determinant in ``keys`` on the rank that owns it, over raw buffers.
 
     Parameters
     ----------
@@ -454,122 +217,50 @@ def routed_index_lookup(keys, chunks_per_state, resolve, comm):
 
     Notes
     -----
-    Collective, and unconditionally so: every rank runs the same sequence of calls
-    (``Alltoall``, ``Create_dist_graph_adjacent``, two ``Neighbor_alltoallv``, ``Free``)
-    whatever its own query count, including none at all.
+    **Collective on** ``comm``, also for a rank without queries.
     """
-    size = comm.size
     if chunks_per_state < 1:
         raise ValueError(f"chunks_per_state must be >= 1, got {chunks_per_state}")
-
-    # Packed BEFORE the first collective, deliberately. `pack_determinants_ordered_cy`
-    # validates every determinant's width and raises on a mismatch; raising after a collective
-    # has run leaves the other ranks waiting in an exchange this one has already left, which
-    # turns a loud local error into a hang. Everything that can fail locally fails here.
+    # Everything that can fail on one rank alone (a key of the wrong width) fails before the first collective.
     if not isinstance(keys, np.ndarray):
         keys = pack_determinants_ordered_cy(list(keys), np.arange(len(keys), dtype=np.int64), chunks_per_state)
     elif keys.dtype != np.uint64 or keys.ndim != 1 or len(keys) % chunks_per_state:
         raise ValueError(f"packed keys must be flat uint64 words, {chunks_per_state} per determinant")
-    dest = packed_owners(keys, chunks_per_state, size)
-    n = len(dest)
-    # Stable, so queries keep their relative order inside each destination bucket and the
-    # packed layout matches the per-destination counts below. (16-bit keys: numpy's stable sort is then linear.)
-    order = np.argsort(dest.astype(np.int16) if size < 2**15 else dest, kind="stable")
-    send_counts = np.bincount(dest, minlength=size).astype(np.int64) if n else np.zeros(size, dtype=np.int64)
-    send_buf = keys.reshape(-1, chunks_per_state)[order].ravel()
+    owners = packed_owners(keys, chunks_per_state, comm.size)
+    return ask_owners(
+        comm,
+        owners,
+        keys.reshape(len(owners), chunks_per_state),
+        lambda asked: np.asarray(resolve(asked.reshape(-1)), dtype=np.int64),
+    )
 
-    recv_counts = np.empty(size, dtype=np.int64)
+
+def _received_counts(comm, send_counts):
+    recv_counts = np.empty(comm.size, dtype=np.int64)
     comm.Alltoall(send_counts, recv_counts)
-
-    # One symmetric neighbourhood serves both legs: whoever I query answers me, so the
-    # forward graph's destinations are the return leg's sources and vice versa. Ranks that
-    # appear in only one direction contribute a zero count in the other.
-    neighbors = [r for r in range(size) if send_counts[r] > 0 or recv_counts[r] > 0]
-    s_cnt = np.array([send_counts[r] for r in neighbors], dtype=np.int64)
-    r_cnt = np.array([recv_counts[r] for r in neighbors], dtype=np.int64)
-    s_dsp = np.concatenate(([0], np.cumsum(s_cnt[:-1]))) if s_cnt.size else np.zeros(0, dtype=np.int64)
-    r_dsp = np.concatenate(([0], np.cumsum(r_cnt[:-1]))) if r_cnt.size else np.zeros(0, dtype=np.int64)
-
-    recv_buf = np.empty(int(r_cnt.sum()) * chunks_per_state, dtype=np.uint64)
-
-    graph_comm = comm.Create_dist_graph_adjacent(neighbors, neighbors, reorder=False)
-    try:
-        w = chunks_per_state * 8
-        graph_comm.Neighbor_alltoallv(
-            [send_buf, s_cnt * w, s_dsp * w, MPI.BYTE],
-            [recv_buf, r_cnt * w, r_dsp * w, MPI.BYTE],
-        )
-        answers = np.ascontiguousarray(resolve(recv_buf), dtype=np.int64)
-        if answers.shape[0] != int(r_cnt.sum()):
-            raise ValueError(
-                f"resolve returned {answers.shape[0]} answers for {int(r_cnt.sum())} received determinants"
-            )
-        back = np.empty(n, dtype=np.int64)
-        graph_comm.Neighbor_alltoallv(
-            [answers, r_cnt * 8, r_dsp * 8, MPI.BYTE],
-            [back, s_cnt * 8, s_dsp * 8, MPI.BYTE],
-        )
-    finally:
-        # Collective, at a synchronized point -- never from the garbage collector.
-        graph_comm.Free()
-
-    result = np.empty(n, dtype=np.int64)
-    result[order] = back
-    return result
+    return recv_counts
 
 
-def distribute_determinants(
-    dets: "list[SlaterDeterminant]",
-    n_bytes: int,
-    comm: "MPI.Intracomm",  # graph-topology helpers (Create_dist_graph_adjacent) live on Intracomm
-) -> "list[list[SlaterDeterminant]]":
+def _send_rows(comm, array, send_counts, recv_counts):
+    """The rows this rank receives of ``array``, whose rows are ordered by destination. **Collective.**"""
+    array = np.ascontiguousarray(array)
+    out = np.empty((int(recv_counts.sum()), *array.shape[1:]), dtype=array.dtype)
+    row = MPI.BYTE.Create_contiguous(int(array.dtype.itemsize * np.prod(array.shape[1:], dtype=np.int64))).Commit()
+    comm.Alltoallv([array, send_counts, row], [out, recv_counts, row])
+    row.Free()
+    return out
+
+
+def exchange_rows(comm, send_counts, *arrays):
+    """Send rows of several arrays to the ranks that are to have them, and return the received arrays.
+
+    The rows of each array are ordered by destination, ``send_counts[r]`` of them for rank ``r``, and arrive ordered by
+    the rank they come from, in the order they had there. The arrays need one length, not one type or row shape. For
+    data that goes from every rank to about every other, as what is spread by a hash does. **Collective on** ``comm``.
     """
-    Partition and distribute SlaterDeterminants across MPI ranks.
-    """
-    if comm is None or comm.size <= 1:
-        return [dets]
-
-    size = comm.size
-    chunks_per_state = (n_bytes + 7) // 8
-
-    # 1. Pack in Cython (handles hash partitioning)
-    send_counts, state_send = pack_determinants_cy(dets, size)
-
-    # 2. Exchange counts
-    recv_counts = np.empty(size, dtype=np.int64)
-    comm.Alltoall(send_counts, recv_counts)
-
-    # 3. Build graph
-    destinations = [r for r in range(size) if send_counts[r] > 0]
-    sources = [r for r in range(size) if recv_counts[r] > 0]
-    graph_comm = comm.Create_dist_graph_adjacent(sources, destinations, reorder=False)
-
-    # 4. Buffers
-    s_counts_nb = np.array([send_counts[r] for r in destinations], dtype=np.int64)
-    s_displs_nb = (
-        np.concatenate(([0], np.cumsum(s_counts_nb[:-1]))) if len(s_counts_nb) else np.array([], dtype=np.int64)
-    )
-
-    total_recv = int(np.sum(recv_counts))
-    state_recv = np.empty(total_recv * chunks_per_state, dtype=np.uint64)
-
-    r_counts_nb = np.array([recv_counts[r] for r in sources], dtype=np.int64)
-    r_displs_nb = (
-        np.concatenate(([0], np.cumsum(r_counts_nb[:-1]))) if len(r_counts_nb) else np.array([], dtype=np.int64)
-    )
-
-    # 5. Exchange
-    graph_comm.Neighbor_alltoallv(
-        [state_send, s_counts_nb * chunks_per_state * 8, s_displs_nb * chunks_per_state * 8, MPI.BYTE],
-        [state_recv, r_counts_nb * chunks_per_state * 8, r_displs_nb * chunks_per_state * 8, MPI.BYTE],
-    )
-    graph_comm.Free()
-
-    # 6. Unpack
-    if total_recv > 0:
-        return unpack_determinants_cy(size, recv_counts, state_recv, chunks_per_state)
-    else:
-        return [[] for _ in range(size)]
+    send_counts = np.asarray(send_counts, dtype=np.int64)
+    recv_counts = _received_counts(comm, send_counts)
+    return [_send_rows(comm, array, send_counts, recv_counts) for array in arrays]
 
 
 def graph_alltoall_block(
@@ -707,37 +398,6 @@ def gather_distributed_results(
         return None
 
 
-def get_job_tasks(rank, ranks, tasks_tot):
-    """
-    Return a tuple of job task indices for a particular rank.
-
-    This function distribute the job tasks in tasks_tot
-    over all the ranks.
-
-    Note
-    ----
-    This is a primerly a MPI help function.
-
-    Parameters
-    ----------
-    rank : int
-        Current MPI rank/worker.
-    ranks : int
-        Number of MPI ranks/workers in total.
-    tasks_tot : list
-        List of task indices.
-        Length is the total number of job tasks.
-
-    """
-    n_tot = len(tasks_tot)
-    nj = n_tot // ranks
-    rest = n_tot % ranks
-    tasks = [tasks_tot[i] for i in range(nj * rank, nj * rank + nj)]
-    if rank < rest:
-        tasks.append(tasks_tot[n_tot - rest + rank])
-    return tuple(tasks)
-
-
 # ---------------------------------------------------------------------------------------------
 # Sparse reduce-scatter for the distributed array matvec
 # ---------------------------------------------------------------------------------------------
@@ -757,8 +417,7 @@ def agreed_block_width(comm, width, largest=0):
     if probe[1] != -probe[2]:
         raise RuntimeError(
             f"block width disagrees across ranks: this rank has width {width}, the communicator "
-            f"spans [{-probe[2]}, {probe[1]}]. The width is set by block_tsqr's retained rank, "
-            "computed from a replicated R, and must be rank-invariant."
+            f"spans [{-probe[2]}, {probe[1]}]"
         )
     return int(probe[0])
 
@@ -818,7 +477,7 @@ class MatvecExchangePlan:
     :meth:`self_slot` and is the first term of :meth:`accumulate`.
     """
 
-    def __init__(self, comm, counts, offsets, dest_flags, width, budget_bytes, row_counts=None):
+    def __init__(self, comm, counts, dest_flags, width, budget_bytes, row_counts=None):
         self.comm = comm
         self.rank = comm.rank
         size = comm.size
@@ -875,13 +534,6 @@ class MatvecExchangePlan:
         """The whole ``(total_send_rows, w)`` send buffer, every destination's slot in order
         (``send_row_offsets``): a column-scatter matvec fills all of them in one pass."""
         return self._send_view(w)
-
-    def send_slot(self, i, w):
-        """C-contiguous ``(counts[destinations[i]], w)`` block to fill with this rank's contribution
-        to destination ``i``'s rows for the current ``w`` columns."""
-        r0 = int(self.send_row_offsets[i])
-        r1 = int(self.send_row_offsets[i + 1])
-        return self._send_view(w)[r0:r1]
 
     def self_slot(self, w):
         """C-contiguous ``(N_local, w)`` block for this rank's own rows from its own columns."""

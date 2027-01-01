@@ -17,7 +17,7 @@ C++/Cython layer needs Boost headers (set `BOOST_ROOT` for a non-standard locati
 C++17 compiler (`CXX` / `CXXFLAGS` are respected). Editing anything under `src/cython/` requires
 re-running the `pip install` to recompile.
 
-Optional extras: `.[dev]` (pytest, pytest-mpi, black, ruff, mypy, cython-lint), `.[doc]`
+Optional extras: `.[dev]` (pytest, pytest-mpi, black, ruff, mypy), `.[doc]`
 (Sphinx). A threaded operator-apply is a compile-time option — install with
 `IMPURITYMODEL_PARALLEL=1` (intended for few-rank-many-core nodes; do **not** combine it with
 one MPI rank per core, which oversubscribes).
@@ -30,8 +30,8 @@ Everything is driven by one umbrella command with sub-commands:
 impurityModel run             input.toml    [--check]   # any calculation, from one input file
 impurityModel init            [--calculation ...]       # print a commented starter input file
 impurityModel schema          [table]                   # the input-file key reference
-impurityModel selfenergy      <h0>          [options]   # Sigma(w)/Sigma(i nu), G_imp
-impurityModel susceptibility  <h0>          [options]   # chi(w)/chi(i nu) -> chi.h5
+impurityModel selfenergy      <h0>          [options]   # print the input file for a former command line
+impurityModel susceptibility  <h0>          [options]   # likewise
 impurityModel plot-spectra    spectra.h5    [options]   # plot from spectra.h5 (no re-solve)
 impurityModel plot-rixs       spectra.h5    [options]
 ```
@@ -57,22 +57,47 @@ the scripts in
 [`input_format.md`](input_format.md), and `impurityModel schema <table>` prints any part of it
 without leaving the terminal.
 
-The per-calculation sub-commands below remain exactly as they were. They are the older
-interface, and they cannot reach everything an input file can -- the double-counting schemes,
-the NIXS momentum transfer, the per-spectrum switches and the `ed/config.py` tuning knobs are
-all input-file-only.
+`impurityModel selfenergy` and `impurityModel susceptibility` used to start these calculations from a line of flags.
+They now print the input file for such a line and calculate nothing (exit status 2, so that a job script notices).
+Save what they print and start it with `run`; `--emit-toml` prints it without the message and with exit status 0.
 
 `python -m impurityModel <subcommand> ...` is an equivalent entry point when the console script
 is not on `PATH`. Every sub-command runs identically under MPI (`mpiexec -n N ...`). See
 `impurityModel <subcommand> --help` for the full option set.
 
-By default every sub-command prints a terse run record: the ground-state summary, per-stage
-one-liners and timings, and any warnings -- not the full observable report. Pass `-v` for a compact
-ground-state summary (about 20 lines) and per-block Green's-function diagnostics, `-vv` for the
-full ground-state report and per-restart/per-round solver detail, or `-vvv` for per-iteration
-Lanczos diagnostics. The full report is also written to `ground_state-<label>.txt` / `.json`
-beside the `.dat` outputs at every verbosity. (`-v` used to jump
-straight to today's `-vv`; if a script parses stdout, re-check it against the new default.)
+How much is printed:
+
+| option | what is added |
+|---|---|
+| none | the results: ground-state energy, occupation and convergence, the size each Green's-function unit reached, warnings, the files written |
+| `-v` | what each stage did: the occupation search, a compact ground-state summary (about 20 lines), the time of each stage and unit, all convergence checks |
+| `-vv` | the full ground-state report, each symmetry class and each Green's-function unit |
+| `-vvv` | every expansion cycle and Lanczos restart, and the memory of each phase |
+
+The full report is also written to `ground_state-<label>.txt` / `.json`
+beside the `.dat` outputs at every verbosity.
+
+### When a run is stopped
+
+If a job runs out of time, is cancelled or fails, start the same command again. It continues from the
+folder `restart-<calculation>-<cluster>` beside the results, where a run keeps its finished parts:
+
+| Calculation | Kept as soon as it is finished |
+|---|---|
+| `selfenergy` | the double counting, the ground state, and each Green's-function calculation |
+| `susceptibility`, `spectroscopy` | the double counting and the ground state |
+
+The folder is deleted when the run is complete. Delete it yourself to start from the beginning.
+
+- Only the same calculation continues. If the Hamiltonian, an option or the program itself has changed, the run names
+  the difference and computes everything again, so nothing passes from one DMFT iteration to the next.
+- The number of nodes and MPI processes may change.
+- A part that the memory limit cut short is computed again if the job now has at least 25% more free memory. With less
+  it is used as it is, so that repeated restarts get further.
+- `sigma_causality_tol` and `sigma_method` may be changed, and what is finished is still used. To skip a repair that
+  takes too long, for example, stop the run, raise `sigma_causality_tol` and start it again.
+
+Runs started from RSPt keep nothing yet: they are not continued.
 
 ## Inputs
 
@@ -110,9 +135,22 @@ straight to today's `-vv`; if a script parses stdout, re-check it against the ne
    orbitals, used by the NIXS excitation. Omit it and NIXS is skipped; every other spectrum is
    independent of it.
 
-Alternatively, `selfenergy`/`susceptibility` can take `--from-archive impurityModel_data.h5`
-(the file the RSPt interface writes) instead of an `h0` file — the whole model comes from the
-archive.
+Instead of an `h0` file, a self-energy or susceptibility run can start from an `impurityModel_data.h5` archive, the
+file the RSPt interface writes:
+
+```toml
+[hamiltonian.archive]
+path = "impurityModel_data.h5"
+# cluster = "Ni 1"      # default: the first
+# iteration = 3         # default: the last
+
+[many_body_basis]
+truncation_threshold = 200000   # replaces what was recorded
+```
+
+The model, the temperature, the frequency meshes and all options come from the archive. What the file writes in
+`[many_body_basis]`, `[solver]` and the frequency tables replaces the recorded value. A susceptibility run always takes
+its frequencies from the file.
 
 ## Running a spectra calculation
 
@@ -187,21 +225,45 @@ export `.dat` on request. See `--help` on each for the full option set.
 
 ## Self-energy (DMFT workflows)
 
-`impurityModel selfenergy <h0>` computes the impurity self-energy for DMFT-style workflows. It
-shares the ground-state and Green's-function machinery with `spectra`. Choose the frequency axes
-with `--w_min/--w_max/--w_n/--delta` (real) and `--n_matsubara` (fermionic Matsubara); the run
-writes the frequency-dependent Σ and impurity G in RSPt `.dat` format, the static Σ to a `.dat`
-file, and a per-cluster HDF5 archive. `--from-archive impurityModel_data.h5 [--cluster L]`
-reproduces a recorded DFT-embedded run (model, meshes and solver options all come from the
-archive). The double-counting is fixed by pinning either a spectral peak or the impurity
+An input file with a `[selfenergy]` table computes the impurity self-energy for DMFT-style workflows. It shares the
+ground-state and Green's-function machinery with the spectra. `[selfenergy.real_axis]` and `[selfenergy.matsubara]`
+(fermionic) choose the frequencies; the run writes the frequency-dependent Σ and impurity G in RSPt `.dat` format, the
+static Σ to a `.dat` file, and a per-cluster HDF5 archive, `selfenergy-<cluster>.h5`. Started from an archive (see
+above) it reproduces a recorded DFT-embedded run.
+
+The archive also says how large the calculation was, for you to read (no calculation starts from it). The attribute
+`ground state` has, as JSON, the determinant cap and who set it and, for each charge sector, the number of determinants,
+the energy they are estimated to leave out (`residual_pt2`) and what stopped the basis if that is more than `e_pt2_tol`.
+The dataset `Green's function units` is a list with, for each part of the Green's functions that was computed by itself,
+its orbitals, the side (addition or removal), the thermal states and their weight, how many determinants it started from
+and ended with, whether the function converged on these, and the limit that kept it from taking in more, if there was
+one.
+
+```python
+import h5py, json
+with h5py.File("selfenergy-cluster.h5") as f:
+    print(json.loads(f["cluster"].attrs["ground state"]))
+    print(json.loads(f["cluster/Green's function units"][()]))
+```
+
+The self-energy is `G0^-1 - G^-1`. That can have a positive imaginary part, which no self-energy has, because
+determinants are left out. If it is larger than `sigma_causality_tol` allows, the run computes the orbitals concerned
+again with the improved estimator, whose self-energy is causal by construction, and says how much the result changed.
+Take it as a sign that the rest is less accurate than it could be, too: [known issues](known_issues.md) says what to
+change. `sigma_method = "improved"` in `[solver]` uses this estimator for all orbitals, for a few times the work.
+
+A run whose results are not causal even then ends with an error: that is a numerical failure. What was computed is in
+`selfenergy-<cluster>-acausal.h5`, with the same datasets and the message in `failed check`. The usual files are not
+written, so such a result cannot be picked up by accident.
+
+The double-counting is fixed by pinning either a spectral peak or the impurity
 occupation (`dc_peak.py`, `dc_gap.py`, `dc_occupation.py`; the closed-form FLL/AMF/Σ(∞) schemes are in `dc_static.py`).
 
 ## Susceptibilities
 
-`impurityModel susceptibility <h0>` computes the dynamical impurity susceptibilities
-(spin / orbital / charge / transverse) on a real mesh and the bosonic Matsubara mesh, writing
-`chi.h5` and a Curie/Van-Vleck/screening-scale summary (the Hund's-metal diagnostic). It also
-accepts `--from-archive`.
+An input file with a `[susceptibility]` table computes the dynamical impurity susceptibilities (spin / orbital / charge
+/ transverse) on a real mesh and the bosonic Matsubara mesh, writing `chi.h5` and a Curie/Van-Vleck/screening-scale
+summary (the Hund's-metal diagnostic). It can start from an archive, too.
 
 ## Mixed valence: the charge-sector ensemble
 
@@ -229,7 +291,7 @@ admitted, so at low `tau` even `on` gives a one-member ensemble (no warning). Ad
 sector whose thermal solve is cap-bound, uncertified or has a residual above `e_pt2_tol` is still a member. Its
 truncation widens the interval of `<N_imp>` instead (the energies are upper bounds, so the weight of the sector is
 only bounded below); the JSON carries `n_imp_interval` beside `error_bar`, and a warning is printed when the
-interval is wider than 0.05 e. Raise `truncation_threshold` to narrow it. Only the measured-memory guard refuses a
+interval is wider than 0.05 e. Raise `truncation_threshold` to narrow it. Only the memory limit refuses a
 member: the ensemble is then cut at it (the members solved before are kept, a near neighbour left out is named
 with the reason). A residual that is stale, or that does not cover the whole thermal manifold, only warns.
 Under a double-counting search the record carries `ensemble_weight_interval` and `ensemble_flagged_points`.

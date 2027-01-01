@@ -7,7 +7,7 @@ which of those three costs dominates and how many of them are redundant -- neith
 visible from the outside, because the search only ever reports its final ``dc``.
 
 This module is the recorder. It is a leaf: it imports nothing from the package, so any layer may
-write into it (:func:`groundstate.calc_energy` and the criteria in :mod:`dc_criteria` both do).
+write into it (:func:`groundstate.calc_energy` and the double-counting criteria both do).
 
 Nothing is recorded unless a :func:`tracing` block is open, and the hooks are one ``is None``
 test when it is not, so instrumented code pays nothing on the production path::
@@ -149,8 +149,3 @@ def note(kind, **fields):
     if _ACTIVE is None:
         return
     _ACTIVE.add(kind, 0.0, **fields)
-
-
-def is_active():
-    """Whether a :func:`tracing` block is open. For call sites that would do real work to report."""
-    return _ACTIVE is not None

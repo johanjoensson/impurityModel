@@ -44,7 +44,7 @@ def _det(occupied):
 
 
 def _make_solver(comm, n_basis=8):
-    basis = Basis(IMPURITY_ORBITALS, BATH_STATES, nominal_impurity_occ={0: 1}, comm=comm, verbose=False)
+    basis = Basis.from_occupation(IMPURITY_ORBITALS, BATH_STATES, nominal_impurity_occ={0: 1}, comm=comm, verbose=False)
     all_dets = [_det(occ) for occ in itertools.combinations(range(N_SPIN_ORBITALS), N_ELECTRONS)]
     basis.add_states(all_dets[:n_basis])
     return CIPSISolver(basis), all_dets[:n_basis]
@@ -115,7 +115,8 @@ def test_apply_count_follows_the_knob(n_chunks, expected_applies, monkeypatch):
     original = Basis.redistribute_block
 
     def counting(self, block, *args, **kwargs):
-        calls.append(len(block))
+        if block.width:  # a key-only block is of determinants that are added to the basis
+            calls.append(len(block))
         return original(self, block, *args, **kwargs)
 
     monkeypatch.setattr(Basis, "redistribute_block", counting)

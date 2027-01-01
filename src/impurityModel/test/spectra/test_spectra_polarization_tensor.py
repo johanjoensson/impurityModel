@@ -17,9 +17,11 @@ import pytest
 from mpi4py import MPI
 
 from impurityModel.ed import polarization, spectra
+from impurityModel.ed.basis_restrictions import ShellChanges
+from impurityModel.ed.lie_algebra import ComponentReduction
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant, applyOp, inner
-from impurityModel.ed.symmetries import ComponentReduction
+from impurityModel.ed.thermal_states import ThermalStates
 
 N_ORB = 4  # 0,1 core doublet; 2,3 impurity doublet.
 
@@ -78,7 +80,7 @@ def _components():
     ]
 
 
-_DN = dict(dN_imp={0: (1, 1)}, dN_val={0: (1, 1)}, dN_con={0: (1, 1)})
+_CHANGES = ShellChanges({0: (1, 1)}, {0: (1, 1)}, {0: (1, 1)})
 
 
 def test_tensor_contraction_matches_per_polarization():
@@ -96,39 +98,12 @@ def test_tensor_contraction_matches_per_polarization():
         [0.3, -0.7, 0.5j],
     ]
 
-    chi = spectra.calc_spectra_tensor(
-        op,
-        comps,
-        [gs],
-        [e0],
-        tau=0.01,
-        w=w,
-        basis=_basis(dets),
-        delta=0.2,
-        slaterWeightMin=0.0,
-        verbose=False,
-        occ_cutoff=1e-12,
-        reduction=None,
-        **_DN,
-    )
+    chi = spectra.calc_spectra_tensor(ThermalStates(op, [gs], [e0], 0.01, _basis(dets)), comps, w, 0.2, _CHANGES)
     tensor = polarization.contract_spectra_tensor(chi, polarizations)
 
     for p, eps in enumerate(polarizations):
         combined = spectra._combine_component_ops(comps, eps)
-        ref = spectra.calc_spectra(
-            op,
-            [combined],
-            [gs],
-            [e0],
-            tau=0.01,
-            w=w,
-            basis=_basis(dets),
-            delta=0.2,
-            slaterWeightMin=0.0,
-            verbose=False,
-            occ_cutoff=1e-12,
-            **_DN,
-        )
+        ref = spectra.calc_spectra(ThermalStates(op, [gs], [e0], 0.01, _basis(dets)), [combined], w, 0.2, _CHANGES)
         np.testing.assert_allclose(tensor[:, p], ref[:, 0], atol=1e-8, err_msg=f"polarization {eps}")
 
 
@@ -164,35 +139,9 @@ def test_diagonal_reconstruction_branch_matches_full():
 
     reduction = ComponentReduction(np.eye(2, dtype=complex), [0, 1], [0, 1], True)
     diag_chi = spectra.calc_spectra_tensor(
-        op,
-        comps,
-        [gs],
-        [e0],
-        tau=0.01,
-        w=w,
-        basis=_basis(dets),
-        delta=0.3,
-        slaterWeightMin=0.0,
-        verbose=False,
-        occ_cutoff=1e-12,
-        reduction=reduction,
-        **_DN,
+        ThermalStates(op, [gs], [e0], 0.01, _basis(dets)), comps, w, 0.3, _CHANGES, reduction=reduction
     )
-    full_chi = spectra.calc_spectra_tensor(
-        op,
-        comps,
-        [gs],
-        [e0],
-        tau=0.01,
-        w=w,
-        basis=_basis(dets),
-        delta=0.3,
-        slaterWeightMin=0.0,
-        verbose=False,
-        occ_cutoff=1e-12,
-        reduction=None,
-        **_DN,
-    )
+    full_chi = spectra.calc_spectra_tensor(ThermalStates(op, [gs], [e0], 0.01, _basis(dets)), comps, w, 0.3, _CHANGES)
     diag = polarization.contract_spectra_tensor(diag_chi, pols)
     full = polarization.contract_spectra_tensor(full_chi, pols)
     np.testing.assert_allclose(diag, full, atol=1e-9)
@@ -213,37 +162,12 @@ def test_moment_check_falls_back_on_incorrect_reduction():
 
     wrong = ComponentReduction(np.eye(2, dtype=complex), [0], [0, 0], True)  # claims 0 == 1
     chi = spectra.calc_spectra_tensor(
-        op,
-        comps,
-        [gs],
-        [e0],
-        tau=0.01,
-        w=w,
-        basis=_basis(dets),
-        delta=0.2,
-        slaterWeightMin=0.0,
-        verbose=False,
-        occ_cutoff=1e-12,
-        reduction=wrong,
-        **_DN,
+        ThermalStates(op, [gs], [e0], 0.01, _basis(dets)), comps, w, 0.2, _CHANGES, reduction=wrong
     )
     got = polarization.contract_spectra_tensor(chi, pols)
     for p, eps in enumerate(pols):
         combined = spectra._combine_component_ops(comps, eps)
-        ref = spectra.calc_spectra(
-            op,
-            [combined],
-            [gs],
-            [e0],
-            tau=0.01,
-            w=w,
-            basis=_basis(dets),
-            delta=0.2,
-            slaterWeightMin=0.0,
-            verbose=False,
-            occ_cutoff=1e-12,
-            **_DN,
-        )
+        ref = spectra.calc_spectra(ThermalStates(op, [gs], [e0], 0.01, _basis(dets)), [combined], w, 0.2, _CHANGES)
         np.testing.assert_allclose(got[:, p], ref[:, 0], atol=1e-8, err_msg=f"polarization {eps}")
 
 
@@ -266,11 +190,10 @@ def test_every_tensor_component_matches_its_own_spectrum_across_charge_sectors(o
     gs, e0, dets = _ground_state(op, 2)
     comps = [_separately_conserved_components()[i] for i in order]
     w = np.linspace(-5.0, 5.0, 41)
-    kwargs = dict(tau=0.01, w=w, delta=0.2, slaterWeightMin=0.0, verbose=False, occ_cutoff=1e-12, **_DN)
-    chi = spectra.calc_spectra_tensor(op, comps, [gs], [e0], basis=_basis(dets), reduction=None, **kwargs)
+    chi = spectra.calc_spectra_tensor(ThermalStates(op, [gs], [e0], 0.01, _basis(dets)), comps, w, 0.2, _CHANGES)
     got = polarization.contract_spectra_tensor(chi, [[1.0, 0.0], [0.0, 1.0]])
     for a, comp in enumerate(comps):
-        ref = spectra.calc_spectra(op, [comp], [gs], [e0], basis=_basis(dets), **kwargs)
+        ref = spectra.calc_spectra(ThermalStates(op, [gs], [e0], 0.01, _basis(dets)), [comp], w, 0.2, _CHANGES)
         assert np.abs(got[:, a]).max() > 0, f"component {a} was pruned away"
         np.testing.assert_allclose(got[:, a], ref[:, 0], atol=1e-8, err_msg=f"component {a}")
 
@@ -293,18 +216,16 @@ def test_a_true_symmetry_dedup_is_taken_and_matches_the_full_tensor(monkeypatch)
         return verdicts[-1]
 
     monkeypatch.setattr(spectra, "_moments_consistent", spy)
-    kwargs = dict(tau=0.01, w=w, delta=0.2, slaterWeightMin=0.0, verbose=False, occ_cutoff=1e-12, **_DN)
     deduped = spectra.calc_spectra_tensor(
-        op,
+        ThermalStates(op, [gs], [e0], 0.01, _basis(dets)),
         comps,
-        [gs],
-        [e0],
-        basis=_basis(dets),
+        w,
+        0.2,
+        _CHANGES,
         reduction=ComponentReduction(np.eye(2, dtype=complex), [0], [0, 0], True),
-        **kwargs,
     )
     assert verdicts == [True], "the safety net did not approve a dedup that is exact"
-    full = spectra.calc_spectra_tensor(op, comps, [gs], [e0], basis=_basis(dets), reduction=None, **kwargs)
+    full = spectra.calc_spectra_tensor(ThermalStates(op, [gs], [e0], 0.01, _basis(dets)), comps, w, 0.2, _CHANGES)
     assert np.abs(full[:, 1, 1]).max() > 0
     np.testing.assert_allclose(deduped, full, atol=1e-9)
 
@@ -340,7 +261,7 @@ def _seed_moments_oracle(op, comps, gs):
 
 
 def _seed_moments(op, comps, gs, e0, basis):
-    return spectra._component_seed_moments(op, comps, [gs], np.array([e0]), e0, 0.01, basis, 0.0)
+    return spectra._component_seed_moments(ThermalStates(op, [gs], [e0], 0.01, basis), comps)
 
 
 def _seeds_leave_their_support(op, comps, gs):

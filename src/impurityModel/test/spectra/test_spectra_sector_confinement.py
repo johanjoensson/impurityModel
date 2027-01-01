@@ -11,8 +11,10 @@ import numpy as np
 from mpi4py import MPI
 
 from impurityModel.ed import spectra
+from impurityModel.ed.basis_restrictions import ShellChanges
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant
+from impurityModel.ed.thermal_states import ThermalStates
 
 
 def _anderson_4():
@@ -62,22 +64,11 @@ def _run(hOp, tOps, gs, e0, basis, confine, monkeypatch):
     if not confine:
         monkeypatch.setattr(spectra, "_sector_restrictions_per_top", lambda *a, **k: None)
     return spectra.calc_spectra(
-        hOp,
+        ThermalStates(hOp, [gs], [e0], 0.01, basis, occ_cutoff=1e-12),
         tOps,
-        [gs],
-        [e0],
-        tau=0.01,
-        w=w,
-        basis=basis,
-        delta=0.2,
-        slaterWeightMin=0.0,
-        verbose=False,
-        occ_cutoff=1e-12,
-        # Deliberately loose windows: admit a hole AND a particle in every shell, so the
-        # unconfined excited basis wanders into wrong-Sz / wrong-N sectors that confinement prunes.
-        dN_imp={0: (1, 1)},
-        dN_val={0: (1, 1)},
-        dN_con={0: (1, 1)},
+        w,
+        0.2,
+        ShellChanges({0: (1, 1)}, {0: (1, 1)}, {0: (1, 1)}),
     )
 
 

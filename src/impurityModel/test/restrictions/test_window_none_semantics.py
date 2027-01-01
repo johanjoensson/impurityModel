@@ -14,6 +14,7 @@ from mpi4py import MPI
 
 from impurityModel.ed.basis_restrictions import intersect_windows, union_windows
 from impurityModel.ed.manybody_basis import Basis
+from impurityModel.ed.ManyBodyUtils import OccupationWindow
 from impurityModel.test.support.gf_branch_oracle import _det
 
 C4 = "C4: None means unrestricted / inherit / empty depending on the helper (doc/reviews/gf_review.md)"
@@ -23,7 +24,7 @@ GS_WINDOW = {frozenset({2, 3}): (2, 2)}  # a ground-state window: the valence pa
 
 def _gs_basis():
     basis = Basis({0: [[0, 1]]}, ({0: [[2, 3]]}, {0: [[]]}), initial_basis=[_det((0, 2, 3), 4)], comm=MPI.COMM_SELF)
-    basis.restrictions = dict(GS_WINDOW)
+    basis.window = OccupationWindow(GS_WINDOW)
     return basis
 
 
@@ -35,7 +36,7 @@ def test_a_union_over_disjoint_keys_is_unrestricted():
 def test_an_unrestricted_unit_window_is_not_replaced_by_the_ground_state_window():
     """What _block_green_group does with that None: clone(restrictions=None) inherits."""
     union = union_windows([{frozenset({2}): (1, 1)}, {frozenset({3}): (1, 1)}])
-    excited = _gs_basis().clone(initial_basis=[_det((0, 1, 2), 4)], restrictions=union)
+    excited = _gs_basis().clone(initial_basis=[_det((0, 1, 2), 4)], window=OccupationWindow(union))
     assert not excited.restrictions, f"unit meant to be unrestricted runs under {excited.restrictions}"
 
 

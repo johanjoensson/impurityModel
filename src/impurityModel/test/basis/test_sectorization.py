@@ -5,12 +5,21 @@ from itertools import combinations
 import numpy as np
 import pytest
 
-from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant, applyOp, inner
+from impurityModel.ed import gs_ensemble, sector_search
+from impurityModel.ed.groundstate import SectorModel
+from impurityModel.ed.ManyBodyUtils import (
+    ManyBodyOperator,
+    ManyBodyState,
+    OccupationWindow,
+    SlaterDeterminant,
+    applyOp,
+    inner,
+)
 from impurityModel.ed.symmetries import (
     conserved_subset_charges,
     restrictions_from_charges,
-    subset_occupations,
 )
+from impurityModel.test.support import sectors
 
 
 def _sd(occupied, n_orbs):
@@ -118,9 +127,7 @@ def test_restrictions_from_charges_and_occupations():
     """Mapping charges + a reference determinant to Basis.restrictions format."""
     op = _hubbard_dimer()
     charges = conserved_subset_charges(op, n_orb=4)
-    # reference determinant: one electron per spin (orbital 0 up, orbital 2 down)
-    occ = subset_occupations(charges, {0, 2})
-    assert occ == [1, 1]
+    occ = [1, 1]  # one electron per spin
 
     restr = restrictions_from_charges(charges, occ)
     assert restr == {frozenset({0, 1}): (1, 1), frozenset({2, 3}): (1, 1)}
@@ -136,6 +143,7 @@ def test_restrictions_from_charges_and_occupations():
 import impurityModel.ed.product_state_representation as psr  # noqa: E402
 from impurityModel.ed.basis_transcription import build_dense_matrix  # noqa: E402
 from impurityModel.ed.manybody_basis import Basis  # noqa: E402
+from impurityModel.test.support.ground_state import solve_ground_state  # noqa: E402
 
 _BASIS_KW = dict(impurity_orbitals={0: [[0, 1, 2, 3]]}, bath_states=({0: [[]]}, {0: [[]]}), verbose=False)
 
@@ -190,7 +198,7 @@ def test_automatic_restrictions():
 
     restrictions = restrictions_from_charges(charges, gs_occ)
     sector_dets = [d for d in all_dets if all(lo <= len(s & _occset(d)) <= hi for s, (lo, hi) in restrictions.items())]
-    restricted = Basis(initial_basis=sector_dets, restrictions=restrictions, **_BASIS_KW)
+    restricted = Basis(initial_basis=sector_dets, window=OccupationWindow(restrictions), **_BASIS_KW)
     e0_restricted = np.linalg.eigvalsh(np.asarray(build_dense_matrix(restricted, op)))[0]
 
     assert np.isclose(e0, e0_restricted, atol=1e-10)  # same ground-state energy
@@ -217,28 +225,13 @@ def test_restrictions_refuse_out_of_sector_in_expand():
     )
     seed = [_bytes((0, 1))]  # N_up=1, N_dn=1
 
-    restricted = Basis(initial_basis=list(seed), restrictions=restrictions, **_BASIS_KW)
+    restricted = Basis(initial_basis=list(seed), window=OccupationWindow(restrictions), **_BASIS_KW)
     restricted.expand(cross)
     assert all(in_sector(bytes(d.to_bytearray())) for d in restricted.local_basis)
 
-    free = Basis(initial_basis=list(seed), restrictions=None, **_BASIS_KW)
+    free = Basis(initial_basis=list(seed), window=OccupationWindow(None), **_BASIS_KW)
     free.expand(cross)
     assert any(not in_sector(bytes(d.to_bytearray())) for d in free.local_basis)
-
-
-# ---------------------------------------------------------------------------
-# Phase 3.0: rough-CIPSI pre-scan -> identify GS sector -> refine
-# ---------------------------------------------------------------------------
-
-
-def test_measure_conserved_charges():
-    """<N_S> on hand-built states rounds to the correct integer sector."""
-    from impurityModel.ed.symmetries import measure_conserved_charges
-
-    charges = [frozenset({0, 2}), frozenset({1, 3})]
-    psi = ManyBodyState({_sd(o, 4): 0.5 for o in ([0, 1], [0, 3], [2, 1], [2, 3])})
-    assert measure_conserved_charges(psi, charges, 4) == [1, 1]
-    assert measure_conserved_charges(ManyBodyState({_sd([0, 2], 4): 1.0}), charges, 4) == [2, 0]
 
 
 def _siam_6(u=4.0):
@@ -273,7 +266,7 @@ def test_hf_seed_finds_ground_state_sector(u):
     non-stationary density near ``n_imp = 1`` (E = -4.221 where the true minimum is -4.656). ``u = 2``
     keeps the nominal occupation (2), ``u = 8`` moves it (to 1), so both answers are covered.
     """
-    from impurityModel.ed.groundstate import hartree_fock_seed_occupation
+    from impurityModel.ed.sector_search import hartree_fock_seed_occupation
 
     op = _siam_6(u=u)
     impurity_orbitals = {0: [[0, 1]]}
@@ -297,7 +290,7 @@ def test_hf_seed_finds_ground_state_sector(u):
     # expected and documented (hartree_fock_seed_occupation) rather than a defect.
     assert abs(exact_imp_occ - round(exact_imp_occ)) < 0.2, "the model drifted onto a rounding boundary"
 
-    winning_N0, converged = hartree_fock_seed_occupation(op, impurity_orbitals, bath_states, N0)
+    winning_N0, converged = hartree_fock_seed_occupation(SectorModel(op, impurity_orbitals, bath_states), N0)
 
     # The mean-field seed lands on the correct integer impurity occupation of the correlated GS,
     # and says so: an unconverged seed is not an occupation and callers must reject it.
@@ -310,22 +303,20 @@ def test_hf_seeded_walk_finds_the_whole_fock_space_ground_state():
 
     At ``u = 4`` the seed (2) is not that sector (1): the fixed-N exact occupation is 1.43, on the
     rounding boundary, and HF's 1.60 rounds the other way. The walk is what makes the seed's miss
-    harmless, so it must land where the dN scan does.
+    harmless, so it must land on the lowest of all sectors.
     """
-    from impurityModel.ed import groundstate
 
     op = _siam_6()
     kwargs = dict(impurity_orbitals={0: [[0, 1]]}, bath_states=({0: [[2, 3]]}, {0: [[4, 5]]}), N0={0: 2}, verbose=False)
-    seeded = groundstate.find_ground_state_sector(op, use_hf_seed=True, **kwargs)
-    scanned = groundstate.find_ground_state_sector(op, use_hf_seed=False, **kwargs)
+    seeded = sectors.find_ground_state_sector(op, **kwargs)
+    scanned = sectors.solve_every_sector(op, **kwargs)
     assert seeded.occupation == scanned.occupation == {0: 1}
     assert seeded.energy == pytest.approx(scanned.energy, abs=1e-10)
 
 
 def _two_group_siam(e_imp=-1.0, u=4.0, v=0.5, e_bath=-3.0):
     """Two impurity orbital pairs (0,1) and (2,3), each with its own valence bath pair ((4,5), (6,7)), and a
-    Hubbard ``u`` within each pair: the smallest impurity whose two groups let the dN scan's diagonal move
-    reach a total the +-1 walk does not."""
+    Hubbard ``u`` within each pair: the smallest impurity with two groups that both move."""
     terms = {}
     for o in range(4):
         terms[((o, "c"), (o, "a"))] = e_imp
@@ -346,11 +337,8 @@ def test_unconverged_hf_seed_is_rejected(monkeypatch, capsys):
     out identically zero -- while PES still looked healthy.
 
     find_ground_state_sector walks +-1 from the nominal N0 instead (review P8), and says so at the
-    default verbosity. It used to fall back to the 3^k dN scan. The impurity is split into two groups
-    so the two differ: the scan solves the diagonal move (+1, +1), total N0 + 2 = 4, which a descent
-    to the winner (total 1) never reaches.
+    default verbosity. A descent from there never reaches total 4.
     """
-    from impurityModel.ed import groundstate
 
     op = _two_group_siam()
     kwargs = dict(
@@ -360,33 +348,33 @@ def test_unconverged_hf_seed_is_rejected(monkeypatch, capsys):
         verbose=False,
     )
     solved = []
-    calc_energy = groundstate.calc_energy
+    calc_energy = sector_search.calc_energy
 
-    def spy(h_op, impurity_orbitals, bath_states, trial_N0, *args, **kw):
+    def spy(model, trial_N0, **kw):
         solved.append(sum(trial_N0.values()))
-        return calc_energy(h_op, impurity_orbitals, bath_states, trial_N0, *args, **kw)
+        return calc_energy(model, trial_N0, **kw)
 
-    monkeypatch.setattr(groundstate, "calc_energy", spy)
+    monkeypatch.setattr(sector_search, "calc_energy", spy)
 
-    # The oracle: the dN scan, which also shows the model separates the two (it solves total 4).
-    scanned = groundstate.find_ground_state_sector(op, use_hf_seed=False, **kwargs)
-    assert 4 in solved, "the scan no longer visits N0 + 2: the test cannot tell the walk from it"
+    # The oracle: every sector.
+    scanned = sectors.solve_every_sector(op, **kwargs)
+    assert 4 in solved, "the oracle solves every sector"
     solved.clear()
 
     # Same problem, but HF now reports a garbage occupation and admits it did not converge.
     calls = []
     monkeypatch.setattr(
-        groundstate,
+        sector_search,
         "hartree_fock_seed_occupation",
         lambda *a, **k: (calls.append(1), ({0: 0, 1: 0}, False))[1],
     )
     capsys.readouterr()
-    fell_back = groundstate.find_ground_state_sector(op, **kwargs)
+    fell_back = sectors.find_ground_state_sector(op, **kwargs)
 
     assert calls, "the seed should still be consulted"
     # The rejected seed (impurity occupation 0) must not have been taken: the walk starts at N0.
     assert solved[0] == 2
-    assert 4 not in solved, f"the rejected seed fell back to the dN scan (solved totals {solved})"
+    assert 4 not in solved, f"the walk went past the winner's neighbours (solved totals {solved})"
     assert sum(fell_back.occupation.values()) == sum(scanned.occupation.values()) == 2
     assert fell_back.energy == pytest.approx(scanned.energy, abs=1e-12)
     assert "HF seed rejected (HF did not converge)" in capsys.readouterr().out
@@ -402,7 +390,6 @@ def test_unconverged_hf_seed_is_rejected(monkeypatch, capsys):
     strict=True,
 )
 def test_pm1_descent_finds_the_scan_minimum_on_a_non_convex_two_group_model():
-    from impurityModel.ed import groundstate
 
     op = _two_group_siam(e_imp=1.0, u=-4.0, v=0.05)
     kwargs = dict(
@@ -411,8 +398,8 @@ def test_pm1_descent_finds_the_scan_minimum_on_a_non_convex_two_group_model():
         N0={0: 1, 1: 1},
         verbose=False,
     )
-    scanned = groundstate.find_ground_state_sector(op, use_hf_seed=False, **kwargs)
-    walked = groundstate.find_ground_state_sector(op, **kwargs)
+    scanned = sectors.solve_every_sector(op, **kwargs)
+    walked = sectors.find_ground_state_sector(op, **kwargs)
     assert walked.energy == pytest.approx(scanned.energy, abs=1e-8)
 
 
@@ -422,26 +409,24 @@ def test_hf_seed_that_raids_a_frozen_shell_is_rejected(monkeypatch):
     compensation, so the impurity electron count silently drifts -- exactly the NiO failure (HF
     {2p: 4, 3d: 10}, sum 14; re-frozen {2p: 6, 3d: 10}, sum 16). Such a seed is not a seed for this
     problem and must be rejected even when HF converged."""
-    from impurityModel.ed import groundstate
 
     op = _siam_6()
     impurity_orbitals = {0: [[0, 1]]}
     bath_states = ({0: [[2, 3]]}, {0: [[4, 5]]})
     N0 = {0: 2}
 
-    scanned = groundstate.find_ground_state_sector(
+    scanned = sectors.solve_every_sector(
         op,
         impurity_orbitals=impurity_orbitals,
         bath_states=bath_states,
         N0=N0,
         frozen_occupations={0},
         verbose=False,
-        use_hf_seed=False,
     )
     # A *converged* seed that moved charge out of the frozen set 0: re-freezing restores N0[0]=2
     # while keeping HF's answer elsewhere, changing the impurity count 0 -> 2. Reject it.
-    monkeypatch.setattr(groundstate, "hartree_fock_seed_occupation", lambda *a, **k: ({0: 0}, True))
-    fell_back = groundstate.find_ground_state_sector(
+    monkeypatch.setattr(sector_search, "hartree_fock_seed_occupation", lambda *a, **k: ({0: 0}, True))
+    fell_back = sectors.find_ground_state_sector(
         op,
         impurity_orbitals=impurity_orbitals,
         bath_states=bath_states,
@@ -478,15 +463,14 @@ def test_a_frozen_shell_h_does_not_conserve_is_reported(mix, capsys):
     """A freeze pins only the seed, so it holds exactly only where H conserves the shell (review J1/O5). The
     one-body core-valence element is ``[H, N_core]``: measured by its coefficient, and warned about once, at the
     default verbosity. The conserved core (``mix = 0``) stays silent."""
-    from impurityModel.ed import groundstate
 
     h_op, impurity_orbitals, bath_states, N0 = _core_shell_toy(mix)
-    largest, total = groundstate.frozen_shell_leak(h_op, impurity_orbitals, {1})
+    largest, total = gs_ensemble.frozen_shell_leak(h_op, impurity_orbitals, {1})
     assert (largest, total) == (pytest.approx(mix), pytest.approx(2 * mix))
-    assert groundstate.frozen_shell_leak(h_op, impurity_orbitals, set()) == (0.0, 0.0)
+    assert gs_ensemble.frozen_shell_leak(h_op, impurity_orbitals, set()) == (0.0, 0.0)
 
     capsys.readouterr()
-    groundstate.solve_ground_state(
+    solve_ground_state(
         h_op,
         impurity_orbitals,
         bath_states,
@@ -507,21 +491,20 @@ def test_the_frozen_shell_leak_counts_two_body_terms_and_is_relative(capsys):
     """Two-body terms: the core-valence exchange ``c2+ c0+ c3 c1`` conserves the core count, ``c2+ c1+ c1 c0``
     moves one core electron, the pair term ``c2+ c3+ c1 c0`` two -- each is ``[H, N_core]`` by its coefficient. And
     the threshold is relative to H's largest term: a 1e-12 element under a core energy of -5 is noise, silent."""
-    from impurityModel.ed import groundstate
 
     h_op, impurity_orbitals, bath_states, N0 = _core_shell_toy(0.0)
     terms = dict(h_op)
     terms[((2, "c"), (0, "c"), (3, "a"), (1, "a"))] = 0.4
-    assert groundstate.frozen_shell_leak(ManyBodyOperator(terms), impurity_orbitals, {1}) == (0.0, 0.0)
+    assert gs_ensemble.frozen_shell_leak(ManyBodyOperator(terms), impurity_orbitals, {1}) == (0.0, 0.0)
     terms[((2, "c"), (1, "c"), (1, "a"), (0, "a"))] = 0.3
     terms[((2, "c"), (3, "c"), (1, "a"), (0, "a"))] = 0.2
-    largest, total = groundstate.frozen_shell_leak(ManyBodyOperator(terms), impurity_orbitals, {1})
+    largest, total = gs_ensemble.frozen_shell_leak(ManyBodyOperator(terms), impurity_orbitals, {1})
     assert largest == pytest.approx(0.3) and total == pytest.approx(0.5)
 
     h_op, impurity_orbitals, bath_states, N0 = _core_shell_toy(1e-12)
-    assert groundstate.frozen_shell_leak(h_op, impurity_orbitals, {1})[0] == pytest.approx(1e-12)
+    assert gs_ensemble.frozen_shell_leak(h_op, impurity_orbitals, {1})[0] == pytest.approx(1e-12)
     capsys.readouterr()
-    groundstate.solve_ground_state(
+    solve_ground_state(
         h_op,
         impurity_orbitals,
         bath_states,
@@ -547,8 +530,8 @@ def _occset6(det_bytes):
 
 
 def test_hf_seed_matches_brute_force_loop():
-    """find_ground_state_sector with use_hf_seed=True matches the O(3^k) dN scan."""
-    from impurityModel.ed.groundstate import find_ground_state_sector
+    """The walk from the Hartree-Fock seed finds the lowest of all sectors."""
+    from impurityModel.test.support.sectors import find_ground_state_sector, solve_every_sector
 
     op = _siam_6()
     kw = dict(
@@ -563,6 +546,6 @@ def test_hf_seed_matches_brute_force_loop():
         slaterWeightMin=1e-12,
     )
 
-    e_brute = find_ground_state_sector(op, **kw, use_hf_seed=False).energy
-    e_hf = find_ground_state_sector(op, **kw, use_hf_seed=True).energy
+    e_brute = solve_every_sector(op, **kw).energy
+    e_hf = find_ground_state_sector(op, **kw).energy
     assert np.isclose(e_brute, e_hf, atol=1e-8)

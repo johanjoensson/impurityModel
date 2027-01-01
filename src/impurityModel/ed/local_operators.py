@@ -354,11 +354,6 @@ __all__.append("dipole_from_circular")
 _MATRIX_KEYS = ("sz", "s_plus", "lz", "l_plus", "s_axis")
 
 
-def _encode(m):
-    m = np.asarray(m, dtype=complex)
-    return np.stack([m.real, m.imag], axis=-1).tolist()
-
-
 def _decode(raw, what):
     arr = np.asarray(raw, dtype=float)
     if arr.ndim < 3 or arr.shape[-1] != 2:
@@ -366,20 +361,8 @@ def _decode(raw, what):
     return arr[..., 0] + 1j * arr[..., 1]
 
 
-def operators_to_header(ops):
-    """JSON-ready ``operators`` header block of a :class:`LocalOperators` (matrices as ``[re, im]`` nests)."""
-    block = {k: _encode(getattr(ops, k)) for k in _MATRIX_KEYS if getattr(ops, k) is not None}
-    if ops.dipole is not None:
-        block["dipole"] = _encode(ops.dipole)
-    if ops.symmetry_ops:
-        block["symmetry_ops"] = [{"matrix": _encode(u), "antiunitary": bool(a)} for u, a in ops.symmetry_ops]
-    block["source"] = ops.source
-    block["frame"] = ops.frame
-    return block
-
-
 def operators_from_header(block):
-    """Inverse of :func:`operators_to_header`; ``None`` for a missing block."""
+    """The :class:`LocalOperators` of a header's ``operators`` block; ``None`` for a missing block."""
     if block is None:
         return None
     kwargs = {k: _decode(block[k], k) for k in _MATRIX_KEYS if k in block}
@@ -391,4 +374,4 @@ def operators_from_header(block):
     return LocalOperators(source=block.get("source", "file"), frame=block.get("frame", "local"), **kwargs)
 
 
-__all__ += ["operators_from_header", "operators_to_header"]
+__all__ += ["operators_from_header"]

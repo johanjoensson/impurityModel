@@ -39,9 +39,7 @@ def _random_states(rng, n_states, n_dets, sparsity=0.7):
 
 
 def _dense_combine(states, Y, slater_weight_min=0.0):
-    """Dense-matrix ``Q @ Y`` reference built directly from the union support, replacing
-    the retired ``block_combine_sparse`` (which was itself only a thin wrapper around
-    ``add_scaled_multi`` -- the very kernel these tests exist to validate)."""
+    """Dense-matrix ``Q @ Y`` reference built directly from the union support."""
     keys = []
     idx = {}
     for st in states:

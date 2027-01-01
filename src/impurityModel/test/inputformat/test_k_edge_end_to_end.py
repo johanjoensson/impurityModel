@@ -13,9 +13,9 @@ placeholder, and every array length is an assertion about ``l_core``.
 import numpy as np
 import pytest
 
-from impurityModel.ed import h0_format
 from impurityModel.inputformat.build import build
 from impurityModel.inputformat.reader import InputError, load_input
+from impurityModel.test.support.h0_writer import write_h0_file
 
 K_EDGE = """
 [format]
@@ -74,7 +74,7 @@ def p_shell_h0(tmp_path):
     for o in range(n_imp, n):
         h[o, o] = -1.0 - 0.1 * (o - n_imp)
     path = tmp_path / "p_shell.h0"
-    h0_format.write_h0_file(
+    write_h0_file(
         path,
         h,
         impurity_orbitals={0: list(range(n_imp))},
@@ -233,7 +233,7 @@ def small_p_shell_h0(tmp_path):
     for o in range(n_imp, n):
         h[o, o] = -1.0 - 0.1 * (o - n_imp)
     path = tmp_path / "p_shell_small.h0"
-    h0_format.write_h0_file(
+    write_h0_file(
         path,
         h,
         impurity_orbitals={0: list(range(n_imp))},

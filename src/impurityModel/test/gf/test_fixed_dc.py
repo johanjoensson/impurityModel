@@ -44,23 +44,24 @@ import numpy as np
 import pytest
 from mpi4py import MPI
 
-import impurityModel.ed.memory_estimate as _memory_estimate
-from impurityModel.ed import dc_gap, dc_occupation, dc_peak, dc_sector_context
+from impurityModel.ed import cap_policy, dc_gap, dc_occupation, dc_peak, dc_sector_context
 from impurityModel.ed.average import thermal_average_scale_indep
 from impurityModel.ed.dc_gap import GAP_ENERGY_TOLERANCE_FRACTION
 from impurityModel.ed.dc_search import bracket_width_tol
 from impurityModel.ed.density_matrices import build_density_matrices
-from impurityModel.ed.groundstate import solve_ground_state
 from impurityModel.ed.lie_algebra import tensors_to_operator
 from impurityModel.ed.model import BasisOptions, ImpurityModel, SolverOptions
+from impurityModel.ed.node_memory import MemoryLimit, Room
 from impurityModel.ed.selfenergy import (
     DoubleCountingUnreachable,
     fixed_gap_dc,
     fixed_occupation_dc,
     fixed_peak_dc,
-    occupation_and_energy_at_mu,
 )
 from impurityModel.ed.solver_basis import prepare_solver_basis
+from impurityModel.test.support.dc_diagnostics import occupation_and_energy_at_mu
+from impurityModel.test.support.ground_state import solve_ground_state
+from impurityModel.test.support.memory import stage_may_take
 
 from ..support.dc_records import parse_record
 
@@ -471,24 +472,19 @@ def test_fixed_peak_dc_runs_on_split_block_impurity():
     np.testing.assert_allclose(shift, shift[0, 0] * np.identity(4), atol=1e-12)
 
 
-def test_the_dc_search_records_its_auto_cap_and_obeys_a_ceiling():
-    """P10: an auto cap is re-derived from live free memory per call. The DC entry fills the ledger it is
-    given with the cap it resolved, and a ledger ceiling below the auto cap lowers it; a cap the user set is
-    left alone and leaves the ledger empty."""
+def test_the_dc_search_records_its_auto_cap():
+    """The search fills the ledger it is given with the cap it resolved, whatever ceiling the ledger names; a cap the
+    user set leaves the ledger empty."""
     import dataclasses
 
-    from impurityModel.ed.memory_estimate import CapLedger
+    from impurityModel.ed.cap_policy import CapLedger
 
     kwargs, _ = _split_block_kwargs()
     auto = dataclasses.replace(kwargs["basis"], truncation_threshold=None)
-    first = CapLedger()
-    fixed_peak_dc(peak_position=0.5, allow_charge_state_change=True, cap_ledger=first, **{**kwargs, "basis": auto})
-    assert first.resolved is not None and first.resolved > 1
-    ceiling = max(first.resolved // 4, 2000)
-    again = CapLedger(ceiling=ceiling)
-    fixed_peak_dc(peak_position=0.5, allow_charge_state_change=True, cap_ledger=again, **{**kwargs, "basis": auto})
-    assert again.resolved == min(first.resolved, ceiling)
-    user = CapLedger(ceiling=2000)
+    ledger = CapLedger(ceiling=3)
+    fixed_peak_dc(peak_position=0.5, allow_charge_state_change=True, cap_ledger=ledger, **{**kwargs, "basis": auto})
+    assert ledger.resolved > 3
+    user = CapLedger()
     fixed_peak_dc(peak_position=0.5, allow_charge_state_change=True, cap_ledger=user, **kwargs)
     assert user.resolved is None
 
@@ -530,7 +526,7 @@ def test_ground_state_basis_reports_its_sector_because_the_basis_cannot():
         slaterWeightMin=1e-12,
     )
     per_det = {
-        sum(1 for o in psr.bytes2tuple(bytes(state.to_bytearray()), model.n_spin_orbitals) if o in imp_idx)
+        sum(psr.bytes2bitarray(bytes(state.to_bytearray()), model.n_spin_orbitals)[o] for o in imp_idx)
         for state in gs.basis
     }
     assert len(per_det) > 1, f"fixture no longer mixes occupations ({per_det}); the test is moot"
@@ -590,20 +586,20 @@ def test_a_refused_ensemble_at_a_trial_shift_is_a_flagged_point_under_auto(monke
     def held(member, truncation, convergence, comm):
         # a memory-guard hold refuses every member of a multi-member plan
         if refuse["on"]:
-            return f"the N_imp = {member.total} member's thermal solve is held by the measured-memory guard"
+            return f"the N_imp = {member.total} member's thermal solve is held by the memory limit"
         return real(member, truncation, convergence, comm)
 
     monkeypatch.setattr(gs_ensemble, "member_refusal", held)
     ctx = dc_occupation._prepare_occupation_context(kwargs["model"], basis, kwargs["solver"], comm=kwargs["comm"])
     mus = [0.0, 1.5, 1.75]  # 1.5 and 1.75 sit on the crossing (n = 1.25 -> 1.98): two members
-    free = [dc_occupation._evaluate_occupation_and_energy_at_mu(ctx, mu, False, 0)[0] for mu in mus]
+    free = [dc_occupation._evaluate_occupation_and_energy_at_mu(ctx, mu, False)[0] for mu in mus]
     assert ctx.refused_at == {} and not any(ctx.cap_bound_at.values())
     refuse["on"] = True
     ctx.cap_bound_at.clear()
     capsys.readouterr()
-    got = [dc_occupation._evaluate_occupation_and_energy_at_mu(ctx, mu, False, 0)[0] for mu in mus]
+    got = [dc_occupation._evaluate_occupation_and_energy_at_mu(ctx, mu, False)[0] for mu in mus]
     assert sorted(ctx.refused_at) == [1.5, 1.75], ctx.refused_at
-    # a memory-guard refusal is not the cap's doing: the cap ladder must not be asked to halve it away (review MV2)
+    # a memory-guard refusal is not the cap's doing: the cap search must not be asked to halve it away (review MV2)
     assert [mu for mu, flag in sorted(ctx.cap_bound_at.items()) if flag] == []
     assert dc_sector_context._any_cap_bound(ctx) is False
     assert got[0] == free[0]  # the unrefused point is untouched
@@ -611,7 +607,7 @@ def test_a_refused_ensemble_at_a_trial_shift_is_a_flagged_point_under_auto(monke
     # the per-trial warning is silenced: the search reports the refusal once, in the DC record
     assert "keeps the single N_imp" not in capsys.readouterr().out
     refuse["on"] = False  # a re-measure of an unrefused point forgets its old refusal (the pop in the evaluator)
-    dc_occupation._evaluate_occupation_and_energy_at_mu(ctx, 1.5, False, 0)
+    dc_occupation._evaluate_occupation_and_energy_at_mu(ctx, 1.5, False)
     assert sorted(ctx.refused_at) == [1.75], ctx.refused_at
 
 
@@ -644,7 +640,7 @@ def test_the_ensemble_occupation_is_monotone_in_mu_across_the_sector_crossing_on
     )
     tau = kwargs["basis"].tau
     mus = [1.3 + k * tau / 5 for k in range(round(0.5 / (tau / 5)) + 1)]
-    n = np.array([dc_occupation._evaluate_occupation_and_energy_at_mu(ctx, float(mu), False, 0)[0] for mu in mus])
+    n = np.array([dc_occupation._evaluate_occupation_and_energy_at_mu(ctx, float(mu), False)[0] for mu in mus])
     assert np.all(np.diff(n) >= -1e-9), np.round(n, 4)
     assert n[0] < 1.1 and n[-1] > 1.9, np.round(n, 4)  # the grid spans the whole crossing
     assert np.max(np.diff(n)) < 0.5, "a smooth ensemble average has no sector-sized jump"
@@ -943,7 +939,7 @@ def test_the_gap_criterion_measures_its_own_impurity_character(capsys):
     earlier version of this test put the ``rank != 0: return`` between the two searches, so rank 0
     entered the second ``fixed_gap_dc`` -- and every collective under it -- while the other ranks
     walked out to teardown. It hung the ``-n 2`` gate for seven minutes at 24% before ``py-spy``
-    showed rank 0 inside ``distribute_determinants`` and rank 1 already in
+    showed rank 0 inside the exchange of ``Basis.add_states`` and rank 1 already in
     ``pytest_runtest_teardown``. Exactly the rule in CLAUDE.md, broken in a test written to check
     something else: **never gate a collective on rank-local state.**
     """
@@ -1062,10 +1058,10 @@ def test_the_walk_and_the_sector_solves_never_solve_a_sector_twice_at_one_shift(
     seen, held = [], []
     real_solve_sector = gs_module.solve_sector
 
-    def counted(h_op, impurity_orbitals, bath_states, N0, *args, **kwargs):
-        held.append(h_op)  # keep it alive, so no later shift's operator can reuse its id
-        seen.append((id(h_op), sum(N0.values())))
-        return real_solve_sector(h_op, impurity_orbitals, bath_states, N0, *args, **kwargs)
+    def counted(model, N0, *args, **kwargs):
+        held.append(model.h_op)  # keep it alive, so no later shift's operator can reuse its id
+        seen.append((id(model.h_op), sum(N0.values())))
+        return real_solve_sector(model, N0, *args, **kwargs)
 
     monkeypatch.setattr(gs_module, "solve_sector", counted)
     kwargs, _ = common_kwargs(v=0.01, tau=1e-3)
@@ -1090,9 +1086,9 @@ def test_the_gap_criterion_refuses_at_the_guess_when_both_edges_are_bath(monkeyp
     solves = []
     real_solve_sector = gs_module.solve_sector
 
-    def counted(h_op, impurity_orbitals, bath_states, N0, *args, **kwargs):
+    def counted(model, N0, *args, **kwargs):
         solves.append(sum(N0.values()))
-        return real_solve_sector(h_op, impurity_orbitals, bath_states, N0, *args, **kwargs)
+        return real_solve_sector(model, N0, *args, **kwargs)
 
     monkeypatch.setattr(gs_module, "solve_sector", counted)
     kwargs, _ = charge_transfer_kwargs(v=0.05, eps_val=-0.1)
@@ -1364,7 +1360,7 @@ def test_calc_energy_returns_a_bitwise_identical_energy_on_every_rank():
     not, which is how the gap tolerance became rank-local. Enforcing it at the source is what
     stops the next caller inheriting the same trap.
     """
-    from impurityModel.ed.groundstate import calc_energy
+    from impurityModel.test.support.sectors import calc_energy
 
     comm = MPI.COMM_WORLD
     if comm.size < 2:
@@ -1430,10 +1426,10 @@ def test_dc_search_visits_the_same_mu_sequence_on_every_rank(monkeypatch, criter
 
         return real_solve(recording_observable, target, **kw)
 
-    # dc_criteria, not the double_counting shim: the shim's `from dc_search import
-    # _solve_dc_shift` is a *new binding*, so patching it there leaves the real call site reading
-    # its own and the stub never runs -- with `visited` empty on every rank, the comparison below
-    # succeeds vacuously. The non-empty assertion is what makes a dead patch fail loudly.
+    # Patched in the three criteria's own modules: `from dc_search import _solve_dc_shift` binds a new
+    # name in each, so patching it anywhere else leaves the call sites reading their own and the stub
+    # never runs -- with `visited` empty on every rank, the comparison below succeeds vacuously. The
+    # non-empty assertion is what makes a dead patch fail loudly.
     monkeypatch.setattr(dc_peak, "_solve_dc_shift", recording_solve)
     monkeypatch.setattr(dc_gap, "_solve_dc_shift", recording_solve)
     monkeypatch.setattr(dc_occupation, "_solve_dc_shift", recording_solve)
@@ -1450,7 +1446,7 @@ def _capture_prepared_bases(monkeypatch):
     """Monkeypatch the basis-building entry point to record every ``Basis`` built.
 
     Both ``fixed_peak_dc`` and ``fixed_occupation_dc`` now determine their sector(s) through
-    ``groundstate.find_ground_state_sector``/``calc_energy`` (imported function-locally at call
+    ``sector_search.find_ground_state_sector``/``calc_energy`` (imported function-locally at call
     time, so patching the module attribute here is picked up), which builds each trial's basis
     through ``groundstate.build_basis_and_solver``. Since the walk visits multiple trial
     occupations, one call now captures *every* trial basis, not one per sector -- callers that
@@ -1480,8 +1476,8 @@ def test_fixed_occupation_dc_derives_cap_when_threshold_is_none(monkeypatch):
         calls.append(kwargs)
         return 50
 
-    monkeypatch.setattr(_memory_estimate, "suggest_gs_truncation_threshold", fake_suggest)
-    monkeypatch.setattr(_memory_estimate, "log_memory_budget", lambda *a, **kw: None)
+    monkeypatch.setattr(cap_policy, "suggest_gs_truncation_threshold", fake_suggest)
+    monkeypatch.setattr(cap_policy, "log_memory_budget", lambda *a, **kw: None)
     captured = _capture_prepared_bases(monkeypatch)
 
     kwargs, dc_guess = common_kwargs(v=0.3, tau=1e-2)
@@ -1494,14 +1490,11 @@ def test_fixed_occupation_dc_derives_cap_when_threshold_is_none(monkeypatch):
 
 
 def test_fixed_peak_dc_derives_cap_when_threshold_is_none(monkeypatch):
-    """And derives it at the **full** safety fraction, like every other driver.
+    """And derives it from all the memory a rank may take, like every other driver.
 
-    This used to halve it, on the grounds that the two N+-1 solves were live alongside the centre
-    search's basis. They are not -- `centre_sector` and `sector_energy` each discard their basis
-    before the next solve starts, so exactly one is live at a time and the peak is the centre
-    walk's own SectorCache, which is the peak `calc_gs` has too. The halving measured the double
-    counting on half the determinant budget the self-energy run would use at that same dc: a
-    DC<->GS parity break, in the module whose whole purpose is closing those.
+    Half of it would do only if the two N+-1 solves were live alongside the centre search's basis. They are
+    not: `centre_sector` and `sector_energy` each discard their basis before the next solve starts. The double
+    counting would be measured on half the determinants the self-energy run uses at that same dc.
     """
 
     calls = []
@@ -1510,8 +1503,9 @@ def test_fixed_peak_dc_derives_cap_when_threshold_is_none(monkeypatch):
         calls.append(kwargs)
         return 50
 
-    monkeypatch.setattr(_memory_estimate, "suggest_gs_truncation_threshold", fake_suggest)
-    monkeypatch.setattr(_memory_estimate, "log_memory_budget", lambda *a, **kw: None)
+    monkeypatch.setattr(cap_policy, "suggest_gs_truncation_threshold", fake_suggest)
+    monkeypatch.setattr(cap_policy, "log_memory_budget", lambda *a, **kw: None)
+    stage_may_take(monkeypatch, 2**30, module=cap_policy)
     captured = _capture_prepared_bases(monkeypatch)
 
     kwargs, _ = common_kwargs(v=0.01, tau=1e-3)
@@ -1522,7 +1516,7 @@ def test_fixed_peak_dc_derives_cap_when_threshold_is_none(monkeypatch):
     # explicitly into every find_ground_state_sector/calc_energy call the walk makes), and every
     # trial basis carries its cap.
     assert len(calls) == 1
-    assert calls[0]["safety"] == pytest.approx(_memory_estimate.DEFAULT_MEMORY_SAFETY)
+    assert calls[0]["room"] == 2**30
     assert captured
     assert all(b.truncation_threshold == 50 for b in captured)
 
@@ -1535,8 +1529,8 @@ def test_explicit_threshold_skips_memory_probe(monkeypatch):
         calls.append(1)
         return 50
 
-    monkeypatch.setattr(_memory_estimate, "suggest_gs_truncation_threshold", fake_suggest)
-    monkeypatch.setattr(_memory_estimate, "log_memory_budget", lambda *a, **kw: None)
+    monkeypatch.setattr(cap_policy, "suggest_gs_truncation_threshold", fake_suggest)
+    monkeypatch.setattr(cap_policy, "log_memory_budget", lambda *a, **kw: None)
 
     # Positive control first. Every assertion below is `not calls`, which a monkeypatch that
     # missed its call site satisfies vacuously -- exactly the failure mode a re-export shim
@@ -1562,35 +1556,34 @@ def test_explicit_threshold_skips_memory_probe(monkeypatch):
 
 
 def test_fixed_occupation_dc_calibrates_and_records_the_cap_when_threshold_is_none(monkeypatch):
-    """Phase 5 (3/3), doc/plans/dc_smo_performance.md: the cap ladder is wired in, and only when
-    the cap defaulted from the memory probe."""
+    """The cap search is wired in, and only when the cap defaulted from the memory probe."""
 
     calls = []
 
     def fake_ladder(quantity, tol, *, memory_cap, verbose, rank, comm, **kwargs):
         calls.append((tol, memory_cap))
-        value = quantity(memory_cap)  # a single rung, at the (stubbed) memory cap itself
+        value = quantity(memory_cap)  # one evaluation, at the (stubbed) memory cap itself
         return memory_cap, 0.0, [(memory_cap, value)], "settled"
 
     monkeypatch.setattr(dc_sector_context, "resolve_cap_at_max", fake_ladder)
 
-    monkeypatch.setattr(_memory_estimate, "suggest_gs_truncation_threshold", lambda n, **kw: 50)
-    monkeypatch.setattr(_memory_estimate, "log_memory_budget", lambda *a, **kw: None)
+    monkeypatch.setattr(cap_policy, "suggest_gs_truncation_threshold", lambda n, **kw: 50)
+    monkeypatch.setattr(cap_policy, "log_memory_budget", lambda *a, **kw: None)
 
     kwargs, _ = common_kwargs(v=0.3, tau=1e-2)
     kwargs["basis"] = replace(kwargs["basis"], truncation_threshold=None)
     report = {}
     fixed_occupation_dc(occupation=1.0, report=report, **kwargs)
 
-    assert len(calls) == 1, "the cap ladder must run exactly once per search"
+    assert len(calls) == 1, "the cap search must run exactly once per search"
     assert report["dc_cap"] == 50
     assert report["dc_cap_drift"] == pytest.approx(0.0)
     assert report["dc_cap_parity"] == 50
 
 
-def test_fixed_occupation_dc_skips_the_cap_ladder_when_threshold_is_explicit(monkeypatch):
-    """An explicit ``truncation_threshold`` is the caller's instruction, never a candidate for
-    recalibration -- the ladder must not run, and the record must carry no cap fields at all."""
+def test_fixed_occupation_dc_skips_the_cap_search_when_threshold_is_explicit(monkeypatch):
+    """An explicit ``truncation_threshold`` is the caller's instruction: the cap search must not run, and
+    the record must carry no cap fields at all."""
 
     def exploding_ladder(*args, **kwargs):
         raise AssertionError("resolve_cap_at_max ran on an explicit truncation_threshold")
@@ -1615,8 +1608,8 @@ def test_fixed_gap_dc_calibrates_and_records_the_cap_when_threshold_is_none(monk
 
     monkeypatch.setattr(dc_sector_context, "resolve_cap_at_max", fake_ladder)
 
-    monkeypatch.setattr(_memory_estimate, "suggest_gs_truncation_threshold", lambda n, **kw: 50)
-    monkeypatch.setattr(_memory_estimate, "log_memory_budget", lambda *a, **kw: None)
+    monkeypatch.setattr(cap_policy, "suggest_gs_truncation_threshold", lambda n, **kw: 50)
+    monkeypatch.setattr(cap_policy, "log_memory_budget", lambda *a, **kw: None)
 
     kwargs, _ = common_kwargs(v=0.01, tau=1e-3)
     kwargs["basis"] = replace(kwargs["basis"], truncation_threshold=None)
@@ -1629,7 +1622,7 @@ def test_fixed_gap_dc_calibrates_and_records_the_cap_when_threshold_is_none(monk
     assert report["dc_cap_parity"] == 50
 
 
-def test_fixed_gap_dc_skips_the_cap_ladder_when_threshold_is_explicit(monkeypatch):
+def test_fixed_gap_dc_skips_the_cap_search_when_threshold_is_explicit(monkeypatch):
 
     def exploding_ladder(*args, **kwargs):
         raise AssertionError("resolve_cap_at_max ran on an explicit truncation_threshold")
@@ -1643,10 +1636,10 @@ def test_fixed_gap_dc_skips_the_cap_ladder_when_threshold_is_explicit(monkeypatc
     assert "dc_cap" not in report and "dc_cap_drift" not in report and "dc_cap_parity" not in report
 
 
-def _run_gap_dc_with_a_fake_ladder(monkeypatch, accepted_cap, ladder_cap=700):
-    """``fixed_gap_dc`` with the cap ladder stubbed to solve exactly one rung (at ``ladder_cap``)
+def _run_gap_dc_with_a_fake_cap_search(monkeypatch, accepted_cap, evaluated_cap=700):
+    """``fixed_gap_dc`` with the cap search stubbed to evaluate once (at ``evaluated_cap``)
     and then accept ``accepted_cap``, recording every genuinely new (not cache-hit) sector solve
-    as ``(mu, n_trial, cap)`` -- the observable the cache-reuse guard (91109b8) is about.
+    as ``(mu, n_trial, cap)`` -- what the cache-reuse guard is about.
     """
 
     misses = []
@@ -1662,13 +1655,13 @@ def _run_gap_dc_with_a_fake_ladder(monkeypatch, accepted_cap, ladder_cap=700):
     monkeypatch.setattr(dc_sector_context._SectorContext, "sector_solve", counting_solve)
 
     def fake_ladder(quantity, tol, *, memory_cap, verbose, rank, comm, **kwargs):
-        value = quantity(ladder_cap)
-        return accepted_cap, 0.0, [(ladder_cap, value)], "settled"
+        value = quantity(evaluated_cap)
+        return accepted_cap, 0.0, [(evaluated_cap, value)], "cap_bound"
 
     monkeypatch.setattr(dc_sector_context, "resolve_cap_at_max", fake_ladder)
 
-    monkeypatch.setattr(_memory_estimate, "suggest_gs_truncation_threshold", lambda n, **kw: 10**6)
-    monkeypatch.setattr(_memory_estimate, "log_memory_budget", lambda *a, **kw: None)
+    monkeypatch.setattr(cap_policy, "suggest_gs_truncation_threshold", lambda n, **kw: 10**6)
+    monkeypatch.setattr(cap_policy, "log_memory_budget", lambda *a, **kw: None)
 
     kwargs, _ = common_kwargs(v=0.01, tau=1e-3)
     kwargs["basis"] = replace(kwargs["basis"], truncation_threshold=None)
@@ -1676,34 +1669,32 @@ def _run_gap_dc_with_a_fake_ladder(monkeypatch, accepted_cap, ladder_cap=700):
     return misses
 
 
-def test_fixed_gap_dc_keeps_the_ladders_last_rung_when_it_is_the_accepted_cap(monkeypatch):
-    """91109b8: when the ladder's last-evaluated rung *is* the accepted cap, the caches it just
+def test_fixed_gap_dc_keeps_the_last_evaluation_when_its_cap_is_the_accepted_one(monkeypatch):
+    """When the cap search's last evaluation ran at the accepted cap, the caches it just
     filled must be kept -- the width-at-guess solve and the search's own mu=0 evaluation must
     read the two off-centre sectors from ``ctx.sector_at``, not re-solve them."""
-    misses = _run_gap_dc_with_a_fake_ladder(monkeypatch, accepted_cap=700, ladder_cap=700)
+    misses = _run_gap_dc_with_a_fake_cap_search(monkeypatch, accepted_cap=700, evaluated_cap=700)
 
     assert len(misses) >= 2 and misses[0][2] == 700 and misses[1][2] == 700
-    ladder_keys = {(mu, n_trial) for mu, n_trial, _cap in misses[:2]}
-    recomputed = [m for m in misses[2:] if (m[0], m[1]) in ladder_keys]
-    assert not recomputed, f"cache-reuse guard failed to keep the ladder's last rung: {recomputed}"
+    evaluated = {(mu, n_trial) for mu, n_trial, _cap in misses[:2]}
+    recomputed = [m for m in misses[2:] if (m[0], m[1]) in evaluated]
+    assert not recomputed, f"cache-reuse guard failed to keep the last evaluation: {recomputed}"
 
 
-def test_fixed_gap_dc_clears_caches_when_the_accepted_cap_differs_from_the_ladders_last_rung(monkeypatch):
-    """91109b8's guard the other way: when ``calibrate_truncation_threshold``'s return value does
-    NOT match the cap its own last call to ``quantity`` used (which should never happen from the
-    real ladder -- see its own contract -- but the guard must not simply trust it), the caches
-    must be cleared rather than kept, so the two off-centre sectors are re-solved at the cap the
+def test_fixed_gap_dc_clears_caches_when_the_last_evaluation_had_another_cap(monkeypatch):
+    """The guard the other way: a cap-bound search evaluates half the cap last and accepts the cap, so the
+    caches must be cleared rather than kept, and the two off-centre sectors are re-solved at the cap the
     context actually ends up with."""
-    misses = _run_gap_dc_with_a_fake_ladder(monkeypatch, accepted_cap=1400, ladder_cap=700)
+    misses = _run_gap_dc_with_a_fake_cap_search(monkeypatch, accepted_cap=1400, evaluated_cap=700)
 
     assert len(misses) >= 2 and misses[0][2] == 700 and misses[1][2] == 700
-    ladder_keys = {(mu, n_trial) for mu, n_trial, _cap in misses[:2]}
-    recomputed_at_new_cap = [m for m in misses[2:] if (m[0], m[1]) in ladder_keys and m[2] == 1400]
+    evaluated = {(mu, n_trial) for mu, n_trial, _cap in misses[:2]}
+    recomputed_at_new_cap = [m for m in misses[2:] if (m[0], m[1]) in evaluated and m[2] == 1400]
     assert len(recomputed_at_new_cap) == 2, f"cache-reuse guard kept a stale cache across a cap change: {misses}"
 
 
 def test_fixed_gap_dc_records_mu_tol_effective_from_delta_sum():
-    """The search-tolerance error bar in mu, independent of the cap ladder -- available whenever
+    """The search-tolerance error bar in mu, independent of the cap search -- available whenever
     delta_sum was measured (see test_the_two_estimators_of_delta_sum_agree)."""
     kwargs, _ = common_kwargs(v=0.01, tau=1e-3, dc_scale=0.5)
     report = {}
@@ -1802,7 +1793,7 @@ def test_dc_search_applies_weighted_restrictions(monkeypatch):
     through ``solve_member``, which attaches the ground-state-derived excitation bounds -- there is no
     user-chosen excitation budget in front of them. (The bases ``_capture_prepared_bases`` sees are the ones
     handed TO the solve, so the bounds can only be observed where they are computed.)"""
-    import impurityModel.ed.groundstate as gs_module
+    import impurityModel.ed.gs_ensemble as gs_module
 
     attached = []
     observe = gs_module.get_effective_excitation_bounds
@@ -2062,7 +2053,7 @@ def _bath_total(group, valence_baths, conduction_baths):
         ("fixed-gap", lambda kw: fixed_gap_dc(offset=0.0, allow_charge_state_change=True, **kw)),
     ],
 )
-def test_dc_criteria_freeze_nothing_and_pass_no_tau(monkeypatch, criterion, call):
+def test_dc_criteria_freeze_nothing(monkeypatch, criterion, call):
     """R1: the call-counter proof, not an outcome proof (the shim lesson).
 
     Nothing reaches the walk frozen, even with a bath-less group in the model (review J1/P1a): the
@@ -2073,21 +2064,20 @@ def test_dc_criteria_freeze_nothing_and_pass_no_tau(monkeypatch, criterion, call
     ``find_ground_state_sector``" from "they didn't, and it happened not to matter" -- both
     criteria' docstrings claimed parity with ``calc_gs`` before this was true (see the module
     warning), and the toy parity test passed the whole time. Spy on
-    ``groundstate.find_ground_state_sector`` itself (re-imported fresh inside each criterion at
-    call time, so patching the ``groundstate`` module's attribute is what the ``from ... import``
-    picks up) and inspect every call's kwargs directly.
+    ``sector_search.find_ground_state_sector`` itself (re-imported fresh inside each criterion at
+    call time, so patching the ``sector_search`` module's attribute is what the ``from ... import``
+    picks up) and inspect every call's model directly.
     """
-    import impurityModel.ed.groundstate as groundstate_module
-    from impurityModel.ed import gs_ensemble
+    from impurityModel.ed import gs_ensemble, sector_search
 
-    real_find_ground_state_sector = groundstate_module.find_ground_state_sector
+    real_find_ground_state_sector = sector_search.find_ground_state_sector
     calls = []
 
-    def spy(*args, **kwargs):
-        calls.append((args, kwargs))
-        return real_find_ground_state_sector(*args, **kwargs)
+    def spy(model, *args, **kwargs):
+        calls.append(model)
+        return real_find_ground_state_sector(model, *args, **kwargs)
 
-    monkeypatch.setattr(groundstate_module, "find_ground_state_sector", spy)
+    monkeypatch.setattr(sector_search, "find_ground_state_sector", spy)
     # the occupation criterion reaches it through the ensemble, which imported the name
     monkeypatch.setattr(gs_ensemble, "find_ground_state_sector", spy)
 
@@ -2102,21 +2092,13 @@ def test_dc_criteria_freeze_nothing_and_pass_no_tau(monkeypatch, criterion, call
         pass
 
     assert calls, f"{criterion}: find_ground_state_sector was never called"
-    for args, call_kwargs in calls:
-        impurity_orbitals_arg = args[1]
-        valence_baths, conduction_baths = args[2]
-        bath_less = {i for i in impurity_orbitals_arg if _bath_total(i, valence_baths, conduction_baths) == 0}
+    for model in calls:
+        valence_baths, conduction_baths = model.bath_states
+        bath_less = {i for i in model.impurity_orbitals if _bath_total(i, valence_baths, conduction_baths) == 0}
         # The fixture's core group must actually be bath-less, or this test proves nothing.
         assert bath_less, f"{criterion}: fixture has no bath-less group"
-        assert not call_kwargs.get("frozen_occupations"), (criterion, call_kwargs.get("frozen_occupations"))
-        # The walk owns its conventions (it runs at sqrt(slaterWeightMin) itself), so every caller
-        # hands it the full cutoff and no tau: a walk run four orders of magnitude tighter is a
-        # different search and can settle on a different sector.
-        assert "tau" not in call_kwargs, (criterion, call_kwargs)
-        assert call_kwargs["slaterWeightMin"] == pytest.approx(kwargs["basis"].slater_weight_min), (
-            criterion,
-            call_kwargs["slaterWeightMin"],
-        )
+        assert not model.frozen, (criterion, model.frozen_occupations)
+        assert model.slater_weight_min == pytest.approx(kwargs["basis"].slater_weight_min), criterion
 
 
 def test_fixed_peak_dc_targets_the_nominal_charge_state_by_default():
@@ -2190,7 +2172,7 @@ def test_a_sector_solve_with_a_bath_less_group_is_the_unfrozen_sector():
     held it at 2 and took it from the ``-0.4`` doublet instead, 0.1 higher. calc_selfenergy freezes
     nothing, so a frozen DC was measured on a state the self-energy never solves.
     """
-    from impurityModel.ed.groundstate import calc_energy
+    from impurityModel.test.support.sectors import calc_energy
 
     kwargs, _ = _frozen_core_kwargs()
     h_imp = np.diag([-0.3, -0.3, 0.4, 0.4, -0.4, -0.4]).astype(complex)
@@ -2424,8 +2406,8 @@ def test_the_criteria_report_the_sector_they_settled_on(criterion, call):
     A double counting is only meaningful if the following ``calc_selfenergy`` lands on the state
     it was measured against, and the charge sector is the one part of that which is a *discrete*
     choice -- a small change in the incoming hybridization can flip it. The interface persists
-    this and seeds the next solve with it (``impmod_interface``'s ``_double_counting_sector``),
-    so it has to come back out rather than being printed and discarded.
+    this and seeds the next solve with it, so it has to come back out rather than being printed
+    and discarded.
     """
     kwargs, _ = _frozen_core_kwargs()
     try:
@@ -2458,7 +2440,7 @@ def test_the_sector_is_opt_in_so_existing_callers_keep_a_bare_matrix(criterion, 
 
 
 def test_fixed_gap_dc_runs_at_the_ceiling_and_records_whether_the_cap_bound(monkeypatch):
-    """The cap is resolved at the ceiling end to end: no ladder, and the record says whether the
+    """The cap is resolved at the ceiling end to end, and the record says whether the
     cap was the limiting factor.
 
     On this fixture the sectors are tiny and the stubbed memory cap is far above them, so nothing
@@ -2466,8 +2448,8 @@ def test_fixed_gap_dc_runs_at_the_ceiling_and_records_whether_the_cap_bound(monk
     and the strong statement that no larger cap could move the answer.
     """
 
-    monkeypatch.setattr(_memory_estimate, "suggest_gs_truncation_threshold", lambda n, **kw: 100_000)
-    monkeypatch.setattr(_memory_estimate, "log_memory_budget", lambda *a, **kw: None)
+    monkeypatch.setattr(cap_policy, "suggest_gs_truncation_threshold", lambda n, **kw: 100_000)
+    monkeypatch.setattr(cap_policy, "log_memory_budget", lambda *a, **kw: None)
 
     kwargs, _ = common_kwargs(v=0.3, tau=1e-2)
     kwargs["basis"] = replace(kwargs["basis"], truncation_threshold=None)
@@ -2486,11 +2468,11 @@ def test_fixed_occupation_dc_probes_whether_the_cap_bound_it(monkeypatch):
     It solves no charge *sectors* -- it runs the whole ``solve_ground_state`` walk-and-refine at
     each ``mu`` -- so its verdict comes from that determination's truncation report, recorded per
     ``mu`` on the context. Before this was wired, every occupation search reported
-    ``dc_cap_bound = "unknown"`` and paid an extra half-cap rung it did not need.
+    ``dc_cap_bound = "unknown"`` and paid an extra half-cap evaluation it did not need.
     """
 
-    monkeypatch.setattr(_memory_estimate, "suggest_gs_truncation_threshold", lambda n, **kw: 100_000)
-    monkeypatch.setattr(_memory_estimate, "log_memory_budget", lambda *a, **kw: None)
+    monkeypatch.setattr(cap_policy, "suggest_gs_truncation_threshold", lambda n, **kw: 100_000)
+    monkeypatch.setattr(cap_policy, "log_memory_budget", lambda *a, **kw: None)
 
     kwargs, _ = common_kwargs(v=0.3, tau=1e-2)
     kwargs["basis"] = replace(kwargs["basis"], truncation_threshold=None)
@@ -2513,7 +2495,7 @@ def test_the_occupation_context_records_a_cap_verdict_per_mu():
     assert ctx.cap_bound_at == {}, "a fresh context has measured nothing and must claim nothing"
 
     for mu in (0.0, 0.1):
-        _evaluate_occupation_and_energy_at_mu(ctx, mu, verbose=False, rank=0)
+        _evaluate_occupation_and_energy_at_mu(ctx, mu, verbose=False)
     assert sorted(ctx.cap_bound_at) == [0.0, 0.1]
     assert all(isinstance(v, bool) for v in ctx.cap_bound_at.values())
 
@@ -2587,11 +2569,11 @@ def test_the_escape_hatch_downgrades_the_rejection_to_a_warning(capsys):
 
 
 def test_every_criterion_gates_its_own_return():
-    """Source-level, like `test_both_expand_call_sites_pass_the_budget`: the three criteria are
+    """Source-level: the three criteria are
     long collective functions that need a full solve to reach, and what would regress is the
     *call*, not the helper. All three -- peak, gap and occupation -- must check."""
     src = "".join(Path(m.__file__).read_text() for m in (dc_sector_context, dc_peak, dc_gap, dc_occupation))
-    assert src.count("_reject_if_memory_bound(ctx, dc_rec, rank=rank, allow_memory_bound=allow_memory_bound)") == 3
+    assert src.count("        _reject_if_memory_bound(ctx, dc_rec, rank=") == 3
 
 
 def test_a_healthy_search_records_the_memory_verdict(capsys):
@@ -2618,12 +2600,12 @@ def test_a_memory_bound_search_raises_on_every_rank(monkeypatch):
     per-rank-verbose rule exist for. `_any_memory_bound` reduces over facts that are broadcast
     where they are stored, so the verdict should be rank-invariant; this asserts that it is.
 
-    A near-zero safety fraction makes the guard trip on the first cycle of every sector, which is
+    With no memory left no sector may admit anything, which is
     the production failure in miniature. The cap is left to memory (``None``): a cap the user set is
-    final and the guard only warns about it, so only an auto cap can become memory-bound -- see
+    final and too much memory in use only a warning, so only an auto cap can become memory-bound -- see
     ``test_a_user_cap_is_never_memory_bound`` below.
     """
-    monkeypatch.setenv("GS_MEMORY_BUDGET_SAFETY", "1e-9")
+    monkeypatch.setattr(MemoryLimit, "room", lambda memory, comm=None, to_come=0: Room(0, 2**30))
     # A hybridization that leaves candidates to admit: at v = 0.01 every seed is already complete, the guard then
     # withholds nothing, and (since the M4 fix) a guard that withheld nothing is not "memory-bound".
     kwargs, _ = common_kwargs(v=0.5, tau=1e-3, dc_scale=0.0)
@@ -2641,10 +2623,10 @@ def test_a_memory_bound_search_raises_on_every_rank(monkeypatch):
 
 @pytest.mark.mpi
 def test_a_user_cap_is_never_memory_bound(monkeypatch, capfd):
-    """The other half of the policy: at the same near-zero budget, a cap the user set is kept, so
+    """The other half of the policy: with as little memory, a cap the user set is kept, so
     no sector is memory-bound and the search is not rejected -- it warns instead, on every rank's
     behalf from rank 0, and the verdict is rank-invariant."""
-    monkeypatch.setenv("GS_MEMORY_BUDGET_SAFETY", "1e-9")
+    monkeypatch.setenv("MEMORY_FRACTION", "1e-9")
     kwargs, _ = common_kwargs(v=0.01, tau=1e-3, dc_scale=0.0)
     raised = False
     try:
@@ -2668,7 +2650,7 @@ def test_dc_sector_solve_reads_the_resolved_threshold_not_a_constant():
     from impurityModel.ed import dc_occupation, dc_sector_context
 
     src = "".join(inspect.getsource(m) for m in (dc_sector_context, dc_peak, dc_gap, dc_occupation))
-    assert "_ctx_spec(self)" in src and "de2_min=ctx.de2_min," in inspect.getsource(dc_sector_context._ctx_spec)
+    assert "_ctx_model(self, h_op, mu)" in src
     assert "de2_min=GS_DE2_MIN," not in src, "the unconditional constant must be gone"
 
 
@@ -2716,8 +2698,8 @@ def test_the_energy_difference_criteria_carry_e_pt2_tol_to_their_sector_solves(c
         kwargs["model"], basis, kwargs["solver"], comm=kwargs["comm"], memory_label="test", e_pt2_tol=1e-5
     )
     assert ctx.e_pt2_tol == 1e-5
-    assert "_ctx_spec(self)" in inspect.getsource(dc_sector_context._SectorContext.sector_solve)
-    assert "e_pt2_tol=ctx.e_pt2_tol," in inspect.getsource(dc_sector_context._ctx_spec)
+    assert dc_sector_context._ctx_model(ctx, None, 0.0).e_pt2_tol == 1e-5
+    assert "_ctx_model(self, h_op, mu)" in inspect.getsource(dc_sector_context._SectorContext.sector_solve)
 
 
 def test_the_occupation_criterion_takes_the_solver_tolerance_and_no_override():
@@ -2740,9 +2722,9 @@ def test_the_occupation_criterion_takes_the_solver_tolerance_and_no_override():
     assert ctx.e_pt2_tol == 1e-6
     assert ctx.de2_min == 1e-9
     src = inspect.getsource(dc_occupation._evaluate_occupation_and_energy_at_mu)
-    assert "_ctx_spec(ctx)" in src
-    spec_src = inspect.getsource(dc_sector_context._ctx_spec)
-    assert "e_pt2_tol=ctx.e_pt2_tol," in spec_src and "de2_min=ctx.de2_min," in spec_src
+    assert "_ctx_model(ctx, h_op, mu)" in src
+    model = dc_sector_context._ctx_model(ctx, None, 0.0)
+    assert (model.e_pt2_tol, model.de2_min) == (1e-6, 1e-9)
 
 
 def test_dc_criteria_accept_de2_min_and_carry_it_to_the_context():
@@ -2790,8 +2772,8 @@ def test_fixed_gap_dc_de2_min_reaches_the_sector_solves_and_is_recorded():
 
 
 @pytest.mark.parametrize("which", ["occupation", "gap"])
-def test_an_unlimited_cap_never_runs_the_cap_ladder(monkeypatch, which):
-    """``inf`` is an instruction, not a request to size from memory: the ladder halves a finite cap, so an
+def test_an_unlimited_cap_never_runs_the_cap_search(monkeypatch, which):
+    """``inf`` is an instruction, not a request to size from memory: the search halves a finite cap, so an
     infinite one reaching it would raise OverflowError (review of 8816783e)."""
 
     calls = []
@@ -2814,10 +2796,10 @@ def test_an_unlimited_cap_never_runs_the_cap_ladder(monkeypatch, which):
     assert not calls
 
 
-def test_the_ledger_records_the_cap_the_ladder_settled_on(monkeypatch):
-    """The interface stamps ``ledger.resolved`` for the self-energy: it must be the cap the DC solved at,
-    not the one sized before the ladder lowered it (review of 8816783e)."""
-    from impurityModel.ed.memory_estimate import CapLedger
+def test_the_ledger_records_the_cap_the_search_settled_on(monkeypatch):
+    """The interface stores ``ledger.resolved`` with the double counting: it must be the cap the DC solved at,
+    not the one sized before the search lowered it."""
+    from impurityModel.ed.cap_policy import CapLedger
 
     def fake(quantity, tol, **kwargs):
         quantity(7)
@@ -2854,11 +2836,11 @@ def test_a_dc_trial_does_not_print_the_neighbour_gap_note(monkeypatch, capsys):
     monkeypatch.setattr(
         gs_ensemble,
         "member_refusal",
-        lambda member, *_: f"the N_imp = {member.total} member's thermal solve is held by the measured-memory guard",
+        lambda member, *_: f"the N_imp = {member.total} member's thermal solve is held by the memory limit",
     )
     ctx = dc_occupation._prepare_occupation_context(kwargs["model"], basis, kwargs["solver"], comm=kwargs["comm"])
     capsys.readouterr()
-    dc_occupation._evaluate_occupation_and_energy_at_mu(ctx, 1.5, False, 0)
+    dc_occupation._evaluate_occupation_and_energy_at_mu(ctx, 1.5, False)
     assert "a neighbouring sector lies within the thermal window" not in capsys.readouterr().out
 
 
@@ -2884,7 +2866,7 @@ def test_fixed_occupation_dc_under_auto_survives_a_refused_ensemble_and_records_
     monkeypatch.setattr(
         gs_ensemble,
         "member_refusal",
-        lambda member, *_: f"the N_imp = {member.total} member's thermal solve is held by the measured-memory guard",
+        lambda member, *_: f"the N_imp = {member.total} member's thermal solve is held by the memory limit",
     )
     record = {}
     # the occupation steps with the winning sector where the ensemble is refused, so 1.6 is unreachable -- but

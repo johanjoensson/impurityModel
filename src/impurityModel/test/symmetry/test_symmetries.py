@@ -3,8 +3,9 @@
 import numpy as np
 import pytest
 
+from impurityModel.ed.lie_algebra import extract_tensors, tensors_to_operator
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator
-from impurityModel.ed.symmetries import check_kramers_degeneracy, extract_tensors, tensors_to_operator
+from impurityModel.ed.symmetries import check_kramers_degeneracy
 
 
 def test_tensor_extraction():
@@ -84,9 +85,17 @@ SX_GEN = np.kron(np.array([[0, 0.5], [0.5, 0]], dtype=complex), _I2)
 SY_GEN = np.kron(np.array([[0, -0.5j], [0.5j, 0]], dtype=complex), _I2)
 
 
+def in_span(generators, matrix, tol=1e-9):
+    """Whether ``matrix`` is a linear combination of the ``generators``."""
+    basis = np.array([np.ravel(g) for g in generators]).T
+    vec = np.ravel(matrix)
+    q, _ = np.linalg.qr(basis)
+    return np.linalg.norm(vec - q @ (q.conj().T @ vec)) <= tol * np.linalg.norm(vec)
+
+
 def test_symmetry_null_space():
     """The Hubbard-dimer commutant contains N, S_z, S_x, S_y (all one-body)."""
-    from impurityModel.ed.symmetries import discover_one_body_symmetries, in_span
+    from impurityModel.ed.lie_algebra import discover_one_body_symmetries
 
     gens = discover_one_body_symmetries(H_DIMER)
 
@@ -110,49 +119,15 @@ def test_symmetry_null_space():
 
 def test_null_space_threshold_stability():
     """Discovered count is stable across cutoffs spanning orders of magnitude."""
-    from impurityModel.ed.symmetries import discover_one_body_symmetries
+    from impurityModel.ed.lie_algebra import discover_one_body_symmetries
 
     counts = {cut: len(discover_one_body_symmetries(H_DIMER, sigma_cut=cut)) for cut in (1e-10, 1e-8, 1e-6, 1e-4)}
     assert set(counts.values()) == {8}, counts
 
 
-# ---------------------------------------------------------------------------
-# Phase 2.3: Cartan subalgebra & joint diagonalization
-# ---------------------------------------------------------------------------
-
-
-def test_cartan_subalgebra_and_joint_diagonalization():
-    """Cartan generators mutually commute and are simultaneously diagonalised."""
-    from impurityModel.ed.symmetries import (
-        cartan_subalgebra,
-        discover_one_body_symmetries,
-        joint_diagonalize,
-    )
-
-    gens = discover_one_body_symmetries(H_DIMER)
-    cartan = cartan_subalgebra(gens)
-
-    # u(2) + u(2) has rank 4 -> Cartan is 4-dimensional.
-    assert len(cartan) == 4
-
-    # All Cartan generators commute pairwise and with h.
-    for a in range(len(cartan)):
-        assert np.linalg.norm(H_DIMER @ cartan[a] - cartan[a] @ H_DIMER) < 1e-9
-        for b in range(len(cartan)):
-            assert np.linalg.norm(cartan[a] @ cartan[b] - cartan[b] @ cartan[a]) < 1e-9
-
-    # Joint diagonalization: each generator is diagonal in the common basis U.
-    u, diagonals = joint_diagonalize(cartan)
-    for o, d in zip(cartan, diagonals):
-        transformed = u.conj().T @ o @ u
-        off = transformed - np.diag(np.diag(transformed))
-        assert np.linalg.norm(off) < 1e-9
-        assert np.allclose(np.diag(transformed), d, atol=1e-9)
-
-
 def test_joint_diagonalization_degenerate():
     """Random-combination method handles a degenerate generator (S_z: +/-1/2 x2)."""
-    from impurityModel.ed.symmetries import joint_diagonalize
+    from impurityModel.ed.lie_algebra import joint_diagonalize
 
     # S_z on the dimer is degenerate (eigenvalues +1/2,+1/2,-1/2,-1/2); N and S_z
     # commute. A random combo r1*N + r2*S_z is non-degenerate and diagonalises both.
@@ -162,15 +137,6 @@ def test_joint_diagonalization_degenerate():
         assert np.linalg.norm(t - np.diag(np.diag(t))) < 1e-9
     assert np.allclose(np.sort(dSz), [-0.5, -0.5, 0.5, 0.5], atol=1e-9)
     assert np.allclose(dN, 1.0, atol=1e-9)
-
-
-def test_generator_weight_classification():
-    """N has {0,1} weights (-> restriction); S_z has +/-1/2 (-> Phase 6)."""
-    from impurityModel.ed.symmetries import joint_diagonalize, weights_are_01
-
-    _, (dN, dSz) = joint_diagonalize([N_GEN, SZ_GEN])
-    assert weights_are_01(dN)  # N: eigenvalues all 1 -> subset occupation
-    assert not weights_are_01(dSz)  # S_z: +/-1/2 -> needs weighted-sum (Phase 6)
 
 
 # ---------------------------------------------------------------------------
@@ -245,7 +211,7 @@ def _spin_and_orbital_generators():
 
 def test_discovery_real_dshell_no_soc_has_su2():
     """No SOC: spin-independent CF -> discovery recovers N, S_x, S_y, S_z, L_z."""
-    from impurityModel.ed.symmetries import discover_one_body_symmetries, in_span
+    from impurityModel.ed.lie_algebra import discover_one_body_symmetries
 
     h = _crystal_field()
     gens = discover_one_body_symmetries(h)
@@ -259,7 +225,7 @@ def test_discovery_real_dshell_no_soc_has_su2():
 
 def test_discovery_real_dshell_soc_breaks_su2():
     """SOC on: spin SU(2) is broken -> N and J_z survive, S_z alone does not."""
-    from impurityModel.ed.symmetries import discover_one_body_symmetries, in_span
+    from impurityModel.ed.lie_algebra import discover_one_body_symmetries
 
     h = _crystal_field() + _soc_matrix(0.5)
     assert np.linalg.norm(h - h.conj().T) < 1e-12  # Hermitian
@@ -284,7 +250,7 @@ def test_discovery_basis_invariant_cubic():
     H is genuinely complex here (the spherical->cubic rotation), exercising the
     discovery engine on the kind of complex Hamiltonian real calculations use.
     """
-    from impurityModel.ed.symmetries import discover_one_body_symmetries, in_span
+    from impurityModel.ed.lie_algebra import discover_one_body_symmetries
 
     h_sph = _crystal_field() + _soc_matrix(0.5)
     u = _spherical_to_cubic()
@@ -299,102 +265,6 @@ def test_discovery_basis_invariant_cubic():
     assert in_span(gens_cub, np.eye(_N_D, dtype=complex))
     for g in gens_cub:
         assert np.linalg.norm(h_cub @ g - g @ h_cub) < 1e-9
-
-
-# ---------------------------------------------------------------------------
-# Formal acceptance gate: discovered orbital blocks match/refine hand-coded ones
-# ---------------------------------------------------------------------------
-
-_NB_PD = OrderedDict({1: 0, 2: 0})  # p (l=1) at indices 0..5, d (l=2) at 6..15
-
-
-def _soc_terms(xi, l):
-    d = {}
-    for term, val in getSOCop(xi, l).items():
-        (l1, s1, m1), _ = term[0]
-        (l2, s2, m2), _ = term[1]
-        d[((c2i(_NB_PD, (l1, s1, m1)), "c"), (c2i(_NB_PD, (l2, s2, m2)), "a"))] = val
-    return d
-
-
-def _shell_ml_chain(l):
-    """Couple consecutive ml within each spin of shell l (connects all ml of a spin)."""
-    d = {}
-    for s in (0, 1):
-        for m in range(-l, l):
-            i = c2i(_NB_PD, (l, s, m))
-            j = c2i(_NB_PD, (l, s, m + 1))
-            d[((i, "c"), (j, "a"))] = 0.2
-            d[((j, "c"), (i, "a"))] = 0.2
-    return d
-
-
-def test_acceptance_gate_discovery_refines_pd_block_structure():
-    """SOC p+d model: discovered orbital blocks refine the hand-coded [p, d] structure
-    (SOC conserves J_z, so each shell decouples into mj sub-blocks)."""
-    from impurityModel.ed.block_structure import build_block_structure
-    from impurityModel.ed.symmetries import (
-        blocks_refine_or_match,
-        discovered_orbital_blocks,
-        extract_tensors,
-    )
-
-    terms = {}
-    terms.update(_soc_terms(0.1, 1))  # p SOC
-    terms.update(_soc_terms(0.5, 2))  # d SOC
-    op = ManyBodyOperator(terms)
-
-    discovered = discovered_orbital_blocks(op, 16)
-    hand_coded = [list(range(6)), list(range(6, 16))]  # spectroscopy.py p/d blocks
-
-    # Matches or refines the hand-coded structure (never coarsens it).
-    assert blocks_refine_or_match(discovered, hand_coded)
-    # Strictly finer here: SOC splits each shell into J_z sectors.
-    assert len(discovered) > len(hand_coded)
-    # Each discovered block stays within one shell.
-    for block in discovered:
-        assert block <= frozenset(range(6)) or block <= frozenset(range(6, 16))
-
-    # Cross-check: identical to the existing build_block_structure(mat=h) machinery.
-    h, _, _ = extract_tensors(op, 16)
-    bbs_blocks = build_block_structure(None, mat=h).blocks
-    assert blocks_refine_or_match(discovered, bbs_blocks)
-    assert blocks_refine_or_match(bbs_blocks, discovered)
-
-
-def test_acceptance_gate_fully_coupled_shells_match_exactly():
-    """With intra-shell ml coupling + SOC each shell is fully connected, so the
-    discovered blocks equal the hand-coded [p, d] structure exactly."""
-    from impurityModel.ed.symmetries import blocks_refine_or_match, discovered_orbital_blocks
-
-    terms = {}
-    terms.update(_soc_terms(0.1, 1))
-    terms.update(_soc_terms(0.5, 2))
-    terms.update(_shell_ml_chain(1))  # connect all ml within p
-    terms.update(_shell_ml_chain(2))  # connect all ml within d
-    op = ManyBodyOperator(terms)
-
-    discovered = discovered_orbital_blocks(op, 16)
-    hand_coded = [frozenset(range(6)), frozenset(range(6, 16))]
-
-    # Exact match: same partition both ways.
-    assert blocks_refine_or_match(discovered, hand_coded)
-    assert blocks_refine_or_match(hand_coded, discovered)
-    assert set(discovered) == set(hand_coded)
-
-
-def test_acceptance_gate_refines_single_impurity_block():
-    """selfenergy.py uses a single impurity block; any discovered partition refines it."""
-    from impurityModel.ed.symmetries import blocks_refine_or_match, discovered_orbital_blocks
-
-    terms = {}
-    terms.update(_soc_terms(0.5, 2))  # d shell only
-    terms.update(_shell_ml_chain(2))
-    # Re-index d to 0..9 for a standalone impurity.
-    op = ManyBodyOperator(terms)
-    discovered = discovered_orbital_blocks(op, 16)
-    single_block = [list(range(16))]
-    assert blocks_refine_or_match(discovered, single_block)
 
 
 def test_check_kramers_degeneracy_silent_on_a_tr_symmetric_matrix():
@@ -455,42 +325,22 @@ def _svd_left_block_spy(monkeypatch):
     return calls
 
 
-@pytest.mark.parametrize(
-    "run, expect_calls",
-    [("cartan", 1), ("commutant", 1)],
-)
-def test_symmetry_svds_never_ask_for_the_full_left_singular_block(monkeypatch, run, expect_calls):
-    """These systems are tall, and nothing reads their left singular vectors.
+def test_the_commutant_never_asks_for_the_full_left_singular_block(monkeypatch):
+    """The system is tall, and nothing reads its left singular vectors.
 
-    ``cartan_subalgebra`` solves a ``(2 n^2, m)`` real system with ``m ~ 2n``; the full form
-    hands back a ``(2 n^2, 2 n^2)`` array that is discarded on the next line -- 1.3 GiB at
-    ``n = 80`` and 16 GiB at ``n = 150``, where it was OOM-killed. ``_matrix_commutant``'s
-    system is ``(k n^2, n^2)`` with the same shape of waste. The assertion is on the shape
-    LAPACK is asked for rather than on a memory figure, because that is the actual mechanism
-    and it does not drift with the machine.
+    ``_matrix_commutant`` solves a ``(k n^2, n^2)`` system; the full form returns a ``(k n^2, k n^2)`` array that is
+    never read (16 GiB for a system of that kind at ``n = 150``). The test looks at the shape LAPACK is asked for,
+    not at the memory, because the shape does not depend on the machine.
     """
-    from impurityModel.ed.lie_algebra import _matrix_commutant, cartan_subalgebra
-    from impurityModel.ed.symmetries import discover_one_body_symmetries
+    from impurityModel.ed.lie_algebra import _matrix_commutant
 
-    if run == "cartan":
-        gens = discover_one_body_symmetries(_degenerate_hermitian(12, 2))
-        calls = _svd_left_block_spy(monkeypatch)
-        assert cartan_subalgebra(gens)
-    else:
-        # TWO matrices, not one. With a single matrix the system is (n^2, n^2) -- square, where
-        # the full and economy forms are the same array, so the test would pass against the
-        # unfixed code. It needs the stacking that makes the system tall.
-        mats = [_degenerate_hermitian(6, 2, seed=k) for k in (0, 1)]
-        calls = _svd_left_block_spy(monkeypatch)
-        assert _matrix_commutant(mats) is not None
-
-    assert len(calls) >= expect_calls, f"{run} recorded no SVD with left singular vectors"
+    # Two matrices: with one the system is square, and the full and the economy form are the same.
+    mats = [_degenerate_hermitian(6, 2, seed=k) for k in (0, 1)]
+    calls = _svd_left_block_spy(monkeypatch)
+    assert _matrix_commutant(mats) is not None
+    assert calls, "no SVD with left singular vectors was recorded"
     for shape_in, u_shape in calls:
-        economy = min(shape_in)
-        assert u_shape[1] <= economy, (
-            f"{run}: asked LAPACK for a {u_shape} left block from a {shape_in} system; "
-            f"the economy form is {(shape_in[0], economy)} and nothing reads it"
-        )
+        assert u_shape[1] <= min(shape_in), f"asked LAPACK for a {u_shape} left block of a {shape_in} system"
 
 
 # --- bath orbitals follow their chain, not the first impurity orbital ---------------------------------

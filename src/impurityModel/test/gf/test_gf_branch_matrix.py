@@ -13,14 +13,10 @@ configurations (restrictions, caps) are judged by their own tests, which need a 
 
 Factors
 -------
-``sparse``   ManyBodyState kernel vs CSR/dense array kernel. The sparse cells pin
-             the support freeze off (``gf_switches``): their sectors close, and the freeze would hand them to the
-             array kernel the other value of this factor already covers
 ``group``    ``gf_units._EIGENSTATE_GROUP`` 1 or 2 (stack thermal states into one recurrence)
-``reort``    none / partial / full
+``reort``    local / full
 ``mesh``     Matsubara only / real axis only / both
-``model``    ``nb1`` (small sectors: the dense <500 array branch) / ``nb2`` (792-det
-             excited sectors: the array *operator* branch)
+``model``    ``nb1`` (small sectors) / ``nb2`` (792-det excited sectors)
 ``comm``     ``self`` (serial engine path) / ``world`` (the split + redistribute path)
 """
 
@@ -32,12 +28,15 @@ import numpy as np
 import pytest
 from mpi4py import MPI
 
+from impurityModel.ed.basis_restrictions import ShellChanges
 from impurityModel.ed.greens_function import calc_Greens_function_with_offdiag, get_Greens_function
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator
+from impurityModel.ed.options import Meshes
 from impurityModel.ed.spectra import calc_spectra
+from impurityModel.ed.thermal_states import ThermalStates
 from impurityModel.test.support.gf_branch_oracle import cached_oracle, distribute
-from impurityModel.test.support.gf_switches import gf_switches, gf_tuning
+from impurityModel.test.support.gf_switches import gf_tuning
 
 TAU = 0.3
 N_STATES = 3
@@ -46,7 +45,6 @@ IW = 1j * np.pi * TAU * (2 * np.arange(10) + 1)
 W = np.linspace(-6.0, 6.0, 17)
 
 FACTORS: dict[str, list] = {
-    "sparse": [True, False],
     "group": [1, 2],
     "reort": [None, True],
     "mesh": ["iw", "w", "both"],
@@ -115,8 +113,7 @@ def _known_failure(cell):
     """Reason string for a cell pinned to a ledger item (``doc/reviews/gf_review.md``), else None.
 
     Each is a strict xfail so the fix that resolves it flips the cell to XPASS -> failure,
-    forcing the pin to be removed in the same commit. None are pinned today: the last one, M1
-    (the array kernel on a color with more than one rank), is routed to the sparse kernel.
+    forcing the pin to be removed in the same commit. None are pinned today.
     """
     return None
 
@@ -128,29 +125,13 @@ def _run_cell(cell):
     w = W if cell["mesh"] in ("w", "both") else None
     with (
         gf_tuning(eigenstate_group=cell["group"]),
-        gf_switches(closure_freeze=not cell.get("sparse")),
         contextlib.redirect_stdout(io.StringIO()),
     ):
         gs_iw, gs_w, report = get_Greens_function(
-            matsubara_mesh=iw,
-            omega_mesh=w,
-            psis=psis,
-            es=list(es),
-            tau=TAU,
-            basis=basis,
-            hOp=hOp,
-            delta=DELTA,
-            blocks=blocks,
-            verbose=False,
-            verbose_extra=False,
+            ThermalStates(hOp, psis, list(es), TAU, basis, occ_cutoff=1e-12),
+            Meshes(iw, w, DELTA),
+            blocks,
             reort=cell["reort"],
-            dN=None,
-            occ_cutoff=1e-12,
-            slaterWeightMin=0.0,
-            sparse=cell["sparse"],
-            num_wanted=N_STATES,
-            # the sparse cells want the plain, unpruned sparse Lanczos kernel
-            gf_prune_tol=0.0 if cell["sparse"] else None,
         )
 
     def check():
@@ -227,7 +208,11 @@ def test_calc_spectra_matches_oracle(side, comm_kind):
     sgn = 1 if side == "add" else -1
     with contextlib.redirect_stdout(io.StringIO()):
         gs = calc_spectra(
-            hOp, tOps, psis, np.asarray(es), TAU, sgn * W, basis, sgn * DELTA, 0.0, False, 1e-12, None, None, None
+            ThermalStates(hOp, psis, np.asarray(es), TAU, basis, occ_cutoff=1e-12),
+            tOps,
+            sgn * W,
+            sgn * DELTA,
+            ShellChanges(None, None, None),
         )
 
     def check():
@@ -251,7 +236,9 @@ def test_calc_greens_function_with_offdiag_matches_oracle(comm_kind):
         ManyBodyOperator({((3, "c"),): 0.7, ((0, "c"),): -0.2}),
     ]
     with contextlib.redirect_stdout(io.StringIO()):
-        alphas, betas, r = calc_Greens_function_with_offdiag(hOp, tOps, psis, list(es), basis, DELTA, verbose=False)
+        alphas, betas, r = calc_Greens_function_with_offdiag(
+            ThermalStates(hOp, psis, list(es), 1.0, basis, occ_cutoff=1e-6), tOps, DELTA
+        )
 
     def check():
         e0 = np.min(es)

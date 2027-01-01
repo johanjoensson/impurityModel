@@ -15,7 +15,7 @@ from impurityModel.ed.gf_primitives import _block_cf_inverse, _IncrementalBlockC
 from impurityModel.ed.work_queue import queue_progress
 
 # Relative-change convergence floor for the block-Lanczos Green's function, shared by the
-# runtime monitor (_make_gf_convergence_monitor) and the post-hoc band-wide diagnostic summary
+# runtime monitor (ConvergenceMonitor) and the post-hoc band-wide diagnostic summary
 # (_lanczos_convergence_summary) so both apply the same threshold -- but note they measure
 # different things: the runtime monitor tests G on the caller's own eval_meshes when given one,
 # while _lanczos_convergence_summary always tests the whole resolved Ritz band (see its
@@ -45,7 +45,7 @@ from impurityModel.ed.work_queue import queue_progress
 # above E0 while the meshes span |z| <= 4.7, so `G` is *constant* on the frequencies it is evaluated
 # at (relative variation 5.0e-08 across the whole Matsubara mesh). Its block counts mean nothing.
 #
-# Re-measured on the real workloads (the RSPt Hamiltonians in `impmod_tests/*/impurityModel_data.h5`,
+# Re-measured on the real workloads (Hamiltonians of RSPt calculations,
 # which have `max|Im G| = 19.9` in the window). NiO, 1 bath/orbital, 200 mesh points, reort=partial,
 # blocks summed over all (block, side, eigenstate) units:
 #
@@ -87,7 +87,7 @@ _GF_CONSEC_CONVERGED = 2
 _GF_CHECK_EVERY = 8
 #: The test runs on every block once the relative change is within this factor of the tolerance.
 _GF_NEAR_FACTOR = 2.0
-# Adaptive convergence-test sampling (see _make_gf_convergence_monitor) is governed by
+# Adaptive convergence-test sampling (see ConvergenceMonitor) is governed by
 # _GF_CHECK_EVERY and _GF_NEAR_FACTOR; the measure and tolerance are unchanged by
 # either, so the converged Green's function is unchanged.
 #
@@ -96,20 +96,23 @@ _GF_NEAR_FACTOR = 2.0
 # feeding either to the monitor verbatim would multiply the continued-fraction cost above -- which
 # is already the largest single cost of the recurrence -- by more than an order of magnitude. The
 # monitor only has to decide *whether* G has stopped moving, so it subsamples. Matches the 64
-# points _gf_sample_mesh uses for its spectral-edge fallback, so the cost is unchanged.
+# points of the spectral-edge fallback (_gf_mesh_from_range), so the cost is unchanged.
 _GF_MONITOR_POINTS = 64
 
 
-#: A frozen, unreorthogonalized recurrence has nothing left to find once it has produced this many
-#: Krylov vectors per determinant of ``P``: in exact arithmetic ``|P|`` vectors span the space, and
-#: beyond that the loss of global orthogonality only re-finds ghost copies of Ritz values it already has. A
-#: recurrence that could not reach the monitor's tolerance used to run until the divergence guard fired, at 2.5-5x
-#: ``|P|`` vectors (LMO 1-bath Mn8, ``|P|`` ~ 30k; measured before local reorthogonalization,
-#: ``BlockLanczosCore.LOCAL_REORT``, which removes the floor that kept those runs from converging).
-EXHAUSTED_VECTORS_OVER_P = 1.0
+#: A frozen recurrence without full reorthogonalization gives up after this many Krylov vectors per determinant of
+#: ``P``. In exact arithmetic ``|P|`` vectors span the space, but without global orthogonality some of them are second
+#: copies of Ritz vectors it already has, so the last ones arrive later: with local reorthogonalization
+#: (``BlockLanczosCore.LOCAL_REORT``) chains of 252 and 792 determinants converged within 0.6-2.3 times ``|P|`` vectors
+#: (block widths 1-9, broadening 0.1 and 0.01), to better than 1e-6, where a stop at ``|P|`` left errors of up to
+#: 80 % at the narrow broadening. A recurrence that converges never sees this limit; it bounds one that cannot.
+EXHAUSTED_VECTORS_OVER_P = 4.0
+#: The same count for a support that may still grow but admits nothing, when a restart on the final ``P`` follows: the
+#: growth has seen every direction once, and what its continued fraction still lacks the restart computes.
+STALLED_VECTORS_OVER_P = 1.0
 
 
-#: Plateau stop of a frozen, unreorthogonalized recurrence (see :func:`_make_gf_convergence_monitor`). Without
+#: Plateau stop of a frozen, unreorthogonalized recurrence (see :class:`ConvergenceMonitor`). Without
 #: local reorthogonalization (``BlockLanczosCore.LOCAL_REORT``; measured to remove it on LMO Mn7 unit 1) the relative
 #: change between consecutive blocks stalled on a floor set by the lost local orthogonality of the block recurrence
 #: (5e-8 to 1e-6 on LMO Mn8's heaviest removal unit, 50-1000x above the 1e-9 tolerance, flat from block ~900 to the
@@ -147,12 +150,13 @@ def full_reort_fits(n_dim):
     return 0 < int(n_dim) <= GF_FULL_REORT_MAX
 
 
-def krylov_exhausted(n_vectors, n_dim):
-    """Whether ``n_vectors`` Lanczos vectors exhaust a space of ``n_dim`` (replicated inputs, replicated verdict).
+def krylov_exhausted(n_vectors, n_dim, per_determinant=None):
+    """Whether ``n_vectors`` Lanczos vectors are as many as a space of ``n_dim`` is worth: ``per_determinant`` for each
+    of its determinants (:data:`EXHAUSTED_VECTORS_OVER_P`). Replicated inputs, replicated verdict.
 
     The one predicate behind the ``"exhausted"`` status at every site that runs a frozen recurrence without
-    reorthogonalization (the matrix-free loop, the array-kernel continuation, the dense/CSR fallback)."""
-    return n_dim > 0 and n_vectors >= EXHAUSTED_VECTORS_OVER_P * n_dim
+    reorthogonalization (``gf_recurrence``'s and the dense one)."""
+    return n_dim > 0 and n_vectors >= (per_determinant or EXHAUSTED_VECTORS_OVER_P) * n_dim
 
 
 def _gf_signed_axes(matsubara_mesh, omega_mesh, side_i, delta):
@@ -226,7 +230,7 @@ class EvalMeshes(list):
     plus ``tols``: each axis's own convergence tolerance, or ``None`` for one shared tolerance.
 
     Carrying the tolerances on the meshes they apply to keeps them in step through every kernel
-    that forwards ``eval_meshes`` to :func:`_make_gf_convergence_monitor`, without a parallel
+    that forwards ``eval_meshes`` to :class:`ConvergenceMonitor`, without a parallel
     argument threaded through each signature.
     """
 
@@ -267,165 +271,145 @@ def _gf_rel_tol(slaterWeightMin):
     return max(slaterWeightMin**2, DEFAULT_GF_TOL)
 
 
-def _make_gf_convergence_monitor(delta, slaterWeightMin, eval_meshes=None):
-    r"""Relative-change convergence monitor for the block-Lanczos Green's function.
+class ConvergenceMonitor:
+    r"""Decides when a block-Lanczos Green's function has converged: called with the coefficients after every block, it
+    returns whether the recurrence may stop.
 
-    Shared by both GF kernels (``block_green_impl``, ``block_Green_sparse``). Returns
-    ``(converged_fn, converged_flag, delta_min, last_dg)`` where ``delta_min`` is the
-    convergence tolerance actually used (the single source of truth for the warning
-    messages, so they never drift from this declaration): ``converged_fn(alphas, betas,
-    verbose, block_widths)`` estimates ``G`` and reports convergence only after
-    :data:`_GF_CONSEC_CONVERGED` *consecutive* steps whose relative change
-    (:func:`_greens_function_change`, with the cross-step ``gs_cache``) stays below
-    ``max(slaterWeightMin**2, 1e-6)``.  Requiring the tolerance to hold for several
-    steps in a row guards against a single fluke step.  ``converged_flag[0]`` records
-    whether convergence was actually declared, for the non-convergence warning.
-    ``last_dg[0]`` is the most recently measured relative change (``None`` if the monitor
-    never got to compute one), for callers that report it (e.g. the RIXS R2 summary).
+    ``G`` counts as converged after :data:`_GF_CONSEC_CONVERGED` tests *in a row* whose relative change
+    (:func:`_greens_function_change`) is below :attr:`tol`; several, so that one fluke step does not end the run.
 
-    ``eval_meshes`` (from :func:`_gf_eval_meshes`) is the list of frequency arrays the caller will
-    actually evaluate ``G`` on -- one per requested axis, already shifted into the ``alphas`` frame.
-    Given it, the monitor tests convergence *there*, and takes the **max** of the per-axis relative
-    changes so neither axis can mask the other. When ``eval_meshes`` carries per-axis tolerances
-    (:class:`EvalMeshes` ``.tols``), each axis's change is first rescaled by
-    ``delta_min / axis_tol``, ``delta_min`` being the strictest of them, so each axis converges
-    to its own tolerance and the reported ``delta_min`` / logged change are in that reference unit.
+    ``eval_meshes`` (from :func:`_gf_eval_meshes`) is the list of frequency arrays the caller will evaluate ``G`` on,
+    one per requested axis, already shifted into the ``alphas`` frame. The change is measured there, and the largest of
+    the axes counts, so that neither can hide the other. With a tolerance for each axis (:class:`EvalMeshes` ``.tols``)
+    an axis's change is first rescaled by ``tol / axis_tol``, ``tol`` being the strictest of them; the logged change
+    is in that unit.
 
-    Without it the monitor falls back to an *adaptively* frozen mesh spanning the resolved Ritz
-    band on the line :math:`\omega + i\delta` (:func:`_gf_converged_mesh`) -- frozen once the
-    spectral edges settle and re-extended if a later block escapes the window. That fallback
-    converges the **real-axis** resolvent at broadening ``delta`` whether or not a real-axis mesh
-    was requested, and a Matsubara point :math:`i\omega_n` sits a distance
-    :math:`\sqrt{E_k^2 + \omega_n^2}` from every pole while a real-axis point can come within
-    ``delta`` of one. So a Matsubara-only self-energy was being charged for a resolvent it never
-    evaluates: measured 3.6-4.1x more blocks than it needs, against 1.2-1.4x when the real axis is
-    also requested. It remains the right behaviour for a caller that supplies no mesh.
+    Without ``eval_meshes`` the change is measured on a mesh that spans the resolved Ritz band on the line
+    :math:`\omega + i\delta` (:func:`_gf_converged_mesh`), frozen once the spectral edges settle and extended if a
+    later block leaves the window. That converges the **real-axis** resolvent at broadening ``delta``. A Matsubara point
+    :math:`i\omega_n` sits a distance :math:`\sqrt{E_k^2 + \omega_n^2}` from every pole, while a real-axis point can
+    come within ``delta`` of one, so a caller that wants Matsubara points only must say so: it needs 3.6-4.1x fewer
+    blocks then, and 1.2-1.4x fewer with both axes.
+
+    The monitor has no communicator: it is a pure function of the coefficients.
     """
-    delta_min = _gf_monitor_tol(slaterWeightMin, eval_meshes)
-    # Per-axis tolerances (EvalMeshes.tols): each axis's relative change is rescaled to the
-    # reference tolerance `delta_min` (the strictest axis), so one number still drives the gate,
-    # the sparse/dense sampling switch and the log line. Every factor is exactly 1.0 when the axes
-    # share a tolerance, which leaves a default run bit-identical.
-    axis_tols = getattr(eval_meshes, "tols", None)
-    axis_scales = [delta_min / t for t in axis_tols] if axis_tols else [1.0] * len(eval_meshes or ())
-    converged_flag = [False]
-    mesh_cache = [None, -1]  # [mesh, frozen_block_count]; frozen_block_count detects (re)freezes
-    gs_cache = [None, 0]
-    consec = [0]  # consecutive sub-tolerance steps on the current (stable) mesh
-    step = [0]  # block count since the mesh froze, for the adaptive sampling gate
-    last_dg = [None]  # most recent relative change, to decide sparse vs dense sampling
-    # One continued-fraction cache per axis: the caller's meshes never move, so the cross-step
-    # reuse in _greens_function_change is always valid and never needs the freeze bookkeeping.
-    axis_caches = [[None, 0] for _ in (eval_meshes or ())]
-    # Plateau stop: armed by the caller only for a frozen, unreorthogonalized recurrence (the one that can sit on a
-    # rounding floor). ``plateau_snaps`` holds (block count, per-axis G on the monitor meshes) at geometric checkpoints.
-    plateau_armed = [False]
-    plateau_hit = [False]
-    plateau_snaps = []
-    plateau_next = [_GF_PLATEAU_MIN_BLOCKS]
 
-    def converged_on_eval_meshes(alphas, betas, verbose, block_widths):
-        d_g = 0.0
-        wrong_sign = False
-        for mesh, cache, scale in zip(eval_meshes, axis_caches, axis_scales):
-            # Every axis is advanced even when an earlier one has the wrong sign, so each
-            # incremental state stays current with the block history.
-            d = _greens_function_change(alphas, betas, block_widths, delta, omegaP=mesh, cache=cache)
-            if d is None:  # spurious (wrong-sign) imaginary part on this axis -> not converged
-                wrong_sign = True
-            else:
-                d_g = max(d_g, d * scale)
-        return None if wrong_sign else d_g
+    def __init__(self, delta, slater_weight_min, eval_meshes=None):
+        self.delta, self.eval_meshes = delta, eval_meshes
+        #: The relative change asked for: the single source of the number that messages and reports quote.
+        self.tol = _gf_monitor_tol(slater_weight_min, eval_meshes)
+        #: Whether convergence was ever declared, and whether by the plateau rule.
+        self.converged = False
+        self.plateau_hit = False
+        #: The last relative change measured; ``None`` before there is one.
+        self.last_change = None
 
-    def converged(alphas, betas, verbose=False, block_widths=None, **kwargs):
-        # Called once per block by both Lanczos kernels: the rank hosting the GF unit queue's
+        axis_tols = getattr(eval_meshes, "tols", None)
+        # Every factor is exactly 1.0 when the axes share a tolerance.
+        self._axis_scales = [self.tol / t for t in axis_tols] if axis_tols else [1.0] * len(eval_meshes or ())
+        # What :func:`_greens_function_change` carries from call to call. The caller's meshes never move, so theirs
+        # stay valid; the band mesh's is reset when that mesh changes.
+        self._axis_caches = [[None, 0] for _ in (eval_meshes or ())]
+        self._band_cache = [None, 0]
+        self._band_mesh, self._band_frozen_at = None, -1
+        self._n_calls = 0
+        self._n_quiet = 0  # tests in a row below the tolerance
+        # (block count, G on each axis's mesh) at geometric checkpoints.
+        self._plateau_armed = False
+        self._plateau_snaps = []
+        self._plateau_next = _GF_PLATEAU_MIN_BLOCKS
+
+    def arm_plateau(self):
+        """Also stop where ``G`` no longer moves although the tolerance is not met. Only for a frozen recurrence without
+        reorthogonalization, the one that can sit on a rounding floor."""
+        self._plateau_armed = True
+
+    def __call__(self, alphas, betas, verbose=False, block_widths=None):
+        # Called once per block by the Lanczos kernels: the rank hosting the GF unit queue's
         # counter lets pending fetches through here, or a 1-rank color would hold every other
         # color's next unit for the length of its own (work_queue).
         queue_progress()
         if len(alphas) <= 1:
             return False
-        # B6 adaptive sampling. The resolvent-change test rebuilds an O(k)-level block continued
-        # fraction every call, so running it on every block is O(k^2) per GF invocation and is the
-        # single largest cost for reort=NONE (~53% measured). But the test also *terminates* the
-        # recurrence, so simply running it less often delays convergence and adds (more expensive)
-        # Lanczos steps that cancel the saving. Instead: during the long approach, where the change
-        # is still far above tolerance and convergence is impossible, sample only every
-        # _GF_CHECK_EVERY blocks; once a check lands within _GF_NEAR_FACTOR x tol, switch to every
-        # block so the precise convergence point and the _GF_CONSEC_CONVERGED gate are detected with
-        # no delay. Same convergence measure/tolerance -> same converged Green's function.
-        step[0] += 1
-        near = last_dg[0] is not None and last_dg[0] < _GF_NEAR_FACTOR * delta_min
-        if not near and (step[0] % _GF_CHECK_EVERY) != 0:
+        # The test rebuilds a continued fraction of all blocks, so testing on every block is quadratic in their number
+        # and was the largest single cost of a run. Testing rarely all the way would add (more expensive) blocks at the
+        # end. So: far above the tolerance only every _GF_CHECK_EVERY blocks, within _GF_NEAR_FACTOR of it on every one.
+        self._n_calls += 1
+        near = self.last_change is not None and self.last_change < _GF_NEAR_FACTOR * self.tol
+        if not near and (self._n_calls % _GF_CHECK_EVERY) != 0:
             return False
-        if eval_meshes is not None:
-            # The caller's mesh is fixed from the start, so there is nothing to freeze or
-            # re-extend: no spectral-edge warm-up, no cache resets.
-            d_g = converged_on_eval_meshes(alphas, betas, verbose, block_widths)
-        else:
-            A_trim, _ = (
-                _trim_blocks(alphas, betas, block_widths)
-                if (block_widths is not None and len(block_widths) == len(alphas))
-                else ([np.asarray(a) for a in alphas], None)
-            )
-            res = _gf_converged_mesh(A_trim, delta)
-            if res is None:  # spectral edges have not settled yet -> keep building
+        if self.eval_meshes is None:
+            if not self._freeze_band_mesh(alphas, betas, block_widths):
                 return False
-            mesh, frozen = res
-            if frozen != mesh_cache[1]:
-                # First freeze or a re-extension changed the mesh: the cross-step resolvent cache
-                # and the consecutive-step count are measured against the old window, so reset both
-                # and re-confirm convergence on the new one.
-                mesh_cache[0], mesh_cache[1] = mesh, frozen
-                gs_cache[0], gs_cache[1] = None, 0
-                consec[0] = 0
-                last_dg[0] = None
-            d_g = _greens_function_change(alphas, betas, block_widths, delta, omegaP=mesh_cache[0], cache=gs_cache)
-        if d_g is None:  # spurious (wrong-sign) imaginary part -> not converged
-            consec[0] = 0
-            last_dg[0] = None
+            change = _greens_function_change(
+                alphas, betas, block_widths, self.delta, omegaP=self._band_mesh, cache=self._band_cache
+            )
+        else:
+            change = self._change_on_axes(alphas, betas, block_widths)
+        self.last_change = change
+        if change is None:  # an imaginary part of the wrong sign
+            self._n_quiet = 0
             return False
-        last_dg[0] = d_g
-        # Rank-local by construction: this closure has no comm (it is a pure function of the
-        # alphas/betas the Lanczos kernel hands it), so it cannot gate on rank 0 itself -- the
-        # caller (block_lanczos) is responsible for only setting verbose=True at
-        # V_DEBUG (-vvv) on the rank(s) it already prints from.
-        if verbose:
-            print(rf"GF convergence: $\delta$ = {d_g:.3e} (block {step[0]})", flush=True)
-        consec[0] = consec[0] + 1 if d_g < delta_min else 0
-        is_conv = consec[0] >= _GF_CONSEC_CONVERGED
-        if not is_conv and plateau_armed[0] and eval_meshes is not None and _plateau_reached(len(alphas)):
-            plateau_hit[0] = is_conv = True
-        converged_flag[0] = converged_flag[0] or is_conv
-        return is_conv
+        if verbose:  # rank-local: the caller asks for it on one rank only
+            print(rf"GF convergence: $\delta$ = {change:.3e} (block {self._n_calls})", flush=True)
+        self._n_quiet = self._n_quiet + 1 if change < self.tol else 0
+        done = self._n_quiet >= _GF_CONSEC_CONVERGED
+        if not done and self._plateau_armed and self.eval_meshes is not None and self._on_plateau(len(alphas)):
+            self.plateau_hit = done = True
+        self.converged = self.converged or done
+        return done
 
-    def _plateau_reached(n_blocks):
-        """Whether ``G`` has stopped moving across the last two doublings of the block count (see
-        :data:`_GF_PLATEAU_FACTOR`). A pure function of the replicated coefficients, like the rest of the monitor."""
-        if _GF_PLATEAU_FACTOR <= 0 or n_blocks < plateau_next[0]:
+    def _change_on_axes(self, alphas, betas, block_widths):
+        """The largest rescaled change of the axes, ``None`` where one of them has the wrong sign. Every axis is brought
+        up to date with the blocks even then."""
+        changes = []
+        for mesh, cache, scale in zip(self.eval_meshes, self._axis_caches, self._axis_scales):
+            change = _greens_function_change(alphas, betas, block_widths, self.delta, omegaP=mesh, cache=cache)
+            changes.append(None if change is None else change * scale)
+        return None if None in changes else float(np.max(changes, initial=0.0))  # a NaN stays one: not converged
+
+    def _freeze_band_mesh(self, alphas, betas, block_widths):
+        """Bring the band mesh up to date. Returns whether there is one: not before the spectral edges have settled."""
+        if block_widths is not None and len(block_widths) == len(alphas):
+            trimmed, _betas = _trim_blocks(alphas, betas, block_widths)
+        else:
+            trimmed = [np.asarray(a) for a in alphas]
+        settled = _gf_converged_mesh(trimmed, self.delta)
+        if settled is None:
             return False
-        plateau_snaps.append((n_blocks, [np.array(c[0].G) for c in axis_caches]))
-        plateau_next[0] = max(n_blocks + 1, int(np.ceil(_GF_PLATEAU_RATIO * n_blocks)))
+        mesh, frozen_at = settled
+        if frozen_at != self._band_frozen_at:
+            # Frozen for the first time, or extended: what was measured on the old window says nothing about this one.
+            self._band_mesh, self._band_frozen_at = mesh, frozen_at
+            self._band_cache = [None, 0]
+            self._n_quiet = 0
+            self.last_change = None
+        return True
+
+    def _on_plateau(self, n_blocks):
+        """Whether ``G`` has stopped moving across the last two doublings of the block count (see
+        :data:`_GF_PLATEAU_FACTOR`)."""
+        if _GF_PLATEAU_FACTOR <= 0 or n_blocks < self._plateau_next:
+            return False
+        self._plateau_snaps.append((n_blocks, [np.array(c[0].G) for c in self._axis_caches]))
+        self._plateau_next = max(n_blocks + 1, int(np.ceil(_GF_PLATEAU_RATIO * n_blocks)))
         # The checkpoint, its latest predecessor at or below half its block count, and that one's own. The 2% slack
         # is the alignment of the checks to the monitor's cadence (505 then 1017 is a doubling).
-        chain = [plateau_snaps[-1]]
-        for snap in reversed(plateau_snaps[:-1]):
+        chain = [self._plateau_snaps[-1]]
+        for snap in reversed(self._plateau_snaps[:-1]):
             if snap[0] <= 0.51 * chain[-1][0]:
                 chain.append(snap)
                 if len(chain) == 3:
                     break
         if len(chain) < 3:
             return False
-        limit = min(_GF_PLATEAU_FACTOR * delta_min, _GF_PLATEAU_MAX_CHANGE)
+        limit = min(_GF_PLATEAU_FACTOR * self.tol, _GF_PLATEAU_MAX_CHANGE)
         for (_, g_new), (_, g_old) in itertools.pairwise(chain):
-            for g0, g1, scale in zip(g_old, g_new, axis_scales):
+            for g0, g1, scale in zip(g_old, g_new, self._axis_scales):
                 change = np.max(np.abs(g1 - g0)) / max(np.max(np.abs(g1)), np.finfo(float).tiny)
                 if not change * scale < limit:
                     return False
         return True
-
-    converged.arm_plateau = lambda: plateau_armed.__setitem__(0, True)
-    converged.plateau_hit = plateau_hit
-    return converged, converged_flag, delta_min, last_dg
 
 
 def _greens_function_change(alphas, betas, block_widths, delta, omegaP=None, cache=None):
@@ -485,7 +469,7 @@ def _greens_function_change(alphas, betas, block_widths, delta, omegaP=None, cac
         B = [np.asarray(betas[i]) for i in range(len(betas))]
     if omegaP is None:
         # Default (back-compat / standalone use): sample at the current Ritz values. The
-        # convergence loop should instead pass a *frozen* mesh (see _gf_sample_mesh): the
+        # convergence loop should instead pass a *frozen* mesh (_gf_mesh_from_range): the
         # Ritz set grows every step, so each new block adds a pole at a fresh sample point
         # and the change never decays — measuring on a fixed mesh is what converges.
         n0 = A[0].shape[0]
@@ -507,7 +491,7 @@ def _lanczos_convergence_summary(alphas_list, betas_list, delta, tol=DEFAULT_GF_
     r"""Post-hoc, band-wide block-Lanczos convergence summary over the per-thermal-state
     coefficients.
 
-    **Does not mirror the runtime monitor** (:func:`_make_gf_convergence_monitor`) and is not
+    **Does not mirror the runtime monitor** (:class:`ConvergenceMonitor`) and is not
     meant to: when the caller supplies ``eval_meshes``, the runtime monitor tests convergence
     only on the frequencies that will actually be evaluated, while this function always tests
     the *whole* resolved Ritz band via the adaptively-frozen mesh (:func:`_gf_converged_mesh`,
@@ -569,20 +553,6 @@ def _lanczos_convergence_summary(alphas_list, betas_list, delta, tol=DEFAULT_GF_
         if d_g >= tol:
             all_converged = False
     return all_converged, worst, max_blocks
-
-
-def _gf_sample_mesh(alphas, delta, n_points=64):
-    r"""Frozen real-frequency mesh for the block-Lanczos Green's-function convergence test.
-
-    Spans the current Ritz range (the diagonal entries of the ``alphas`` blocks — Lanczos
-    resolves the spectral *edges* within a few blocks) padded by a margin, on the line
-    :math:`\omega + i\,\mathrm{sign}(\delta)\,\lvert\delta\rvert`.  The caller builds this
-    once and reuses it, so the convergence measure is evaluated at *fixed* frequencies and
-    actually decays as the spectrum fills in.
-    """
-    ws = np.concatenate([np.real(np.diagonal(np.asarray(a))) for a in alphas])
-    mesh, _, _ = _gf_mesh_from_range(float(np.min(ws)), float(np.max(ws)), delta, n_points)
-    return mesh
 
 
 def _gf_mesh_from_range(lo, hi, delta, n_points=64):

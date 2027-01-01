@@ -15,6 +15,11 @@ nothing is renumbered when ``K`` grows. ``rows="all"`` returns the ``K`` rows; `
 only the rows that are in ``P`` (the frozen recurrence's ``P H P``), translated through a per-epoch
 table of every rank's ``K -> P slot`` map.
 
+**Elements.** ``H`` has few different couplings (56 to 138,000 in the materials measured, for any number of
+determinants), so an element is its row (4 bytes, or 8 on huge bases) and the number of its value in a table of the
+different ones (:class:`~impurityModel.ed.SparseScatter.ValueTable`): 2 bytes, or 4 in the segments that have a number
+beyond 65,535. The diagonal is different for every determinant and has an array of its own.
+
 **Reading instead of sending** (``MATVEC_DIRECT_READS``, on by default; ``rows="P"`` only). ``P H P`` is Hermitian, so
 row ``j`` of the product is ``sum_i conj(H_ij) x_i`` over the stored column ``j``: a rank computes its own rows from
 its own columns, given ``x``. The ranks of a node hold one copy of ``x`` together
@@ -40,37 +45,45 @@ matching epochs.
 ``comm`` is ``None`` (or of size 1) for a matrix on one rank.
 """
 
+import copy
+
 import numpy as np
 import scipy.sparse as sps
 from mpi4py import MPI
 
-from impurityModel.ed import config
+from impurityModel.ed import config, memory_estimate
 from impurityModel.ed.ManyBodyUtils import (
     KeyIndex,
     ManyBodyState,
-    SlaterDeterminant,
     SplitPlan,
-    applyOp,
-    pack_determinants_ordered_cy,
+    packed_owners,
 )
 from impurityModel.ed.mpi_comm import MatvecExchangePlan, agreed_block_width, routed_index_lookup
 from impurityModel.ed.node_shared import NodeSharedVector
+from impurityModel.ed.packed_keys import PackedKeys
 from impurityModel.ed.solver_trace import note as _trace_note
-from impurityModel.ed.SparseScatter import gather_discovered, scatter_discovered, split_discovered
+from impurityModel.ed.SparseScatter import (
+    MOST_SHORT_NUMBERS,
+    ValueTable,
+    gather_discovered,
+    place_columns,
+    scatter_discovered,
+    split_discovered,
+)
 from impurityModel.ed.split_product import Buffers, split_product
 from impurityModel.ed.stage_timer import stage
 from impurityModel.ed.work_queue import queue_progress
 
-#: Matrix elements per collective key lookup in :meth:`DistributedSparseMatrix.grow` (30-50 MiB of transient).
-_GROW_BATCH = 1 << 19
+#: Matrix elements per collective key lookup in :meth:`DistributedSparseMatrix.grow`.
+_GROW_BATCH = memory_estimate.MATRIX_BATCH_ELEMENTS
+
+#: Determinants whose diagonal elements :meth:`DistributedSparseMatrix.k_diagonal` works out at once.
+_DIAGONAL_BATCH = 1 << 16
 
 #: Determinants in the first plan a matrix builds columns from, which shows how many elements a column has.
 _FIRST_PLAN = 256
 
 _SLOT_MASK = (1 << 32) - 1
-
-#: What a stored matrix element takes: its row (int32) and its value.
-_ELEMENT_BYTES = 4 + 16
 
 #: How far the stored ``P H P`` may be from Hermitian, relative to the size of the products it is tested with, for a
 #: product that reads (:meth:`DistributedSparseMatrix._stored_hermitian`). Rounding leaves about 1e-16.
@@ -90,13 +103,11 @@ def _no_columns(packed):
     return np.zeros(1, dtype=np.int64), packed, np.zeros(0, dtype=complex)
 
 
-def _is_identity(goff, ptab):
-    """Whether ``ptab`` maps every K row to the P slot of the same number (nothing outside P, nothing dead):
-    the translation is then skipped, which saves one random read per stored entry."""
-    if not len(ptab):
-        return True
-    starts = np.repeat(goff, np.diff(np.append(goff, len(ptab))))
-    return bool(np.array_equal(ptab, np.arange(len(ptab), dtype=np.int64) - starts))
+def _in_batches(indptr):
+    """``(e0, e1, columns)``: the entries of a segment about :data:`_GROW_BATCH` at a time, and the column of each."""
+    for e0 in range(0, int(indptr[-1]), _GROW_BATCH):
+        e1 = min(e0 + _GROW_BATCH, int(indptr[-1]))
+        yield e0, e1, np.searchsorted(indptr, np.arange(e0, e1, dtype=np.int64), side="right") - 1
 
 
 class _Layout:
@@ -161,12 +172,24 @@ class DistributedSparseMatrix:
         up to this many columns. For a caller that needs only ``rows="all"`` products while the basis grows, and whose
         memory guard adds :attr:`pending_bytes` to what it measures: the columns are built when something else asks
         for them.
+    window : OccupationWindow or None
+        Which determinants ``hop`` may reach (``None``: all). It is asked for so that nobody forgets it.
     """
 
     def __init__(
-        self, hop=None, chunks_per_state=0, comm=None, batch=_GROW_BATCH, keep_frontier=True, keep=None, plan_width=0
+        self,
+        hop=None,
+        chunks_per_state=0,
+        comm=None,
+        batch=_GROW_BATCH,
+        keep_frontier=True,
+        keep=None,
+        plan_width=0,
+        *,
+        window,
     ):
         self.hop = hop
+        self.window = window
         self._keyless = False
         self._shape = None
         self.cps = int(chunks_per_state)
@@ -176,16 +199,19 @@ class DistributedSparseMatrix:
         self._batch = int(batch)
         self.keep_frontier = bool(keep_frontier)
         self._keep = keep
-        # Entries store their row as int32 ``owner << slot_bits | slot`` while every slot fits (20 B per
-        # element, as the old matrix), else as int64 ``owner << 32 | slot``; a segment's dtype says which.
+        # Entries store their row as int32 ``owner << slot_bits | slot`` while every slot fits, else as
+        # int64 ``owner << 32 | slot``; a segment's dtype says which.
         self._slot_bits = 31 - (self.size - 1).bit_length()
         # K: a determinant's slot is its number in the index, and keeps it.
         self._index = KeyIndex(self.cps) if self.cps else None
         self._sorted = None  # what sorted_k returned
         self._k_pslot = np.zeros(0, dtype=np.int64)  # K slot -> P slot, -1 outside P
         self._k_diag = np.zeros(0, dtype=complex)  # <D|H|D> of the K slots computed so far (see k_diagonal)
-        # P columns: segments (col_begin, indptr, packed rows, data), one per grow batch.
+        # P columns without their diagonal: segments (col_begin, indptr, packed rows, value numbers), one per batch.
         self._segments = []
+        self._diag = np.zeros(0, dtype=complex)  # the diagonal element of every P slot's column, 0 where none is stored
+        self._table = ValueTable()
+        self._values = self._table.values()
         self._alive = np.zeros(16, dtype=np.int8)
         self._p_kslot = np.zeros(0, dtype=np.int64)  # P slot -> K slot of the column's own key
         self.epoch = 0
@@ -222,15 +248,18 @@ class DistributedSparseMatrix:
     @property
     def nnz(self):
         """Elements stored on this rank: none while :attr:`columns_pending`."""
-        return int(sum(len(packed) for _, _, packed, _ in self._segments))
+        return int(sum(len(packed) for _, _, packed, _ in self._segments) + np.count_nonzero(self._diag))
 
     @property
     def nbytes(self):
         """Bytes this rank holds. What the first reading product adds (at most 4 per stored element, and this rank's
         share of the node's copy of the input) counts once it exists."""
-        seg = sum(ip.nbytes + pk.nbytes + d.nbytes for _, ip, pk, d in self._segments)
+        seg = sum(ip.nbytes + pk.nbytes + numbers.nbytes for _, ip, pk, numbers in self._segments)
         return int(
             seg
+            + self._diag.nbytes
+            + self._table.nbytes
+            + self._values.nbytes
             + (self._index.nbytes if self._index is not None else 0)
             + (self._sorted[0].memory_bytes() + self._sorted[1].nbytes if self._sorted is not None else 0)
             + self._k_pslot.nbytes
@@ -250,7 +279,8 @@ class DistributedSparseMatrix:
         knows of, less the plan itself, which goes first. Rank-local."""
         if self._split is None or not self.columns_pending:
             return 0
-        return max(0, _ELEMENT_BYTES * self._split.plan.n_elements - self._split.nbytes - self._buffers.nbytes)
+        columns = memory_estimate.stored_columns_bytes(self.n_p_local, self._split.plan.n_elements)
+        return max(0, columns - self._split.nbytes - self._buffers.nbytes)
 
     def p_nnz(self):
         """Stored entries that are an operator element: live column, row in ``P`` (``nnz`` also counts the frontier
@@ -260,14 +290,26 @@ class DistributedSparseMatrix:
         if not use_ptab:
             return self.nnz
         alive = self.alive()
-        total = 0
-        for c0, indptr, packed, _data in self._segments:
-            if not len(packed):
-                continue
-            owners, slots = self._decode(packed)
-            col = np.repeat(np.arange(c0, c0 + len(indptr) - 1, dtype=np.int64), np.diff(indptr))
-            total += int(np.count_nonzero((ptab[goff[owners] + slots] >= 0) & alive[col]))
-        return total
+        return sum(
+            int(np.count_nonzero((ptab[goff[owners] + slots] >= 0) & alive[columns]))
+            for columns, owners, slots, _values in self._elements()
+        )
+
+    def _elements(self):
+        """``(columns, owners, slots, values)`` of the stored elements, dead columns included: a batch at a time, those
+        on the diagonal last."""
+        values = self._values_now()
+        for c0, indptr, packed, numbers in self._segments:
+            for e0, e1, columns in _in_batches(indptr):
+                yield c0 + columns, *self._decode(packed[e0:e1]), values[numbers[e0:e1]]
+        columns = np.flatnonzero(self._diag)
+        yield columns, np.full(len(columns), self.rank), self._p_kslot[columns], self._diag[columns]
+
+    def _values_now(self):
+        """The value behind every number."""
+        if len(self._values) != len(self._table):
+            self._values = self._table.values()
+        return self._values
 
     @property
     def dtype(self):
@@ -306,9 +348,15 @@ class DistributedSparseMatrix:
     def key_slots(self, keys):
         """K slot of each local ``key`` (this rank owns them all), ``-1`` for one not in K. Not collective."""
         self._need_keys("key_slots")
-        keys = list(keys)
-        packed = pack_determinants_ordered_cy(keys, np.arange(len(keys), dtype=np.int64), self.cps)
-        return self._index.find(packed)
+        return self._index.find(PackedKeys.of(keys, self.cps).flat)
+
+    def p_slots(self, keys):
+        """P slot of each local ``key``, ``-1`` for one not in P. Not collective."""
+        kslots = self.key_slots(keys)
+        found = kslots >= 0
+        out = np.full(len(kslots), -1, dtype=np.int64)
+        out[found] = self._k_pslot[kslots[found]]
+        return out
 
     def slots_of(self, state):
         """K slot of each determinant of the :class:`ManyBodyState` ``state``, ``-1`` for one not in K. Rank-local."""
@@ -320,10 +368,9 @@ class DistributedSparseMatrix:
         return self._index.take(np.ascontiguousarray(kslots, dtype=np.int64))
 
     def keys_of(self, kslots):
-        """The determinants at K slots ``kslots``."""
+        """The determinants at K slots ``kslots`` (:class:`~impurityModel.ed.packed_keys.PackedKeys`)."""
         self._need_keys("keys_of")
-        packed = self._packed_keys(kslots).reshape(-1, max(self.cps, 1))
-        return [SlaterDeterminant(tuple(words)) for words in packed.tolist()]
+        return PackedKeys(self._packed_keys(kslots).reshape(-1, max(self.cps, 1)))
 
     def sorted_k(self):
         """``(keys, slots)``: the determinants of ``K`` in key order, as a :class:`ManyBodyState` without columns, and
@@ -364,13 +411,13 @@ class DistributedSparseMatrix:
     def _new_kslots(self, keys):
         """The K slots of the determinants of ``keys`` that are not in ``P``, in ascending key order. One that is new
         to ``K`` is registered there."""
-        keys = list(keys)
-        for key in keys:
-            if self.size > 1 and key.routing_hash() % self.size != self.rank:
-                raise ValueError("this takes determinants the rank owns")
-        if not keys:
+        flat = PackedKeys.of(keys, self.cps).flat
+        if self.size > 1 and np.any(packed_owners(flat, self.cps, self.size) != self.rank):
+            raise ValueError("this takes determinants the rank owns")
+        if not len(flat):
             return np.zeros(0, dtype=np.int64)
-        kslots = self._slots_of_packed(ManyBodyState.from_keys(keys).packed_keys(self.cps))
+        in_order, _rows = ManyBodyState.from_packed_keys(flat, self.cps)
+        kslots = self._slots_of_packed(in_order.packed_keys(self.cps))
         return kslots[self._k_pslot[kslots] < 0]
 
     def _images(self, kslots):
@@ -390,9 +437,7 @@ class DistributedSparseMatrix:
                 some = self.keys_of(kslots[i : i + _QUEUE_POKE_KETS])  # objects for these only
             key = some[i % _QUEUE_POKE_KETS]
             unit[key] = 1.0
-            image = (
-                applyOp(self.hop, unit, cutoff=0) if self._keep is None else self.hop.apply_block(unit, 0.0, self._keep)
-            )
+            image = self.hop.apply_block(unit, 0.0, self._keep, self.window)
             unit.erase(key)
             sizes.append(len(image))
             if len(image):
@@ -417,7 +462,7 @@ class DistributedSparseMatrix:
         n = min(len(kslots), self._images_per_plan)
         queue_progress()  # see _QUEUE_POKE_KETS
         try:
-            plan = SplitPlan(self.hop, self._packed_keys(kslots[:n]), self.cps, self.size, self._keep)
+            plan = SplitPlan(self.hop, self._packed_keys(kslots[:n]), self.cps, self.size, self._keep, self.window)
         except ValueError as refusal:
             _trace_note("split_plan_refused", why=str(refusal))
             return None
@@ -478,8 +523,7 @@ class DistributedSparseMatrix:
 
     def admit_keys(self, keys):
         """Admit ``keys`` to ``P`` **without** applying the operator: the columns are empty until
-        :meth:`build_columns`. The matrix-free modes use the matrix as their slot manager (P slots, the key
-        store, the live mask) and build it once at the freeze. Returns the new P slots. Not collective in
+        :meth:`build_columns`. Returns the new P slots. Not collective in
         itself, but advances the epoch: every rank calls it, each with its own keys."""
         self._need_keys("admit_keys")
         kslots = self._new_kslots(keys)
@@ -496,7 +540,8 @@ class DistributedSparseMatrix:
         if not self.alive().all():
             raise ValueError("sort_p_slots needs every P slot live (compact_p_slots first)")
         _keys, order = self._in_key_order(self._p_kslot)
-        if self.nnz:
+        self._diag = self._diag[order]
+        if self._segments:
             self._permute_columns(order)
         self._p_kslot = self._p_kslot[order]
         self._k_pslot[self._p_kslot] = np.arange(len(order), dtype=np.int64)
@@ -505,26 +550,27 @@ class DistributedSparseMatrix:
 
     def _permute_columns(self, order):
         """Reorder the built columns so that new column ``i`` is old column ``order[i]``, as one segment. Peak: the
-        stored columns twice plus an index array (``O(nnz)``), so a matrix that is kept across growth steps pays
-        it once per step, as the old matrix's renumbering did."""
+        stored columns twice."""
         n = self.n_p_local
-        wide = any(packed.dtype != np.int32 for _, _, packed, _ in self._segments)
-        # An int32 segment packs ``owner << slot_bits | slot``; merged with a wide one it must be re-encoded as
-        # ``owner << 32 | slot``, or its rows decode as owner 0 with a huge slot.
         counts = np.zeros(n, dtype=np.int64)
-        for c0, indptr, _packed, _data in self._segments:
+        for c0, indptr, _packed, _numbers in self._segments:
             counts[c0 : c0 + len(indptr) - 1] = np.diff(indptr)
-        old_ptr = np.zeros(n + 1, dtype=np.int64)
-        np.cumsum(counts, out=old_ptr[1:])
-        packed_all = np.concatenate([self._as_width(packed, wide) for _, _, packed, _ in self._segments])
-        data_all = np.concatenate([data for _, _, _, data in self._segments])
-        self._segments = []
-        self._segment_owner_cache = {}  # the old arrays must be freeable here
-        new_counts = counts[order]
         new_ptr = np.zeros(n + 1, dtype=np.int64)
-        np.cumsum(new_counts, out=new_ptr[1:])
-        gather = np.repeat(old_ptr[order] - new_ptr[:-1], new_counts) + np.arange(new_ptr[-1], dtype=np.int64)
-        self._segments = [(0, new_ptr, packed_all[gather], data_all[gather])]
+        np.cumsum(counts[order], out=new_ptr[1:])
+        first = np.empty(n, dtype=np.int64)  # where the entries of each old column go
+        first[order] = new_ptr[:-1]
+        # A narrow segment merged with a wide one is widened: rows of the two do not even decode alike.
+        wide = any(packed.dtype != np.int32 for _, _, packed, _ in self._segments)
+        number = np.result_type(*(numbers.dtype for _, _, _, numbers in self._segments))
+        rows = np.empty(new_ptr[-1], dtype=np.int64 if wide else np.int32)
+        numbers = np.empty(new_ptr[-1], dtype=number)
+        self._segment_owner_cache = {}
+        segments, self._segments = self._segments, []
+        for c0, indptr, packed, old in segments:
+            place_columns(
+                indptr, self._as_width(packed, wide), old.astype(number, copy=False), first[c0:], rows, numbers
+            )
+        self._segments = [(0, new_ptr, rows, numbers)]
 
     def set_p_keys(self, keys):
         """Make ``P`` exactly ``keys`` (the determinants this rank owns): drop the columns of the keys that left,
@@ -533,12 +579,9 @@ class DistributedSparseMatrix:
         column built earlier keeps the rows of keys admitted later. **Collective**: every rank calls it, each with
         its own keys. Returns ``(added, dropped)`` counts on this rank."""
         self._need_keys("set_p_keys")
-        keys = list(keys)
-        kslots = self.key_slots(keys)
-        pslots = np.full(len(keys), -1, dtype=np.int64)
-        known = kslots >= 0
-        pslots[known] = self._k_pslot[kslots[known]]
-        new = [key for key, pslot in zip(keys, pslots) if pslot < 0]
+        keys = PackedKeys.of(keys, self.cps)
+        pslots = self.p_slots(keys)
+        new = keys.take(pslots < 0)
         keep = np.zeros(self.n_p_local, dtype=bool)
         keep[pslots[pslots >= 0]] = True
         gone = np.flatnonzero(self.alive() & ~keep)
@@ -576,11 +619,75 @@ class DistributedSparseMatrix:
         self._segment_owner_cache = {}
         col_begin = 0
         with stage("build_columns"):
-            for kslots, indptr, packed, data in self._batches(self._p_kslot):
-                if len(kslots):
-                    self._segments.append((col_begin, indptr, self._compact(packed), data))
-                    col_begin += len(kslots)
+            for batch in self._batches(self._p_kslot):
+                self._store(col_begin, *batch)
+                col_begin += len(batch[0])
         self._new_epoch()
+
+    def _store(self, col_begin, kslots, indptr, packed, elements):
+        """Store the columns from P slot ``col_begin`` on, whose determinants are at ``kslots``."""
+        if not len(kslots):
+            return
+        own = (np.int64(self.rank) << 32) | kslots
+        indptr, packed, numbers, diagonal = self._table.split_off(indptr, packed, elements, own)
+        self._diag[col_begin : col_begin + len(kslots)] = diagonal
+        # Copies either way: what split_off returns are views of arrays with room for more.
+        numbers = numbers.astype(np.uint16 if numbers.max(initial=0) < MOST_SHORT_NUMBERS else np.uint32)
+        self._segments.append((col_begin, indptr, self._compact(packed), numbers))
+
+    def plus(self, rows, block):
+        """This matrix plus a small one: ``block[i, j]`` is added to the element in the row and the column of the
+        determinants ``rows[i]`` and ``rows[j]`` of ``P``, which are numbered over all ranks.
+
+        The result is for products only. It shares what it can with this matrix, stored columns without an added element
+        among it, so it has to be done with before this matrix changes. **Collective**, with the same arguments on every
+        rank."""
+        self.store_columns()
+        rows, block = np.asarray(rows, dtype=np.int64), np.asarray(block, dtype=complex)
+        first, n = self.col_offset, self.n_p_local
+        mine = np.flatnonzero((rows >= first) & (rows < first + n))
+        mine = mine[np.argsort(rows[mine])]
+        own = (np.int64(self.rank) << 32) | self._p_kslot
+        packed = np.full(len(rows), -1, dtype=np.int64)
+        packed[mine] = own[rows[mine] - first]
+        if self.comm is not None:
+            self.comm.Allreduce(MPI.IN_PLACE, packed, op=MPI.MAX)
+        column, row = np.nonzero(block[:, mine].T)
+        indptr = np.zeros(n + 1, dtype=np.int64)
+        indptr[1 + rows[mine] - first] = np.bincount(column, minlength=len(mine))
+        out = copy.copy(self)
+        out._keyless = True
+        out._table = self._table.copy()
+        added = out._table.split_off(np.cumsum(indptr), packed[row], block[row, mine[column]], own)
+        out._diag = self._diag + added[3]
+        out._segments = [out._with_added(segment, *added[:3]) for segment in self._segments]
+        out._segment_owner_cache = dict(self._segment_owner_cache)
+        out._buffers = Buffers()
+        out._new_epoch()
+        return out
+
+    def _with_added(self, segment, indptr, packed, numbers):
+        """``segment`` with the entries of ``(indptr, packed, numbers)``, which describe all columns, behind its own."""
+        c0, own_ptr, own_packed, own_numbers = segment
+        n = len(own_ptr) - 1
+        entries = slice(indptr[c0], indptr[c0 + n])
+        if entries.start == entries.stop:
+            return segment
+        indptr = indptr[c0 : c0 + n + 1] - entries.start
+        packed, numbers = self._compact(packed[entries]), numbers[entries]
+        wide = np.int64 in (packed.dtype, own_packed.dtype)
+        number = np.uint16 if own_numbers.dtype == np.uint16 and numbers.max() < MOST_SHORT_NUMBERS else np.uint32
+        both = own_ptr + indptr
+        out_packed = np.empty(both[n], dtype=np.int64 if wide else np.int32)
+        out_numbers = np.empty(both[n], dtype=number)
+        for ptr, entry, value, begin in (
+            (own_ptr, own_packed, own_numbers, both[:n]),
+            (indptr, packed, numbers, both[:n] + np.diff(own_ptr)),
+        ):
+            place_columns(
+                ptr, self._as_width(entry, wide), value.astype(number, copy=False), begin, out_packed, out_numbers
+            )
+        return c0, both, out_packed, out_numbers
 
     def _compact(self, packed):
         """``packed`` (int64 ``owner << 32 | slot``) as int32 ``owner << slot_bits | slot`` when every slot fits."""
@@ -589,7 +696,7 @@ class DistributedSparseMatrix:
             return packed.astype(np.int32)
         if self._slot_bits >= 1 and int((packed & _SLOT_MASK).max()) < (1 << self._slot_bits):
             return ((packed >> 32 << self._slot_bits) | (packed & _SLOT_MASK)).astype(np.int32)
-        return packed
+        return packed.copy()
 
     def _as_width(self, packed, wide):
         """``packed`` re-encoded in the wide layout (``owner << 32 | slot``, int64) when ``wide``, else unchanged."""
@@ -605,10 +712,11 @@ class DistributedSparseMatrix:
             return wide >> self._slot_bits, wide & ((1 << self._slot_bits) - 1)
         return packed >> 32, packed & _SLOT_MASK
 
-    def _append_columns(self, kslots, indptr, packed, data):
-        if len(kslots):
-            self._segments.append((self.n_p_local, indptr, self._compact(packed), data))
-        return self._append_slots(kslots)
+    def _append_columns(self, kslots, indptr, packed, elements):
+        col_begin = self.n_p_local
+        pslots = self._append_slots(kslots)
+        self._store(col_begin, kslots, indptr, packed, elements)
+        return pslots
 
     def _append_slots(self, kslots):
         """Give the determinants at ``kslots`` the next P slots, which are returned."""
@@ -622,6 +730,7 @@ class DistributedSparseMatrix:
             self._alive = grown
         self._alive[col_begin : col_begin + n] = 1
         self._p_kslot = np.concatenate((self._p_kslot, kslots))
+        self._diag = np.concatenate((self._diag, np.zeros(n, dtype=complex)))
         pslots = col_begin + np.arange(n, dtype=np.int64)
         self._k_pslot[kslots] = pslots
         return pslots.tolist()
@@ -646,7 +755,7 @@ class DistributedSparseMatrix:
         keep = np.flatnonzero(alive)
         segments = []
         col_begin = 0
-        for c0, indptr, packed, data in self._segments:
+        for c0, indptr, packed, numbers in self._segments:
             n = len(indptr) - 1
             seg_alive = alive[c0 : c0 + n]
             n_keep = int(seg_alive.sum())
@@ -654,17 +763,18 @@ class DistributedSparseMatrix:
                 continue
             counts = np.diff(indptr)
             if n_keep == n:
-                new = (col_begin, indptr, packed, data)
+                new = (col_begin, indptr, packed, numbers)
             else:
                 entry = np.repeat(seg_alive, counts)
                 new_ptr = np.zeros(n_keep + 1, dtype=np.int64)
                 np.cumsum(counts[seg_alive], out=new_ptr[1:])
-                new = (col_begin, new_ptr, packed[entry], data[entry])
+                new = (col_begin, new_ptr, packed[entry], numbers[entry])
             segments.append(new)
             col_begin += n_keep
         self._segments = segments
         self._segment_owner_cache = {}
         self._p_kslot = self._p_kslot[keep]
+        self._diag = self._diag[keep]
         self._k_pslot[:] = -1
         self._k_pslot[self._p_kslot] = np.arange(len(keep), dtype=np.int64)
         self._alive = np.ones(max(16, len(keep)), dtype=np.int8)
@@ -715,25 +825,27 @@ class DistributedSparseMatrix:
         _rc, _cc, goff, ptab, use_ptab = self._gather_tables("P")
         self._inside = None
         if use_ptab:
-            # One segment at a time, its entries in chunks: the transient is a chunk's decode, not the matrix twice.
-            chunk = _GROW_BATCH
-            for i, (c0, indptr, packed, data) in enumerate(self._segments):
+            # One segment at a time, its entries in batches: the transient is a batch's decode, not the matrix twice.
+            for i, (c0, indptr, packed, numbers) in enumerate(self._segments):
                 n = len(indptr) - 1
                 if not len(packed):
                     continue
-                kept_packed, kept_data, counts = [], [], np.zeros(n, dtype=np.int64)
-                for e0 in range(0, len(packed), chunk):
-                    e1 = min(e0 + chunk, len(packed))
+                kept_packed, kept_numbers, counts = [], [], np.zeros(n, dtype=np.int64)
+                for e0, e1, col in _in_batches(indptr):
                     owner, slot = self._decode(packed[e0:e1])
                     new = ptab[goff[owner] + slot]
                     keep = new >= 0
-                    col = np.searchsorted(indptr, np.arange(e0, e1, dtype=np.int64), side="right") - 1
                     counts += np.bincount(col[keep], minlength=n)
                     kept_packed.append((owner[keep] << 32) | new[keep])
-                    kept_data.append(data[e0:e1][keep])
+                    kept_numbers.append(numbers[e0:e1][keep])
                 new_ptr = np.zeros(n + 1, dtype=np.int64)
                 np.cumsum(counts, out=new_ptr[1:])
-                self._segments[i] = (c0, new_ptr, self._compact(np.concatenate(kept_packed)), np.concatenate(kept_data))
+                self._segments[i] = (
+                    c0,
+                    new_ptr,
+                    self._compact(np.concatenate(kept_packed)),
+                    np.concatenate(kept_numbers),
+                )
 
     # -- the exchange layout ------------------------------------------------------------------------
 
@@ -797,25 +909,23 @@ class DistributedSparseMatrix:
             # Depends on the K -> P table, which changes with the epoch: nothing to reuse (and no replaced
             # segment's cache entry is kept alive through a frozen phase).
             self._segment_owner_cache = {}
-            for _, _, packed, _ in self._segments:
-                if not len(packed):
-                    continue
-                owners, slots = self._decode(packed)
-                owners = owners[ptab[goff[owners] + slots] >= 0]
-                present[np.unique(owners)] = True
+            for _, indptr, packed, _ in self._segments:
+                for e0, e1, _columns in _in_batches(indptr):
+                    owners, slots = self._decode(packed[e0:e1])
+                    present[owners[ptab[goff[owners] + slots] >= 0]] = True
             return present
         # Every K row counts: a segment's owners never change once it is built, so each is decoded once and every
         # later epoch (one per ``grow``) only decodes the segments added since (measured: 35 of 75 s of NiO unit 3's
         # growth when this was recomputed over the whole matrix each epoch).
         cache = {}
-        for _, _, packed, _ in self._segments:
+        for _, indptr, packed, _ in self._segments:
             if not len(packed):
                 continue
             hit = self._segment_owner_cache.get(id(packed))
             if hit is None or hit[0] is not packed:
-                owners, _slots = self._decode(packed)
                 flags = np.zeros(self.size, dtype=bool)
-                flags[np.unique(owners)] = True
+                for e0, e1, _columns in _in_batches(indptr):
+                    flags[self._decode(packed[e0:e1])[0]] = True
                 hit = (packed, flags)
             cache[id(packed)] = hit
             present |= hit[1]
@@ -843,7 +953,6 @@ class DistributedSparseMatrix:
             plan = MatvecExchangePlan(
                 self.comm,
                 col_counts,
-                None,
                 flags,
                 int(width),
                 config.GS_MATVEC_EXCHANGE_BYTES.get(),
@@ -920,14 +1029,12 @@ class DistributedSparseMatrix:
         with stage("matvec_P" if rows == "P" else "matvec_all"):
             return self._matvec(X, rows, plan, out, squared)
 
-    def _scatter_segments(self, squared):
+    def _values_of(self, squared):
+        """``(values, diagonal)`` of the matrix, or of the one with every element's squared size."""
+        values = self._values_now()
         if not squared:
-            return self._segments
-        # One segment's squared copy alive at a time: the matrix is never duplicated.
-        return (
-            (c0, indptr, packed, (data.real**2 + data.imag**2).astype(complex))
-            for c0, indptr, packed, data in self._segments
-        )
+            return values, self._diag
+        return tuple((v.real**2 + v.imag**2).astype(complex) for v in (values, self._diag))
 
     def _matvec(self, X, rows, plan, out, squared=False):
         """``Y = M X`` for a block ``X`` on the P slots, shape ``(n_p_local, p)``. Returns this rank's
@@ -958,10 +1065,15 @@ class DistributedSparseMatrix:
         if plan.reads:
             return self._read_product(X, plan, out, squared)
         alive = self._alive[: self.n_p_local]
+        values, diagonal = self._values_of(squared)
+        own = self._p_kslot if rows == "all" else np.arange(self.n_p_local, dtype=np.int64)
         if plan.plan is None:
             out[...] = 0.0
             scatter_discovered(
-                self._scatter_segments(squared),
+                self._segments,
+                values,
+                diagonal,
+                own,
                 alive,
                 X,
                 0,
@@ -985,7 +1097,10 @@ class DistributedSparseMatrix:
             self_view[...] = 0.0
             with stage("scatter_P" if rows == "P" else "scatter_all"):
                 scatter_discovered(
-                    self._scatter_segments(squared),
+                    self._segments,
+                    values,
+                    diagonal,
+                    own,
                     alive,
                     X,
                     c0,
@@ -1022,6 +1137,7 @@ class DistributedSparseMatrix:
                     width,
                     lambda rows: self._slots_of_packed(rows, append=self.columns_pending).astype(np.int32),
                     self._buffers,
+                    self.window,
                 )
             if self._split is not None and self._agreed_any(self._split.left_out):
                 _trace_note("split_plan_refused", why=f"{self._split.left_out} rows outside K")
@@ -1039,10 +1155,22 @@ class DistributedSparseMatrix:
         if sum(len(indptr) - 1 for _, indptr, _, _ in self._segments) < self.n_p_local:
             out[...] = 0.0  # the kernel writes the rows of stored columns only
 
+        values, diagonal = self._values_of(squared)
+
         def gather(x, start, c0):
             with stage("gather_P"):
                 gather_discovered(
-                    self._scatter_segments(squared), plan.inside, alive, x, start, out, c0, self._slot_bits
+                    self._segments,
+                    values,
+                    diagonal,
+                    plan.inside,
+                    alive,
+                    x,
+                    start,
+                    int(start[self.rank]),
+                    out,
+                    c0,
+                    self._slot_bits,
                 )
 
         if plan.vector is None:
@@ -1084,15 +1212,7 @@ class DistributedSparseMatrix:
         """The stored diagonal entry of every P column, ``(n_p_local,)`` complex (0 for a dead or empty column):
         the entry whose row is the column's own determinant. Rank-local."""
         self._need_columns("diagonal")
-        diag = np.zeros(self.n_p_local, dtype=complex)
-        for c0, indptr, packed, data in self._segments:
-            n = len(indptr) - 1
-            col = c0 + np.repeat(np.arange(n, dtype=np.int64), np.diff(indptr))
-            owner, slot = self._decode(packed)
-            on = (owner == self.rank) & (slot == self._p_kslot[col])
-            np.add.at(diag, col[on], data[on])
-        diag[~self.alive()] = 0.0
-        return diag
+        return np.where(self.alive(), self._diag, 0.0)
 
     def k_diagonal(self):
         """``<D|H|D>`` of every determinant of ``K``, ``(n_k_local,)`` complex in K-slot order, from the operator
@@ -1105,10 +1225,12 @@ class DistributedSparseMatrix:
             # last call are computed (the growth rule asks at every scored decision; all of K each time was a quarter
             # of the growth's wall time on SMO).
             m = len(self._k_diag)
-            new, order = self._in_key_order(np.arange(m, n))
             diag = np.empty(n, dtype=complex)
             diag[:m] = self._k_diag
-            diag[m + order] = self.hop.diagonal(new)
+            for begin in range(m, n, _DIAGONAL_BATCH):  # a determinant takes several times its element on the way
+                slots = np.arange(begin, min(begin + _DIAGONAL_BATCH, n))
+                new, order = self._in_key_order(slots)
+                diag[slots[order]] = self.hop.diagonal(new, self.window)
             diag.flags.writeable = False
             self._k_diag = diag
         return self._k_diag
@@ -1133,7 +1255,7 @@ class DistributedSparseMatrix:
         csc = sps.csc_array(mat)
         csc.sort_indices()
         n_rows, n_cols = csc.shape
-        self = cls(None, 0, comm)
+        self = cls(None, 0, comm, window=None)
         if self.comm is None:
             counts = np.array([n_cols], dtype=np.int64)
         else:
@@ -1152,15 +1274,10 @@ class DistributedSparseMatrix:
         self._k_pslot = np.arange(n_cols, dtype=np.int64)
         self._p_kslot = np.arange(n_cols, dtype=np.int64)
         self._alive = np.ones(max(16, n_cols), dtype=np.int8)
-        if n_cols:
-            self._segments = [
-                (
-                    0,
-                    np.ascontiguousarray(csc.indptr, dtype=np.int64),
-                    self._compact(packed),
-                    np.array(csc.data, dtype=complex),
-                )
-            ]
+        self._diag = np.zeros(n_cols, dtype=complex)
+        self._store(
+            0, self._p_kslot, np.asarray(csc.indptr, dtype=np.int64), packed, np.asarray(csc.data, dtype=complex)
+        )
         self.keep_frontier = False
         return self
 
@@ -1195,18 +1312,12 @@ class DistributedSparseMatrix:
         n_rows = int(roff[-1])
         alive = self.alive()
         cols, rws, vals = [], [], []
-        for c0, indptr, packed, data in self._segments:
-            n = len(indptr) - 1
-            col = np.repeat(np.arange(c0, c0 + n, dtype=np.int64), np.diff(indptr))
-            owner, slot = self._decode(packed)
-            if use_ptab:
-                slot = ptab[goff[owner] + slot]
-            ok = alive[col] & (slot >= 0)
+        for col, owner, slot, values in self._elements():
+            row = ptab[goff[owner] + slot] if use_ptab else slot
+            ok = alive[col] & (row >= 0)
             cols.append(col[ok])
-            rws.append(roff[owner[ok]] + slot[ok])
-            vals.append(data[ok])
-        if not cols:
-            return sps.csc_array((n_rows, self.n_p_local), dtype=complex)
+            rws.append(roff[owner[ok]] + row[ok])
+            vals.append(values[ok])
         out = sps.coo_array(
             (np.concatenate(vals), (np.concatenate(rws), np.concatenate(cols))), shape=(n_rows, self.n_p_local)
         ).tocsc()

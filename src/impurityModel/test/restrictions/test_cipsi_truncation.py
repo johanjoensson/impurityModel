@@ -9,16 +9,15 @@ from mpi4py import MPI
 from impurityModel.ed.block_structure import BlockStructure
 from impurityModel.ed.cipsi_solver import CIPSISolver
 from impurityModel.ed.eigensolvers import Within
-from impurityModel.ed.gs_calc import calc_gs
 from impurityModel.ed.manybody_basis import (
     Basis,
-    collective_amplitude_cutoff,
     collective_first_keys,
     collective_mass_cutoff,
     collective_top_k_bounds,
 )
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant
 from impurityModel.ed.ManyBodyUtils import applyOp as applyOp_test
+from impurityModel.test.support.ground_state import calc_gs
 
 IMPURITY_ORBITALS = {0: [[0, 1]]}
 BATH_STATES = ({0: [[2, 3]]}, {0: [[4, 5]]})
@@ -54,7 +53,7 @@ def _redistribute_single_as_width1(basis, psi):
 
 
 def _make_basis(comm, truncation_threshold=np.inf):
-    return Basis(
+    return Basis.from_occupation(
         IMPURITY_ORBITALS,
         BATH_STATES,
         nominal_impurity_occ={0: 2},
@@ -74,25 +73,30 @@ def _all_retained(basis):
 
 
 # ---------------------------------------------------------------------------
-# collective_amplitude_cutoff
+# collective_top_k_bounds: the cutoff that leaves out a group of near-ties
 # ---------------------------------------------------------------------------
+
+
+def _cutoff(scores, k, comm):
+    """The cutoff above which at most ``k`` scores lie: no member of a near-tie group that does not fit whole."""
+    return collective_top_k_bounds(scores, k, comm)[0]
 
 
 def test_collective_cutoff_serial_top_k():
     scores = np.array([0.1, 0.7, 0.3, 0.9, 0.5])
-    cutoff = collective_amplitude_cutoff(scores, 2, None)
+    cutoff = _cutoff(scores, 2, None)
     assert np.count_nonzero(scores > cutoff) == 2
     assert set(scores[scores > cutoff]) == {0.9, 0.7}
 
 
 def test_collective_cutoff_underfull_keeps_all_nonzero():
     scores = np.array([0.4, 0.2, 0.0])
-    cutoff = collective_amplitude_cutoff(scores, 10, None)
+    cutoff = _cutoff(scores, 10, None)
     assert np.count_nonzero(scores > cutoff) == 2  # exact zeros are never "above"
 
 
 def test_collective_cutoff_empty_scores():
-    assert collective_amplitude_cutoff(np.array([]), 3, None) == 0.0
+    assert _cutoff(np.array([]), 3, None) == 0.0
 
 
 @pytest.mark.mpi
@@ -102,7 +106,7 @@ def test_collective_cutoff_mpi_agrees_and_caps():
     # request stays well-defined even at -n 1); interleaved so the top 3 span >= 2 ranks
     # when size > 1. Values are 1 .. 3*size with no duplicates across ranks.
     scores = np.array([float(comm.rank + 1 + comm.size * i) for i in range(3)])
-    cutoff = collective_amplitude_cutoff(scores, 3, comm)
+    cutoff = _cutoff(scores, 3, comm)
     assert all(c == cutoff for c in comm.allgather(cutoff))
     n_above = comm.allreduce(int(np.count_nonzero(scores > cutoff)), op=MPI.SUM)
     assert n_above == 3
@@ -121,7 +125,7 @@ def test_collective_cutoff_rounding_noise_does_not_pick_members_of_a_near_tie():
     chosen = []
     for _ in range(3):
         noisy = base * (1.0 + rng.integers(-4, 5, size=base.size) * np.finfo(float).eps)
-        cutoff = collective_amplitude_cutoff(noisy, 2, None)
+        cutoff = _cutoff(noisy, 2, None)
         admitted = np.flatnonzero(noisy > cutoff)
         assert len(admitted) <= 2
         chosen.append(tuple(admitted))
@@ -132,7 +136,7 @@ def test_collective_cutoff_rounding_noise_does_not_pick_members_of_a_near_tie():
 def test_collective_cutoff_separates_scores_a_bin_apart():
     """The tie bins are far narrower than any real importance difference: 1e-8 apart is not a tie."""
     scores = np.array([1.0, 1.0 - 1e-8, 0.5])
-    cutoff = collective_amplitude_cutoff(scores, 1, None)
+    cutoff = _cutoff(scores, 1, None)
     assert np.flatnonzero(scores > cutoff).tolist() == [0]
 
 
@@ -143,7 +147,7 @@ def test_collective_cutoff_same_set_whatever_the_rank_split():
     base = np.array([0.9, 0.5, 0.5 * (1 + 2 * np.finfo(float).eps), 0.5 * (1 - np.finfo(float).eps), 0.3])
     # Every rank holds a strided share; rank 0 holds the whole list on a one-rank run.
     mine = base[comm.rank :: comm.size]
-    cutoff = collective_amplitude_cutoff(mine, 2, comm)
+    cutoff = _cutoff(mine, 2, comm)
     admitted = sorted(x for part in comm.allgather(mine[mine > cutoff].tolist()) for x in part)
     assert admitted == [0.9]
 
@@ -218,6 +222,25 @@ def test_mass_cutoff_empty_scores():
 
 
 @pytest.mark.mpi
+@pytest.mark.parametrize("noise", [1e-13, 1e-9, 1e-5])
+def test_mass_cutoff_keeps_equal_scores_together(noise):
+    """Determinants that a symmetry maps onto each other score the same up to noise: all of them are kept or none, and
+    which it is does not depend on the noise or on the ranks they are on."""
+    comm = MPI.COMM_WORLD
+    groups = np.repeat([3.0e-4, 1.5e-6, 5.6e-7, 2.0e-9], [3, 4, 8, 5])
+    budget = 1.1 * groups[7:].sum() + 0.5e-6  # room for the two last groups, not for one more score
+    rng = np.random.default_rng(0)
+    for _ in range(20):
+        scores = groups * (1.0 + noise * rng.uniform(-1.0, 1.0, len(groups)))
+        cutoff = collective_mass_cutoff(scores[comm.rank :: comm.size], budget, comm)
+        assert np.array_equal(scores > cutoff, groups > 1.0e-6)
+    # Room for two of the four: the group stays whole, above the cutoff.
+    scores = groups * (1.0 + noise * rng.uniform(-1.0, 1.0, len(groups)))
+    cutoff = collective_mass_cutoff(scores[comm.rank :: comm.size], groups[5:].sum() * 1.001, comm)
+    assert np.array_equal(scores > cutoff, groups > 1.0e-6)
+
+
+@pytest.mark.mpi
 def test_mass_cutoff_mpi_agrees_with_serial_including_an_empty_rank():
     comm = MPI.COMM_WORLD
     pool = np.array([10.0 ** -(k % 7 + 3) * (1 + k) for k in range(40)])
@@ -247,7 +270,7 @@ def test_truncate_keeps_top_k_amplitudes():
     solver = CIPSISolver(basis)
 
     psi = ManyBodyState(dict(zip(dets, amps)))
-    psis = solver.truncate([psi], target=3)
+    psis = solver.truncate([psi], target=3, return_states=True)
 
     assert basis.size == 3
     assert _all_retained(basis) == sorted(dets[-3:])
@@ -270,6 +293,24 @@ def test_truncate_importance_is_max_over_psis():
     psi1 = ManyBodyState({dets[0]: 0.01, dets[1]: 0.9, dets[2]: 0.02, dets[3]: 0.03})
     solver.truncate([psi0, psi1], target=2)
 
+    assert _all_retained(basis) == sorted(dets[:2])
+
+
+@pytest.mark.parametrize("angle", [0.0, 0.3, np.pi / 4])
+def test_truncate_ranks_by_the_level_and_not_by_the_states_chosen_in_it(angle):
+    """The states of a degenerate level come in any rotation, and the cut may not depend on it: a determinant weighs
+    what the whole level has on it."""
+    basis = _make_basis(comm=None)
+    dets = _four_electron_dets(4)
+    basis.clear()
+    basis.add_states(dets)
+    solver = CIPSISolver(basis)
+    # On the first two determinants the level weighs 0.5 altogether, on the third 0.4, wholly in one of the states.
+    level = np.array([[0.5, 0.5], [0.5, -0.5], [np.sqrt(0.4), 0.0], [0.1, 0.1]])
+    rotation = np.array([[np.cos(angle), -np.sin(angle)], [np.sin(angle), np.cos(angle)]])
+    columns = (level @ rotation).T
+    psis = [ManyBodyState(dict(zip(dets, column))) for column in columns]
+    solver.truncate(psis, e_ref=np.array([-1.0, -1.0]), target=2)
     assert _all_retained(basis) == sorted(dets[:2])
 
 
@@ -333,7 +374,7 @@ def test_truncate_top_k_mpi():
     # Amplitudes seeded on rank 0 only; redistribute puts each det on its owner rank.
     psi = ManyBodyState({det: float(i + 1) for i, det in enumerate(dets)} if comm.rank == 0 else {}, width=1)
     psis = [_redistribute_single_as_width1(basis, psi)]
-    psis = solver.truncate(psis, target=4)
+    psis = solver.truncate(psis, target=4, return_states=True)
 
     assert basis.size == 4
     assert _all_retained(basis) == sorted(dets[-4:])
@@ -394,7 +435,7 @@ def _siam_operator():
 
 def _expanded_e0(threshold, comm=None):
     """(E0, basis size, truncation_report) of a capped CIPSI expansion on the SIAM."""
-    basis = Basis(
+    basis = Basis.from_occupation(
         IMPURITY_ORBITALS,
         BATH_STATES,
         nominal_impurity_occ={0: 2},
@@ -402,28 +443,23 @@ def _expanded_e0(threshold, comm=None):
         tau=0.01,
         comm=comm,
         verbose=False,
-        delta_impurity_occ={0: 2},
-        delta_valence_occ={0: 2},
-        delta_conduction_occ={0: 2},
     )
     solver = CIPSISolver(basis)
     solver.expand(_siam_operator(), Within.thermal(solver.basis.tau), de2_min=1e-8, dense_cutoff=1000)
-    es, _ = solver.get_eigenvectors(_siam_operator(), Within(1.0), dense_cutoff=1000, psi_refs=solver.psi_refs)
+    es, _ = solver.get_eigenvectors(_siam_operator(), Within(1.0), dense_cutoff=1000)
     return float(np.min(es)), basis.size, solver.truncation_report
 
 
 def test_capped_expand_monotone_and_variational():
-    thresholds = [2, 3, 4, 6, 8, 12]
     e0_ref, natural_size, report_ref = _expanded_e0(np.inf)
     assert report_ref is None
     prev_e0 = np.inf
-    for threshold in thresholds:
+    for threshold in range(2, natural_size):
         e0, size, report = _expanded_e0(threshold)
         # The capped solve is variational and the cap is a hard bound that is filled (a near-tie
         # group straddling it is filled in determinant-key order, collective_top_k_bounds).
         assert e0 >= e0_ref - 1e-9
-        assert size <= threshold
-        assert size == min(threshold, natural_size)
+        assert size == threshold
         # Growing the budget never hurts (fixed-budget refinement keeps the best basis).
         assert e0 <= prev_e0 + 1e-9
         assert report is not None and report["cap_hit"]
@@ -486,10 +522,8 @@ def test_de2_denominator_uses_energy_gap_for_candidates_above_ref():
     solver = CIPSISolver(basis)
 
     hpsi = ManyBodyState({d1: v, d2: v})  # H|psi_ref> projected onto the candidates
-    from impurityModel.ed.cipsi_solver import _score_reached
-
-    scores = _score_reached(reached := solver._candidates_of(H, [hpsi]), np.array([e0]), [[0]])
-    score = {det: float(scores[j]) for j, det in enumerate(reached.candidates)}
+    found = solver._candidates_of(H, [hpsi], np.array([e0]), [[0]])
+    score = {det: float(found.scores[j]) for j, det in enumerate(found.keys)}
 
     # Finite and set by the gap: closer candidate (|dE|=1) scores twice the farther (|dE|=2).
     assert score[d1] == pytest.approx(v**2 / abs(e0 - e1), rel=1e-9)
@@ -499,29 +533,17 @@ def test_de2_denominator_uses_energy_gap_for_candidates_above_ref():
     assert score[d1] < 1.0
 
 
-def _oracle_candidate_overlaps_and_energies(solver, H, hpsi_states, slaterWeightMin=0.0):
-    """Independent reimplementation of the pre-Phase-9-Step-2 per-state algorithm.
-
-    ``hpsi_states`` is a plain ``list[ManyBodyState]`` (width-1 states, the historical
-    representation): builds ``local_Djs`` via the sorted-set-comprehension union and the
-    ``overlaps`` matrix via a nested ``.items()`` loop, exactly as
-    ``_candidates_of`` did before it was rewritten to read the merged
-    block through the buffer protocol. Used as a ground truth the new implementation must
-    match bit-for-bit -- the block-native rewrite touches ordering and zero-row handling,
-    exactly the kind of change a green test suite alone would not catch (see Phase 7/9).
-    """
+def _oracle_candidates(solver, H, hpsi_states, e_ref):
+    """The candidates and their importance, read determinant by determinant from the width-1 states ``H|psi_i>``. Every
+    ``psi_i`` is a level of its own, at ``e_ref[i]``."""
     _contains = solver.basis.contains_local
     local_Djs = sorted({state for hp in hpsi_states for state in hp if not _contains(state)})
-    if not local_Djs:
-        return local_Djs, np.zeros((len(hpsi_states), 0), dtype=complex)
-    Dj_index = {Dj: j for j, Dj in enumerate(local_Djs)}
-    overlaps = np.zeros((len(hpsi_states), len(local_Djs)), dtype=complex)
-    for i, Hpsi_i in enumerate(hpsi_states):
-        for state, amp in Hpsi_i.items():
-            j = Dj_index.get(state)
-            if j is not None:
-                overlaps[i, j] = amp[0]
-    return local_Djs, overlaps
+    scores = np.zeros(len(local_Djs))
+    for j, D in enumerate(local_Djs):
+        e_D = np.real(applyOp_test(H, ManyBodyState({D: 1.0})).get(D, [0.0])[0])
+        for e, hpsi in zip(e_ref, hpsi_states):
+            scores[j] = max(scores[j], abs(hpsi.get(D, [0.0])[0]) ** 2 / abs(e - e_D))
+    return local_Djs, scores
 
 
 def test_candidate_overlaps_block_matches_oracle_serial():
@@ -551,17 +573,16 @@ def test_candidate_overlaps_block_matches_oracle_serial():
     Hpsi_blk = solver._apply_block_and_redistribute(H, psi_ref, 0.0)
     assert isinstance(Hpsi_blk, ManyBodyState)
 
-    reached = solver._candidates_of(H, Hpsi_blk)
+    e_ref = np.array([-0.3, 0.4])
+    found = solver._candidates_of(H, Hpsi_blk, e_ref, [[0], [1]])
 
     # `_apply_block_and_redistribute` applies H first, so the oracle input is H|psi_i>
     # per reference column, not the raw psi_ref.
     hpsi_states_oracle = [applyOp_test(H, p, cutoff=0.0) for p in psi_ref]
-    oracle_Djs, oracle_overlaps = _oracle_candidate_overlaps_and_energies(solver, H, hpsi_states_oracle, 0.0)
+    oracle_Djs, oracle_scores = _oracle_candidates(solver, H, hpsi_states_oracle, e_ref)
 
-    assert list(reached.candidates) == oracle_Djs == sorted(oracle_Djs)
-    np.testing.assert_array_equal(reached.couplings[reached.rows].T, oracle_overlaps)
-    energies = [np.real(next(iter(applyOp_test(H, ManyBodyState({D: 1.0})).get(D, [0.0])))) for D in oracle_Djs]
-    np.testing.assert_allclose(reached.energies, energies, atol=1e-14)
+    assert list(found.keys) == oracle_Djs and len(oracle_Djs) == 2
+    np.testing.assert_allclose(found.scores, oracle_scores, rtol=1e-13)
 
 
 @pytest.mark.mpi
@@ -603,7 +624,8 @@ def test_candidate_overlaps_block_matches_oracle_mpi():
 
     Hpsi_blk = solver._apply_block_and_redistribute(H, psi_ref, 0.0)
     assert isinstance(Hpsi_blk, ManyBodyState)
-    reached = solver._candidates_of(H, Hpsi_blk)
+    e_ref = np.array([-0.3, 0.4])
+    found = solver._candidates_of(H, Hpsi_blk, e_ref, [[0], [1]])
 
     # Oracle: apply H to each reference column locally, redistribute exactly as
     # _apply_block_and_redistribute does, then run the old per-state algorithm.
@@ -611,12 +633,10 @@ def test_candidate_overlaps_block_matches_oracle_mpi():
     for s in hpsi_states_oracle:
         s.prune(0.0)
     hpsi_states_oracle = basis.redistribute_psis(*hpsi_states_oracle)
-    oracle_Djs, oracle_overlaps = _oracle_candidate_overlaps_and_energies(solver, H, hpsi_states_oracle, 0.0)
+    oracle_Djs, oracle_scores = _oracle_candidates(solver, H, hpsi_states_oracle, e_ref)
 
-    assert list(reached.candidates) == oracle_Djs == sorted(oracle_Djs)
-    np.testing.assert_array_equal(reached.couplings[reached.rows].T, oracle_overlaps)
-    energies = [np.real(next(iter(applyOp_test(H, ManyBodyState({D: 1.0})).get(D, [0.0])))) for D in oracle_Djs]
-    np.testing.assert_allclose(reached.energies, energies, atol=1e-14)
+    assert list(found.keys) == oracle_Djs and comm.allreduce(len(oracle_Djs)) == 3
+    np.testing.assert_allclose(found.scores, oracle_scores, rtol=1e-13)
 
 
 def test_de2_min_selects_by_pt2_contribution():
@@ -656,7 +676,7 @@ def _calc_gs_kwargs(truncation_threshold):
     basis_setup = {
         "impurity_orbitals": IMPURITY_ORBITALS,
         "bath_states": BATH_STATES,
-        "nominal_impurity_occ": {0: 2},
+        "N0": {0: 2},
         "tau": 0.01,
         "dense_cutoff": 1000,
         "truncation_threshold": truncation_threshold,
@@ -710,7 +730,7 @@ def test_calc_gs_no_truncation_report_when_uncapped():
 def test_selection_cuts_the_summed_amplitude_not_each_chunks_partial(monkeypatch):
     """A candidate fed by reference rows in different chunks keeps the amplitude they add up to.
 
-    Rows a and b each send 0.6 x cutoff to D. Cut per chunk (the removed ``before_sum`` order), D vanishes
+    Rows a and b each send 0.6 x cutoff to D. Cut per chunk, D vanishes
     from both partials; how rows split into chunks (and over ranks) then decides which candidates exist,
     which made the CIPSI basis differ at 1, 2 and 3 ranks on CrI3. Cut after the sum, D survives at 1.2 x
     cutoff whatever the split.
@@ -721,6 +741,8 @@ def test_selection_cuts_the_summed_amplitude_not_each_chunks_partial(monkeypatch
     psi = ManyBodyState.from_states([ManyBodyState({a: 1.0 + 0j, b: 1.0 + 0j})])
 
     class _Serial:
+        window = None
+
         def redistribute_block(self, block):
             return block
 
@@ -739,7 +761,7 @@ def test_selection_candidates_do_not_depend_on_which_rank_owns_the_reference_row
     """Two reference rows owned by different ranks each send 0.6 x cutoff to the same candidate.
 
     Summed, the candidate carries 1.2 x cutoff and must be selected, as it is on one rank. Cut per
-    rank before the sum (the removed ``before_sum``) it vanished: the selected basis then changed with the rank
+    rank before the sum it vanished: the selected basis then changed with the rank
     count (CrI3 at a binding cap: a different basis at 1, 2, 3 and 4 ranks, E0 up to 3.7e-5 apart).
     """
     comm = MPI.COMM_WORLD

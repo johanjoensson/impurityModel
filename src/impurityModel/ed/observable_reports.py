@@ -480,7 +480,7 @@ def compute_state_summary(
     s_values, l_values, j_values : array_like or None
         Per-state quantum numbers (from the Casimirs); all three needed for ``term``.
     entanglement : dict or None
-        The dict from :func:`gs_statistics.compute_entanglement_entropy`.
+        The dict from :func:`gs_statistics.assemble_entanglement`.
     impurity_orbitals : dict, optional
         ``Basis.impurity_orbitals``; makes ``m_z``/``j_z`` shell-aware (summed over
         shells) via :func:`compute_shell_observables` -- see
@@ -566,7 +566,7 @@ def _print_shell_observable_table(shells, total, shell_casimir, j_sharp=True):
     in rather than re-summed here, so the table's total row is guaranteed to equal the
     scalar charge/magnetism rows printed above it, not an independently computed number
     that happens to agree. ``shell_casimir`` is ``{partition: {"l", "s2_thermal",
-    "l2_thermal", "j2_thermal"}}`` from ``calc_gs``'s per-shell Casimir evaluation, joined
+    "l2_thermal", "j2_thermal"}}`` from the ground-state report's per-shell Casimir evaluation, joined
     here by ``shell["partition"]`` -- **not** ``shell["l"]``, since two distinct shells can
     share the same inferred ``l`` (e.g. two independent p-shells). A shell absent from
     ``shell_casimir`` (Casimirs unavailable/skipped) prints its N/Lz/Sz/L.S/T_z columns
@@ -647,7 +647,7 @@ def print_thermal_expectation_values(
     :func:`print_expectation_values`. ``None`` reproduces today's single-shell behaviour.
     When it resolves to more than one shell, a *Per-shell impurity observables* table is
     additionally printed (see :func:`_print_shell_observable_table`); ``shell_casimir``
-    (from ``calc_gs``'s per-shell Casimir evaluation) supplies that table's ``<S^2>``/
+    (the per-shell Casimir evaluation of the ground-state report) supplies that table's ``<S^2>``/
     ``<L^2>``/``<J^2>``/``term`` columns when given.
 
     ``j_sharp`` (default ``True``, from :func:`is_j_sharp`) gates the scalar ``term``/

@@ -4,7 +4,7 @@ from typing import ClassVar
 
 import numpy as np
 
-from impurityModel.ed.block_structure import BlockStructure, block_structure_summary
+from impurityModel.ed.block_structure import block_structure_summary, build_block_structure
 from impurityModel.ed.gs_report import _restriction_label
 from impurityModel.ed.observable_reports import collapse_screening_levels, print_screening_diagnostics
 from impurityModel.ed.utils import print_density_matrix_summary
@@ -71,12 +71,7 @@ def test_restrictions_are_named_by_the_group_they_equal():
 
 
 def test_block_structure_summary_counts_copies():
-    bs = BlockStructure(
-        blocks=[[0], [1], [2]],
-        identical_blocks=[[1, 2], [], []],
-        transposed_blocks=[[], [], []],
-        particle_hole_blocks=[[], [], []],
-        particle_hole_transposed_blocks=[[], [], []],
-        inequivalent_blocks=[0],
-    )
-    assert block_structure_summary(bs) == "3 block(s), 1 inequivalent: 3 x 1-orbital"
+    """The copies of the solved blocks add up to the number of blocks."""
+    crystal_field = np.diag([0.6, 0.6, 0.1, 0.1, 0.1] * 2).astype(complex)
+    bs = build_block_structure(None, mat=crystal_field)
+    assert block_structure_summary(bs) == "10 block(s), 2 inequivalent: 4 x 1-orbital, 6 x 1-orbital"

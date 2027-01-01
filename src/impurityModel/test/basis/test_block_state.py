@@ -42,9 +42,7 @@ def _random_states(rng, n_states, n_dets, sparsity=0.7):
 
 
 def _dense_combine(states, Y, slater_weight_min=0.0):
-    """Dense-matrix ``Q @ Y`` reference built directly from the union support, replacing
-    the retired ``block_combine_sparse`` (which was itself only a thin wrapper around
-    ``add_scaled_multi`` -- the very kernel these tests exist to validate)."""
+    """Dense-matrix ``Q @ Y`` reference built directly from the union support."""
     keys = []
     idx = {}
     for st in states:
@@ -65,8 +63,8 @@ def _dense_combine(states, Y, slater_weight_min=0.0):
 
 
 def _dense_orthogonalize(wp_states, q_states):
-    """Dense-matrix reference for ``block_orthogonalize``'s Gram-Schmidt step, replacing
-    the retired ``block_orthogonalize_sparse``: overlaps = <Q, wp>, then wp -= Q @ overlaps."""
+    """Dense-matrix reference for ``block_orthogonalize``'s Gram-Schmidt step: overlaps = <Q, wp>, then
+    wp -= Q @ overlaps."""
 
     overlaps = inner_multi(q_states, wp_states)
     corrected = _dense_combine(q_states, -overlaps)
@@ -382,8 +380,7 @@ def test_apply_block_keep_filter_keeps_rows_bitwise(p):
 def _reference_redistribute(states, comm):
     """Python-level reference for hash-owner redistribution: gather every rank's
     entries, sum contributions to the same determinant, keep only this rank's own
-    (``routing_hash() % comm.size``) determinants -- replaces the retired
-    ``graph_alltoall_psis``, which computed exactly this."""
+    (``routing_hash() % comm.size``) determinants."""
     size = comm.size
     rank = comm.rank
     local_dicts = [st.to_dict() for st in states]
@@ -810,11 +807,7 @@ def test_seen_and_offered_masks_track_sub_cutoff_determinants_separately():
 
 
 def test_block_combine_dispatcher_accepts_blocks():
-    """``BlockLanczosArray.block_combine`` must dispatch a ``ManyBodyState`` Q to
-    ``combine_columns`` rather than falling through to the list-only
-    ``block_combine_sparse`` (prerequisite for Phase 5's TRLM Q_basis conversion:
-    once Q_basis stays a block across a restart, every ``block_combine(Q_basis, ...)``
-    call in ``ed/trlm.py`` hits this path)."""
+    """``block_combine`` takes a ``ManyBodyState`` ``Q`` and gives the block ``Q @ Y``."""
     from impurityModel.ed.BlockLanczosCore import block_combine
 
     rng = np.random.default_rng(70)
@@ -830,14 +823,9 @@ def test_block_combine_dispatcher_accepts_blocks():
         assert np.sqrt(diff.norm2()) < 1e-13 * max(np.sqrt(ref[j].norm2()), 1.0)
 
 
-def test_block_combine_dispatcher_pruning_matches_sparse_on_mixed_row():
-    """``block_combine``'s slaterWeightMin must match ``block_combine_sparse``'s
-    per-column ``prune`` exactly, including on a "mixed" row (above cutoff in one
-    output column, below it in another) -- the case that exposed a false pruning-
-    semantics claim in ``SparseKrylovDense.combine_block`` (Phase 5 step 4). Unlike
-    that store, slaterWeightMin genuinely reaches this dispatcher from live TRLM
-    calls, so the block arm takes the round trip through per-state ``prune`` rather
-    than reusing the cheaper but differently-scoped ``prune_rows``."""
+def test_block_combine_prunes_each_output_column_by_itself():
+    """``block_combine``'s slaterWeightMin cuts per column, like ``prune`` on a single state, also in a "mixed"
+    row (above the cutoff in one output column, below it in another). ``prune_rows`` would keep such a row whole."""
     from impurityModel.ed.BlockLanczosCore import block_combine
 
     det0 = _det(1)
@@ -857,9 +845,7 @@ def test_block_combine_dispatcher_pruning_matches_sparse_on_mixed_row():
 
 
 def test_block_orthogonalize_dispatcher_accepts_blocks():
-    """``BlockLanczosArray.block_orthogonalize`` must dispatch a ``ManyBodyState``
-    wp/Q pair to the block-native ``block_inner``/``block_add_scaled`` composition
-    rather than the list-only ``block_orthogonalize_sparse``."""
+    """``block_orthogonalize`` takes a ``ManyBodyState`` wp/Q pair and gives the Gram-Schmidt step."""
     from impurityModel.ed.BlockLanczosCore import block_orthogonalize
 
     rng = np.random.default_rng(71)
@@ -877,9 +863,7 @@ def test_block_orthogonalize_dispatcher_accepts_blocks():
 
 
 def test_block_normalize_accepts_blocks():
-    """``block_normalize``'s non-array branch must accept a ``ManyBodyState``
-    (``block_normalize_sparse`` was relaxed from a ``list``-typed parameter to a plain
-    passthrough, since ``block_tsqr`` beneath it already dispatches on both)."""
+    """``block_normalize`` takes a ``ManyBodyState`` block as well as a list of states."""
     from impurityModel.ed.BlockLanczosCore import block_normalize
 
     rng = np.random.default_rng(72)

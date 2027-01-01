@@ -2,8 +2,7 @@
 Tests for the MPI communication helpers in mpi_comm.py.
 
 Covers:
-  - graph_alltoall  (sparse + full send/receive patterns)
-  - is_empty / empty_clone helpers
+  - exchange_rows and ask_owners
   - Integration with redistribute_psis / add_states via manybody_basis
 
 Serial (no MPI marker) tests run with a single process.
@@ -21,7 +20,7 @@ from impurityModel.ed.basis_transcription import build_sparse_matrix
 from impurityModel.ed.density_matrices import build_density_matrices
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant
-from impurityModel.ed.mpi_comm import empty_clone, get_job_tasks, graph_alltoall, is_empty
+from impurityModel.ed.mpi_comm import ask_owners, exchange_rows
 from impurityModel.test.support.testtol import inner_atol
 
 # ---------------------------------------------------------------------------
@@ -39,182 +38,36 @@ def _make_basis(states_bytes, comm=None):
     )
 
 
-# ---------------------------------------------------------------------------
-# Serial utility tests (no MPI required)
-# ---------------------------------------------------------------------------
-
-
-def test_is_empty_none():
-    assert is_empty(None)
-
-
-def test_is_empty_empty_dict():
-    assert is_empty({})
-
-
-def test_is_empty_empty_list():
-    assert is_empty([])
-
-
-def test_is_empty_list_of_empty_dicts():
-    assert is_empty([{}, {}])
-
-
-def test_is_empty_nonempty_dict():
-    assert not is_empty({"a": 1})
-
-
-def test_is_empty_nonempty_list():
-    assert not is_empty([1, 2])
-
-
-def test_empty_clone_none():
-    assert empty_clone(None) is None
-
-
-def test_empty_clone_dict():
-    result = empty_clone({"a": 1})
-    assert result == {}
-
-
-def test_empty_clone_list_of_dicts():
-    result = empty_clone([{"a": 1}, {"b": 2}])
-    assert result == [{}, {}]
-
-
-def test_empty_clone_list_of_lists():
-    result = empty_clone([[1, 2], [3, 4]])
-    assert result == [[], []]
-
-
-def test_empty_clone_set():
-    result = empty_clone({1, 2, 3})
-    assert result == set()
-
-
-# ---------------------------------------------------------------------------
-# Serial graph_alltoall (size == 1 fast-path)
-# ---------------------------------------------------------------------------
-
-
-def test_graph_alltoall_serial_passthrough():
-    """With comm=None the list must come back unchanged."""
-    payload = [{"hello": "world"}]
-    result = graph_alltoall(payload, None)
-    assert result == payload
-
-
-def test_graph_alltoall_single_rank_comm():
-    """With COMM_SELF (size 1) the list must come back unchanged."""
-    payload = [{"x": 42}]
-    result = graph_alltoall(payload, MPI.COMM_SELF)
-    assert result == payload
-
-
-# ---------------------------------------------------------------------------
-# MPI graph_alltoall tests
-# ---------------------------------------------------------------------------
+@pytest.mark.mpi
+def test_exchange_rows_brings_every_row_to_its_rank():
+    """Rank ``r`` sends ``r + d`` rows to rank ``d``, so that one pair exchanges nothing, of arrays of several kinds."""
+    comm = MPI.COMM_WORLD
+    counts = np.arange(comm.size) + comm.rank
+    label = np.array([(comm.rank, d, i) for d in range(comm.size) for i in range(counts[d])], np.int16).reshape(-1, 3)
+    got, value = exchange_rows(comm, counts, label, label[:, 2] + 1j * comm.rank)
+    want = np.array([(r, comm.rank, i) for r in range(comm.size) for i in range(r + comm.rank)]).reshape(-1, 3)
+    np.testing.assert_array_equal(got, want)
+    np.testing.assert_array_equal(value, want[:, 2] + 1j * want[:, 0])
+    assert got.dtype == np.int16
 
 
 @pytest.mark.mpi
-def test_graph_alltoall_empty_sends():
-    """All ranks send empty/None to all others - result should be empty clones."""
+def test_every_question_gets_the_answer_of_the_rank_it_was_put_to():
+    """In the order asked, repeated questions too, with ranks that ask nothing and one that nobody asks."""
     comm = MPI.COMM_WORLD
-    send_list = [None] * comm.size
-    result = graph_alltoall(send_list, comm)
-    assert len(result) == comm.size
-    for r in range(comm.size):
-        assert result[r] is None
+    rng = np.random.default_rng(comm.rank)
+    n = 0 if comm.rank == 1 else 40
+    asked_ranks = max(1, comm.size - 1)
+    dest, questions = rng.integers(0, asked_ranks, n), rng.integers(0, 9, (n, 2))
+    calls = []
 
+    def answer(received):
+        calls.append(len(received))
+        return received.sum(axis=1) + 100.0 * comm.rank
 
-@pytest.mark.mpi
-def test_graph_alltoall_all_to_all_dicts():
-    """
-    Each rank sends a distinct dict to every other rank.
-    After the exchange every rank must hold the dict originally
-    sent by each sender.
-    """
-    comm = MPI.COMM_WORLD
-    send_list = [{f"key_from_{comm.rank}_to_{r}": comm.rank * 100 + r} for r in range(comm.size)]
-    result = graph_alltoall(send_list, comm)
-    assert len(result) == comm.size
-    for sender in range(comm.size):
-        expected_key = f"key_from_{sender}_to_{comm.rank}"
-        assert expected_key in result[sender], f"rank {comm.rank}: missing key from sender {sender}: {result[sender]}"
-        assert result[sender][expected_key] == sender * 100 + comm.rank
-
-
-@pytest.mark.mpi
-def test_graph_alltoall_sparse_send():
-    """
-    Only rank 0 sends data (to rank 1, if >= 2 ranks).
-    All other send slots are None/empty.
-    """
-    comm = MPI.COMM_WORLD
-    if comm.size < 2:
-        pytest.skip("Needs at least 2 ranks")
-
-    send_list = [None] * comm.size
-    if comm.rank == 0:
-        send_list[1] = {"ping": True}
-
-    result = graph_alltoall(send_list, comm)
-
-    if comm.rank == 1:
-        assert result[0] == {"ping": True}
-    else:
-        # Other ranks received nothing from rank 0
-        assert result[0] is None or is_empty(result[0])
-
-
-@pytest.mark.mpi
-def test_graph_alltoall_list_payloads():
-    """Payloads are lists of dicts (as used in redistribute_psis)."""
-    comm = MPI.COMM_WORLD
-    # Each rank sends to its right neighbour only
-    dest = (comm.rank + 1) % comm.size
-    send_list = [None] * comm.size
-    send_list[dest] = [{"state": comm.rank}]
-
-    result = graph_alltoall(send_list, comm)
-
-    src = (comm.rank - 1) % comm.size
-    assert isinstance(result[src], list)
-    assert len(result[src]) == 1
-    assert result[src][0]["state"] == src
-
-
-@pytest.mark.mpi
-def test_graph_alltoall_large_payload():
-    """
-    Send a moderately large numpy array wrapped in a dict to stress
-    the byte-level transfer path.  All ranks use the same seeded array
-    so we can verify the round-trip without needing to gather.
-    """
-    comm = MPI.COMM_WORLD
-    rng = np.random.default_rng(42)
-    arr = rng.random(1000).tolist()  # same on every rank (same seed)
-    send_list = [{"data": arr} for _ in range(comm.size)]
-
-    result = graph_alltoall(send_list, comm)
-
-    for r in range(comm.size):
-        assert "data" in result[r], f"rank {comm.rank}: missing 'data' from rank {r}"
-        assert np.allclose(result[r]["data"], arr)
-
-
-@pytest.mark.mpi
-def test_graph_alltoall_self_send():
-    """
-    A rank sends data to itself. This must round-trip correctly.
-    """
-    comm = MPI.COMM_WORLD
-    send_list = [None] * comm.size
-    send_list[comm.rank] = {"self": comm.rank}
-
-    result = graph_alltoall(send_list, comm)
-
-    assert result[comm.rank] == {"self": comm.rank}
+    got = ask_owners(comm, dest, questions, answer)
+    np.testing.assert_array_equal(got, questions.sum(axis=1) + 100.0 * dest)
+    assert len(calls) == 1 and (comm.rank < asked_ranks or calls == [0])
 
 
 # ---------------------------------------------------------------------------
@@ -634,12 +487,6 @@ def test_density_matrix_mpi_vs_serial():
 # ---------------------------------------------------------------------------
 
 
-def test_get_job_tasks():
-    tasks = [0, 1, 2, 3, 4]
-    assert get_job_tasks(0, 2, tasks) == (0, 1, 4)
-    assert get_job_tasks(1, 2, tasks) == (2, 3)
-
-
 # ---------------------------------------------------------------------------
 # The fused wire format: the amplitudes are never resident twice
 # ---------------------------------------------------------------------------
@@ -685,9 +532,8 @@ def test_unpack_block_fused_matches_a_sorted_arrival_order_oracle():
         expected.setdefault(tuple(keys[e]), np.zeros(width, dtype=complex))
         expected[tuple(keys[e])] += amps[e]
 
-    # Read the chunks straight off the determinant. `to_bytearray` is not the way in here:
-    # it writes each chunk big-endian and over-allocates 8x, so a `frombuffer` round trip
-    # produces a different key and the test would fail against correct code.
+    # Read the chunks straight off the determinant: `to_bytearray` writes each chunk big-endian, so a
+    # plain `frombuffer` would swap its bytes.
     got_keys = [tuple(k[c] for c in range(len(k))) for k in out.keys()]
     assert len(got_keys) == len(expected)
     assert got_keys == list(expected)
@@ -757,7 +603,7 @@ def test_unpack_block_fused_does_not_copy_the_amplitudes_out_of_the_receive_buff
     allocation, which no Python-level instrument can see.
     """
     from impurityModel.ed.ManyBodyUtils import unpack_block_fused_cy
-    from impurityModel.ed.memory_estimate import current_rss_bytes, peak_rss_bytes, reset_peak_rss
+    from impurityModel.ed.node_memory import current_rss_bytes, peak_rss_bytes, reset_peak_rss
 
     total, width, n_unique, sources = 40000, 64, 30000, 4
     recv, _, _, chunks = _fused_recv_buffer(total, width, n_unique, seed=7)

@@ -1,33 +1,30 @@
-r"""One-body symmetry algebra: discovery, rotation, and Casimir reconstruction.
+r"""The coefficient tensors of an operator, and the one-body symmetry algebra.
 
-This module holds the *algebraic half* of the symmetry machinery: the tensor
-extraction/rotation primitives (:func:`extract_tensors`, :func:`rotate_hamiltonian`),
-the one-body symmetry discovery (solving the single-particle commutant
-:math:`[h, O] = 0` and extracting its null space), the abelian (Cartan) reduction and
-joint diagonalization, and the reconstructed-Casimir observables.
+:func:`extract_tensors` and :func:`tensors_to_operator` go from a ``ManyBodyOperator`` to its one- and
+two-body coefficients and back. :func:`discover_one_body_symmetries` finds the one-body symmetries of a
+one-body Hamiltonian (the null space of :math:`[h, O] = 0`), and :func:`component_symmetry_reduction` uses
+them to solve only the independent components of a set of transition operators.
 
 **Scope and limitations.**
 
 - Only **one-body** symmetry generators are found here. ``S^2`` and the other
   Casimirs are two-body and do not appear in the one-body null space; they are
-  constructed separately (see ``observables.make_spin_operators`` / ``apply_casimir``).
+  constructed separately (see ``observables.make_spin_operators`` / ``casimir_operator``).
 - The method finds only **unitary** symmetries. **Anti-unitary symmetries (time
   reversal / Kramers degeneracy) are not detectable** by ``[H, O] = 0`` over the
   complex field. ``H`` is genuinely complex in this code (spin-orbit coupling), so
   this is a real gap, not a theoretical aside -- report it wherever discovered
   symmetries are surfaced.
 
-The conserved-charge, restriction, and block-structure consumers of this algebra
-live in :mod:`impurityModel.ed.symmetries`.
-
-Implements symmetry-plan Phase 2 (``doc/plans/symmetry_implementation_plan.md``).
+Conserved charges, occupation restrictions and block structures are in
+:mod:`impurityModel.ed.symmetries`.
 """
 
 from collections import namedtuple
 
 import numpy as np
 
-from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, inner
+from impurityModel.ed.ManyBodyUtils import ManyBodyOperator
 
 
 def extract_tensors(op, n_orb=None, two_body=True):
@@ -35,7 +32,7 @@ def extract_tensors(op, n_orb=None, two_body=True):
 
     The operator is assumed purely 0-, 1- and 2-body and number-conserving, with
     terms in normal order. With the codebase convention
-    (``symmetries.get_2_body_operator``) a stored term is
+    (:func:`~impurityModel.ed.atomic_physics.getUop_from_rspt_u4`) a stored term is
 
     - constant: ``()``  ->  ``const``
     - one-body: ``((i,'c'),(j,'a'))``  ->  :math:`h_{ij}` (coeff of
@@ -136,26 +133,6 @@ def tensors_to_operator(h, V=None, const=0.0, tol=0.0):
     return ManyBodyOperator(d)
 
 
-def rotate_one_body(h, u):
-    r"""Rotate the one-body tensor to a new single-particle basis: ``h' = U† h U``.
-
-    ``U``'s columns are the new basis vectors expressed in the old basis, i.e. the
-    new operators are ``c'_a = Σ_i U*_{ia} c_i``.
-
-    Parameters
-    ----------
-    h : np.ndarray, shape (n, n)
-    u : np.ndarray, shape (n, n)
-        Unitary single-particle transformation.
-
-    Returns
-    -------
-    np.ndarray, shape (n, n)
-    """
-    u = np.asarray(u, dtype=complex)
-    return np.einsum("mi,mn,nj->ij", u.conj(), np.asarray(h, dtype=complex), u, optimize=True)
-
-
 def rotate_two_body(v_tensor, u):
     r"""Rotate the two-body tensor to a new single-particle basis.
 
@@ -183,163 +160,6 @@ def rotate_two_body(v_tensor, u):
         u,
         optimize=True,
     )
-
-
-def rotate_hamiltonian(op, u, tol=1e-12):
-    r"""Express a ``ManyBodyOperator`` in a rotated single-particle basis (``H' = U† H U``).
-
-    Extracts the 1-/2-body tensors (:func:`extract_tensors`), rotates them
-    (:func:`rotate_one_body`, :func:`rotate_two_body`) and rebuilds the operator.
-    This is the one-time setup cost of symmetry-plan Phase 5 — a pure ``einsum``
-    contraction, no Lanczos hot loop involved.
-
-    Parameters
-    ----------
-    op : ManyBodyOperator or dict
-        The 1-/2-body operator to rotate.
-    u : np.ndarray, shape (n, n)
-        Unitary single-particle transformation (e.g. from :func:`joint_diagonalize`).
-    tol : float, optional
-        Drop rotated coefficients with magnitude ``<= tol`` (default 1e-12) to prune
-        numerical noise from the dense contraction.
-
-    Returns
-    -------
-    ManyBodyOperator
-    """
-    u = np.asarray(u, dtype=complex)
-    n = u.shape[0]
-    terms = op.to_dict() if hasattr(op, "to_dict") else dict(op)
-    # One-body + const, skipping the O(n^4) two-body tensor (rebuilt on its small support below).
-    h, _, const = extract_tensors(terms, n_orb=n, two_body=False)
-    h_rot = rotate_one_body(h, u)
-
-    # The two-body terms live on a small "interacting" subspace S (the impurity Coulomb block).
-    # Build V only on S (|S|^4, tiny) and rotate that sub-block -- exact when u does not mix S with
-    # its complement (impurity_symmetry_rotation is identity off the impurity). This avoids the
-    # O(n^4) full tensor + einsum that OOMs for long-chain baths (n^4 ~ 2.7 GB at n=114) once every
-    # MPI rank builds it. Falls back to the full rotation if u mixes S with the rest.
-    two_body_terms = {f: a for f, a in terms.items() if len(f) == 4}
-    S = sorted({idx for f in two_body_terms for (idx, _) in f})
-    v_s_rot = None
-    if S:
-        s_set = set(S)
-        comp = [o for o in range(n) if o not in s_set]
-        if comp and (np.max(np.abs(u[np.ix_(S, comp)])) > 1e-9 or np.max(np.abs(u[np.ix_(comp, S)])) > 1e-9):
-            _, v_full, _ = extract_tensors(terms, n_orb=n)  # u mixes S with the rest: full path
-            return tensors_to_operator(h_rot, rotate_two_body(v_full, u), const, tol=tol)
-        pos = {o: k for k, o in enumerate(S)}
-        m = len(S)
-        V_s = np.zeros((m, m, m, m), dtype=complex)
-        for f, a in two_body_terms.items():
-            (i, _), (j, _), (l, _), (k, _) = f  # ((i,c),(j,c),(l,a),(k,a)) -> V[i,j,k,l]
-            V_s[pos[i], pos[j], pos[k], pos[l]] += a
-        v_s_rot = rotate_two_body(V_s, u[np.ix_(S, S)])
-
-    d = tensors_to_operator(h_rot, None, const, tol=tol).to_dict()  # one-body + const (n^2 loop)
-    if v_s_rot is not None:
-        for a in range(len(S)):
-            for b in range(len(S)):
-                for c in range(len(S)):
-                    for e in range(len(S)):
-                        val = v_s_rot[a, b, c, e]
-                        if abs(val) > tol:
-                            d[((S[a], "c"), (S[b], "c"), (S[e], "a"), (S[c], "a"))] = val
-    return ManyBodyOperator(d)
-
-
-def discover_rotation(op, n_orb=None, seed=0):
-    r"""Discover the symmetry and return ``(U, cartan)``: the symmetry-adapting rotation
-    and the (un-rotated) Cartan generators that commute with ``h``.
-
-    Unlike :func:`symmetry_adapted_transformation` (which returns the *rotated* operator
-    and rotated generators), this returns the Cartan in the **original** basis, so the
-    generators can be cheaply re-tested against a later Hamiltonian of the same symmetry
-    (see :class:`SymmetryRotationCache`).
-    """
-    h, _, _ = extract_tensors(op, n_orb=n_orb, two_body=False)
-    generators = discover_one_body_symmetries(h)
-    cartan = cartan_subalgebra(generators, seed=seed)
-    u, _ = joint_diagonalize(cartan, seed=seed)
-    return u, cartan
-
-
-class SymmetryRotationCache:
-    r"""Cache the symmetry-adapting rotation ``U`` across e.g. DMFT iterations.
-
-    In a self-consistency loop ``H`` changes every iteration (bath fitting), but the
-    symmetry *structure* (point group + spin) is fixed by the problem — only coefficients
-    move. Re-running the full discovery (SVD null space + Cartan + joint diagonalisation)
-    each iteration is wasteful. This caches ``U`` and re-discovers **only** when the
-    cached Cartan generators no longer commute with the new ``h`` (a cheap O(n³) check),
-    i.e. when the symmetry structure actually changed.
-
-    Attributes
-    ----------
-    discovery_count : int
-        How many times the full discovery actually ran (the metric a cache-hit test
-        checks).
-    """
-
-    def __init__(self, seed=0, tol=1e-9):
-        self.seed = seed
-        self.tol = tol
-        self._u = None
-        self._cartan = None
-        self.discovery_count = 0
-
-    def _symmetry_preserved(self, h):
-        return self._cartan is not None and all(np.linalg.norm(h @ g - g @ h) <= self.tol for g in self._cartan)
-
-    def get_rotation(self, op, n_orb=None):
-        """Return ``U`` for ``op``, reusing the cached rotation if the symmetry is unchanged."""
-        h, _, _ = extract_tensors(op, n_orb=n_orb, two_body=False)
-        if self._symmetry_preserved(h):
-            return self._u
-        self._u, self._cartan = discover_rotation(op, n_orb=n_orb, seed=self.seed)
-        self.discovery_count += 1
-        return self._u
-
-
-def symmetry_adapted_transformation(op, n_orb=None, seed=0):
-    r"""Discover the symmetry and rotate the Hamiltonian into its symmetry-adapted basis.
-
-    Ties the Phase-2 / Phase-5 pieces together: extract the one-body tensor, discover
-    the commutant, pick a Cartan subalgebra, build the single-particle ``U`` that
-    simultaneously diagonalises it, and return the rotated operator ``H' = U† H U``. In
-    this basis every Cartan generator is **diagonal** — those with ``{0,1}`` weights are
-    occupation numbers that map directly to subset-occupation restrictions (Phase 3),
-    the rest (e.g. ``S_z``) need the weighted-sum machinery (Phase 6). This is the
-    bridge that lets Phase 3 sectorize in a basis where the conserved charges are
-    manifest.
-
-    Parameters
-    ----------
-    op : ManyBodyOperator or dict
-        The Hamiltonian.
-    n_orb : int, optional
-        Number of spin-orbitals (inferred from ``op`` if ``None``).
-    seed : int, optional
-        Seed for the random regular element / joint-diagonalisation combination.
-
-    Returns
-    -------
-    u : np.ndarray
-        Single-particle transformation to the symmetry-adapted basis.
-    rotated_op : ManyBodyOperator
-        ``H'`` expressed in that basis.
-    cartan : list of np.ndarray
-        The Cartan generators, each **diagonal** in the new basis (``U† G U``). These
-        are the raw material Phase 3 maps to restrictions (after rescaling to integer
-        orbital weights and the ``{0,1}`` test); the mapping itself is left to Phase 3.
-    """
-    h, _, _ = extract_tensors(op, n_orb=n_orb, two_body=False)
-    generators = discover_one_body_symmetries(h)
-    cartan = cartan_subalgebra(generators, seed=seed)
-    u, _ = joint_diagonalize(cartan, seed=seed)
-    rotated_op = rotate_hamiltonian(op, u)
-    cartan_rotated = [rotate_one_body(g, u) for g in cartan]
-    return u, rotated_op, cartan_rotated
 
 
 def _commutator_superoperator(h):
@@ -431,8 +251,7 @@ def is_abelian(generators, tol=1e-9):
 
     A non-abelian algebra (some ``[O_a, O_b] != 0``) is the signature of a non-abelian
     symmetry — e.g. SU(2) spin, whose three one-body generators ``S_x, S_y, S_z`` are all
-    in the commutant but do not mutually commute (companion plan
-    ``nonabelian_symmetry_casimir.md``, Phase A.1).
+    in the commutant but do not mutually commute.
     """
     gens = [np.asarray(g, dtype=complex) for g in generators]
     for a in range(len(gens)):
@@ -440,80 +259,6 @@ def is_abelian(generators, tol=1e-9):
             if np.linalg.norm(gens[a] @ gens[b] - gens[b] @ gens[a]) > tol:
                 return False
     return True
-
-
-def structure_constants(generators):
-    r"""Lie-algebra structure constants ``f_{abc}`` with ``[O_a, O_b] = Σ_c f_{abc} O_c``.
-
-    Assumes the ``generators`` are **mutually orthogonal** under the Frobenius inner
-    product ``<A, B> = Tr(A† B)`` (true for the SVD null-space basis from
-    :func:`discover_one_body_symmetries`, and for ``{S_x, S_y, S_z}``). For an su(2)
-    triplet these reproduce ``[S_a, S_b] = i ε_{abc} S_c`` (up to the generator
-    normalisation).
-
-    Parameters
-    ----------
-    generators : sequence of np.ndarray
-        Single-particle generator matrices (mutually Frobenius-orthogonal).
-
-    Returns
-    -------
-    np.ndarray, shape (n, n, n)
-        ``f[a, b, c]``.
-    """
-    gens = [np.asarray(g, dtype=complex) for g in generators]
-    n = len(gens)
-    norms = [np.vdot(g, g) for g in gens]
-    f = np.zeros((n, n, n), dtype=complex)
-    for a in range(n):
-        for b in range(n):
-            commutator = gens[a] @ gens[b] - gens[b] @ gens[a]
-            for c in range(n):
-                if abs(norms[c]) > 1e-15:
-                    f[a, b, c] = np.vdot(gens[c], commutator) / norms[c]
-    return f
-
-
-def reconstructed_casimir_operator(generators):
-    r"""Build a reconstructed Casimir ``Ĉ = Σ_a Ô_a²``.
-
-    Given a (sub)set of one-body symmetry generators ``{O_a}`` (single-particle
-    matrices, e.g. an su(2) spin triplet ``{S_x, S_y, S_z}``), each is promoted to a
-    one-body ``ManyBodyOperator`` ``Ô_a = Σ_ij (O_a)_ij c†_i c_j`` and squared. For the
-    spin triplet this is exactly ``Ŝ²`` (companion plan Phase A.2). Build once and reuse
-    across states rather than calling :func:`apply_reconstructed_casimir` per state.
-
-    Parameters
-    ----------
-    generators : sequence of np.ndarray
-        Single-particle generator matrices spanning the sub-algebra.
-
-    Returns
-    -------
-    ManyBodyOperator
-        ``Ĉ``.
-    """
-    return sum(
-        (tensors_to_operator(np.asarray(g, dtype=complex)) ** 2 for g in generators),
-        ManyBodyOperator(),
-    )
-
-
-def apply_reconstructed_casimir(psi, generators):
-    r"""Apply a reconstructed Casimir ``Ĉ = Σ_a Ô_a²`` to a state.
-
-    Convenience wrapper over :func:`reconstructed_casimir_operator`; hoist that out of
-    any loop over states instead of calling this repeatedly.
-    """
-    return reconstructed_casimir_operator(generators)(psi, 0)
-
-
-def expect_reconstructed_casimir(psi, generators, comm=None):
-    r"""Return ``<psi|Ĉ|psi>`` for the reconstructed Casimir ``Ĉ = Σ_a Ô_a²``."""
-    val = inner(psi, apply_reconstructed_casimir(psi, generators))
-    if comm is not None:
-        val = comm.allreduce(val)
-    return np.real(val)
 
 
 def hermitian_algebra_basis(generators, tol=1e-9):
@@ -539,57 +284,6 @@ def hermitian_algebra_basis(generators, tol=1e-9):
         if norm > tol:
             basis.append(residual / norm)
     return basis
-
-
-def cartan_subalgebra(generators, seed=0, tol=None):
-    r"""Extract a maximal mutually-commuting (Cartan) subalgebra of the commutant.
-
-    Uses the standard regular-element method: form a generic Hermitian element
-    ``X = Σ rₖ Hₖ`` of the algebra (random real ``rₖ``); its centralizer within the
-    algebra is, for generic ``X``, a maximal abelian (Cartan) subalgebra. The
-    centralizer is found as the null space of ``O -> [X, O]`` restricted to the
-    algebra. This is far more robust than diagonalising generators sequentially.
-
-    Parameters
-    ----------
-    generators : sequence of np.ndarray
-        A basis of the commutant (e.g. from :func:`discover_one_body_symmetries`).
-    seed : int, optional
-        Seed for the random regular element (reproducibility).
-    tol : float, optional
-        Null-space cutoff for the centralizer system. Default scales with the
-        problem size and machine epsilon.
-
-    Returns
-    -------
-    list of np.ndarray
-        Mutually-commuting Hermitian matrices spanning the Cartan subalgebra.
-    """
-    herm = hermitian_algebra_basis(generators)
-    m = len(herm)
-    if m == 0:
-        return []
-    n = herm[0].shape[0]
-    rng = np.random.default_rng(seed)
-    x = sum(r * h for r, h in zip(rng.standard_normal(m), herm))
-    # Solve sum_k c_k [X, H_k] = 0 for real c.
-    cols = np.array([(x @ h - h @ x).reshape(-1) for h in herm]).T  # (n^2, m), complex
-    real_sys = np.vstack([cols.real, cols.imag])  # (2 n^2, m), real -> enforces real c
-    # `cols` is dead the moment `real_sys` exists, and it is one of five simultaneous copies of
-    # the same O(m n^2) content in this function (`generators`, `herm`, `cols`, `real_sys`, the
-    # economy left block). Measured at n=150: 103.0 MiB of a 726.7 MiB peak.
-    del cols
-    # `full_matrices=False` is not an optimization here, it is what makes this function run at
-    # all. `real_sys` is (2 n^2, m) with m ~ 2n, so the discarded left-singular block is
-    # (2 n^2, 2 n^2): 1.3 GiB at n=80 and 16 GiB at n=150, where this was OOM-killed. Only `s`
-    # and `vt` are read, and for a tall matrix `vt` is (m, m) either way.
-    _, s, vt = np.linalg.svd(real_sys, full_matrices=False)
-    if tol is None:
-        tol = max(s[0] if s.size else 0.0, 1.0) * max(n, m) * np.finfo(float).eps
-    # Right singular vectors (rows of vt) with singular value <= tol span the null space.
-    null_coeffs = [vt[i] for i in range(m) if (i >= len(s) or s[i] <= tol)]
-    cartan = [sum(c[k] * herm[k] for k in range(m)) for c in null_coeffs]
-    return cartan
 
 
 def joint_diagonalize(commuting_ops, seed=0):
@@ -624,44 +318,6 @@ def joint_diagonalize(commuting_ops, seed=0):
     return u, diagonals
 
 
-def weights_are_01(diag, tol=1e-6):
-    r"""Whether a generator's single-particle eigenvalues (weights) are all in {0, 1}.
-
-    A generator can be mapped to a subset-occupation restriction (symmetry-plan
-    Phase 3) only if its orbital weights are ``{0, 1}`` (e.g. ``N``, a spin-up count).
-    Generators with other weights (e.g. ``S_z`` with ``±1/2``) require the extended
-    weighted-sum restriction machinery (Phase 6). ``diag`` is the eigenvalue list
-    from :func:`joint_diagonalize`.
-    """
-    diag = np.asarray(diag)
-    return bool(np.all(np.isclose(diag, 0.0, atol=tol) | np.isclose(diag, 1.0, atol=tol)))
-
-
-def in_span(generators, matrix, tol=1e-9):
-    r"""Whether ``matrix`` lies in the Frobenius span of the ``generators``.
-
-    Parameters
-    ----------
-    generators : sequence of np.ndarray
-        Generator matrices (e.g. from :func:`discover_one_body_symmetries`).
-    matrix : np.ndarray
-        The matrix to test for membership.
-    tol : float, default 1e-9
-        Relative residual tolerance.
-
-    Returns
-    -------
-    bool
-    """
-    vec = np.asarray(matrix, dtype=complex).reshape(-1, order="F")
-    if len(generators) == 0:
-        return np.linalg.norm(vec) <= tol
-    basis = np.array([np.asarray(g, dtype=complex).reshape(-1, order="F") for g in generators]).T
-    q, _ = np.linalg.qr(basis)
-    residual = vec - q @ (q.conj().T @ vec)
-    return np.linalg.norm(residual) <= tol * max(np.linalg.norm(vec), 1.0)
-
-
 # Result of :func:`component_symmetry_reduction`.
 #
 # ``Q`` : (m, m) unitary; column ``a`` is a symmetry-adapted component ``T'_a = sum_alpha
@@ -693,9 +349,8 @@ def _matrix_commutant(mats, tol=None):
     eye = np.eye(n)
     rows = [np.kron(m.T, eye) - np.kron(eye, m) for m in mats]
     system = np.vstack(rows)
-    # Same never-read left-singular block as in `cartan_subalgebra`: `system` is
-    # (len(mats) n^2, n^2), so the full form asks LAPACK for a (len(mats) n^2)^2 array that
-    # nothing below reads. `vh` is (n^2, n^2) either way.
+    # `system` is (len(mats) n^2, n^2): the full form would ask LAPACK for a (len(mats) n^2)^2 array of left
+    # singular vectors that nothing below reads. `vh` is (n^2, n^2) either way.
     _, s, vh = np.linalg.svd(system, full_matrices=False)
     norm = s[0] if s.size else 0.0
     if tol is None:

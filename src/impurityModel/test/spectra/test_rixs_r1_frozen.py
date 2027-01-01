@@ -23,7 +23,7 @@ from impurityModel.ed import gf_solvers
 from impurityModel.ed.basis_transcription import build_dense_matrix, build_sparse_matrix
 from impurityModel.ed.gf_primitives import FrozenColumnMatvec, block_to_local_dense
 from impurityModel.ed.manybody_basis import Basis
-from impurityModel.ed.ManyBodyUtils import ManyBodyState
+from impurityModel.ed.ManyBodyUtils import ManyBodyState, OccupationWindow
 from impurityModel.test.gf.test_gf_truncation import _redistribute_as_width1
 from impurityModel.test.support import gf_oracles
 from impurityModel.test.support.gf_oracles import DELTA, _n3_sector_dets, _seed_basis, _seeds, _siam_6
@@ -235,7 +235,7 @@ def test_the_rixs_r1_solve_respects_the_weighted_window(freeze):
 
     window = [({4: 1, 5: 1}, (0, 1))]
     basis = _seed_basis(cap=10**9)
-    tmp_basis = basis.clone(initial_basis=[], weighted_restrictions=window, verbose=False)
+    tmp_basis = basis.clone(initial_basis=[], window=OccupationWindow(None, window), verbose=False)
     psi1_all = list(_redistribute_as_width1(basis, _seeds(), len(_seeds())))
     psi2_all = [ManyBodyState(width=1) for _ in psi1_all]
     counters = _new_rixs_solver_stats()

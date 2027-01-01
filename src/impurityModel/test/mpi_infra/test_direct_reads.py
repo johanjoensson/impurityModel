@@ -16,9 +16,9 @@ import pytest
 from mpi4py import MPI
 
 from impurityModel.ed import DistributedSparseMatrix as matrix_module
-from impurityModel.ed import memory_estimate, mpi_comm, node_shared
+from impurityModel.ed import mpi_comm, node_memory, node_shared
 from impurityModel.ed.DistributedSparseMatrix import DistributedSparseMatrix
-from impurityModel.ed.ManyBodyUtils import ManyBodyOperator
+from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, OccupationWindow
 from impurityModel.test.basis.test_discovered_matrix import _admitted, _owned
 from impurityModel.test.basis.test_sparse_matrix_build import N_ORB, _operator
 from impurityModel.test.support.comms import COMMS
@@ -57,8 +57,8 @@ def _agree(pair):
     np.testing.assert_allclose(read, scattered, rtol=0, atol=1e-13 * max(1.0, np.abs(scattered).max(initial=0.0)))
 
 
-def _matrix(comm, admitted, op=None, stages=1, **kwargs):
-    matrix = DistributedSparseMatrix(_operator() if op is None else op, 1, comm, **kwargs)
+def _matrix(comm, admitted, op=None, stages=1, window=None, **kwargs):
+    matrix = DistributedSparseMatrix(_operator() if op is None else op, 1, comm, window=window, **kwargs)
     mine = _owned(admitted, comm)
     for part in range(stages):
         matrix.grow(mine[part::stages])
@@ -69,7 +69,7 @@ def _matrix(comm, admitted, op=None, stages=1, **kwargs):
 @pytest.mark.parametrize("wide_rows", [False, True], ids=["int32", "int64"])
 @pytest.mark.parametrize("form", ["frontier", "no frontier", "dead columns"])
 def test_reading_gives_the_scattered_product(comm, wide_rows, form, monkeypatch):
-    matrix = DistributedSparseMatrix(_operator(), 1, comm)
+    matrix = DistributedSparseMatrix(_operator(), 1, comm, window=None)
     if wide_rows:
         matrix._slot_bits = 0
     mine = _owned(_admitted(150), comm)
@@ -79,7 +79,7 @@ def test_reading_gives_the_scattered_product(comm, wide_rows, form, monkeypatch)
     if form == "no frontier":
         assert matrix.drop_frontier()
         if wide_rows:  # drop_frontier picks the narrow format again
-            matrix._segments = [(c0, ip, matrix._as_width(pk, True), d) for c0, ip, pk, d in matrix._segments]
+            matrix._segments = [(c0, ip, matrix._as_width(pk, True), nr) for c0, ip, pk, nr in matrix._segments]
     elif form == "dead columns":
         matrix.drop_columns(np.arange(matrix.rank, matrix.n_p_local, 4))
     for width in (1, 2, 3, 4, 5, 6, 7, 8, 11):
@@ -92,7 +92,7 @@ def test_reading_gives_the_scattered_product(comm, wide_rows, form, monkeypatch)
 def test_reading_only_reorders_the_stored_columns(comm, wide_rows, monkeypatch):
     """The entries with a row in ``P`` move to the front of their column. Everything else reads the same matrix: the
     scattered products are the same to the last bit, also for the rows outside ``P``."""
-    matrix = DistributedSparseMatrix(_operator(), 1, comm)
+    matrix = DistributedSparseMatrix(_operator(), 1, comm, window=None)
     if wide_rows:
         matrix._slot_bits = 0
     mine = _owned(_admitted(150), comm)
@@ -108,10 +108,10 @@ def test_reading_only_reorders_the_stored_columns(comm, wide_rows, monkeypatch):
     assert plan.reads and plan.inside is not None
     moved = any(not np.array_equal(old, new[2]) for old, new in zip(order, matrix._segments))
     assert moved if comm is None else comm.allreduce(moved, op=MPI.LOR)
-    inside = sum(len(where) for _, where in plan.inside)
-    assert inside == matrix.p_nnz()
+    in_places = sum(len(where) for _, where in plan.inside)
+    assert in_places + np.count_nonzero(matrix.diagonal()) == matrix.p_nnz()
     n_bytes, matrix._inside = matrix.nbytes, None
-    assert n_bytes - matrix.nbytes == 4 * inside + 8 * (matrix.n_p_local + len(matrix._segments))
+    assert n_bytes - matrix.nbytes == 4 * in_places + 8 * (matrix.n_p_local + len(matrix._segments))
     monkeypatch.setenv("MATVEC_DIRECT_READS", "0")
     for rows, product in before.items():
         np.testing.assert_array_equal(matrix.matvec(x, rows=rows), product)
@@ -122,7 +122,7 @@ def test_reading_only_reorders_the_stored_columns(comm, wide_rows, monkeypatch):
 @pytest.mark.parametrize("comm", COMMS)
 def test_reading_follows_every_change_of_the_matrix(comm, monkeypatch):
     """What reading keeps for one state of the matrix must not outlive it: a product after each kind of change."""
-    matrix = DistributedSparseMatrix(_operator(), 1, comm)
+    matrix = DistributedSparseMatrix(_operator(), 1, comm, window=None)
     mine = _owned(_admitted(200), comm)
     changes = {
         "grown": lambda: matrix.grow(mine[: len(mine) // 2]),
@@ -147,9 +147,9 @@ def test_columns_that_are_not_stored_give_zero_rows(comm, columns, monkeypatch):
     monkeypatch.setenv("MATVEC_DIRECT_READS", "1")
     if columns == "in no segment":
         matrix = _matrix(comm, _admitted(150))
-        matrix._segments = []
+        matrix._segments, matrix._diag = [], np.zeros(matrix.n_p_local, dtype=complex)
     else:
-        matrix = DistributedSparseMatrix(_operator(), 1, comm, keep_frontier=False)
+        matrix = DistributedSparseMatrix(_operator(), 1, comm, keep_frontier=False, window=None)
         matrix.admit_keys(_owned(_admitted(150), comm))
     plan = matrix.exchange_plan(3)
     assert plan.reads
@@ -225,9 +225,9 @@ def test_a_matrix_that_is_not_hermitian_is_scattered(comm, monkeypatch):
     scattered, fallen_back = _both(matrix, 2, monkeypatch, reads=False)
     np.testing.assert_array_equal(fallen_back, scattered)
 
-    limited = _operator()  # determinants outside its limit have a column, but no other column has their row
-    limited.set_restrictions({frozenset(range(N_ORB // 2)): (0, 2)})
-    matrix = _matrix(comm, _admitted(150), limited)
+    # Determinants outside the window have a column, but no other column has their row.
+    limited = OccupationWindow({frozenset(range(N_ORB // 2)): (0, 2)})
+    matrix = _matrix(comm, _admitted(150), window=limited)
     scattered, fallen_back = _both(matrix, 2, monkeypatch, reads=False)
     np.testing.assert_array_equal(fallen_back, scattered)
 
@@ -242,13 +242,16 @@ def test_one_small_asymmetric_element_is_noticed(comm, monkeypatch):
     monkeypatch.setenv("MATVEC_DIRECT_READS", "1")
     assert matrix.exchange_plan(2).reads
     if matrix.rank == 0:  # one element of a column of rank 0, in a row that is another column
-        for _, indptr, packed, data in matrix._segments:
+        for i, (first, indptr, packed, numbers) in enumerate(matrix._segments):
             owner, slot = matrix._decode(packed)
-            column = np.repeat(np.arange(len(indptr) - 1), np.diff(indptr))
+            column = np.repeat(np.arange(first, first + len(indptr) - 1), np.diff(indptr))
             other = np.flatnonzero((owner == 0) & (slot != matrix._p_kslot[column]) & (slot < matrix.n_k_local))
             other = other[matrix._k_pslot[slot[other]] >= 0]
             if len(other):
-                data[other[0]] += 1e-6j
+                one = np.array([0, 1]), np.array([-1]), matrix._values_now()[numbers[other[:1]]] + 1e-6j
+                changed = numbers.copy()
+                changed[other[0]] = matrix._table.split_off(*one, np.array([0]))[2][0]
+                matrix._segments[i] = first, indptr, packed, changed
                 break
         else:
             pytest.fail("rank 0 stores no element between two of its own columns")
@@ -290,8 +293,8 @@ def test_a_width_that_differs_between_ranks_is_an_error_on_all_of_them(world, mo
 
 @pytest.mark.mpi
 def test_the_shared_copy_is_charged_once_per_node_and_leaves_no_file(world):
-    n_bytes = 64 << 20
-    before, raw_before = memory_estimate.resident_set_bytes(), memory_estimate.current_rss_bytes()
+    n_bytes, limit = 64 << 20, node_memory.MemoryLimit(np.inf, node_ranks=world.size)
+    before, raw_before = limit.held(), node_memory.current_rss_bytes()
     memory = node_shared.node_shared_memory(world, n_bytes)
     if memory is None:  # the same on every rank
         pytest.skip(f"no room for {n_bytes >> 20} MiB in {node_shared._SHM_DIR}")
@@ -303,15 +306,13 @@ def test_the_shared_copy_is_charged_once_per_node_and_leaves_no_file(world):
     assert block.sum().real == 2 * part * sum(range(1, world.size + 1))  # every page read by every rank
     world.Barrier()
     slack = 12 << 20
-    assert abs(memory_estimate.current_rss_bytes() - raw_before - n_bytes) < slack
-    assert abs(memory_estimate.resident_set_bytes() - before - n_bytes // world.size) < slack
-    assert memory_estimate.peak_resident_set_bytes() >= memory_estimate.resident_set_bytes()
+    assert abs(node_memory.current_rss_bytes() - raw_before - n_bytes) < slack
+    assert abs(limit.held() - before - n_bytes // world.size) < slack
     with open("/proc/self/maps") as maps:
         ours = [line for line in maps if "/impurityModel-" in line]
     assert ours and all(line.rstrip().endswith("(deleted)") for line in ours)
     del block, memory
-    assert not memory_estimate._NODE_SHARED or all(m.n_bytes != n_bytes for m in memory_estimate._NODE_SHARED)
-    assert abs(memory_estimate.current_rss_bytes() - raw_before) < slack
+    assert abs(node_memory.current_rss_bytes() - raw_before) < slack
     world.Barrier()
 
 

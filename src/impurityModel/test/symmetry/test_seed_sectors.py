@@ -17,11 +17,12 @@ from mpi4py import MPI
 
 from impurityModel.ed import atomic_physics
 from impurityModel.ed.eigensolvers import Lowest, Within
-from impurityModel.ed.groundstate import build_basis_and_solver, solve_sector
 from impurityModel.ed.interaction_models import kanamori_u4
 from impurityModel.ed.lie_algebra import tensors_to_operator
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant, applyOp
-from impurityModel.ed.seed_sectors import _partition, seed_class_plan
+from impurityModel.ed.seed_sectors import _partition, class_weight, seed_class_plan
+from impurityModel.test.support.comms import COMMS
+from impurityModel.test.support.sectors import build_basis_and_solver, solve_sector
 
 N_IMP = 4  # two spatial orbitals, down-then-up: 0, 1 down; 2, 3 up
 N_ORB = 2 * N_IMP  # one valence bath site per impurity spin-orbital
@@ -61,8 +62,6 @@ def _exact_ground_energy(h_op, n_orb=N_ORB, n_electrons=N_ELECTRONS):
             chunk |= 1 << (63 - orb)
         dets.append(SlaterDeterminant((chunk,)))
     index = {det: i for i, det in enumerate(dets)}
-    h_op.set_restrictions(None)
-    h_op.set_weighted_restrictions(None)
     h = np.zeros((len(dets), len(dets)), dtype=complex)
     for j, det in enumerate(dets):
         for key, row in applyOp(h_op, ManyBodyState({det: 1.0}), cutoff=0).items():
@@ -87,7 +86,7 @@ def _sector_energy(h_op, manifold=None):
     return float(np.min(np.real(result.es)))
 
 
-def _plan(h_op):
+def _seed(h_op, comm=MPI.COMM_WORLD):
     basis, _solver = build_basis_and_solver(
         h_op,
         IMPURITY_ORBITALS,
@@ -96,21 +95,25 @@ def _plan(h_op):
         tau=0,
         chain_restrict=False,
         truncation_threshold=None,
-        comm=MPI.COMM_WORLD,
+        comm=comm,
         verbose=False,
         frozen_occupations=None,
         weighted_restrictions=None,
         slaterWeightMin=0,
         manifold=Lowest(),
     )
-    return seed_class_plan(h_op, basis)
+    return basis
+
+
+def _plan(h_op):
+    return seed_class_plan(h_op, _seed(h_op))
 
 
 @pytest.mark.mpi
 def test_a_single_expansion_is_trapped_in_the_seed_ground_multiplet(monkeypatch):
     """The failure this module exists for, pinned so a fixture change cannot quietly remove it."""
     h_op = _hamiltonian()
-    monkeypatch.setattr("impurityModel.ed.memory_estimate.SECTOR_CERTIFY", False)
+    monkeypatch.setattr("impurityModel.ed.cap_policy.SECTOR_CERTIFY", False)
     assert _sector_energy(h_op) - _exact_ground_energy(h_op) > 0.1
 
 
@@ -138,6 +141,32 @@ def test_the_partition_separates_the_multiplets_without_labelling_them():
 
 
 @pytest.mark.mpi
+@pytest.mark.mpi
+@pytest.mark.parametrize("comm", COMMS)
+def test_the_weight_of_a_state_in_a_class(comm):
+    """Of what the state has on the seed, however much lies outside, on whichever ranks its determinants are."""
+    basis = _seed(_hamiltonian(), comm)
+    plan = seed_class_plan(_hamiltonian(), basis)
+    seed = [SlaterDeterminant(det) for det in plan.seed]
+    outside = SlaterDeterminant((0b10101011 << 56,))
+    assert outside not in seed
+    first, second = (cls.span[:, 0] for cls in plan.classes[:2])
+
+    def state(*vectors):
+        # Only the determinants it has: the others of the seed are missing in it.
+        rows = {det: list(row) for det, row in zip(seed, np.stack(vectors, axis=1)) if np.any(np.abs(row) > 1e-12)}
+        rows[outside] = [5.0] * len(vectors)
+        block = ManyBodyState(rows if comm is None or comm.rank == comm.size - 1 else {}, width=len(vectors))
+        return basis.redistribute_block(block)
+
+    mixed = state(0.6 * first + 0.8j * second)
+    weights = [class_weight(plan, cls, basis, mixed) for cls in plan.classes]
+    assert weights == pytest.approx([0.36, 0.64] + [0.0] * (len(plan.classes) - 2))
+    # Of several states it is the first that counts.
+    assert class_weight(plan, plan.classes[1], basis, state(second, first)) == pytest.approx(1.0)
+    assert class_weight(plan, plan.classes[0], basis, state(0 * first)) == 0.0
+
+
 def test_a_symmetry_the_framework_cannot_see_still_separates_the_classes():
     """With spin mixed, the orbital-parity sectors still split.
 

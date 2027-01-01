@@ -10,10 +10,10 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 
-from impurityModel.ed import h0_format
 from impurityModel.ed.model import ImpurityModel, load_model
 from impurityModel.ed.operator_algebra import i2c
 from impurityModel.ed.spectroscopy import build_spectra_model
+from impurityModel.test.support.h0_writer import write_h0_file
 
 FDD = [7.5, 0.0, 9.9, 0.0, 6.6]
 FPP = [0.0, 0.0, 0.0]
@@ -62,7 +62,7 @@ def _flat_d_shell(tmp_path, n_bath, *, name="d_shell.h0", **header_extra):
     # contains_soc-absent-is-unknown guard (model.py) doesn't refuse these fixtures.
     header_extra.setdefault("contains_soc", False)
     path = tmp_path / name
-    h0_format.write_h0_file(path, h, impurity_orbitals={0: list(range(n_imp))}, **header_extra)
+    write_h0_file(path, h, impurity_orbitals={0: list(range(n_imp))}, **header_extra)
     return path, h
 
 

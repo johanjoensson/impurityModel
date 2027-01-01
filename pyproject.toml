@@ -23,7 +23,6 @@ dynamic = ["version"]
 [project.optional-dependencies]
 dev = [
     "black",
-    "cython-lint",
     "mypy",
     "pytest",
     "pytest-mpi",
@@ -53,7 +52,7 @@ backend-path = ["."]
 [tool.setuptools_scm]
 
 [project.scripts]
-impurityModel="impurityModel.scripts.cli:main"
+impurityModel="impurityModel.scripts.cli:program"
 plot_RIXS="impurityModel.scripts.plot_RIXS:main"
 plot_spectra="impurityModel.scripts.plot_spectra:main"
 

@@ -1,32 +1,28 @@
 """A warm-started restarted Lanczos must *refine* its start block, not return it.
 
-``_cholesky_or_deflate`` used to answer two questions with one threshold,
-``evals > DEFLATE_EVAL_TOL * max(evals[-1], 1.0)``. The ``max(..., 1.0)`` made the rank test
-**absolute** below ``sqrt(DEFLATE_EVAL_TOL) = EPS**(1/3) = 6.06e-6``, so a residual block
-smaller than that deflated to rank 0 whatever the operator norm was. A Lanczos sweep started
+An absolute rank test used to deflate every residual block below ``6.06e-6`` to rank 0, whatever
+the operator norm was. A Lanczos sweep started
 from nearly-converged eigenvectors produces exactly such a block on its first step: ``beta_0``
-*is* the eigenpair residual. The sweep declared an invariant subspace and both restarted
-solvers handed back their input, silently, however tight ``tol`` was.
+*is* the eigenpair residual. The sweep declared an invariant subspace and the solver handed back
+its input, silently, however tight ``tol`` was.
 
-The two questions have different scales and are now asked separately (``e3ad8c9``):
+Two questions with different scales are now asked separately (``TSQR.tsqr``):
 
-* **rank deficiency** -- relative, ``evals > DEFLATE_EVAL_TOL * lam_max``. Scale invariant.
-* **breakdown** -- absolute, hence needing a reference: ``sqrt(lam_max) <= BREAKDOWN_TOL * scale``.
+* **rank deficiency** -- relative to the block's largest singular value. Scale invariant.
+* **breakdown** -- absolute, hence needing a reference: ``sigma_max <= BREAKDOWN_TOL * scale``.
   The sweeps pass ``~||H||`` because a residual block is zero relative to ``||H||``, not to 1.
 
-So the floor became *relative*: a warm start is refined until its residual reaches
+So a warm start is refined until its residual reaches
 ``BREAKDOWN_TOL * ||H||``, i.e. a fixed relative accuracy, rather than a fixed absolute one.
 
-These tests pin that on **both** paths, since ``_trlm_core`` is path-agnostic and shares the sweep.
 The operator is scaled to ``||H|| ~ 3.8e5`` so the warm start's residual sits well inside the *live* refinable window:
 
     BREAKDOWN_TOL * ||H|| = 3.8e-7  <  ||R0|| = 1.2e-6  <  sqrt(EPS) * ||H|| = 5.7e-3
 
 The lower edge is the only threshold the live code can stop on (it is the sole absolute test);
 the upper edge merely keeps the start block genuinely near-converged, so the test is about
-refinement rather than about ordinary iteration. Measured against ``2eeac1b`` (the commit
-before the deflation work), every solver below returned its input unrefined at ``1.16e-06``;
-TRLM additionally *diverged* to ``5.7e+07`` when handed a start block just above the old floor.
+refinement rather than about ordinary iteration. With the absolute test the solver returned its
+input unrefined at ``1.16e-06``, and *diverged* to ``5.7e+07`` from a start block just above it.
 """
 
 import numpy as np
@@ -43,11 +39,10 @@ except ImportError:  # pragma: no cover - mpi4py is a hard dependency in practic
 
 from impurityModel.ed.BlockLanczosCore import BREAKDOWN_TOL, block_normalize
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant
-from impurityModel.ed.trlm import _thick_restart_block_lanczos_array
 from impurityModel.ed.TSQR import EPS
+from impurityModel.test.support.lanczos_fixtures import thick_restart_block_lanczos
 
 _N = 400
-_N_ORB = 120  # the ManyBodyState path carries one determinant per orbital
 _P = 3
 _SCALE = 1e5  # sets ||H||; see the module docstring for why it has to be large
 _NOISE = 1e-13  # perturbs the exact eigenvectors to land ||R0|| in the window
@@ -100,21 +95,6 @@ def _one_particle_operator(t):
     return ManyBodyOperator(op), [ManyBodyState({determinant(i): 1.0}) for i in range(n_orb)]
 
 
-def _states_from_columns(basis_states, cols):
-    """Turn the dense ``(n_orb, k)`` block ``cols`` into ``k`` ManyBodyStates."""
-    block = []
-    for j in range(cols.shape[1]):
-        state = ManyBodyState()
-        for i, b in enumerate(basis_states):
-            state += b * complex(cols[i, j])
-        block.append(state)
-    return block
-
-
-def _mbs_residual(h_op, psi, theta):
-    return float(np.sqrt((h_op.apply(psi) - psi * complex(theta)).norm2()))
-
-
 def _assert_refinable(h, q0):
     """The warm start must be refinable under the *live* rule, and small enough to matter.
 
@@ -150,7 +130,7 @@ def test_array_warm_start_is_refined_not_returned():
         size = _N
         comm = None
 
-    vals, vecs = _thick_restart_block_lanczos_array(q0.copy(), h, _Basis(), _P, 12, _TOL, 60, False, None)
+    vals, vecs = thick_restart_block_lanczos(q0.copy(), h, _Basis(), _P, 12, _TOL, 60)
 
     vals = np.asarray(vals).real
     r = float(np.max(_residuals(h, vals, np.asarray(vecs))))
@@ -203,7 +183,7 @@ def test_warm_start_refinement_is_collective():
             self.comm = comm
             self.size = n
 
-    vals, vecs = _thick_restart_block_lanczos_array(q0_local, h_local, _Basis(comm), _P, 12, _TOL, 60, False, comm)
+    vals, vecs = thick_restart_block_lanczos(q0_local, h_local, _Basis(comm), _P, 12, _TOL, 60)
 
     vals = np.asarray(vals).real
     k = len(vals)

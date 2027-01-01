@@ -4,9 +4,13 @@ resolvent of the whole reachable space."""
 import numpy as np
 import pytest
 
+from impurityModel.ed import gf_shift_recycling
+from impurityModel.ed.gf_primitives import SupportDecisions
+from impurityModel.ed.gf_recurrence import block_Green
 from impurityModel.ed.gf_refinement import RefineSpec as _RefineSpec
-from impurityModel.ed.gf_solvers import block_Green_sparse
+from impurityModel.ed.gf_shift_recycling import ShiftedGalerkin
 from impurityModel.ed.greens_function import calc_G
+from impurityModel.ed.node_memory import MemoryLimit
 from impurityModel.test.gf.test_gf_truncation import _redistribute_as_width1
 from impurityModel.test.support.comms import COMMS
 from impurityModel.test.support.gf_oracles import DELTA, OMEGA, _dense_G_on, _seed_basis, _seeds, _siam_6
@@ -36,22 +40,22 @@ def RefineSpec(**kw):
     return _RefineSpec(**kw)
 
 
-def _run(cap, refine=None, comm=None, prune_tol=None):
+def _run(cap, refine=None, comm=None, pt2_tol=None, memory=None):
     basis = _seed_basis(cap=cap, comm=comm)
+    basis.memory_limit = memory
     full = _seeds()
     seeds = _redistribute_as_width1(basis, full if comm is None or comm.rank == 0 else None, len(full))
-    info = {}
-    alphas, betas, r = block_Green_sparse(
+    alphas, betas, r, report = block_Green(
         _siam_6(),
         seeds,
         basis,
         DELTA,
         verbose=False,
-        cap_info=info,
         eval_meshes=_mesh(),
         refine=refine,
-        prune_tol=prune_tol,
+        pt2_tol=pt2_tol,
     )
+    info = vars(report)
     return calc_G(alphas, betas, r, OMEGA, 0.0, DELTA), info
 
 
@@ -83,18 +87,44 @@ def test_a_refinement_that_finds_nothing_to_swap_leaves_the_unit_alone(comm):
     g_breadth, _ = _run(17, comm=comm)
     g_ref, info = _run(17, RefineSpec(rounds=3, tol=1e-12, swap=0.4), comm=comm)
     assert info["refine"]["swapped"] == [] and info["refine"]["rounds"] == 0
-    np.testing.assert_allclose(g_ref, g_breadth, atol=1e-10)  # another matvec mode: equal to rounding
+    np.testing.assert_allclose(g_ref, g_breadth, atol=1e-10)  # another matrix: equal to rounding
+
+
+@pytest.mark.parametrize("comm", COMMS)
+def test_a_refinement_whose_scores_do_not_fit_is_declined(comm, monkeypatch):
+    """The unit keeps what it has grown to, and says why. What is asked for is what the scores take."""
+    asked, made = [], []
+
+    def fits(self, comm, need):
+        asked.append(need)
+        return len(asked) == 1  # what it takes to grow; the next question is about the scores
+
+    class Scores(ShiftedGalerkin):
+        def step(self, *args):
+            super().step(*args)
+            made.append(self.nbytes)
+
+    refine = RefineSpec(rounds=1, tol=1e-12, swap=0.4)
+    monkeypatch.setattr(gf_shift_recycling, "ShiftedGalerkin", Scores)
+    _run(10, refine, comm=comm)
+    monkeypatch.setattr(MemoryLimit, "fits", fits)
+    monkeypatch.setattr(SupportDecisions, "memory_for", lambda self, n_new, *more: n_new)
+    g_breadth, _ = _run(10, comm=comm)
+    g, info = _run(10, refine, comm=comm, memory=MemoryLimit(2**62))
+    assert "no memory for its scores" in info["refine"]["declined"] and not info["memory_frozen"]
+    assert len(asked) == 2 and asked[1] == made[0]
+    np.testing.assert_allclose(g, g_breadth, atol=1e-10)
 
 
 def test_no_refinement_without_a_cap_hit():
     _g, info = _run(np.inf, RefineSpec(rounds=3))
-    assert "refine" not in info
+    assert info["refine"] is None
 
 
 @pytest.mark.parametrize("comm", COMMS)
 def test_the_refined_support_is_the_exact_resolvent_of_PHP(comm):
     g_ref, info = _run(10, RefineSpec(rounds=3, tol=1e-12, swap=0.4), comm=comm)
-    kept = _gather(info["proxy"].retained_keys(), comm)
+    kept = _gather(info["support"].retained_keys(), comm)
     np.testing.assert_allclose(g_ref, _dense_G_on(kept, OMEGA + 1j * DELTA), atol=1e-9)
 
 
@@ -193,24 +223,24 @@ def test_a_refinement_whose_estimate_grows_falls_back_to_round_zeros_support(mon
     g_ref, info = _run(10, RefineSpec(rounds=3, tol=1e-12, swap=0.4), comm=comm)
     assert info["refine"].get("fell_back") is True, info["refine"]
     np.testing.assert_allclose(g_ref, g_breadth, atol=1e-10)
-    assert _gather(info["proxy"].retained_keys(), comm) == _gather(info0["proxy"].retained_keys(), comm)
+    assert _gather(info["support"].retained_keys(), comm) == _gather(info0["support"].retained_keys(), comm)
 
 
-@pytest.mark.parametrize("prune_tol", [None, 1e-6])
+@pytest.mark.parametrize("pt2_tol", [None, 1e-6])
 @pytest.mark.parametrize("comm", COMMS)
-def test_a_unit_with_nothing_swappable_is_declined_before_any_scoring_is_computed(monkeypatch, comm, prune_tol):
+def test_a_unit_with_nothing_swappable_is_declined_before_any_scoring_is_computed(monkeypatch, comm, pt2_tol):
     """Review R4: when the exemption covers every retained row, the scoring tail is skipped: no scores, no swaps,
     breadth-first's G."""
     from impurityModel.ed import gf_refinement
 
-    g_breadth, _ = _run(10, comm=comm, prune_tol=prune_tol)
+    g_breadth, _ = _run(10, comm=comm, pt2_tol=pt2_tol)
     calls = _spy_scores(monkeypatch)
     monkeypatch.setattr(
         gf_refinement,
         "_exempt_pslots",
         lambda matrix, seed_keys, seed_block, extra: np.ones(matrix.n_p_local, dtype=bool),
     )
-    g_ref, info = _run(10, RefineSpec(rounds=3, tol=1e-12, swap=0.4), comm=comm, prune_tol=prune_tol)
+    g_ref, info = _run(10, RefineSpec(rounds=3, tol=1e-12, swap=0.4), comm=comm, pt2_tol=pt2_tol)
     assert "nothing is swappable" in info["refine"]["declined"], info["refine"]
     assert calls == [] and info["refine"]["swapped"] == []
     np.testing.assert_allclose(g_ref, g_breadth, atol=1e-10)
@@ -242,7 +272,7 @@ def test_a_final_recurrence_that_diverges_falls_back_to_round_zeros_support(monk
     g_ref, info = _run(10, RefineSpec(rounds=8, tol=1e-12, swap=0.4), comm=comm)
     assert info["refine"].get("fell_back") is True and "final" in info["refine"]["stopped"], info["refine"]
     np.testing.assert_allclose(g_ref, g_breadth, atol=1e-10)
-    assert _gather(info["proxy"].retained_keys(), comm) == _gather(info0["proxy"].retained_keys(), comm)
+    assert _gather(info["support"].retained_keys(), comm) == _gather(info0["support"].retained_keys(), comm)
 
 
 @pytest.mark.parametrize("comm", COMMS)
@@ -276,7 +306,7 @@ def test_seeds_that_are_not_real_up_to_a_phase_are_refined_with_the_conjugate_sh
 def test_a_pruned_unit_restarts_with_the_accumulator_and_is_refined(comm):
     """With pruning the first run is discarded and the restart carries the accumulator (the production default)."""
     truth, _ = _run(np.inf, comm=comm)
-    g_ref, info = _run(10, RefineSpec(rounds=6, tol=1e-12, swap=0.4), comm=comm, prune_tol=1e-6)
+    g_ref, info = _run(10, RefineSpec(rounds=6, tol=1e-12, swap=0.4), comm=comm, pt2_tol=1e-6)
     rec = info["refine"]
     assert rec["declined"] is None and info["retained_size"] == 10, rec
     assert np.isfinite(g_ref).all() and np.abs(g_ref - truth).max() < 1.0
@@ -445,7 +475,7 @@ def test_a_round_that_raises_the_estimated_sigma_error_is_undone_and_ends_the_re
 
     assert "round 1 rejected" in _refine_line(rec)  # the -v line says why nothing was swapped
     np.testing.assert_allclose(g_bad, g_breadth, atol=1e-10)
-    assert _gather(info["proxy"].retained_keys(), comm) == _gather(info0["proxy"].retained_keys(), comm)
+    assert _gather(info["support"].retained_keys(), comm) == _gather(info0["support"].retained_keys(), comm)
 
     monkeypatch.undo()
     g_one, info_one = _run(10, RefineSpec(rounds=1, tol=1e-12, swap=0.4), comm=comm)
@@ -455,7 +485,7 @@ def test_a_round_that_raises_the_estimated_sigma_error_is_undone_and_ends_the_re
     assert rec["rejected"] == 2 and len(rec["swapped"]) == 1, rec
     assert len(rec["gain"]) == 2  # rounds 0 and 1: the fall-back test reads round 1's, the support it keeps
     np.testing.assert_allclose(g_later, g_one, atol=1e-10)
-    assert _gather(info_later["proxy"].retained_keys(), comm) == _gather(info_one["proxy"].retained_keys(), comm)
+    assert _gather(info_later["support"].retained_keys(), comm) == _gather(info_one["support"].retained_keys(), comm)
 
 
 @pytest.mark.parametrize("comm", COMMS)

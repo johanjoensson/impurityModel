@@ -70,10 +70,6 @@ def _suggest(name, candidates):
     return f" Did you mean {matches[0]!r}?" if matches else ""
 
 
-def _fail(where, message, candidates=()):
-    raise InputError(f"[{where}]: {message}{_suggest(where.rsplit('.', 1)[-1], candidates) if candidates else ''}")
-
-
 # --------------------------------------------------------------------------------------
 # Value coercion, driven entirely by the declared kind
 # --------------------------------------------------------------------------------------
@@ -413,7 +409,7 @@ class ResolvedInput:
         return self.tables.get(table, {}).get(key, default)
 
 
-def _check_version(raw, warnings):
+def _check_version(raw):
     """Refuse a future major; return the declared ``(major, minor)``."""
     declared = raw.get("format", {}).get("version")
     if declared is None:
@@ -490,7 +486,7 @@ def _resolve_table(path, raw_table, units, base_dir, version, warnings, override
     return resolved
 
 
-def _select_variant(root, raw, version, warnings):
+def _select_variant(root, raw):
     """Resolve a tagged union by which sub-table is present."""
     variants = schema.variants_of(root)
     names = [v.rsplit(".", 1)[1] for v in variants]
@@ -513,7 +509,7 @@ def _select_variant(root, raw, version, warnings):
 _GLOBAL_TABLES = ("format", "run", "units", "rotation_to_spherical", "temperature", "many_body_basis", "solver")
 
 
-def _resolve_environment(raw_env, warnings):
+def _resolve_environment(raw_env):
     """Validate ``[environment]`` against the knob registry, parsing and clamping each value.
 
     Validating the *name* is not enough. ``Knob.get`` clamps silently, and its boolean parser
@@ -557,7 +553,7 @@ def _resolve(raw, input_path, raw_text):
     """Validate and resolve an already-parsed TOML mapping. Pure; no I/O, no MPI."""
     warnings = []
     base_dir = str(Path(input_path).resolve().parent)
-    version = _check_version(raw, warnings)
+    version = _check_version(raw)
     _check_required_features(raw)
 
     if "units" not in raw or "energy" not in raw.get("units", {}):
@@ -582,7 +578,7 @@ def _resolve(raw, input_path, raw_text):
     overrides = schema.TABLES[calculation].overrides
 
     roots = ("hamiltonian", "interaction", "double_counting")
-    sources = {root: _select_variant(root, raw, version, warnings) for root in roots}
+    sources = {root: _select_variant(root, raw) for root in roots}
     if sources["hamiltonian"] is None:
         raise InputError(
             "[hamiltonian] is required; give exactly one of "
@@ -618,7 +614,7 @@ def _resolve(raw, input_path, raw_text):
             raise InputError(f"[[shell]] entry {index} is not a table")
         shells.append(_resolve_table("shell", raw_shell, units, base_dir, version, warnings))
 
-    environment = _resolve_environment(raw.get("environment", {}), warnings)
+    environment = _resolve_environment(raw.get("environment", {}))
 
     known_top = (
         set(_GLOBAL_TABLES)
@@ -658,10 +654,8 @@ _DC_APPLICABILITY = {
     "susceptibility": tuple(s for s in schema.DC_SCHEMES if s != "mlft"),
 }
 
-#: Tables an archive supplies itself. Writing one alongside ``[hamiltonian.archive]`` would
-#: be silently ignored: the loader restores the recorded model, meshes and options and the
-#: driver honours only the Green's-function kernel on top.
-_ARCHIVE_SUPPLIES = ("many_body_basis", "temperature", "shell", "interaction", "double_counting")
+#: Tables an archive supplies itself: with ``[hamiltonian.archive]`` they would be silently ignored.
+_ARCHIVE_SUPPLIES = ("temperature", "shell", "interaction", "double_counting")
 
 
 def _resolve_tau(resolved, raw):
@@ -719,6 +713,9 @@ def _cross_check(resolved, raw):
                 f"so {sorted(clashing)} would be read from the archive and this file's values "
                 "ignored. Remove them, or use a different Hamiltonian source."
             )
+        if resolved.calculation == "spectroscopy":
+            raise InputError("[hamiltonian.archive] records no core shell and cannot start a [spectroscopy] run.")
+        return resolved
 
     roles = [shell["role"] for shell in resolved.shells]
     if roles.count("valence") != 1:
@@ -950,7 +947,7 @@ def load_environment(path, comm=None):
     if comm is None or comm.rank == 0:
         try:
             raw = tomllib.loads(Path(path).read_text())
-            payload = ("ok", _resolve_environment(raw.get("environment", {}), []))
+            payload = ("ok", _resolve_environment(raw.get("environment", {})))
         except Exception as exc:
             payload = ("error", type(exc).__name__, f"{exc}")
     else:

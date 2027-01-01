@@ -35,7 +35,7 @@ MPI version is possible, but nothing here needs it (see CLAUDE.md's MPI rules be
 
 Run as an opt-in benchmark module, or directly::
 
-    python -m impurityModel.test.support.dc_weights nio_5peeled 2000 -0.2587
+    python -m impurityModel.test.support.dc_weights nio_5 2000 -0.2587
 """
 
 from dataclasses import replace
@@ -46,9 +46,9 @@ from mpi4py import MPI
 from impurityModel.ed.dc_sector_context import _prepare_sector_context
 from impurityModel.ed.density_matrices import build_density_matrices
 from impurityModel.ed.eigensolvers import Within
-from impurityModel.ed.groundstate import solve_sector
 from impurityModel.ed.operator_algebra import ManyBodyOperator
 from impurityModel.ed.solver_basis import _per_group_occupation
+from impurityModel.test.support.sectors import solve_sector
 
 #: Most eigenpairs kept per sector. A thermal manifold is not a spectrum:
 #: the lowest states of an ``N +- 1`` sector can all be bath excitations, and the whole question
@@ -414,39 +414,32 @@ def format_table(result, e_scale=1.0, unit=""):
 
 
 def main(argv=None):
-    """``<workload> <cap> <mu>`` -- the invocation this module's docstring has always advertised.
+    """``<workload> <cap> <mu>``: the command ``fixed_gap_dc``'s warning about the impurity character names, the way
+    to tell a charge-transfer valence band from a bath-discretization artefact.
 
-    It did not exist. The module documented ``python -m impurityModel.test.support.dc_weights
-    nio_5peeled 2000 -0.2587`` and had no ``__main__`` block, so that command **exited 0 and
-    printed nothing** -- a silent no-op, which is worse than an error because it reads as "there
-    was nothing to report". ``fixed_gap_dc``'s impurity-character warning now names this command as
-    the way to tell a charge-transfer valence band from a bath-discretization artefact, so it has
-    to run.
-
-    ``mu`` is the trial shift in ``dc = dc_guess + mu``, in the archive's own energy unit (Ry for
-    an RSPt archive), matching the record's ``mu``. The iteration is pinned rather than following
-    the archive's last group: these archives are live, and the iterations of one run differ by
-    several eV.
+    ``workload`` is a stored workload or the path of a run's ``impurityModel_data.h5``. ``mu`` is the trial shift in
+    ``dc = dc_guess + mu``, in the archive's own energy unit (Ry for an RSPt archive), matching the record's ``mu``.
     """
     import argparse
 
     from impurityModel.ed.archive import load_selfenergy_archive
 
-    from .restriction_diagnostics import DEFAULT_ITERATION, WORKLOADS
+    from .real_workload import WORKLOADS
 
     parser = argparse.ArgumentParser(description="Impurity spectral weight at the gap edges.")
-    parser.add_argument("workload", choices=sorted(WORKLOADS), help="archive key")
+    parser.add_argument("workload", help=f"a stored workload ({', '.join(WORKLOADS)}) or the path of an archive")
     parser.add_argument("cap", type=int, help="determinant cap (truncation_threshold)")
     parser.add_argument("mu", type=float, help="trial DC shift, in the archive's energy unit")
-    parser.add_argument("--iteration", type=int, default=DEFAULT_ITERATION)
+    parser.add_argument("--iteration", type=int, help="iteration of the archive (default: the last)")
     parser.add_argument("--num-states", type=int, default=DEFAULT_NUM_STATES)
     parser.add_argument("--weight-fraction", type=float, default=DEFAULT_WEIGHT_FRACTION)
     parser.add_argument("--verbosity", type=int, default=0)
     args = parser.parse_args(argv)
 
-    model, _meshes, basis, solver, label = load_selfenergy_archive(WORKLOADS[args.workload], iteration=args.iteration)
+    path = WORKLOADS.get(args.workload, args.workload)
+    model, _meshes, basis, solver, label = load_selfenergy_archive(path, iteration=args.iteration)
     basis = replace(basis, truncation_threshold=args.cap)
-    print(f"{args.workload} ({label}) iteration {args.iteration}, cap {args.cap}, mu {args.mu:+g}")
+    print(f"{args.workload} ({label}), cap {args.cap}, mu {args.mu:+g}")
     result = sector_weight_table(
         model,
         basis,

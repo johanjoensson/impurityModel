@@ -21,56 +21,22 @@ replaced three differently-shaped ``if verbose and rank == 0`` summaries and two
 per call; the dumps now live behind ``DC_DIAGNOSTICS`` (:func:`_dump_dc_matrices`), where they
 answer the one question the record's per-orbital level cannot: whether the matrix is uniform.
 
-At every trial shift all three determine the ground-state sector through the same *function*
-:func:`groundstate.calc_gs` uses -- :func:`groundstate.find_ground_state_sector`'s
-HF-seed-then-walk search, not a search pinned at the input occupation. That matters because a
-``dc`` measured on a different sector than the one ``calc_selfenergy`` later finds does not
-approximate the requested physics, it misdirects it: the downstream calculation is locked onto the
-wrong charge state, which is worse than not fixing anything at all.
+At every trial shift all three find the ground-state sector with the search the self-energy's ground state uses,
+:func:`sector_search.find_ground_state_sector` (a Hartree-Fock seed, then a walk over the sectors), not a search
+pinned at the input occupation. A ``dc`` measured on another sector than the one ``calc_selfenergy`` later finds
+puts the calculation that follows into the wrong charge state, which is worse than no search at all. So the search
+gets the inputs of the self-energy's ground state:
 
-.. warning::
-   Until this fix, it was the same function but **not the same call** -- an earlier version of
-   this docstring claimed otherwise. The differences below, all found by review, are now closed:
+* the same accuracy (``slaterWeightMin``, ``de2_min``, ``e_pt2_tol``). A looser walk can stall in the wrong symmetry
+  class and reorder the sectors (NiO with 10 bath orbitals: d6 0.17 too high), and the peak and gap criteria
+  *difference* sector energies, where an error does not cancel and is amplified by ``1 / |chi|``;
+* nothing frozen. Spectroscopy freezes the X-ray core, a shell without orbital energies; every double-counting input
+  is a proper local Hamiltonian and needs no freezing (review J1);
+* the determinant cap of a whole ground state: the sector solves run one after another, so they do not share it.
 
-   * ``calc_gs`` divides ``tau`` by 100 before the walk (``groundstate.py``, ``calc_gs``); both
-     criteria now do the same for their own ``find_ground_state_sector`` call, restoring the full
-     ``tau`` for everything computed afterward at the found sector (the thermal average, the
-     peak's sector-energy solves).
-   * The occupation walk runs at the full accuracy (``slaterWeightMin``, ``de2_min``,
-     ``e_pt2_tol``) everywhere -- ``calc_gs`` and both criteria. It used to run at
-     ``sqrt(slaterWeightMin)`` and a per-determinant ``de2`` floor, which let a sector stall in the
-     wrong symmetry class and reorder the sectors (NiO 10-bath: d6 0.17 high). The criteria's walk
-     now *is* their own cached sector solves, so at one shift the walk and ``N +- 1`` never
-     differ.
-   * The refinement runs on a basis whose ``tau`` has been restored to the full value, matching
-     ``calc_gs``; leaving the walk's ``tau/100`` in place made ``expand``'s
-     ``de0_max = energy_cut(basis.tau)`` a hundred times narrower than the window ``calc_gs``
-     expands into.
-   * Nothing is frozen (review J1/P1a). Both criteria used to freeze every bath-less group,
-     "exactly as spectroscopy pins it" -- but spectroscopy pins the *declared* X-ray core, and
-     ``calc_selfenergy`` freezes nothing, so with a bath-less shell the double counting was
-     measured on a different state than the self-energy then solved (E0 -8.97 frozen vs -9.34
-     unfrozen on the review's toy). Freezing exists for a shell with no orbital energies (the
-     X-ray core); a proper local Hamiltonian, which every DC input is, needs none.
-   * The determinant budget is derived at the **full** memory-safety fraction, as ``calc_gs``
-     derives its own. The peak and gap criteria used to halve it, to pay for two ``N +- 1`` bases
-     believed to be live alongside the centre search's -- they are not, the three solves are
-     sequential -- so the double counting was measured on half the space the self-energy run would
-     use at that same ``dc``.
-
-   * The PT2 threshold matches. Every DC sector energy now runs at
-     :data:`groundstate.GS_DE2_MIN` (``1e-8``), the value :func:`groundstate.solve_ground_state`
-     converges the production ground state to, rather than the ``1e-6`` that used to be a literal
-     inside :func:`groundstate.calc_energy`. The looser value was wrong for the fixed-sector
-     energies the peak and gap criteria **difference**, where it does not cancel and is then
-     amplified by ``1 / |chi|`` -- a factor of 9 on the workload this was measured on -- and it
-     is wrong for the walk too (see the walk bullet above).
-
-   No convention is now knowingly unshared between the two paths.
-
-Like :func:`selfenergy.calc_selfenergy` and :func:`groundstate.find_ground_state_sector`, both
+Like :func:`selfenergy.calc_selfenergy` and :func:`sector_search.find_ground_state_sector`, both
 derive their determinant budget from available per-rank memory
-(:func:`impurityModel.ed.memory_estimate.resolve_cap_policy`) when
+(:func:`impurityModel.ed.cap_policy.resolve_cap_policy`) when
 ``BasisOptions.truncation_threshold`` is left at ``None``, and honor
 ``BasisOptions.chain_restrict`` through the same
 :func:`impurityModel.ed.basis_restrictions.build_weighted_restrictions` the other ED drivers use
@@ -86,6 +52,7 @@ import numpy as np
 from impurityModel.ed import config
 from impurityModel.ed.average import energy_cut
 from impurityModel.ed.basis_restrictions import build_weighted_restrictions
+from impurityModel.ed.cap_policy import CapPolicy, resolve_cap_policy
 from impurityModel.ed.dc_search import (
     DoubleCountingUnreachable,
     resolve_cap_at_max,
@@ -94,13 +61,12 @@ from impurityModel.ed.density_matrices import occupations as state_occupations
 from impurityModel.ed.gs_connectivity import solver_basis_connectivity
 from impurityModel.ed.lie_algebra import extract_tensors, tensors_to_operator
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState
-from impurityModel.ed.memory_estimate import CapPolicy, resolve_cap_policy
 from impurityModel.ed.observables import shell_index_of_orbitals
 from impurityModel.ed.sector_ensemble import resolve_mixed_valence
 from impurityModel.ed.sector_solver import SectorPlanStore
 from impurityModel.ed.solver_basis import _per_group_occupation, solver_basis_for
 from impurityModel.ed.truncation_flags import cap_ever_hit
-from impurityModel.ed.utils import matrix_print
+from impurityModel.ed.utils import Reporter, matrix_print
 
 #: A bath-less shell the DC shift skips must lie at least this far (in the units of ``h0``) from the Fermi level.
 #: The shift acts on the hybridising shells (:attr:`solver_basis.SolverBasis.active_impurity_indices`), the rule
@@ -117,6 +83,7 @@ def _check_active_shells(sb, rank, verbosity, comm=None):
     replicated ``h0``, and rank 0's verdict is broadcast on ``comm`` (a boundary level on heterogeneous
     nodes must not split the ranks), so every rank raises or none does, before any other collective.
     """
+    say = Reporter.on(comm, verbosity)
     if sb.active_impurity_indices is None:
         return
     active = set(sb.active_impurity_indices)
@@ -144,12 +111,10 @@ def _check_active_shells(sb, rank, verbosity, comm=None):
         refusal = comm.bcast(refusal, root=0)
     if refusal is not None:
         raise ValueError(refusal)
-    if verbosity > 0 and rank == 0:
-        print(
-            f"DC shift acts on shell(s) {', '.join(hybridising)} (hybridizing); excluded: "
-            f"{', '.join(excluded) or 'none'} (no bath)",
-            flush=True,
-        )
+    say(
+        f"DC shift acts on shell(s) {', '.join(hybridising)} (hybridizing); excluded: "
+        f"{', '.join(excluded) or 'none'} (no bath)"
+    )
 
 
 def _active_nominal(sb):
@@ -187,36 +152,47 @@ def _active_shift(model, sb, n_imp):
     return shift_input, shift_solver, list(sb.active_impurity_indices)
 
 
-def _ctx_spec(ctx):
-    # `mixed_valence` is passed explicitly to `solve_charge_sector_ensemble`, never through this spec.
-    """What decides which state a DC context's solves find, as a :class:`~groundstate.GroundStateSpec`.
+def _ctx_model(ctx, h_op, mu):
+    """The :class:`~impurityModel.ed.groundstate.SectorModel` of a DC context at the shift ``mu`` (``h_op`` is shifted).
 
-    Built at each solve (like :func:`_ctx_cap_policy`, which it carries) because the cap ladder moves
-    ``ctx.truncation_threshold``. The weighted restrictions are the context's built list, passed beside it.
+    Built at each solve (like :func:`_ctx_cap_policy`, which it carries) because :func:`_calibrate_cap` moves
+    ``ctx.truncation_threshold``. Every sector of a search is solved to the same accuracy, that of the final ground
+    state: the energies are *differenced*, where the truncation error does not cancel, and the difference is
+    amplified by ``1 / |chi|`` on its way into ``dc`` (a factor of 9 on the workload this was measured on).
     """
-    from impurityModel.ed.gs_calc import GroundStateSpec
+    from impurityModel.ed.groundstate import SectorModel
 
-    return GroundStateSpec(
+    return SectorModel(
+        h_op,
+        ctx.impurity_orbitals,
+        ctx.bath_states,
+        comm=ctx.comm,
+        frozen_occupations=ctx.seed_window,
+        weighted_restrictions=ctx.weighted_restrictions,
+        spin_layout=ctx.spin_layout,
         tau=ctx.tau,
         chain_restrict=ctx.chain_restrict,
         dense_cutoff=ctx.dense_cutoff,
-        e_pt2_tol=ctx.e_pt2_tol,
+        slater_weight_min=ctx.slater_weight_min,
         de2_min=ctx.de2_min,
+        e_pt2_tol=ctx.e_pt2_tol,
         truncation_threshold=_ctx_cap_policy(ctx),
+        plan_store=ctx.plan_store,
+        shift=mu,
     )
 
 
 def _ctx_cap_policy(ctx):
     """The :class:`CapPolicy` a DC context's sector solves run under.
 
-    ``ctx.truncation_threshold`` is a plain number the search itself may move (the cap ladder),
+    ``ctx.truncation_threshold`` is a plain number the search itself may move (:func:`_calibrate_cap`),
     so the policy is built at each solve rather than stored: memory may hold the basis below it
     unless the caller set a finite cap, i.e. exactly when ``ctx.cap_from_memory`` or the cap is
     unlimited.
     """
     cap = ctx.truncation_threshold
     unlimited = cap is None or not cap < np.inf
-    return CapPolicy(gs=cap, gf=cap, from_memory=bool(ctx.cap_from_memory or unlimited), budget=ctx.memory_budget)
+    return CapPolicy(gs=cap, gf=cap, from_memory=bool(ctx.cap_from_memory or unlimited), memory=ctx.memory)
 
 
 def _dump_dc_matrices(dc_guess, dc, rank):
@@ -303,12 +279,10 @@ def _reject_if_memory_bound(ctx, dc_rec, *, rank, allow_memory_bound=False):
     record -- ``dc_cap_bound = yes``, per-sector truncation reports -- and none was wired to the
     verdict.
 
-    Why this and not ``dc_cap_drift`` against ``tol``: drift is the *cap-calibration ladder's*
-    spread, i.e. how far the controlled quantity moved between the rungs that certified the cap.
-    It is silent in exactly this failure -- a run pinned at its seed basis returns the same frozen
-    answer on every rung, so the rungs agree and drift goes to zero -- and it is not populated at
-    all when the cap is resolved at the ceiling. It stays in the record as
-    context; it is not the gate.
+    Why this and not ``dc_cap_drift`` against ``tol``: drift is how far the controlled quantity moved
+    between the cap and half the cap. It is silent in exactly this failure -- a run pinned at its seed
+    basis returns the same frozen answer at every cap, so drift goes to zero -- and it is not measured
+    when no sector was stopped by the cap. It stays in the record as context; it is not the gate.
 
     Why not the raw ``discarded_de2_mass``: ``_admit_top`` computes it as an unnormalized
     ``sum(scores[discarded])``, so it grows with how *many* candidates were dropped rather than
@@ -319,65 +293,49 @@ def _reject_if_memory_bound(ctx, dc_rec, *, rank, allow_memory_bound=False):
     ``allow_memory_bound`` (the criteria's argument; ``allow_memory_bound`` on the RSPt double-counting line)
     downgrades the refusal to a warning.
     """
+    say = Reporter(0, rank)
     bound = _any_memory_bound(ctx)
     dc_rec["dc_memory_bound"] = "unknown" if bound is None else ("yes" if bound else "no")
     if not bound:
         return
     message = (
         "the double-counting search ran out of memory: at least one charge-sector ground state "
-        "was stopped by the memory guard rather than by convergence, so the energies the search "
+        "was stopped by the memory limit rather than by convergence, so the energies the search "
         "bisected on are those of whatever basis each expansion had reached, not of a basis "
         "anyone chose. Raise the per-rank memory (fewer ranks per node, e.g. a larger '-c'), "
-        "lower the determinant cap so the budget is spent deliberately, or set "
+        "set a determinant cap (truncation_threshold) that all of them reach, or set "
         "allow_memory_bound to accept the answer anyway. The per-sector 'GS basis cap hit' "
         "warnings above say how much PT2 importance each retained subspace left behind."
     )
     if allow_memory_bound:
-        if rank == 0:
-            print(f"WARNING: {message}", flush=True)
+        say.warn(message)
         return
     raise DoubleCountingUnreachable(message)
 
 
 def _calibrate_cap(ctx, evaluate_at_guess, clear_caches, tol, dc_rec, *, verbose, rank):
-    """Run :func:`dc_search.resolve_cap_at_max` against ``ctx``, and record the
-    result. Shared by :func:`fixed_gap_dc` and :func:`fixed_occupation_dc`, which differ only in
-    *what* they evaluate at ``mu = 0`` and in what a cache-reuse guard needs to clear -- the
-    ladder call itself, the ``dc_cap``/``dc_cap_drift``/``dc_cap_parity`` bookkeeping, and the
-    ``cached_cap`` tracking a cache-reuse guard verifies against were duplicated near-verbatim
-    between the two before this (review of ``6176c4f``, finding 4). Note what this does **not**
-    cover: the ``mu_tol_effective`` truthiness bug that same review found (finding 1/2) was in a
-    *different* duplicated block, ~150 lines further down in each function, where each criterion
-    decides whether its own zero-slope case is a measured answer or a missing one -- unrelated to
-    the cap-calibration bookkeeping this function consolidates. See :func:`_mu_tol_effective` for
-    that duplication instead.
+    """Run :func:`dc_search.resolve_cap_at_max` for ``ctx`` and record the result.
 
-    Only called when ``ctx.cap_from_memory``; an explicit ``truncation_threshold`` is the caller's
-    instruction, never a candidate for recalibration -- checked by the caller, not here, so that a
-    caller skipping this entirely never even imports the closures it would need.
+    Shared by :func:`fixed_gap_dc` and :func:`fixed_occupation_dc`, which differ only in *what* they
+    evaluate at ``mu = 0`` and in which caches they keep. Call it only when ``ctx.cap_from_memory``:
+    an explicit ``truncation_threshold`` is the caller's instruction.
 
     Parameters
     ----------
     evaluate_at_guess : callable
         ``() -> float or None``, the criterion's own controlled quantity at ``mu = 0`` under
-        whatever ``ctx.truncation_threshold`` is current when it is called -- this function sets
-        that before every rung, the callable only has to read it (indirectly, through ``ctx`` and
-        whatever local caches it closes over).
+        whatever ``ctx.truncation_threshold`` is current when it is called; this function sets
+        that before every evaluation.
     clear_caches : callable
-        ``() -> None``. Every cache the criterion keyed by ``mu`` (not by cap), cleared before
-        every rung -- a hit from the previous rung would otherwise answer with another cap's
-        energy. Called by this function on every rung; the caller applies it once more afterward
-        only if it wants an unconditional clear (:func:`fixed_occupation_dc`) rather than the
-        verified keep-or-clear :func:`fixed_gap_dc` applies via this function's return value.
+        ``() -> None``. Clears every cache the criterion keyed by ``mu`` (not by cap). Called before
+        every evaluation: a hit from the previous one would answer with another cap's energy.
 
     Returns
     -------
     (cap, cached_cap) : tuple
         ``cap`` is the accepted cap (already applied to ``ctx.truncation_threshold``).
-        ``cached_cap`` is the cap the caches described when the ladder last called
-        ``evaluate_at_guess`` -- compare it to ``cap`` before deciding whether they may be kept
-        (``cached_cap != cap`` means they must be cleared; verified, not assumed, per 91109b8's
-        history of a bug of exactly the opposite shape).
+        ``cached_cap`` is the cap the caches describe now. When the two differ (half the cap was
+        evaluated last) the caller must clear its caches before it goes on.
     """
     cached_cap = None
 
@@ -388,8 +346,6 @@ def _calibrate_cap(ctx, evaluate_at_guess, clear_caches, tol, dc_rec, *, verbose
         cached_cap = cap
         return evaluate_at_guess()
 
-    # The cap is chosen by running at the ceiling and asking the expansion whether the cap bound it
-    # (`dc_search.resolve_cap_at_max` for why an unbound expansion needs no ladder).
     cap, cap_drift, _rungs, cap_status = resolve_cap_at_max(
         quantity,
         tol,
@@ -457,8 +413,7 @@ class _SectorSolution:
     #: fixed-budget branch engaged (``CIPSISolver.truncation_report is not None``), i.e. the
     #: expansion was stopped by the cap rather than by running out of candidates above
     #: ``de2_min``. This is the exact, per-sector, single-run test for "is the cap the limiting
-    #: factor here", and it is what makes a cap ladder unnecessary in the common case: a sector
-    #: that did **not** bind has already found the basis any larger cap would give it, so its
+    #: factor here": a sector that did **not** bind has already found the basis any larger cap would give it, so its
     #: energy cannot move by raising the cap. Measured on SrMnO3: the N+1 sector self-limits at
     #: 88,164 determinants and returns a bit-identical energy at caps 128k, 256k and 512k, while
     #: N-1 binds at every one of them. Note what it does *not* say: an unbound sector is
@@ -526,9 +481,9 @@ class _SectorContext:
     dense_cutoff: int
     bandwidth: float
     rank: int
-    verbose: bool
+    verbose: int
     #: The communicator every collective of the search runs on: the sector solves, the broadcasts that
-    #: make their results replicated, and the cap ladder. Set once by :func:`_prepare_sector_context`.
+    #: make their results replicated, and :func:`_calibrate_cap`. Set once by :func:`_prepare_sector_context`.
     comm: object
     #: The cap the memory budget would have allowed, and whether that is where
     #: :attr:`truncation_threshold` came from. Only a memory-derived cap is a candidate for
@@ -537,11 +492,10 @@ class _SectorContext:
     #: to second-guess.
     memory_cap: object = None
     cap_from_memory: bool = False
-    #: The memory sample the cap was resolved against (:class:`~impurityModel.ed.memory_estimate.MemoryBudget`):
-    #: every sector solve's policy carries it, so the RSS guard is the same backstop the self-energy solves with.
-    memory_budget: object = None
-    #: The calculation's :class:`~impurityModel.ed.memory_estimate.CapLedger`; the cap ladder records the cap it
-    #: settled on, which is what a later call may not exceed (P10).
+    #: The :class:`~impurityModel.ed.node_memory.MemoryLimit` the cap was sized to: every sector solve keeps to it.
+    memory: object = None
+    #: The caller's :class:`~impurityModel.ed.cap_policy.CapLedger`; :func:`_calibrate_cap` records in it the cap
+    #: the search settled on.
     cap_ledger: object = None
     n_center_at: dict | None = None
     #: ``(mu, n_trial) -> _SectorSolution | None``. Filled by :meth:`sector_solve`, which never
@@ -612,30 +566,20 @@ class _SectorContext:
     def centre_sector(self, h_op, mu):
         """The centre charge state at ``mu``, from the same walk ``calc_selfenergy`` will run.
 
-        Only the walk: the thermal solve that ``solve_ground_state`` adds does not change the
+        Only the walk: the thermal solve that follows it in a self-energy calculation does not change the
         winning occupation, and the sector is all a sector-energy criterion needs before solving
         ``N +- 1``. Its trials are :meth:`sector_solve`, so they are cached with, and are the same
         solves as, the criterion's own ``N +- 1``.
         """
-        from impurityModel.ed.groundstate import find_ground_state_sector
+        from impurityModel.ed.sector_search import find_ground_state_sector
 
         search = find_ground_state_sector(
-            h_op,
-            self.impurity_orbitals,
-            self.bath_states,
+            _ctx_model(self, h_op, mu),
             self.N0,
-            slaterWeightMin=self.slater_weight_min,
-            comm=self.comm,
             verbose=self.verbose,
-            weighted_restrictions=self.weighted_restrictions,
-            **_ctx_spec(self).solve_kwargs(
-                "chain_restrict", "dense_cutoff", "truncation_threshold", "de2_min", "e_pt2_tol", "use_hf_seed"
-            ),
             # The walk's trials are this search's own cached sector solves: the N +- 1 solves at this
             # shift are the same solves, at the same accuracy, and are never repeated.
             sector_energy=lambda trial: self._walk_energy(h_op, mu, trial),
-            spin_layout=self.spin_layout,
-            frozen_occupations=self.seed_window,
         )
         # Read from the search that chose it. NOT from a determinant: the returned basis is the
         # eigenvector support of an expansion whose impurity occupation window was widened
@@ -696,29 +640,7 @@ class _SectorContext:
             self.sector_at[(mu, n_trial)] = None
             return None
         es, psis, sector_basis, sector_solver = solve_sector(
-            h_op,
-            self.impurity_orbitals,
-            self.bath_states,
-            occ_trial,
-            manifold=Lowest(),
-            comm=self.comm,
-            verbose=self.verbose,
-            slaterWeightMin=self.slater_weight_min,
-            weighted_restrictions=self.weighted_restrictions,
-            # The accuracy the answer is quoted at: this energy is about to be *differenced*
-            # against another sector's, and the residual truncation error does not cancel in a
-            # difference. It is then amplified by 1 / |chi| on its way into `dc` -- a factor of 9 on
-            # the workload this was measured on.
-            # Resolved once in `_prepare_sector_context` (RSPt line > basis.de2_min > GS_DE2_MIN,
-            # RSPt line > basis.e_pt2_tol > GS_E_PT2_TOL), so every sector of a search shares one convergence
-            # criterion and the record can report it.
-            plan_store=self.plan_store,
-            shift=mu,
-            **_ctx_spec(self).solve_kwargs(
-                "tau", "chain_restrict", "dense_cutoff", "truncation_threshold", "de2_min", "e_pt2_tol"
-            ),
-            spin_layout=self.spin_layout,
-            frozen_occupations=self.seed_window,
+            _ctx_model(self, h_op, mu), occ_trial, Lowest(), verbose=self.verbose
         )
         # Broadcast the verdict *before* branching on it, not the answer afterwards. `es` and
         # `psis` come back rank-local from `solve_sector` (its docstring says so), and the next
@@ -749,12 +671,8 @@ class _SectorContext:
         solution = _SectorSolution(
             energy=float(es[0]),
             occupation=float(occupations[0]),
-            # `_solve_sector_core` hangs its solver's `truncation_report` on the basis it returns
-            # (`occupation_search_truncation`) precisely so a caller that never sees the solver can
-            # still tell a cap-limited expansion from a converged one. Read as a bool here: the
-            # report's contents describe *how* the cap bound, which the cap strategy does not need
-            # -- only whether it did. Rank-local until the broadcast below, like everything else
-            # in this constructor.
+            # Read as a bool: the report's contents describe *how* the cap bound, which the choice of the cap
+            # does not need. Rank-local until the broadcast below, like everything else in this constructor.
             cap_bound=cap_ever_hit(sector_solver.truncation_report),
             memory_bound=bool((sector_solver.truncation_report or {}).get("memory_bound", False)),
             residual_pt2=_float_or_none((getattr(sector_solver, "convergence_report", None) or {}).get("residual_pt2")),
@@ -897,7 +815,7 @@ def _prepare_sector_context(
     n_imp = len(model.impurity_indices)
     dc_guess = extract_tensors(model.dc or {}, n_orb=n_imp, two_body=False)[0]
     rank = comm.rank
-    verbose = verbosity > 0
+    verbose = verbosity
 
     # Peak/gap measure the winning sector alone under every mode (auto, on and off): the switch is resolved here,
     # so a malformed value raises on every rank before any collective, but it no longer reaches the basis layer.
@@ -923,12 +841,8 @@ def _prepare_sector_context(
     # against the search's tolerance (:func:`dc_search.resolve_cap_at_max`, wired into
     # :func:`fixed_gap_dc` below). A cap the caller passed explicitly is an instruction.
     #
-    # Broadcast, though it is derived from a replicated input (``basis.truncation_threshold`` is
-    # the same object on every rank): this flag gates the whole cap ladder -- a dozen collective
-    # solves -- and CLAUDE.md's rule against gating a collective on rank-local state is categorical
-    # for a reason. One bool against a CIPSI expansion is a cheap place to honour it.
-    # Recalibration (the cap ladder) is only for a cap the caller left to memory; `unlimited` and
-    # a set number are instructions. Broadcast, though derived from a replicated input.
+    # (`unlimited` is one too.) Broadcast, though it is derived from a replicated input: this flag
+    # decides whether the collective solves of the calibration are run.
     cap_from_memory = comm.bcast(CapPolicy.coerce(truncation_threshold).source == "auto", root=0)
     # The one resolver every driver uses: the same ground-state-only sizing, safety and
     # GS_NUM_WANTED as calc_selfenergy, so the dc is found at the determinant budget the
@@ -976,7 +890,7 @@ def _prepare_sector_context(
         truncation_threshold=truncation_threshold,
         memory_cap=memory_cap,
         cap_from_memory=cap_from_memory,
-        memory_budget=policy.budget,
+        memory=policy.memory,
         cap_ledger=cap_ledger,
         spin_layout=sb.spin_layout,
         plan_store=SectorPlanStore(active_orbitals=sb.active_impurity_indices),
@@ -998,14 +912,14 @@ def _warn_if_a_neighbour_sector_is_thermal(excess, tau, rank, criterion):
     """Warn when the nearest N+-1 sector lies inside the thermal window of the sector the criterion measures.
 
     Peak/gap measure the winning sector alone, under every ``mixed_valence`` mode. When a neighbour sits within
-    ``energy_cut(tau)`` of it, ``calc_gs`` under ``auto`` forms an ensemble and the Sigma step then sees a different
-    state than the one this criterion placed on the Fermi level. ``excess`` is that neighbour's energy above the
-    measured sector (``None`` when it is unreachable: nothing to warn about).
+    ``energy_cut(tau)`` of it, the ground-state stage forms an ensemble (when it may) and the Sigma step then sees a
+    different state than the one this criterion placed on the Fermi level. ``excess`` is that neighbour's energy
+    above the measured sector (``None`` when it is unreachable: nothing to warn about).
     """
-    if excess is not None and excess < float(energy_cut(tau)) and rank == 0:
-        print(
-            f"WARNING: {criterion} double counting measures one charge sector, but the nearest N+-1 sector lies "
+    say = Reporter(0, rank)
+    if excess is not None and excess < float(energy_cut(tau)):
+        say.warn(
+            f"{criterion} double counting measures one charge sector, but the nearest N+-1 sector lies "
             f"{excess:.4g} above it, inside the thermal window ({float(energy_cut(tau)):.4g}); the criterion is "
-            "ill-posed here and the self-energy ensemble will differ from the state it measured.",
-            flush=True,
+            "ill-posed here and the self-energy ensemble will differ from the state it measured."
         )

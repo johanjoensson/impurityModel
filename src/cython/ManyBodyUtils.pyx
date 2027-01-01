@@ -14,6 +14,8 @@ from ManyBodyBlockState cimport (
 from ManyBodyOperator cimport (
     ManyBodyOperator as ManyBodyOperator_cpp,
     KeyBloom as KeyBloom_cpp,
+    WindowPtr,
+    make_window,
     apply_parallel_build as c_apply_parallel_build,
     commutator as commutator_cpp,
     anticommutator as anticommutator_cpp,
@@ -38,14 +40,6 @@ from copy import copy, deepcopy
 
 import numpy as np
 
-
-# Krylov-store element type. The store may hold its basis in complex64 (see
-# SparseKrylovDense.dtype); the scatter loop is compiled for both widths rather than
-# duplicated, and every *arithmetic* consumer (combine / reort) promotes to complex128
-# through numpy, so only the storage narrows.
-ctypedef fused krylov_t:
-    float complex
-    double complex
 
 cdef extern from "<utility>" namespace "std" nogil:
     SlaterDeterminant_cpp& move(SlaterDeterminant_cpp)

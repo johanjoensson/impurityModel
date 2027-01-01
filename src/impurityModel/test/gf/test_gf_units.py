@@ -119,8 +119,6 @@ def test_each_unit_seed_lies_in_the_window_its_recurrence_runs_under():
                     assert lo <= len(occ & set(key)) <= hi, (unit, sorted(occ), window)
     # State 1 = {0,3}/{1,3}: every c^dag seed keeps orbital 3 occupied, so its window cuts it all.
     assert all(seed.norm2() == 0 for seed in unit_seeds[1])
-    # State 2 is unrestricted: its seeds are the plain application. Fresh operators: masks are
-    # sticky on the operator objects, and enumerate_gf_units just set one on these.
-    fresh = [ManyBodyOperator({((0, "c"),): 1.0}), ManyBodyOperator({((1, "c"),): 1.0})]
-    ref = _direct_apply(fresh, psis[2:])
+    # State 2 is unrestricted: its seeds are the plain application.
+    ref = _direct_apply(tOps, psis[2:])
     assert all(_states_equal(got, exp) for got, exp in zip(unit_seeds[2], ref[0]))

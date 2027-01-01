@@ -6,7 +6,7 @@ pair -- the largest basis that unit's recurrence ran on. That is the number the 
 ``-vv``.
 
 The defect these tests exist to pin: the sparse block-Lanczos recurrence's support is tracked
-**only** by :class:`gf_primitives._CappedBasisProxy`, which ``block_Green_sparse`` installs only
+**only** by :class:`gf_primitives.SupportPolicy`, which ``block_Green`` installs only
 under a finite cap. ``_block_green_group``'s ``excited_basis`` is the clone of the *seed* support
 and the matvec never adds to it, so falling back to ``len(excited_basis)`` on the uncapped path
 reports the seed size while claiming to report the Krylov support -- measured 1 vs 15
@@ -16,9 +16,12 @@ plausible wrong one ends the investigation, so the uncapped path must say it doe
 
 import numpy as np
 
+from impurityModel.ed.basis_restrictions import ShellChanges
 from impurityModel.ed.greens_function import _report_max_unit_basis, _unit_basis_rows, get_Greens_function
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant
+from impurityModel.ed.options import Meshes
+from impurityModel.ed.thermal_states import ThermalStates
 
 # Six impurity orbitals, nearest-neighbour hopping: the Krylov space provably leaves the
 # single-determinant seed support, which is what makes the seed-vs-support distinction visible.
@@ -46,22 +49,12 @@ def _basis(cap):
 
 def _run(cap):
     get_Greens_function(
-        matsubara_mesh=None,
-        omega_mesh=np.linspace(-3.0, 3.0, 21),
-        psis=[ManyBodyState({SlaterDeterminant.from_bytes(GROUND): 1.0})],
-        es=[0.0],
-        tau=1.0,
-        basis=_basis(cap),
-        hOp=HOP,
-        delta=0.1,
-        blocks=BLOCKS,
-        verbose=False,
-        verbose_extra=False,
-        reort=None,
+        ThermalStates(
+            HOP, [ManyBodyState({SlaterDeterminant.from_bytes(GROUND): 1.0})], [0.0], 1.0, _basis(cap), occ_cutoff=1e-9
+        ),
+        Meshes(None, np.linspace(-3.0, 3.0, 21), 0.1),
+        BLOCKS,
         dN=3,
-        occ_cutoff=1e-9,
-        slaterWeightMin=0.0,
-        sparse=True,
     )
 
 
@@ -98,12 +91,12 @@ def _seed_support_size():
     return len(seed.to_states()[0])
 
 
-def test_uncapped_unit_reports_the_support_it_ran_on_with_or_without_the_memory_guard(capsys, monkeypatch):
-    """The recurrence counts the support it discovers whether or not a cap or the memory guard is on, so the rows
+def test_uncapped_unit_reports_the_support_it_ran_on_with_or_without_a_memory_limit(capsys, monkeypatch):
+    """The recurrence counts the support it discovers whether or not there is a cap or a limit, so the rows
     for the units that ran one report that support. This is the regression: the fallback printed
     ``len(excited_basis)``, the seed support -- a plausible number, an order of magnitude low, that would send
     someone sizing ``truncation_threshold`` into an OOM."""
-    monkeypatch.setenv("GS_MEMORY_BUDGET_SAFETY", "0")
+    monkeypatch.setenv("MEMORY_FRACTION", "0")
     _run(np.inf)
     rows, summary = _report_lines(capsys.readouterr().out)
     ran = [row for row in rows if "annihilate" in row]
@@ -113,16 +106,16 @@ def test_uncapped_unit_reports_the_support_it_ran_on_with_or_without_the_memory_
     assert sizes and all(size > _seed_support_size() for size in sizes.values()), rows
     assert all(row.endswith("0 determinants") for row in rows if "create" in row), rows
     assert summary is not None and "not tracked" not in summary
-    monkeypatch.delenv("GS_MEMORY_BUDGET_SAFETY", raising=False)
+    monkeypatch.delenv("MEMORY_FRACTION")
     _run(np.inf)
     guarded, _summary = _report_lines(capsys.readouterr().out)
     assert _sizes([r for r in guarded if "annihilate" in r]) == sizes
 
 
-def test_uncapped_but_guarded_path_reports_the_krylov_support(capsys, monkeypatch):
-    """`unlimited` keeps the GF memory guard, whose proxy counts the support: the report shows the
+def test_an_uncapped_unit_with_a_memory_limit_reports_the_krylov_support(capsys, monkeypatch):
+    """Without a cap the memory is still watched, by a proxy that counts the support: the report shows the
     recurrence's real support, never the seed size."""
-    monkeypatch.delenv("GS_MEMORY_BUDGET_SAFETY", raising=False)
+    monkeypatch.delenv("MEMORY_FRACTION", raising=False)
     _run(np.inf)
     rows, _summary = _report_lines(capsys.readouterr().out)
     sizes = [size for label, size in _sizes([r for r in rows if "annihilate" in r]).items()]
@@ -155,6 +148,14 @@ def test_a_binding_cap_is_marked_so_the_number_is_not_mistaken_for_a_demand(caps
     assert any("frozen at the cap" in row for row in rows), rows
     assert all(size <= 4 for size in _sizes(rows).values())
     assert summary is not None and "lower bound" in summary
+
+
+def test_a_unit_that_the_memory_stopped_is_not_said_to_have_a_cap(capsys):
+    _report_max_unit_basis("Sizes", [("a", 7, True, "stopped at the memory limit"), ("b", 5, True)])
+    first, second, summary = capsys.readouterr().out.splitlines()[1:]
+    assert first.endswith("7 determinants -- stopped at the memory limit")
+    assert second.endswith("5 determinants -- frozen at the cap")
+    assert "lower bound" in summary
 
 
 def test_a_unit_with_no_transition_weight_reports_zero_rather_than_nothing(capsys):
@@ -211,19 +212,17 @@ def test_offdiag_driver_reports_its_one_transition_block(capsys):
     from impurityModel.ed.greens_function import calc_Greens_function_with_offdiag
 
     calc_Greens_function_with_offdiag(
-        HOP,
+        ThermalStates(
+            HOP,
+            [ManyBodyState({SlaterDeterminant.from_bytes(GROUND): 1.0})],
+            [0.0],
+            1.0,
+            _basis(NON_BINDING_CAP),
+            occ_cutoff=1e-9,
+        ),
         [ManyBodyOperator({((0, "a"),): 1.0}), ManyBodyOperator({((1, "a"),): 1.0})],
-        [ManyBodyState({SlaterDeterminant.from_bytes(GROUND): 1.0})],
-        [0.0],
-        _basis(NON_BINDING_CAP),
         0.1,
-        occ_cutoff=1e-9,
-        slaterWeightMin=0.0,
-        verbose=False,
-        sparse=True,
-        dN_imp={0: (3, 3)},
-        dN_val={0: (0, 0)},
-        dN_con={0: (0, 0)},
+        ShellChanges({0: (3, 3)}, {0: (0, 0)}, {0: (0, 0)}),
         unit_report_label="XAS, core l=1 (Cartesian tensor)",
     )
     out = capsys.readouterr().out
@@ -235,22 +234,12 @@ def test_offdiag_driver_reports_its_one_transition_block(capsys):
 
 def _basis_cap_messages(cap):
     _, _, report = get_Greens_function(
-        matsubara_mesh=None,
-        omega_mesh=np.linspace(-3.0, 3.0, 21),
-        psis=[ManyBodyState({SlaterDeterminant.from_bytes(GROUND): 1.0})],
-        es=[0.0],
-        tau=1.0,
-        basis=_basis(cap),
-        hOp=HOP,
-        delta=0.1,
-        blocks=BLOCKS,
-        verbose=False,
-        verbose_extra=False,
-        reort=None,
+        ThermalStates(
+            HOP, [ManyBodyState({SlaterDeterminant.from_bytes(GROUND): 1.0})], [0.0], 1.0, _basis(cap), occ_cutoff=1e-9
+        ),
+        Meshes(None, np.linspace(-3.0, 3.0, 21), 0.1),
+        BLOCKS,
         dN=3,
-        occ_cutoff=1e-9,
-        slaterWeightMin=0.0,
-        sparse=True,
     )
     return [d.message for d in report.diagnostics if d.name == "basis_cap"]
 
@@ -275,64 +264,51 @@ def test_the_excited_window_is_printed_once_per_distinct_window(capfd):
     on every colour root -- six identical copies per log on the NiO linked-chain run -- and is now -vv.
     """
     get_Greens_function(
-        matsubara_mesh=None,
-        omega_mesh=np.linspace(-3.0, 3.0, 21),
-        psis=[ManyBodyState({SlaterDeterminant.from_bytes(GROUND): 1.0})],
-        es=[0.0],
-        tau=1.0,
-        basis=_basis(NON_BINDING_CAP),
-        hOp=HOP,
-        delta=0.1,
-        blocks=[[0], [1], [2], [3]],
-        verbose=True,
-        verbose_extra=False,
-        reort=None,
+        ThermalStates(
+            HOP,
+            [ManyBodyState({SlaterDeterminant.from_bytes(GROUND): 1.0})],
+            [0.0],
+            1.0,
+            _basis(NON_BINDING_CAP),
+            verbose=True,
+            occ_cutoff=1e-9,
+        ),
+        Meshes(None, np.linspace(-3.0, 3.0, 21), 0.1),
+        [[0], [1], [2], [3]],
         dN=1,
-        occ_cutoff=1e-9,
-        slaterWeightMin=0.0,
-        sparse=True,
     )
     out = capfd.readouterr().out
     assert out.count("Excited restrictions:") == 1, out
 
 
 def test_offdiag_driver_hands_the_second_order_rule_and_its_window_to_the_growth(monkeypatch):
-    """``gf_pt2_tol`` + ``eval_omega`` reach ``block_Green_discovered`` as the rule and a real-frequency mesh, and
-    switch the amplitude default off; without them the driver is unchanged."""
-    from impurityModel.ed import gf_recurrence
+    """``gf_pt2_tol`` + ``eval_omega`` reach ``block_Green`` as the rule and a real-frequency mesh."""
+    from impurityModel.ed import gf_engine
     from impurityModel.ed.greens_function import calc_Greens_function_with_offdiag
 
     seen = []
-    real = gf_recurrence.block_Green_discovered
+    real = gf_engine.block_Green
 
     def spy(*args, **kwargs):
-        seen.append((kwargs.get("pt2_tol"), kwargs.get("prune_tol"), kwargs.get("eval_meshes")))
+        seen.append((kwargs.get("pt2_tol"), kwargs.get("eval_meshes")))
         return real(*args, **kwargs)
 
-    monkeypatch.setattr(gf_recurrence, "block_Green_discovered", spy)
+    monkeypatch.setattr(gf_engine, "block_Green", spy)
     omega = np.linspace(-3.0, 3.0, 13)
-    for extra in ({}, {"gf_pt2_tol": 1e-3, "eval_omega": omega}):
+    ground = [ManyBodyState({SlaterDeterminant.from_bytes(GROUND): 1.0})]
+    for pt2_tol, eval_omega in ((None, None), (1e-3, omega)):
         seen.clear()
         calc_Greens_function_with_offdiag(
-            HOP,
+            ThermalStates(HOP, ground, [0.0], 1.0, _basis(NON_BINDING_CAP), occ_cutoff=1e-9, gf_pt2_tol=pt2_tol),
             [ManyBodyOperator({((0, "a"),): 1.0}), ManyBodyOperator({((1, "a"),): 1.0})],
-            [ManyBodyState({SlaterDeterminant.from_bytes(GROUND): 1.0})],
-            [0.0],
-            _basis(NON_BINDING_CAP),
             0.1,
-            occ_cutoff=1e-9,
-            slaterWeightMin=0.0,
-            verbose=False,
-            sparse=True,
-            dN_imp={0: (3, 3)},
-            dN_val={0: (0, 0)},
-            dN_con={0: (0, 0)},
-            **extra,
+            ShellChanges({0: (3, 3)}, {0: (0, 0)}, {0: (0, 0)}),
+            eval_omega=eval_omega,
         )
         assert seen
-        pt2, prune, meshes = seen[0]
-        if extra:
-            assert pt2 == 1e-3 and prune == 0.0 and meshes is not None
+        pt2, meshes = seen[0]
+        if pt2_tol:
+            assert pt2 == 1e-3 and meshes is not None
             assert np.allclose(np.unique(np.asarray(meshes[0]).real), omega)
         else:
-            assert not pt2 and prune > 0.0
+            assert not pt2 and meshes is None

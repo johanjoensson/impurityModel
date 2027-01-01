@@ -9,8 +9,8 @@ from mpi4py import MPI
 
 from impurityModel.ed import groundstate, gs_connectivity, orbits, sector_certify, seed_sectors
 from impurityModel.ed.eigensolvers import Lowest
-from impurityModel.ed.groundstate import build_basis_and_solver
 from impurityModel.test.support.cubic_d_shell import cubic_d_shell
+from impurityModel.test.support.sectors import build_basis_and_solver
 
 pytestmark = pytest.mark.mpi
 

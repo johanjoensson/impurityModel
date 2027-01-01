@@ -16,7 +16,7 @@ from impurityModel.ed.atomic_physics import gauntC
 from impurityModel.ed.average import thermal_average_scale_indep
 from impurityModel.ed.degeneracy import MANIFOLD_TOL, degenerate_groups
 from impurityModel.ed.local_operators import shell_operator_matrices, single_particle_lsj_matrices
-from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, block_inner_cy, inner
+from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, block_inner_cy
 from impurityModel.ed.utils import rotate_matrix
 
 
@@ -144,64 +144,6 @@ def get_Lz_from_rho_spherical(rho: np.ndarray, l: Optional[int] = None) -> float
         l = (rho.shape[0] // 2 - 1) // 2
     return np.real(
         sum(ml * (rho[i, i] + rho[i + (2 * l + 1), i + (2 * l + 1)]) for i, ml in enumerate(range(-l, l + 1)))
-    )
-
-
-def get_Lplus_from_rho_spherical(rho: np.ndarray, l: int) -> complex:
-    """Calculate the expectation value of L_+ from the density matrix in spherical basis.
-
-    Parameters
-    ----------
-    rho : np.ndarray
-        The density matrix.
-    l : int
-        The orbital angular momentum quantum number.
-
-    Returns
-    -------
-    complex
-        The expectation value <L_+>.
-    """
-    # L+ |l, ml> = sqrt(l*(l+1) - ml*(ml+1))|l, ml+1>
-    llp1 = l * (l + 1)
-    #   L+    |2, -2>,  |2, -1>, |2,  0>, |2,  1>, |2,  2>
-    # <2, -2|    0         0        0        0        0
-    # <2, -1| sqrt(8)      0        0        0        0
-    # <2,  0|    0      sqrt(6)     0        0        0
-    # <2,  1|    0         0     sqrt(6)     0        0
-    # <2,  2|    0         0        0     sqrt(8)     0
-    Lplus = np.diag([np.sqrt(llp1 - ml * (ml + 1)) for ml in range(-l, l)], k=-1)
-    return np.trace(
-        rho @ np.block([[Lplus, np.zeros((2 * l + 1, 2 * l + 1))], [np.zeros((2 * l + 1, 2 * l + 1)), Lplus]])
-    )
-
-
-def get_Lminus_from_rho_spherical(rho: np.ndarray, l: int) -> complex:
-    """Calculate the expectation value of ``L_-`` from the density matrix in spherical basis.
-
-    Parameters
-    ----------
-    rho : np.ndarray
-        The density matrix.
-    l : int
-        The orbital angular momentum quantum number.
-
-    Returns
-    -------
-    complex
-        The expectation value ``<L_->``.
-    """
-    # L- |l, ml> = sqrt(l*(l+1) - ml*(ml-1))|l, ml-1>
-    llp1 = l * (l + 1)
-    #   L+    |2, -2>,  |2, -1>, |2,  0>, |2,  1>, |2,  2>
-    # <2, -2|    0      sqrt(4)     0        0        0
-    # <2, -1|    0         0     sqrt(6)     0        0
-    # <2,  0|    0         0        0     sqrt(6)     0
-    # <2,  1|    0         0        0        0     sqrt(4)
-    # <2,  2|    0         0        0        0        0
-    Lminus = np.diag([np.sqrt(llp1 - ml * (ml - 1)) for ml in range(-l + 1, l + 1)], k=1)
-    return np.trace(
-        rho @ np.block([[Lminus, np.zeros((2 * l + 1, 2 * l + 1))], [np.zeros((2 * l + 1, 2 * l + 1)), Lminus]])
     )
 
 
@@ -442,8 +384,8 @@ def impurity_shell_rhos(rho_imp, rot_to_spherical, impurity_orbitals=None, shell
     ----------
     rho_imp : np.ndarray
         Impurity block of the density matrix, in the computational basis, indexed by
-        position in ``sorted(impurity_indices)`` (the convention used throughout
-        ``groundstate.calc_gs``, e.g. ``rhos[full_impurity_ix]``).
+        position in ``sorted(impurity_indices)`` (the convention of the
+        ground-state report, e.g. ``rhos[full_impurity_ix]``).
     rot_to_spherical : np.ndarray or dict
         Spherical -> computational rotation. A dict (keyed by shell ``l``) splits
         ``rho_imp`` into one shell per key; a plain array treats the whole block as one
@@ -465,8 +407,8 @@ def impurity_shell_rhos(rho_imp, rot_to_spherical, impurity_orbitals=None, shell
         per-shell Casimir dict from :func:`make_impurity_casimir_operators`) must use
         ``partition``, not ``l``: two distinct shells can share the same inferred ``l``,
         and ``l`` alone would then merge them. Shells are yielded in ascending order of
-        their lowest global orbital index -- the same ordering ``groundstate.calc_gs``
-        uses to build ``rho_imp`` itself (``sorted(impurity_indices)``) -- *not* ascending
+        their lowest global orbital index -- the same ordering ``rho_imp``
+        itself has (``sorted(impurity_indices)``) -- *not* ascending
         ``l``; nothing requires the lower-``l`` shell to hold the lower orbital indices.
     """
     if not isinstance(rot_to_spherical, dict) and shell_ls is not None and len(shell_ls) > 1:
@@ -706,44 +648,6 @@ def make_spin_operators(spin_pairs):
     return ManyBodyOperator(s_plus), ManyBodyOperator(s_minus), ManyBodyOperator(s_z)
 
 
-def make_orbital_angular_momentum_operators(channels):
-    r"""Build the one-body orbital angular-momentum operators for a set of shells.
-
-    Each *channel* is one ``(l, spin)`` block: an ordered list of the orbital
-    indices for ``ml = -l, -l+1, ..., l`` at fixed spin. The returned operators are
-
-    .. math::
-        \hat L_+ = \sum c^\dagger_{m_l+1} c_{m_l}\,\sqrt{l(l+1)-m_l(m_l+1)}, \quad
-        \hat L_z = \sum m_l\, n_{m_l},
-
-    summed over every channel (both spins), and :math:`\hat L_- = \hat L_+^\dagger`.
-
-    Parameters
-    ----------
-    channels : iterable of sequence[int]
-        Each element lists the ``2l+1`` orbital indices ordered by ``ml`` from
-        ``-l`` to ``+l`` for one spin of one ``l``-shell. ``l`` is inferred from
-        the length.
-
-    Returns
-    -------
-    (ManyBodyOperator, ManyBodyOperator, ManyBodyOperator)
-        The operators :math:`(\hat L_+, \hat L_-, \hat L_z)`.
-    """
-    l_plus, l_minus, l_z = {}, {}, {}
-    for indices_raw in channels:
-        indices = list(indices_raw)
-        l = (len(indices) - 1) // 2
-        llp1 = l * (l + 1)
-        for a, ml in enumerate(range(-l, l + 1)):
-            l_z[((indices[a], "c"), (indices[a], "a"))] = float(ml)
-            if ml < l:
-                coeff = np.sqrt(llp1 - ml * (ml + 1))
-                l_plus[((indices[a + 1], "c"), (indices[a], "a"))] = coeff
-                l_minus[((indices[a], "c"), (indices[a + 1], "a"))] = coeff
-    return ManyBodyOperator(l_plus), ManyBodyOperator(l_minus), ManyBodyOperator(l_z)
-
-
 def _multishell_casimir_operators(impurity_orbitals, rot_to_spherical, shell_ls, per_shell):
     """``make_impurity_casimir_operators`` for an ndarray rotation holding several shells (or one partial shell).
 
@@ -825,7 +729,7 @@ def make_impurity_casimir_operators(impurity_orbitals, rot_to_spherical, per_she
     -------
     (L, S, J) : tuple
         Each is ``(plus, minus, z)`` as ``ManyBodyOperator``s, ready for
-        :func:`apply_casimir` / :func:`expect_casimir`. ``J = L + S``.
+        :func:`casimir_operator`. ``J = L + S``.
     per_shell_ops : dict, only when ``per_shell=True``
         ``{partition: (l, l_ops, s_ops, j_ops)}``, one entry per impurity partition, in
         the same ``(plus, minus, z)`` layout as the totals above -- e.g. ``L`` and ``S``
@@ -899,7 +803,7 @@ def casimir_operator(j_plus, j_minus, j_z):
     Built from the ladder identity :math:`\hat J^2 = \hat J_- \hat J_+ + \hat J_z^2 +
     \hat J_z` (with :math:`\hat J_- = \hat J_+^\dagger`), so only the one-body
     ladder/Cartan operators are needed as input. Build this once and reuse it across
-    states rather than calling :func:`apply_casimir` per state, which rebuilds it.
+    states: building it is the expensive part.
 
     Parameters
     ----------
@@ -912,27 +816,6 @@ def casimir_operator(j_plus, j_minus, j_z):
         :math:`\hat J^2`.
     """
     return j_minus * j_plus + j_z * j_z + j_z
-
-
-def apply_casimir(psi, j_plus, j_minus, j_z):
-    r"""Apply a su(2) Casimir operator to ``psi`` and return the resulting state.
-
-    Convenience wrapper over :func:`casimir_operator`; hoist that out of any loop over
-    states instead of calling this repeatedly.
-
-    Parameters
-    ----------
-    psi : ManyBodyState
-        The state to act on.
-    j_plus, j_minus, j_z : ManyBodyOperator
-        The raising, lowering, and Cartan operators of the su(2) algebra.
-
-    Returns
-    -------
-    ManyBodyState
-        :math:`\hat J^2 |\psi\rangle`.
-    """
-    return casimir_operator(j_plus, j_minus, j_z)(psi, 0)
 
 
 def spin_correlation_operator(ops_a, ops_b, z_only=False):
@@ -972,23 +855,6 @@ def spin_correlation_operator(ops_a, ops_b, z_only=False):
     return op
 
 
-def apply_spin_correlation(psi, ops_a, ops_b):
-    r"""Apply :math:`\hat{\mathbf S}_A\cdot\hat{\mathbf S}_B` to ``psi``.
-
-    Convenience wrapper over :func:`spin_correlation_operator`; hoist that out of any
-    loop over states instead of calling this repeatedly.
-    """
-    return spin_correlation_operator(ops_a, ops_b)(psi, 0)
-
-
-def apply_spin_z_correlation(psi, ops_a, ops_b):
-    r"""Apply the longitudinal :math:`\hat S^A_z \hat S^B_z` to ``psi``.
-
-    Convenience wrapper over ``spin_correlation_operator(..., z_only=True)``.
-    """
-    return spin_correlation_operator(ops_a, ops_b, z_only=True)(psi, 0)
-
-
 def get_Sz_from_rho_pairs(rho, spin_pairs):
     r"""``<S_z> = 1/2 sum_a (n_{a up} - n_{a dn})`` from a density matrix and a pairing.
 
@@ -1010,43 +876,6 @@ def get_Sz_from_rho_pairs(rho, spin_pairs):
     float
     """
     return float(np.real(sum(0.5 * (rho[up, up] - rho[dn, dn]) for dn, up in spin_pairs)))
-
-
-def expect_spin_correlation(psi, ops_a, ops_b, comm=None):
-    r"""Return :math:`\langle\psi|\hat{\mathbf S}_A\cdot\hat{\mathbf S}_B|\psi\rangle`.
-
-    A negative value signals impurity-bath singlet (Kondo) screening. See
-    :func:`spin_correlation_operator` for the operator and disjointness requirement.
-    """
-    val = inner(psi, apply_spin_correlation(psi, ops_a, ops_b))
-    if comm is not None:
-        val = comm.allreduce(val)
-    return np.real(val)
-
-
-def expect_casimir(psi, j_plus, j_minus, j_z, comm=None):
-    r"""Return :math:`\langle\psi|\hat J^2|\psi\rangle` for a (possibly distributed) state.
-
-    Parameters
-    ----------
-    psi : ManyBodyState
-        The state. Assumed normalised (``inner(psi, psi) == 1``).
-    j_plus, j_minus, j_z : ManyBodyOperator
-        The su(2) ladder/Cartan operators (see :func:`make_spin_operators`).
-    comm : MPI.Comm, optional
-        If given, the local inner products are summed across ranks. The state must
-        be hash-distributed so that every basis determinant reachable by the
-        operators is owned by exactly one rank.
-
-    Returns
-    -------
-    float
-        The expectation value :math:`\langle \hat J^2\rangle`.
-    """
-    val = inner(psi, apply_casimir(psi, j_plus, j_minus, j_z))
-    if comm is not None:
-        val = comm.allreduce(val)
-    return np.real(val)
 
 
 def manifold_square_weights(groups, blocks, n):

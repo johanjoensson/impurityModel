@@ -13,6 +13,8 @@ import pytest
 
 from impurityModel.ed.greens_function import get_Greens_function
 from impurityModel.ed.ManyBodyUtils import ManyBodyState
+from impurityModel.ed.options import Meshes
+from impurityModel.ed.thermal_states import ThermalStates
 from impurityModel.test.support.aim_fixtures import build_semicircle_siam
 from impurityModel.test.support.comms import COMMS
 
@@ -29,22 +31,10 @@ def _green(comm, cap):
     mats = 1j * np.pi * 0.4 * (2 * np.arange(6) + 1)
     omega = np.linspace(-1, 1, 7) + 0.05j
     mat, real, _ = get_Greens_function(
-        matsubara_mesh=mats,
-        omega_mesh=omega,
-        psis=[gs],
-        es=[aim.e0],
-        tau=1e-3,
-        basis=basis,
-        hOp=aim.hOp,
-        delta=0.05,
-        blocks=[[0], [1]],
-        verbose=False,
-        verbose_extra=False,
+        ThermalStates(aim.hOp, [gs], [aim.e0], 1e-3, basis, occ_cutoff=0.0),
+        Meshes(mats, omega, 0.05),
+        [[0], [1]],
         reort=True,
-        dN=None,
-        occ_cutoff=0.0,
-        slaterWeightMin=0.0,
-        sparse=True,
     )
     return mat, real
 

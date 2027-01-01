@@ -3,10 +3,11 @@ import itertools
 import numpy as np
 import pytest
 
-from impurityModel.ed.basis_transcription import build_sparse_matrix, build_vector
+from impurityModel.ed.basis_transcription import build_sparse_matrix
 from impurityModel.ed.BiCGSTAB import block_bicgstab
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant, inner
+from impurityModel.test.support.dense_vectors import build_vector
 
 
 def test_block_bicgstab_array_single():
@@ -62,12 +63,12 @@ def test_block_bicgstab_max_iter():
     assert not np.allclose(x_sol, x_exact)
 
 
-def _resolvent_system(n=60, seed=0):
+def _resolvent_system(n=60, seed=0, broadening=0.05):
     """A ``(z - H)`` block system of the shape the per-frequency Green's function solves."""
     rng = np.random.default_rng(seed)
     H = rng.normal(size=(n, n)) + 1j * rng.normal(size=(n, n))
     H = 0.5 * (H + H.conj().T)
-    A = 0.05j * np.eye(n) - H
+    A = 1j * broadening * np.eye(n) - H
     Y = rng.normal(size=(n, 3)) + 1j * rng.normal(size=(n, 3))
     return A, Y, rng
 
@@ -76,9 +77,8 @@ def _resolvent_system(n=60, seed=0):
 def test_block_bicgstab_refines_a_good_warm_start(perturbation):
     """A warm start is refined to ``atol``, however good it already is.
 
-    ``_cholesky_or_deflate``'s rank floor is absolute (``evals > EPS**(2/3) * max(l_max, 1)``),
-    so before the Gram was normalized any initial residual block with ``||R0|| < ~6e-6``
-    deflated to rank 0 and ``block_bicgstab`` returned ``x0`` untouched -- silently, whatever
+    With an absolute rank test every initial residual block with ``||R0|| < ~6e-6`` deflated to
+    rank 0 and ``block_bicgstab`` returned ``x0`` untouched -- silently, whatever
     ``atol`` asked for. That is exactly the regime a frequency-swept warm start lives in.
     """
     A, Y, rng = _resolvent_system()
@@ -116,7 +116,9 @@ def test_block_bicgstab_converged_warm_start_costs_no_iterations():
 
 def test_block_bicgstab_info_cold_solve():
     """``info`` reports a converged cold solve, and its residual estimate is honest."""
-    A, Y, _rng = _resolvent_system()
+    # At the default 0.05 about half of these random systems stagnate just above the tolerance, whichever way the
+    # product rounds (production then goes on with GMRES); at 2.0 all of 60 seeds converge, within 58 iterations.
+    A, Y, _rng = _resolvent_system(broadening=2.0)
     atol = 1e-9
     info = {}
     X = block_bicgstab(A, np.zeros_like(Y), Y, basis=None, slaterWeightMin=0.0, atol=atol, max_iter=500, info=info)

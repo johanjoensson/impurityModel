@@ -11,10 +11,10 @@ import numpy as np
 import pytest
 from mpi4py import MPI
 
-from impurityModel.ed import memory_estimate as me
 from impurityModel.ed.gf_units import run_units_distributed
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyState, SlaterDeterminant
+from impurityModel.test.support.memory import stage_may_take
 
 M4 = "M4: the split communicator is freed outside the finally (doc/reviews/gf_review.md)"
 
@@ -36,7 +36,7 @@ def test_the_split_communicator_is_freed_when_a_kernel_raises(monkeypatch):
     psi = ManyBodyState.from_states(
         [ManyBodyState({SlaterDeterminant.from_bytes(states[0]): 1.0} if comm.rank == 0 else {}, width=1)]
     )
-    monkeypatch.setattr(me, "available_bytes_per_rank", lambda c: 2**60)  # two units -> two colors
+    stage_may_take(monkeypatch, 2**60)  # two units -> two colors
 
     freed = []
     original = Basis.free_comm
@@ -52,5 +52,5 @@ def test_the_split_communicator_is_freed_when_a_kernel_raises(monkeypatch):
         raise _KernelFailure("unit failed on every rank")
 
     with pytest.raises(_KernelFailure):
-        run_units_distributed(basis, [[psi], [psi]], np.array([1.0, 1.0]), kernel)
+        run_units_distributed(basis, [[psi], [psi]], np.array([1.0, 1.0]), kernel, hOp=None)
     assert freed, "the split communicator was not freed on the error path"

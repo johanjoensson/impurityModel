@@ -32,6 +32,8 @@ extensions = [
 # Dollar-delimited math ($...$ / $$...$$) in MyST Markdown pages
 # (doc/greens_function_theory.md); rendered by MathJax.
 myst_enable_extensions = ["dollarmath"]
+# Anchors for headings, so that links such as h0_file_format.md#scope work here as they do on GitHub.
+myst_heading_anchors = 3
 
 # Optional external packages used only by the build_h0 script (the `rspt` extra
 # and the local pyRSPthon project); mock them so autodoc can import the module.

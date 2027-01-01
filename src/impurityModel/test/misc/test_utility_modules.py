@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 from impurityModel.ed import op_parser
-from impurityModel.ed.average import thermal_average, thermal_average_scale_indep
+from impurityModel.ed.average import thermal_average_scale_indep
 from impurityModel.ed.utils import rotate_matrix
 
 
@@ -19,13 +19,6 @@ def test_average():
     w_scale = np.exp(-energies)
     expected_scale = np.sum(w_scale * observables) / np.sum(w_scale)
     np.testing.assert_allclose(avg_scale, expected_scale, atol=1e-12)
-
-    avg_temp = thermal_average(energies, observables, T=300)
-    import scipy as sp
-
-    k_B = sp.constants.physical_constants["Boltzmann constant in eV/K"][0]
-    expected_temp = thermal_average_scale_indep(energies, observables, k_B * 300)
-    np.testing.assert_allclose(avg_temp, expected_temp, atol=1e-12)
 
 
 def test_op_parser():

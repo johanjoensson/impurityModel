@@ -5,19 +5,17 @@
 * **Breakdown** — is the block numerically zero? — is absolute, and therefore needs a reference.
   A Lanczos residual block is zero when it is negligible against ``||H||``, not against ``1``.
 
-The two used to be fused into ``evals > DEFLATE_EVAL_TOL * max(evals[-1], 1.0)``. That ``1.0``
-clamp made the *rank* test absolute for any block below the then-floor ``EPS**(1/3) ~ 6.06e-6``: a
+The two used to be one test, relative to ``max(lambda_max, 1.0)``. That ``1.0``
+clamp made the *rank* test absolute for any block below ``6.06e-6``: a
 small but perfectly well-conditioned block was declared rank 0. Every warm-started Krylov solve
 was then handed back its own input and reported success — ``block_bicgstab`` returned ``x0``
 unrefined, and TRLM warm-started from converged eigenvectors returned them unimproved at
-``||r|| = 2.2e-9``, capping the ground-state accuracy whatever ``tol`` asked for. Meanwhile
-``BREAKDOWN_TOL`` was declared, documented, and referenced nowhere.
+``||r|| = 2.2e-9``, capping the ground-state accuracy whatever ``tol`` asked for.
 
-These tests pin both halves against the **live** factorization (:func:`TSQR.tsqr`, which every
-block-Krylov call site now goes through): a small well-conditioned block survives, a
+These tests pin both halves (:func:`TSQR.tsqr`, which every
+block-Krylov call site goes through): a small well-conditioned block survives, a
 rank-deficient one deflates by exactly its null dimension, and an invariant subspace is still
-detected — at ``||H||`` spanning twelve orders of magnitude. The historic ``_cholesky_or_deflate``
-is exercised only where the point *is* the historic contrast (``test_block_lanczos_blowup``).
+detected — at ``||H||`` spanning twelve orders of magnitude.
 """
 
 import numpy as np

@@ -1,11 +1,11 @@
-r"""The root find both double-counting criteria share, and its cost accounting.
+r"""The root find the double-counting criteria share, and its cost accounting.
 
 The double counting is parametrized as a uniform shift of the hybridising shells,
 ``dc(mu) = dc_guess + mu * P`` (``P`` the identity on a single shell);
 :func:`_solve_dc_shift` drives a caller-supplied scalar observable of ``mu`` onto a target with a
 sector-first bracketing and safeguarded secant/bisection refinement. Nothing here knows what the
-observable is -- :mod:`dc_criteria` supplies a peak position or an impurity occupation -- so this
-module carries no ED machinery and imports no solver.
+observable is -- the criteria supply a peak position (:mod:`dc_peak`), a gap centre (:mod:`dc_gap`) or an
+impurity occupation (:mod:`dc_occupation`) -- so this module carries no ED machinery and imports no solver.
 
 **What is monotone, and what is not.** The residual is not monotone in ``mu``: the criteria
 re-select both the CIPSI space and the charge sector at every ``mu``, and across a sector boundary
@@ -38,6 +38,8 @@ import numpy as np
 from mpi4py import MPI
 
 from impurityModel.ed import config, solver_trace
+from impurityModel.ed.mpi_root import collective_finally, everyone_is_here
+from impurityModel.ed.utils import V_RESULT, Reporter
 
 
 class DoubleCountingUnreachable(RuntimeError):
@@ -111,8 +113,8 @@ def _refine_bracket(residual, mu_low, g_low, mu_high, g_high, tol, width_tol, ma
         otherwise the closer of the two endpoints of the fully narrowed bracket. ``step`` is
         ``None`` when the root was met, and otherwise ``(mu_low, g_low, mu_high, g_high)`` of the
         collapsed bracket -- a **discontinuity** in the observable, not a root: it changes sign
-        across an interval narrower than ``width_tol``, so the caller can report how large the
-        jump is and how close the returned ``mu`` sits to it. That distance is the real hazard;
+        across an interval narrower than ``width_tol`` (or one in which it is undefined), so the caller can
+        report how large the jump is and how close the returned ``mu`` sits to it. That distance is the real hazard;
         see :func:`_solve_dc_shift`'s plateau branch.
     """
     for _ in range(max_iter):
@@ -125,6 +127,9 @@ def _refine_bracket(residual, mu_low, g_low, mu_high, g_high, tol, width_tol, ma
         if not (mu_low + margin <= mu_mid <= mu_high - margin):
             mu_mid = 0.5 * (mu_low + mu_high)
         g_mid = residual(mu_mid)
+        if g_mid is None:
+            # The criterion is undefined in between, so nothing says on which side of that a root lies, if any.
+            break
         if abs(g_mid) <= tol:
             return mu_mid, g_mid, None
         # Keep the sub-bracket that still straddles a root (opposite-sign endpoints);
@@ -141,19 +146,12 @@ def _refine_bracket(residual, mu_low, g_low, mu_high, g_high, tol, width_tol, ma
 def resolve_cap_at_max(quantity, tol, *, memory_cap, bound_probe=None, verbose=False, rank=0, comm=None, min_cap=1):
     r"""The determinant cap, chosen by *running at the ceiling and asking whether it bound*.
 
-    The alternative to an ascending cap ladder (removed), and the default
-    (``DC_CAP_STRATEGY``). Same return shape, so the caller's bookkeeping is unchanged.
-
-    **Why this replaces climbing.** ``CIPSISolver.truncation_report`` is ``None`` (``cap_ever_hit`` false) exactly when
-    the
-    fixed-budget branch never engaged -- i.e. the expansion stopped because its residual PT2
-    energy reached ``e_pt2_tol`` (or a ``de2_min`` floor refused the rest), not because it hit the
-    cap. A sector that did not bind has
-    therefore already built the basis *any* larger cap would give it, and its energy cannot move
-    by raising the cap. That is an exact, per-sector test available from **one** evaluation, and
-    it makes the ladder unnecessary in the case the ladder was built to detect.
-
-    Measured on SrMnO3 cubic (the workload the ladder was tuned against), one gap-centre
+    ``CIPSISolver.truncation_report`` is ``None`` (``cap_ever_hit`` false) exactly when the
+    expansion stopped because its residual PT2 energy reached ``e_pt2_tol`` (or a ``de2_min``
+    floor refused the rest), not because it hit the cap. A sector that did not bind has therefore
+    already found the basis any larger cap would give it, and its energy cannot be improved by
+    raising the cap: an exact, per-sector test available from **one** evaluation. Climbing to the
+    ceiling through smaller caps buys nothing. Measured on SrMnO3 cubic, one gap-centre
     evaluation at 6 ranks:
 
     ==========  =========  ============================================
@@ -165,22 +163,17 @@ def resolve_cap_at_max(quantity, tol, *, memory_cap, bound_probe=None, verbose=F
     512,000      1890.1    N+1 unchanged, N-1 binds
     ==========  =========  ============================================
 
-    The full ladder costs 4299 s to conclude what the 1890 s top rung reports directly, and N+1's
-    energy is *bit-identical* at the last three caps. Note this also corrects a claim
-    the removed cap ladder's docstring made -- that the sector expansions
-    "saturate the cap at every cap tried". N+1 does not; only N-1 does.
+    N+1's energy is *bit-identical* at the last three caps, and the last line alone says so.
 
-    **What the ladder still had that this does not.** When a sector *does* bind you learn "the cap
-    is the limiting factor" but not *by how much* the answer would still move. So one extra rung
-    at half the cap is evaluated in that case, and only in that case, to give ``drift`` a
-    measured value. That is two evaluations rather than the ladder's many.
+    **When a sector binds** you learn "the cap is the limiting factor" but not *by how much* the
+    answer would still move. So one extra evaluation at half the cap is made in that case, and
+    only in that case, to give ``drift`` a measured value.
 
     **On failure to fit.** ``memory_cap`` is a prediction, so the ceiling can be unaffordable in
-    practice. A :class:`MemoryError` from ``quantity`` is caught, **broadcast**, and the cap
-    halved -- every rank retreating together, because a rank-local retreat would put the ranks on
-    different collective paths (the deadlock class this module's callers document). This cannot
-    catch a hard OOM kill by the operating system, which is not a Python exception; it covers the
-    allocation failures that surface as one.
+    practice. When ``quantity`` ends in a :class:`MemoryError` on any rank, all ranks halve the cap
+    together. A rank that runs out of memory in the middle of the evaluation, while the others still
+    wait for it there, raises instead. This cannot catch a hard OOM kill by the operating system,
+    which is not a Python exception; it covers the allocation failures that surface as one.
 
     Parameters
     ----------
@@ -196,7 +189,7 @@ def resolve_cap_at_max(quantity, tol, *, memory_cap, bound_probe=None, verbose=F
     bound_probe : callable, optional
         ``() -> bool or None``, asked after each evaluation: did the cap bind anything? ``None``
         means "cannot tell", which is treated exactly like ``True`` -- the conservative reading,
-        since it costs one extra rung rather than silently claiming convergence. Omitted entirely
+        since it costs one extra evaluation rather than silently claiming convergence. Omitted entirely
         (the default) behaves the same way, which is what lets a criterion that has not wired up a
         probe use this function without claiming a certainty it cannot support.
     min_cap : int
@@ -207,14 +200,15 @@ def resolve_cap_at_max(quantity, tol, *, memory_cap, bound_probe=None, verbose=F
     (cap, drift, rungs, status) : tuple
         ``(cap, drift, rungs, status)``: ``status`` is ``"unbound"`` (nothing bound: the
         answer is converged **in the cap**, and no further cap buys anything), ``"cap_bound"``
-        (something bound; ``drift`` is measured against the half-cap rung) or ``"memory_retreat"``
+        (something bound; ``drift`` is measured against the evaluation at half the cap) or ``"memory_retreat"``
         (the ceiling could not be evaluated and the cap was halved to fit).
 
-        ``cap`` is the accepted -- largest evaluated -- cap. Unlike the ladder's, it is **not**
-        necessarily ``rungs[-1][0]``: on the ``"cap_bound"`` path the half-cap rung is evaluated
-        last, so a caller reusing caches keyed on the evaluation must clear them. ``_calibrate_cap``
+        ``cap`` is the accepted -- largest evaluated -- cap, which is **not** necessarily
+        ``rungs[-1][0]``: on the ``"cap_bound"`` path half the cap is evaluated last, so a caller
+        reusing caches keyed on the evaluation must clear them. ``_calibrate_cap``
         does exactly that, comparing its own ``cached_cap`` against this ``cap``.
     """
+    say = Reporter.on(comm, verbose)
     cap = memory_cap
     rungs = []
     status = None
@@ -225,11 +219,14 @@ def resolve_cap_at_max(quantity, tol, *, memory_cap, bound_probe=None, verbose=F
             value = quantity(cap)
             failed = False
         except MemoryError:
+            if not everyone_is_here(comm):
+                raise  # the others are still in the evaluation and will never answer
             failed = True
-        # Broadcast before branching: a rank-local retreat sends ranks down different collective
-        # paths. `bcast` of a bool is cheap next to the evaluation that just ran.
+        else:
+            everyone_is_here(comm, patience=math.inf)
+        # One verdict: a rank that retreated alone would take another path through the collective calls.
         if comm is not None:
-            failed = comm.bcast(failed, root=0)
+            failed = comm.allreduce(failed, op=MPI.MAX)
         if not failed:
             break
         if cap <= min_cap:
@@ -238,8 +235,7 @@ def resolve_cap_at_max(quantity, tol, *, memory_cap, bound_probe=None, verbose=F
             )
         cap = max(int(cap) // 2, min_cap)
         status = "memory_retreat"
-        if verbose and rank == 0:
-            print(f"dc cap: evaluation ran out of memory; retreating to {cap:,} determinants", flush=True)
+        say(f"dc cap: evaluation ran out of memory; retreating to {cap:,} determinants")
 
     rungs.append((cap, value))
 
@@ -250,12 +246,10 @@ def resolve_cap_at_max(quantity, tol, *, memory_cap, bound_probe=None, verbose=F
     # and reports a measured drift, where the optimistic reading would report convergence the run
     # never established.
     if bound is False:
-        if verbose and rank == 0:
-            print(
-                f"dc cap: {cap:,} determinants did not bind any sector -- the answer is converged "
-                "in the cap (any remaining error is the PT2 residual / slaterWeightMin, not the cap).",
-                flush=True,
-            )
+        say(
+            f"dc cap: {cap:,} determinants did not bind any sector -- the answer is converged "
+            "in the cap (any remaining error is the PT2 residual / slaterWeightMin, not the cap)."
+        )
         return cap, 0.0, rungs, (status or "unbound")
 
     half = max(int(cap) // 2, min_cap)
@@ -265,17 +259,16 @@ def resolve_cap_at_max(quantity, tol, *, memory_cap, bound_probe=None, verbose=F
         rungs.append((half, value_half))
         if value is not None and value_half is not None:
             drift = abs(value - value_half)
-    if rank == 0:
+    if say.enabled(V_RESULT):
         inside = (
             ""
             if drift is None or tol is None
             else (f" ({'within' if drift <= tol else 'OUTSIDE'} the criterion's tol {tol:.2e})")
         )
         drift_text = "unmeasured" if drift is None else f"{drift:.2e}"
-        print(
-            f"WARNING: dc cap: the expansion was cap-bound at {cap:,} determinants, so the answer "
-            f"may not be converged; it moved {drift_text} between {half:,} and {cap:,}{inside}.",
-            flush=True,
+        say.warn(
+            f"dc cap: the expansion was cap-bound at {cap:,} determinants, so the answer "
+            f"may not be converged; it moved {drift_text} between {half:,} and {cap:,}{inside}."
         )
     return cap, drift, rungs, (status or "cap_bound")
 
@@ -306,20 +299,19 @@ def _report_unattainable_target(mu, g, step, target, width_tol):
     mu_low, g_low, mu_high, g_high = step
     jump = abs((g_high + target) - (g_low + target))
     distance = min(abs(mu - mu_low), abs(mu - mu_high))
-    print(
-        f"WARNING: no double-counting shift attains the requested target {target}. The observable "
+    Reporter(0).warn(
+        f"no double-counting shift attains the requested target {target}. The observable "
         f"steps from {g_low + target:.4f} to {g_high + target:.4f} (a jump of {jump:.4f}) across a "
         f"discontinuity at mu = {0.5 * (mu_low + mu_high):.6f} -- a charge-sector boundary -- and "
         f"the target lies inside that gap. Returning the closer side: observable "
-        f"{g + target:.4f} at mu = {mu:.6f}, missing by {abs(g):.4f}.",
-        flush=True,
+        f"{g + target:.4f} at mu = {mu:.6f}, missing by {abs(g):.4f}."
     )
-    print(
+    Reporter(0)(
         f"         That mu sits {distance:.2e} from the boundary (bracket resolved to "
         f"{width_tol:.1e}), so the charge state there is knife-edge: the downstream solve may "
         "fall either side, and a dc carried across self-consistency iterations from this point "
         "can limit-cycle between charge states. Prefer an explicitly reachable target.",
-        flush=True,
+        level=V_RESULT,
     )
 
 
@@ -344,6 +336,8 @@ def _find_nominal_sector_point(evaluate, nominal_sector, *, initial_step, max_sh
     float or None
         A ``mu`` inside the nominal sector, or ``None`` when no ``|mu| <= max_shift`` attains it.
     """
+
+    say = Reporter(verbose, rank)
 
     def sector(mu):
         return evaluate(mu)[1]
@@ -377,12 +371,10 @@ def _find_nominal_sector_point(evaluate, nominal_sector, *, initial_step, max_sh
             break
         step *= 2
 
-    if verbose and rank == 0:
-        print(
-            f"The nominal charge sector {nominal_sector} is not reached by any |mu| <= {max_shift}; "
-            f"the search reached sector {far_sector} at mu = {far:.4f}.",
-            flush=True,
-        )
+    say(
+        f"The nominal charge sector {nominal_sector} is not reached by any |mu| <= {max_shift}; "
+        f"the search reached sector {far_sector} at mu = {far:.4f}."
+    )
     return None
 
 
@@ -405,6 +397,42 @@ def _bisect_into_sector(sector, mu_a, s_a, mu_b, s_b, nominal_sector, width_tol)
         else:
             hi = mid
     return None
+
+
+class _Evaluations:
+    """``(residual, sector)`` at a shift ``mu``, computed once and the same on every rank.
+
+    Keyed, and evaluated, at the snapped shift (:func:`snap_shift`): every answer the search returns or records is one
+    of the keys, so the caller finds it in its own caches. A residual of ``None`` means the criterion is *undefined* at
+    this ``mu`` -- a sector the model cannot represent, not a large residual. It stays ``None`` all the way through: the
+    moment it becomes a number, it can flip a residual's sign and manufacture a bracket that is not a root.
+    """
+
+    def __init__(self, observable, target, sector_of, width_tol, comm):
+        self.observable, self.target, self.sector_of = observable, target, sector_of
+        self.width_tol, self.comm = width_tol, comm
+        self._known = {}
+
+    def __call__(self, mu):
+        mu = snap_shift(mu, self.width_tol)
+        if mu not in self._known:
+            value = self.observable(mu)
+            g = None if value is None else value - self.target
+            s = self.sector_of(mu) if self.sector_of is not None else None
+            # One broadcast of the pair: `observable` ends in Lanczos energies that are only
+            # replicated to roundoff, and every branch of the search reads these two values to decide
+            # whether the next collective `observable` call happens. Ranks disagreeing by an ulp
+            # would issue different sequences of collectives and deadlock.
+            if self.comm is not None:
+                g, s = self.comm.bcast((g, s), root=0)
+            self._known[mu] = (g, s)
+        return self._known[mu]
+
+    def residual(self, mu):
+        return self(mu)[0]
+
+    def __len__(self):
+        return len(self._known)
 
 
 def _solve_dc_shift(
@@ -436,8 +464,8 @@ def _solve_dc_shift(
 
     **Two stages, and neither of them scans both directions.**
 
-    *Stage A* (:func:`_bracket_nominal_sector`, when ``sector_of`` and ``nominal_sector`` are
-    given) bisects on the **integer charge sector**, which is a monotone step function of ``mu``
+    *Stage A* (:func:`_find_nominal_sector_point`, :func:`_bisect_into_sector`; when ``sector_of`` and
+    ``nominal_sector`` are given) bisects on the **integer charge sector**, which is a monotone step function of ``mu``
     because ``E_N(mu) = E_N(0) - mu n_N`` is affine and the winning sector is the lower envelope's
     argmin. That yields the ``mu``-interval on which the ground state sits in the nominal sector.
 
@@ -517,57 +545,28 @@ def _solve_dc_shift(
     DoubleCountingUnreachable
         The target cannot be attained. Raised identically on every rank.
     """
-    evaluated = {}
+    say = Reporter.on(comm, verbose)
     record = report if report is not None else {}
-
-    def evaluate(mu):
-        """(residual, sector) at ``mu``, computed once and replicated to every rank.
-
-        Keyed, and evaluated, at the snapped shift (:func:`snap_shift`): every answer this search
-        returns or records is a key of ``evaluated``, so the caller finds it in its own caches.
-        """
-        mu = snap_shift(mu, width_tol)
-        if mu not in evaluated:
-            value = observable(mu)
-            # `None` means the criterion is *undefined* at this mu -- a sector the model cannot
-            # represent, not a large residual. Propagated as None all the way through: the moment
-            # it becomes a number, it can flip a residual's sign and manufacture a bracket that is
-            # not a root.
-            g = None if value is None else value - target
-            s = sector_of(mu) if sector_of is not None else None
-            # One broadcast of the pair: `observable` ends in Lanczos energies that are only
-            # replicated to roundoff, and every branch below reads these two values to decide
-            # whether the next collective `observable` call happens. Ranks disagreeing by an ulp
-            # would issue different sequences of collectives and deadlock.
-            if comm is not None:
-                g, s = comm.bcast((g, s), root=0)
-            evaluated[mu] = (g, s)
-        return evaluated[mu]
-
-    def residual(mu):
-        return evaluate(mu)[0]
+    points = _Evaluations(observable, target, sector_of, width_tol, comm)
 
     # Recorded before any early return: what the caller asked for is part of the report on every
     # path, including the one where the guess already satisfies it and nothing further is searched.
     record["nominal_sector"] = nominal_sector
 
-    g0, s0 = evaluate(0.0)
+    g0, s0 = points(0.0)
     if g0 is not None and abs(g0) <= tol and (nominal_sector is None or s0 == nominal_sector):
         # Already converged at the guess, in the sector the user asked for. Both levels of the
         # tie-break are satisfied at once, so there is nothing to search: return before Stage A
         # spends a single further ground-state solve on bracketing a sector we are already in.
-        record["status"] = "converged_at_guess"
-        record["mu"] = 0.0
-        record["sector"] = s0
-        record["interval"] = None
-        record["plateau"] = False
-        record["evaluations"] = len(evaluated)
+        record.update(
+            status="converged_at_guess", mu=0.0, sector=s0, interval=None, plateau=False, evaluations=len(points)
+        )
         return 0.0
 
     seed = None
     if sector_of is not None and nominal_sector is not None:
         seed = _find_nominal_sector_point(
-            evaluate,
+            points,
             nominal_sector,
             initial_step=initial_step,
             max_shift=max_shift,
@@ -588,7 +587,7 @@ def _solve_dc_shift(
     unconstrained_status = "outside_nominal_sector" if seed is not None else "unconstrained"
     attempts = []
     if seed is not None:
-        attempts.append(("nominal_sector", seed, lambda mu: evaluate(mu)[1] == nominal_sector, False))
+        attempts.append(("nominal_sector", seed, lambda mu: points(mu)[1] == nominal_sector, False))
     attempts.append((unconstrained_status, 0.0, None, False))
     attempts.append((unconstrained_status, 0.0, None, True))
 
@@ -600,9 +599,8 @@ def _solve_dc_shift(
     best_step = None
     best_miss = None
     for status, start_mu, in_sector, flip in attempts:
-        mu, g, step, plateau = _solve_in_interval(
-            residual,
-            g0,
+        search = _IntervalSearch(
+            points.residual,
             -max_shift,
             max_shift,
             tol=tol,
@@ -610,11 +608,10 @@ def _solve_dc_shift(
             initial_step=initial_step,
             slope_sign=slope_sign,
             slope=slope,
-            start_mu=start_mu,
             in_sector=in_sector,
             centre=(status == "nominal_sector"),
-            flip=flip,
         )
+        mu, g, step, plateau = search.run(start_mu, g0, flip)
         if mu is not None and abs(g) <= tol and (plateau_ok or not plateau):
             # A plateau is only an answer for a criterion that says so. For one pinning an energy
             # (`plateau_ok=False`) a flat observable means no uniform shift can place it, so the
@@ -623,21 +620,20 @@ def _solve_dc_shift(
             mu = snap_shift(mu, width_tol)
             record["status"] = "plateau" if plateau else status
             record["mu"] = mu
-            record["sector"] = evaluated[mu][1]
+            record["sector"] = points(mu)[1]
             # Both axes, not one. `status` answers "is this point determined"; `sector_verdict`
             # answers "is it the charge state that was asked for". Collapsing the second into the
             # first meant a plateau found outside the nominal sector reported only `plateau` and
             # dropped the sector miss entirely.
             record["sector_verdict"] = status if status != "nominal_sector" else None
             record["plateau"] = plateau
-            record["evaluations"] = len(evaluated)
-            if status == "outside_nominal_sector" and rank == 0:
-                print(
-                    f"WARNING: the requested target has no solution in the nominal charge sector "
+            record["evaluations"] = len(points)
+            if status == "outside_nominal_sector":
+                say.warn(
+                    f"the requested target has no solution in the nominal charge sector "
                     f"{nominal_sector} (reached at mu = {seed:.4f}). Falling back to the solution "
-                    f"nearest the double-counting guess: mu = {mu:.6f}, sector {evaluated[mu][1]}. "
-                    "calc_selfenergy will find that sector at the returned dc.",
-                    flush=True,
+                    f"nearest the double-counting guess: mu = {mu:.6f}, sector {points(mu)[1]}. "
+                    "calc_selfenergy will find that sector at the returned dc."
                 )
             return mu
         if step is not None and best_step is None:
@@ -645,21 +641,19 @@ def _solve_dc_shift(
         elif mu is not None and (best_miss is None or abs(g) < abs(best_miss[1])):
             best_miss = (mu, g)
 
-    record["evaluations"] = len(evaluated)
-    record["plateau"] = plateau
+    if best_miss is not None:
+        mu, g = best_miss
+    if best_step is not None and plateau_ok and rank == 0:
+        _report_unattainable_target(snap_shift(mu, width_tol), g, best_step, target, width_tol)
+    # The point the search gave up on, recorded before the raise: the failure record and the cost
+    # accounting both describe *somewhere*, and "as far as it got" is the only honest answer.
+    record["mu"] = mu = snap_shift(mu, width_tol)
+    record["sector"] = points(mu)[1]
     # Where the observable stepped across the target (a collapsed bracket), for a caller that can tell a
     # charge-sector step from a re-ranking of ensemble members.
     record["collapsed_bracket"] = (best_step[0], best_step[2]) if best_step is not None else None
-    if best_miss is not None:
-        mu, g = best_miss
-    if mu is not None:
-        mu = snap_shift(mu, width_tol)
-    # The point the search gave up on, recorded before the raise: the failure record and the cost
-    # accounting both describe *somewhere*, and "as far as it got" is the only honest answer.
-    record["mu"] = mu
-    record["sector"] = evaluated.get(mu, (None, None))[1]
-    if best_step is not None and plateau_ok and rank == 0:
-        _report_unattainable_target(mu, g, best_step, target, width_tol)
+    record["plateau"] = plateau
+    record["evaluations"] = len(points)
     record["status"] = "unreachable"
     if plateau and not plateau_ok:
         # The target *was* met -- across an interval, which for a criterion pinning an energy is
@@ -677,7 +671,7 @@ def _solve_dc_shift(
         )
     raise DoubleCountingUnreachable(
         unreachable_message.format(
-            mu=mu if mu is not None else 0.0,
+            mu=mu,
             value=(g + target) if g is not None and math.isfinite(g) else float("nan"),
             target=target,
         )
@@ -685,266 +679,219 @@ def _solve_dc_shift(
     )
 
 
-def _solve_in_interval(
-    residual,
-    g0,
-    lo,
-    hi,
-    *,
-    tol,
-    width_tol,
-    initial_step,
-    slope_sign,
-    start_mu=0.0,
-    in_sector=None,
-    centre=True,
-    flip=False,
-    slope=None,
-):
-    r"""Stage B: drive the residual to zero, walking outward from ``start_mu``.
+#: The most steps of one outward walk. The secant can converge without ever bracketing (a one-sided approach), and
+#: ``width_tol`` bounds only the refinement of a bracket.
+_MAX_WALK = 60
 
-    ``in_sector(mu)`` (optional) marks the region the answer must stay in -- the nominal charge
-    sector. It is a predicate, not a resolved interval, precisely so the sector's boundaries never
-    have to be bisected: the walk simply stops when it steps out. Within it the charge state is
-    fixed, so the residual is smooth with a known sign of slope and no branch structure.
 
-    ``slope_sign`` is the sign of ``d(observable)/d(mu)``, which fixes the direction from the sign
-    of the residual alone. That is what removes the old bidirectional scan: there is exactly one
-    way to move a residual toward zero, and it never has to be discovered by trying both.
+class _IntervalSearch:
+    r"""Stage B: drive ``residual(mu)`` to zero inside ``[lo, hi]``, walking outward from a start (:meth:`run`).
 
-    Returns ``(mu, g, collapsed_step, plateau)``.
+    ``in_sector(mu)`` (optional) marks the region the answer must stay in -- the nominal charge sector. It is a
+    predicate, not a resolved interval, precisely so the sector's boundaries never have to be bisected: the walk simply
+    stops when it steps out. Within it the charge state is fixed, so the residual is smooth with a known sign of slope
+    and no branch structure.
+
+    ``slope_sign`` is the sign of ``d(observable)/d(mu)``, which fixes the direction from the sign of the residual
+    alone: there is exactly one way to move a residual toward zero, and it never has to be discovered by trying both.
+    ``slope`` is its value where the caller can vouch for one. ``centre`` chooses the middle of a plateau instead of a
+    point near ``mu = 0``.
     """
-    sector_ok = (lambda mu: True) if in_sector is None else in_sector
 
-    def inside(mu):
-        """Is ``mu`` a place the answer may come from at all?
+    def __init__(
+        self, residual, lo, hi, *, tol, width_tol, initial_step, slope_sign, slope=None, in_sector=None, centre=True
+    ):
+        self.residual, self.lo, self.hi = residual, lo, hi
+        self.tol, self.width_tol, self.initial_step = tol, width_tol, initial_step
+        self.slope_sign, self.slope, self.centre = slope_sign, slope, centre
+        self.sector_ok = (lambda mu: True) if in_sector is None else in_sector
 
-        Two ways it is not: the ground state there is in another charge sector, or the criterion
-        is undefined there (``residual`` is ``None``). They are the same thing as far as the walk
-        is concerned -- step over it and keep going -- so they are one predicate.
-        """
-        return residual(mu) is not None and sector_ok(mu)
+    def inside(self, mu):
+        """Whether ``mu`` is a place the answer may come from at all.
 
-    def polish(mu, g):
+        Two ways it is not: the ground state there is in another charge sector, or the criterion is undefined there
+        (``residual`` is ``None``). They are the same thing as far as the walk is concerned."""
+        return self.residual(mu) is not None and self.sector_ok(mu)
+
+    def run(self, start_mu, g0, flip=False):
+        """``(mu, g, collapsed_step, plateau)``: the answer, or as close as the walk came to one.
+
+        ``flip`` walks against the informed direction. A physical observable is monotone in ``mu`` within a charge
+        sector, so that only helps when the model is not the physical one (a discontinuous test observable) or the
+        sector assumption broke down: on the failure path, never on the success path."""
+        g_start = self.residual(start_mu)
+        start_ok = g_start is not None and self.sector_ok(start_mu)
+        if start_ok and abs(g_start) <= self.tol:
+            return self._settle(start_mu, g_start)
+        # The direction needs a defined residual to read its sign from. Prefer the start, fall back to mu = 0, and if
+        # the criterion is undefined at both, step outward and let the flipped attempt cover the other side.
+        reference = g_start if g_start is not None else g0
+        direction = 1 if reference is None else self._towards_zero(reference)
+        if flip:
+            direction = -direction
+        step = self._first_step(g_start)
+        mu_prev, g_prev = start_mu, g_start
+        best = (start_mu, g_start if start_ok else math.inf)
+        crossing = None
+        for _ in range(_MAX_WALK):
+            aim = mu_prev + direction * step
+            mu = min(max(aim, self.lo), self.hi)
+            if mu == mu_prev:
+                break
+            g = self.residual(mu)
+            if g is not None:
+                # Only in-sector points may become the answer: a point one step outside the nominal sector would
+                # otherwise be returned as though the attempt had succeeded inside it.
+                if not self.sector_ok(mu):
+                    # No solution inside the sector on this side, and the caller decides whether to widen. Stopping
+                    # here is the whole reason the sector's boundary never needs bisecting.
+                    break
+                if abs(g) < abs(best[1]):
+                    best = (mu, g)
+                if abs(g) <= self.tol:
+                    return self._settle(mu, g)
+                if g_prev is not None and g * g_prev < 0:
+                    (a, ga), (b, gb) = sorted([(mu_prev, g_prev), (mu, g)])
+                    mu_c, g_c, collapsed = _refine_bracket(self.residual, a, ga, b, gb, self.tol, self.width_tol)
+                    if collapsed is None:
+                        return self._settle(mu_c, g_c)
+                    # The bracket collapsed without meeting tol: the observable *steps across* the target rather than
+                    # crossing it -- a charge-sector boundary, not a root. Remember it for the unreachable
+                    # diagnostic, then keep walking: a genuine root can lie farther out.
+                    if crossing is None or abs(g_c) < abs(crossing[1]):
+                        crossing = (mu_c, g_c, collapsed)
+                    if abs(g_c) < abs(best[1]):
+                        best = (mu_c, g_c)
+            if mu != aim:
+                break
+            direction, step = self._next_move(mu_prev, g_prev, mu, g, direction, step)
+            mu_prev, g_prev = mu, g
+        return (*crossing, False) if crossing is not None else (*best, None, False)
+
+    def _towards_zero(self, g):
+        """The direction in ``mu`` in which a residual ``g`` shrinks."""
+        return -1 if (g > 0) == (self.slope_sign > 0) else 1
+
+    def _first_step(self, g_start):
+        """How far to go first: a Newton step where the slope is known, not a blind grid.
+
+        Inside a fixed charge sector the criterion is smooth with a known sensitivity, which the criteria know
+        analytically (``-(delta+ + delta-)/2 ~ -1`` for a peak or gap centre) or can estimate (``chi = dn/dmu`` for the
+        occupation). It lands near the root immediately, so the walk only has to clean up; the range bounds it, so a
+        bad estimate cannot fling the search away on its first move."""
+        step = max(self.width_tol, self.initial_step)
+        if self.slope and g_start is not None:
+            newton = abs(g_start / self.slope)
+            if math.isfinite(newton) and newton > 0:
+                step = min(max(newton, self.width_tol), max(self.initial_step, abs(self.hi - self.lo)))
+        return step
+
+    def _next_move(self, mu_prev, g_prev, mu, g, direction, step):
+        """``(direction, step)`` of the next move from ``mu``.
+
+        A secant through the last two points, but *only* for a criterion whose slope the caller vouched for. Doubling
+        is a search for a bracket; the secant is a search for the root, and it is the better move on a residual that is
+        genuinely smooth -- measured 5 -> 3 evaluations on the peak criterion. It is the worse move on one that is not:
+        the occupation criterion is plateau-dominated (that is the whole Karolak Eq.-2 breakdown), a nearly-flat pair
+        gives a secant slope near zero, and chasing it cost 6 -> 14 evaluations. Growth is capped at 4x regardless.
+
+        A secant whose slope has the wrong sign is not a slope at all: the two points straddle a discontinuity (a
+        charge-sector jump), and following it steps back across the jump, where the next same-sector secant points over
+        it again. Measured on AFM NiO: a ping-pong across the N_imp 8 -> 9 boundary that never bracketed.
+
+        Where the criterion is undefined (``g`` is ``None``) the walk goes on: it can be defined again farther out (the
+        N+-1 sector comes back into range)."""
+        if self.slope and g is not None and g_prev is not None and g != g_prev:
+            secant_slope = (g - g_prev) / (mu - mu_prev)
+            if secant_slope != 0 and (secant_slope > 0) == (self.slope_sign > 0):
+                estimate = mu - g / secant_slope
+                if math.isfinite(estimate) and estimate != mu:
+                    proposed = min(abs(estimate - mu), 4 * max(step, self.initial_step))
+                    return (1 if estimate > mu else -1), max(proposed, self.width_tol)
+            # Rejected: double from here in the direction the residual's own sign asks for. A previous secant may have
+            # left `direction` pointing the other way.
+            direction = self._towards_zero(g)
+        return direction, 2 * step
+
+    def _polish(self, mu, g):
         """One safeguarded Newton step onto the root -- which is also the flatness probe.
 
-        A hit within ``tol`` is not automatically a plateau: the acceptance band is ``tol /
-        |slope|`` wide in ``mu`` all by itself, and mapping *that* by bisection measures the
-        tolerance, not the physics. It matters as soon as a criterion has reason to set a loose
-        energy tolerance -- :func:`dc_gap.fixed_gap_dc` scales its tolerance to the measured
-        gap width, because converging tighter than a percent of it is chasing the truncation noise
-        of two independently expanded CIPSI sectors, and that made the band 30x wider than the
-        ``mu`` resolution. Measured on the analytic toy: 17 evaluations landing 1.3e-3 from the
-        exact root, against 2 landing 3.3e-5. The 15 saved there are bisections *removed* -- that
-        fixture's residual is linear in the declared slope, so its Newton seed lands on the root
-        and this settles at the ``width_tol`` return below without evaluating anything. The
-        refinement itself pays off where the declared slope is only approximate, which is the
-        realistic case (the gap criterion declares ``-1``, the safe end of ``[-1, -0.5]``).
+        A hit within ``tol`` is not automatically a plateau: the acceptance band is ``tol / |slope|`` wide in ``mu`` all
+        by itself, and mapping *that* by bisection measures the tolerance, not the physics. It matters as soon as a
+        criterion has reason to set a loose energy tolerance: :func:`dc_gap.fixed_gap_dc` scales its tolerance to the
+        measured gap width, which made the band 30x wider than the ``mu`` resolution. Measured on the analytic toy: 17
+        evaluations landing 1.3e-3 from the exact root, against 2 landing 3.3e-5.
 
-        But "the caller supplied a slope" is not by itself proof the observable *has* one. A peak
-        criterion whose two sectors carry equal impurity occupation is flat no matter what slope
-        was declared (the ``delta_n ~ 0`` ill-conditioning), and there the standoff the plateau
-        path applies is the right answer. So this does not assume: it takes the Newton step and
-        checks whether the residual actually improved. It did -- the observable responds, and the
-        polished point is the answer. It did not -- the declared slope is not the observable's,
-        and ``None`` here hands the decision back to the plateau resolution, which is exactly what
-        used to happen before any of this. One evaluation buys the distinction (two on the exact
-        hit below, which has no step to read the answer off).
+        But "the caller supplied a slope" is not by itself proof the observable *has* one. A peak criterion whose two
+        sectors carry equal impurity occupation is flat no matter what slope was declared. So this does not assume: it
+        takes the Newton step and checks whether the residual actually improved. Where it did not, ``None`` hands the
+        decision back to the plateau resolution. One evaluation buys the distinction (two on an exact hit, which has no
+        step to read the answer off).
 
         Returns a settled ``(mu, g, None, False)``, or ``None`` for "cannot decide, fall through".
         """
         if g:
-            candidate = mu - g / slope
-            if abs(candidate - mu) <= width_tol:
-                # The correction is below the resolution asked for, so this *is* the answer to
-                # within `width_tol`. Not evidence of flatness -- settle here, and do not spend a
-                # bisection discovering that the acceptance band is as wide as `tol` implies.
+            candidate = mu - g / self.slope
+            if abs(candidate - mu) <= self.width_tol:
+                # The correction is below the resolution asked for, so this *is* the answer to within `width_tol`.
                 return mu, g, None, False
-            if not lo <= candidate <= hi:
-                # The slope points at a root outside the region the answer may come from. That is
-                # the boundary case the standoff below exists for; hand it over.
+            if not self.lo <= candidate <= self.hi:
+                # The slope points at a root outside the region the answer may come from. That is the boundary case
+                # the standoff of the plateau exists for.
                 return None
-            g_new = residual(candidate)
-            if g_new is not None and sector_ok(candidate) and abs(g_new) < abs(g):
+            g_new = self.residual(candidate)
+            if g_new is not None and self.sector_ok(candidate) and abs(g_new) < abs(g):
                 return candidate, g_new, None, False
             return None
-
-        # An exact hit. There is nothing to step onto, and the residual alone cannot say whether
-        # this is an isolated root or a flat region that happens to sit on the target -- both read
-        # as zero. Probe *both* sides, one band away: a single-sided probe mistakes a plateau edge
-        # for a root, because the walk always arrives at an edge from outside.
-        probe = 2.0 * tol / abs(slope)
-        if probe <= width_tol:
+        # An exact hit. There is nothing to step onto, and the residual alone cannot say whether this is an isolated
+        # root or a flat region that happens to sit on the target: both read as zero. Probe *both* sides, one band
+        # away: a single-sided probe mistakes a plateau edge for a root, because the walk always arrives at an edge
+        # from outside.
+        probe = 2.0 * self.tol / abs(self.slope)
+        if probe <= self.width_tol:
             return None
         for candidate in (mu - probe, mu + probe):
-            if not lo <= candidate <= hi:
-                # A side the answer could not have come from is not part of a plateau either.
-                continue
-            g_probe = residual(candidate)
-            if g_probe is None or not sector_ok(candidate):
-                continue
-            if abs(g_probe) <= tol:
+            # A side the answer could not have come from is not part of a plateau either.
+            allowed = self.lo <= candidate <= self.hi and self.inside(candidate)
+            if allowed and abs(self.residual(candidate)) <= self.tol:
                 # Still on target a whole band away: flat, whatever slope was declared.
                 return None
         return mu, g, None, False
 
-    def settle(mu, g):
+    def _settle(self, mu, g):
         """Resolve a hit at ``mu`` into the answer the tie-break asks for.
 
-        An isolated root is the answer. A *plateau* is not: the criterion is then satisfied across
-        a range and determines nothing inside it -- Karolak et al.'s Eq. (2) "essentially breaks
-        down" for a charge-transfer insulator, where the impurity occupation is flat across the
-        gap. The choice then falls to the tie-break: ``mu = 0`` (leave ``dc_guess`` alone) when the
-        plateau contains it, otherwise a point that is not hard against a charge-sector boundary,
-        since a ``dc`` returned from within the search's own resolution of one is knife-edge and
-        limit-cycles between charge states across self-consistency iterations.
+        An isolated root is the answer. A *plateau* is not: the criterion is then satisfied across a range and
+        determines nothing inside it -- Karolak et al.'s Eq. (2) "essentially breaks down" for a charge-transfer
+        insulator, where the impurity occupation is flat across the gap. The choice then falls to the tie-break:
+        ``mu = 0`` (leave ``dc_guess`` alone) when the plateau contains it, otherwise a point that is not hard against
+        a charge-sector boundary, since a ``dc`` returned from within the search's own resolution of one is knife-edge
+        and limit-cycles between charge states across self-consistency iterations.
 
-        A caller that supplies ``slope`` gets one :func:`polish` step first: if the residual
-        responds, the band was the tolerance rather than a plateau and the polished root is the
-        answer, for one evaluation instead of a bisection. If it does not respond, the flat case
-        is real whatever the caller declared, and the plateau resolution below runs unchanged.
+        A caller that supplies ``slope`` gets one :meth:`_polish` step first.
         """
-        if slope:
-            polished = polish(mu, g)
+        if self.slope:
+            polished = self._polish(mu, g)
             if polished is not None:
                 return polished
-        directions = (-1, +1) if centre else ((-1,) if mu > 0.0 else (+1,))
-        # Resolve the edges only as finely as the answer needs. The standoff below is one
-        # `initial_step`, so locating a boundary to `width_tol` (which can be 100x smaller)
-        # buys nothing and costs a full ground-state solve per halving.
-        edge_tol = max(width_tol, 0.5 * initial_step)
-        a, b = _plateau_extent(residual, mu, lo, hi, tol, edge_tol, directions=directions, inside=inside)
+        directions = (-1, +1) if self.centre else ((-1,) if mu > 0.0 else (+1,))
+        # Resolve the edges only as finely as the answer needs. The standoff below is one `initial_step`, so locating a
+        # boundary to `width_tol` (which can be 100x smaller) buys nothing and costs a full ground-state solve per
+        # halving.
+        edge_tol = max(self.width_tol, 0.5 * self.initial_step)
+        a, b = _plateau_extent(
+            self.residual, mu, self.lo, self.hi, self.tol, edge_tol, directions=directions, inside=self.inside
+        )
         if b - a <= edge_tol:
             return mu, g, None, False
         if a <= 0.0 <= b:
-            return 0.0, residual(0.0), None, True
-        if centre:
+            chosen = 0.0
+        elif self.centre:
             chosen = 0.5 * (a + b)
         else:
             near, far = (a, b) if abs(a) < abs(b) else (b, a)
-            chosen = near + math.copysign(min(0.5 * (b - a), initial_step), far - near)
-        return chosen, residual(chosen), None, True
-
-    g_start = residual(start_mu)
-    if g_start is not None and abs(g_start) <= tol and sector_ok(start_mu):
-        return settle(start_mu, g_start)
-
-    # The direction needs a defined residual to read its sign from. Prefer the start, fall back to
-    # mu = 0, and if the criterion is undefined at both, step outward and let the flipped attempt
-    # cover the other side.
-    reference = g_start if g_start is not None else g0
-    direction = 1 if reference is None else (-1 if (reference > 0) == (slope_sign > 0) else 1)
-    if flip:
-        # The informed direction found nothing. A physical observable is monotone in mu within
-        # a charge sector, so this only fires when the model is not the physical one (a
-        # discontinuous test observable) or the sector assumption broke down -- i.e. on the
-        # failure path, never on the success path, which is where the old bidirectional scan
-        # spent half its evaluations.
-        direction = -direction
-    # First step from the *slope*, not from a blind grid. Inside a fixed charge sector the
-    # criterion is smooth with a known sensitivity -- `slope` is d(observable)/d(mu), which
-    # `dc_criteria` knows analytically (-(delta+ + delta-)/2 ~ -1 for a peak or gap centre) or can
-    # estimate (chi = dn/dmu for the occupation). A Newton step lands near the root immediately,
-    # so the geometric walk below only has to clean up; `initial_step` bounds it so a bad slope
-    # estimate cannot fling the search across the whole range on its first move.
-    step = max(width_tol, initial_step)
-    if slope and g_start is not None and abs(slope) > 0:
-        newton = abs(g_start / slope)
-        if math.isfinite(newton) and newton > 0:
-            step = min(max(newton, width_tol), max(initial_step, abs(hi - lo)))
-    mu_prev, g_prev = start_mu, g_start
-    best = (start_mu, g_start) if (g_start is not None and sector_ok(start_mu)) else (start_mu, math.inf)
-    collapsed_step = None
-    # The secant can converge without ever bracketing (a one-sided approach), so the loop needs a
-    # cap of its own: `width_tol` bounds `_refine_bracket`, not this walk.
-    walked, max_walk = 0, 60
-    while True:
-        mu = mu_prev + direction * step
-        clipped = False
-        if not (lo <= mu <= hi):
-            mu = hi if direction > 0 else lo
-            clipped = True
-        if mu == mu_prev:
-            break
-        g = residual(mu)
-        if g is None:
-            # Undefined here. Keep walking -- the criterion can be defined again farther out (the
-            # N+-1 sector comes back into range) -- but never bracket across the gap.
-            if clipped:
-                break
-            mu_prev, g_prev = mu, g
-            step *= 2
-            walked += 1
-            if walked >= max_walk:
-                break
-            continue
-        # Only in-sector points may become the answer. Updating `best` unconditionally let a
-        # point one step *outside* the nominal sector be returned as though the sector-constrained
-        # attempt had succeeded -- the caller then reported status "nominal_sector" beside a
-        # sector that was not the nominal one.
-        if inside(mu) and abs(g) < abs(best[1]):
-            best = (mu, g)
-        if abs(g) <= tol and inside(mu):
-            return settle(mu, g)
-        if g_prev is not None and g * g_prev < 0 and inside(mu):
-            a, b = (mu_prev, mu) if mu_prev < mu else (mu, mu_prev)
-            ga, gb = (g_prev, g) if mu_prev < mu else (g, g_prev)
-            mu_c, g_c, collapsed = _refine_bracket(residual, a, ga, b, gb, tol, width_tol)
-            if collapsed is None:
-                return settle(mu_c, g_c)
-            # The bracket collapsed without meeting tol: the observable *steps across* the target
-            # rather than crossing it -- a charge-sector boundary, not a root. Remember it for the
-            # unreachable diagnostic, then keep walking: a genuine root can lie farther out, and
-            # settling for the near discontinuity is how the old search reported "unreachable" on
-            # a target it could actually have hit.
-            if collapsed_step is None or abs(g_c) < abs(collapsed_step[1]):
-                collapsed_step = (mu_c, g_c, collapsed)
-            if abs(g_c) < abs(best[1]):
-                best = (mu_c, g_c)
-        if not inside(mu):
-            # Left the nominal sector: the criterion has no solution inside it on this side, and
-            # the caller decides whether to widen. Stopping here is the whole reason the sector's
-            # boundary never needs bisecting.
-            break
-        if clipped:
-            break
-        # Next step: a secant through the last two points, but *only* for a criterion whose slope
-        # the caller vouched for. Doubling is a search for a bracket; the secant is a search for
-        # the root, and it is the better move on a residual that is genuinely smooth -- measured
-        # 5 -> 3 evaluations on the peak criterion. It is the worse move on one that is not: the
-        # occupation criterion is plateau-dominated (that is the whole Karolak Eq.-2 breakdown),
-        # a nearly-flat pair gives a secant slope near zero, and chasing it cost 6 -> 14
-        # evaluations. `slope` is exactly the caller saying "this residual has a knowable slope",
-        # so it gates both the Newton seed and this. Growth is capped at 4x regardless.
-        #
-        # A secant whose slope has the wrong sign is not a slope at all: the two points straddle a
-        # discontinuity (a charge-sector jump), and following it steps back across the jump, where
-        # the next same-sector secant points over it again. Measured on AFM NiO: a ping-pong across
-        # the N_imp 8 -> 9 boundary that never bracketed, spending `max_walk` ground-state solves.
-        if slope and g_prev is not None and g != g_prev and mu != mu_prev:
-            secant_slope = (g - g_prev) / (mu - mu_prev)
-            wrong_sign = secant_slope == 0 or (secant_slope > 0) != (slope_sign > 0)
-            estimate = None if wrong_sign else mu - g / secant_slope
-            if estimate is not None and math.isfinite(estimate) and estimate != mu:
-                proposed = min(abs(estimate - mu), 4 * max(step, initial_step))
-                step = max(proposed, width_tol)
-                direction = 1 if estimate > mu else -1
-                mu_prev, g_prev = mu, g
-                walked += 1
-                if walked >= max_walk:
-                    break
-                continue
-            # Rejected: double from here in the direction the residual's own sign asks for. A
-            # previous secant may have left `direction` pointing the other way.
-            direction = -1 if (g > 0) == (slope_sign > 0) else 1
-        mu_prev, g_prev = mu, g
-        step *= 2
-        walked += 1
-        if walked >= max_walk:
-            break
-    if collapsed_step is not None:
-        return collapsed_step[0], collapsed_step[1], collapsed_step[2], False
-    return best[0], best[1], None, False
+            chosen = near + math.copysign(min(0.5 * (b - a), self.initial_step), far - near)
+        return chosen, self.residual(chosen), None, True
 
 
 def _plateau_extent(residual, mu, lo, hi, tol, edge_tol, directions=(-1, +1), inside=None):
@@ -1141,7 +1088,7 @@ def _dc_search_trace(label, comm, rank, width_tol=0.0, report=None):
     The activation decision gates the collective inside :func:`_report_dc_trace`, so it is
     broadcast rather than read per rank: environment variables are uniform under ``mpiexec`` in
     every normal invocation, and "in every normal invocation" is how this repo's deadlocks got in.
-    Reporting happens in a ``finally`` -- a search that fails to reach its target is exactly the
+    A search that fails is reported too -- one that does not reach its target is exactly the
     one whose cost breakdown is worth having. ``width_tol`` must be the same value the caller
     passes to ``_solve_dc_shift`` for this search, or :func:`_dc_chi` filters against the wrong
     resolution.
@@ -1158,9 +1105,8 @@ def _dc_search_trace(label, comm, rank, width_tol=0.0, report=None):
         yield None
         return
     with solver_trace.tracing() as trace:
-        try:
-            yield trace
-        finally:
+
+        def account():
             # A caller that reruns the search at another resolution (the auto occupation fallback) records it
             # in the report as `width_tol`; the chi filter must use the resolution the answer came from.
             _report_dc_trace(
@@ -1171,3 +1117,6 @@ def _dc_search_trace(label, comm, rank, width_tol=0.0, report=None):
                 width_tol=width_tol if report is None else report.get("width_tol", width_tol),
                 at=None if report is None else report.get("mu"),
             )
+
+        with collective_finally(comm, account):
+            yield trace

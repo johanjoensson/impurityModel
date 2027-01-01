@@ -8,10 +8,12 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from impurityModel.ed.lie_algebra import extract_tensors
+
 # Local imports
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator
 from impurityModel.ed.observables import _single_particle_lsj_matrices, make_spin_operators, shell_column_slices
-from impurityModel.ed.symmetries import PARITY_TERM_TOL, bath_chains, conserves_sz, extract_tensors, two_sz_weights
+from impurityModel.ed.symmetries import PARITY_TERM_TOL, bath_chains, conserves_sz, two_sz_weights
 
 #: Largest ``max |[H, S_+]|`` coefficient, relative to the largest coefficient of ``H``, for which
 #: total spin counts as a symmetry of ``H``. The commutator is exact operator algebra, so a symmetry
@@ -52,9 +54,8 @@ def bath_spin_pairs(bath_states):
     Same down-then-up convention as :func:`impurity_spin_pairs`, applied to each
     valence and conduction bath block independently (the ``get_CF_hamiltonian`` /
     ``c2i`` layout, where a bath block is ``[down(2l+1), up(2l+1)]``). Odd-sized blocks
-    are skipped. The result is only *trusted* after
-    :func:`spin_pairs_consistent_with_h` confirms the induced spin operators commute
-    with the one-body Hamiltonian.
+    are skipped. A caller must check the pairs against the Hamiltonian before it trusts them
+    (:func:`spin_layout` asks :func:`~impurityModel.ed.symmetries.conserves_sz`).
 
     Parameters
     ----------
@@ -77,7 +78,7 @@ def bath_spin_pairs(bath_states):
     return pairs
 
 
-def _pairs_from_rotated_splus(orbs, rot, tol=1e-6):
+def _pairs_from_rotated_splus(orbs, rot):
     r"""``(dn, up)`` global pairs from the spherical ``S_+`` rotated to the computational basis.
 
     ``orbs`` are the global spin-orbital indices of a complete spin-doubled l-shell, listed in
@@ -134,7 +135,7 @@ def _impurity_pairs_per_partition(impurity_orbitals, rot_to_spherical, tol=1e-6)
     for partition, blocks in impurity_orbitals.items():
         orbs = [orb for block in blocks for orb in block]
         rot = rot_to_spherical.get(partition) if isinstance(rot_to_spherical, dict) else rot_to_spherical
-        pairs = _pairs_from_rotated_splus(orbs, rot, tol)
+        pairs = _pairs_from_rotated_splus(orbs, rot)
         if pairs is None:
             return None
         imp_pairs.extend(pairs)
@@ -166,7 +167,7 @@ def _impurity_pairs_whole_shell(impurity_orbitals, rot_to_spherical, tol=1e-6, s
             R_a = rot[:, cols]
             sp_comp += R_a @ _single_particle_lsj_matrices(l_a)[4] @ R_a.conj().T
         return _pairs_from_splus_matrix(orbs, sp_comp)
-    return _pairs_from_rotated_splus(orbs, rot_to_spherical, tol)
+    return _pairs_from_rotated_splus(orbs, rot_to_spherical)
 
 
 def _bath_pairs_structural(h, imp_pairs, impurity_orbs, n_orb, tol=1e-6):
@@ -342,7 +343,7 @@ class SpinLayout:
         return "rejected: " + "; ".join(self.rejected) if self.rejected else None
 
     def provenance_note(self):
-        """The ``calc_gs`` log note, or ``None`` when the layout is the plain SU(2) index one."""
+        """The ground-state stage's log note, or ``None`` when the layout is the plain SU(2) index one."""
         if self.grade == "none":
             head = (
                 "spin layout: none -- no dn/up pairing of impurity and bath conserves S_z; <S_imp.S_bath>, "

@@ -104,6 +104,37 @@ private:
 };
 
 /**
+ * @class OccupationWindow
+ * @brief Which determinants a calculation admits. Never changes once made; shared by pointer.
+ *
+ * Every condition is a linear form, sum_g w_g * (occupied orbitals in group g), that must lie in [lo, hi]. A plain
+ * bound on the occupation of some orbitals is one group of weight 1; S_z (scaled to integers) or L_z take several.
+ */
+class OccupationWindow {
+public:
+  using SLATER = SlaterDeterminant<uint64_t>;
+  using Bounds = std::pair<long, long>;
+  using Orbitals = std::vector<std::pair<long, std::vector<size_t>>>;
+  struct Form {
+    std::vector<std::pair<long, SLATER>> groups; // weight, mask of the orbitals
+    Bounds bounds;
+  };
+
+  explicit OccupationWindow(const std::vector<std::pair<Orbitals, Bounds>> &forms);
+  [[nodiscard]] const std::vector<Form> &forms() const noexcept { return m_forms; }
+  // The value of form `f` on a determinant of `n_words` words.
+  [[nodiscard]] long value(std::size_t f, const uint64_t *state, std::size_t n_words) const noexcept;
+  [[nodiscard]] bool contains(const uint64_t *state, std::size_t n_words) const noexcept;
+
+private:
+  std::vector<Form> m_forms;
+};
+using WindowPtr = std::shared_ptr<const OccupationWindow>;
+inline WindowPtr make_window(const std::vector<std::pair<OccupationWindow::Orbitals, OccupationWindow::Bounds>> &forms) {
+  return std::make_shared<const OccupationWindow>(forms);
+}
+
+/**
  * @class ManyBodyOperator
  * @brief Represents a quantum many-body operator in second quantization.
  *
@@ -111,7 +142,7 @@ private:
  * sequences along with their corresponding complex amplitudes. It provides
  * functionality to apply the operator to a shared-support block of many-body
  * state vectors (ManyBodyBlockState), with support for multithreading (when
- * PARALLEL is defined) and restriction masks to filter allowed states.
+ * PARALLEL is defined), inside an OccupationWindow if the caller gives one.
  */
 class ManyBodyOperator {
 
@@ -135,17 +166,6 @@ public:
   using OPS_VEC = std::vector<OPS>;
   using SCALAR_VEC = std::vector<SCALAR>;
   using SLATER = SlaterDeterminant<uint64_t>;
-  using Restrictions =
-      std::vector<std::pair<std::vector<size_t>, std::pair<size_t, size_t>>>;
-  // Weighted-sum restrictions: each entry is a list of (integer weight, orbital
-  // subset) groups together with an inclusive [q_min, q_max] bound on the
-  // weighted occupation sum  sum_w  w * (#occupied orbitals in that group).
-  // Lets a charge like S_z = sum +-1 n_i (after scaling to integer weights) or
-  // L_z = sum m_l n_i be expressed, which a plain subset-occupation bound
-  // cannot.
-  using WeightedRestrictions =
-      std::vector<std::pair<std::vector<std::pair<long, std::vector<size_t>>>,
-                            std::pair<long, long>>>;
 
 public:
   using key_type = OPS;
@@ -175,17 +195,6 @@ public:
   ManyBodyOperator(OPS_VEC &&, SCALAR_VEC &&);
 
   /**
-   * @brief Configure orbital occupation constraints.
-   */
-  void build_restriction_mask(const Restrictions &restrictions) noexcept;
-
-  /**
-   * @brief Configure weighted-sum occupation constraints (e.g. S_z, L_z).
-   */
-  void build_weighted_restriction_mask(
-      const WeightedRestrictions &restrictions) noexcept;
-
-  /**
    * @brief Apply this operator to a shared-support block of p vectors.
    *
    * The term loop, fermion sign, restriction check and accumulator hash
@@ -201,10 +210,13 @@ public:
    * the same order, so its amplitudes are bit-identical to the unfiltered
    * apply's. The input determinant's own (diagonal) row is filtered the same
    * way.
+   *
+   * Out-determinants outside @p window are not emitted either (nullptr: there is no window).
    */
   [[nodiscard]] ManyBodyBlockState apply(const ManyBodyBlockState &block,
                                          double cutoff = 0,
-                                         const KeyBloom *keep = nullptr) const;
+                                         const KeyBloom *keep = nullptr,
+                                         const WindowPtr &window = nullptr) const;
 
   /**
    * @brief The diagonal matrix elements <D|H|D> for every determinant of
@@ -227,10 +239,10 @@ public:
    * time and O(rows) memory, with no accumulator and no hashing.
    */
   [[nodiscard]] std::vector<std::complex<double>>
-  diagonal(const ManyBodyBlockState &block) const;
+  diagonal(const ManyBodyBlockState &block, const WindowPtr &window = nullptr) const;
 
   /**
-   * @brief What this operator, restrictions included, makes of `n` determinants of `n_words` words each, worked out
+   * @brief What this operator makes, inside `window`, of `n` determinants of `n_words` words each, worked out
    * once for any amplitudes (SplitApply.h).
    *
    * The determinants come in any order, no two alike; the output's rows are owned by `n_ranks` ranks, and with @p keep
@@ -238,13 +250,15 @@ public:
    */
   [[nodiscard]] std::unique_ptr<split_apply::Plan> split_plan(const std::uint64_t *keys, std::size_t n,
                                                               std::size_t n_words, std::size_t n_ranks,
-                                                              const KeyBloom *keep = nullptr) const;
+                                                              const KeyBloom *keep = nullptr,
+                                                              const WindowPtr &window = nullptr) const;
 
   /**
    * @brief diagonal() for `n` determinants of `n_words` words each, in any order: many times faster, and with other
    * rounding. Throws `split_apply::Unsupported` for an operator that split_plan() does not take.
    */
-  void split_diagonal(const std::uint64_t *keys, std::size_t n, std::size_t n_words, std::complex<double> *out) const;
+  void split_diagonal(const std::uint64_t *keys, std::size_t n, std::size_t n_words, std::complex<double> *out,
+                      const WindowPtr &window = nullptr) const;
 
   [[nodiscard]] size_type size() const noexcept;
   [[nodiscard]] bool empty() const noexcept;
@@ -485,17 +499,6 @@ public:
 private:
   std::vector<std::pair<key_type, mapped_type>> m_ops;
 
-  std::tuple<std::vector<SLATER>, std::vector<size_t>,
-             std::vector<size_t>>
-      m_restrictions_mask;
-
-  // For each weighted restriction: a list of (weight, precomputed bitmask)
-  // groups and the inclusive [q_min, q_max] bound on the weighted occupation
-  // sum.
-  std::vector<std::pair<std::vector<std::pair<long, SLATER>>,
-                        std::pair<long, long>>>
-      m_weighted_restrictions_mask;
-
   bool m_normal_order{true};
   // True when m_ops is known to be in canonical normal order (see
   // canonicalize()). Set by canonicalize(), preserved by the algebraic
@@ -526,17 +529,15 @@ private:
   mutable std::vector<std::complex<double>> m_density_coeff;
   void build_flat_representation() const;
 
-  // Restrictions as linear forms for the block apply: form f is sum_g w_g * popcount(state & mask_g), required
-  // in [lo_f, hi_f] (a plain count restriction is one group of weight 1). A number-changing term moves each
-  // form by a per-term CONSTANT (the net created-minus-annihilated orbitals, weighted), so an output's
-  // restriction check is `row value + delta` against the bounds instead of a popcount pass over the output.
-  // `m_restr_term_delta` is n_terms x n_forms, row-major, valid while `m_restr_delta_dirty` is clear.
-  mutable bool m_restr_delta_dirty{true};
-  mutable std::vector<std::vector<std::pair<long, SLATER>>> m_restr_forms;
-  mutable std::vector<std::pair<long, long>> m_restr_bounds;
-  mutable std::vector<long> m_restr_term_delta;
-  mutable std::vector<uint8_t> m_restr_term_neutral; // every form's delta is 0
-  void build_restriction_deltas() const;
+  // What the terms do to the window the operator was last applied in: a number-changing term moves each of its forms
+  // by a CONSTANT (the net created-minus-annihilated orbitals, weighted), so the check of an output is
+  // `row value + delta` against the bounds instead of a popcount pass over the output. `m_term_delta` is
+  // n_terms x n_forms, row-major. Both go with `m_window` and the flat terms (`use_window`).
+  mutable WindowPtr m_window;
+  mutable bool m_window_stale{true};
+  mutable std::vector<long> m_term_delta;
+  mutable std::vector<uint8_t> m_term_neutral; // every form's delta is 0
+  void use_window(const WindowPtr &window) const;
 
   // Firing masks for the block apply, for determinants of `m_fire_nc` words (cached; reset when the flat terms
   // change). A term acts on a determinant iff `(state & occ) == occ` and `(state & vac) == 0`, where `occ`/`vac`
@@ -578,16 +579,14 @@ private:
   mutable std::vector<uint64_t> m_only_dens_vac;
   mutable std::vector<std::size_t> m_other_diagonal;
   void build_fire_masks(std::size_t n_chunks) const;
-  // The operator as split_plan() needs it, and for determinants of how many words. Made on first use, and dropped by
-  // the two builders above that clear the dirty flags: whichever runs first has seen the change.
-  const split_apply::Splitter &splitter(std::size_t n_words) const;
+  // The operator as split_plan() needs it, and for determinants of how many words. Made on first use, and
+  // dropped when the window or the flat terms change.
+  const split_apply::Splitter &splitter(std::size_t n_words, const WindowPtr &window) const;
   mutable std::shared_ptr<const split_apply::Splitter> m_splitter;
   mutable std::size_t m_splitter_words{0};
   // The state-dependent sign (+1.0 or -1.0) of string `t` on a determinant of `m_fire_nc` words it fires on.
   [[nodiscard]] double term_sign(const uint64_t *state, std::size_t t) const noexcept;
 
-  [[nodiscard]] bool
-  state_is_within_restrictions(const SLATER &) const noexcept;
 };
 
 /**

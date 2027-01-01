@@ -12,19 +12,21 @@ count such as a target ``occupation`` or an inverse length such as the NIXS ``q`
 silently scaled by 13.6. The hand-maintained ``_ENERGY_FIELDS`` tuples in
 the removed ``impurityModel spectra`` command were exactly the rot this replaces.
 
-A leaf module: standard library only. No numpy, no MPI, no solver imports -- the knob
+The keys of ``[many_body_basis]`` and ``[solver]`` come from the registry of the solver's options
+(:data:`impurityModel.ed.options.OPTION_SPECS`), the only thing imported from the solver. The knob
 registry that ``[environment]`` is validated against is consulted by the reader, not here.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from enum import Enum
 from typing import Any, Optional
+
+from impurityModel.ed.options import OPTION_SPECS, BasisOptions, SolverOptions
 
 __all__ = [
     "CALCULATIONS",
     "DC_SCHEMES",
     "HAMILTONIAN_SOURCES",
-    "INTERACTION_KINDS",
     "SPEC_VERSION",
     "TABLES",
     "UNSET",
@@ -196,9 +198,6 @@ CALCULATIONS = ("spectroscopy", "selfenergy", "susceptibility")
 #: Hamiltonian source variants, as sub-tables of ``[hamiltonian]``.
 HAMILTONIAN_SOURCES = ("file", "crystal_field", "archive", "blocks", "matrix")
 
-#: Interaction variants, as sub-tables of ``[interaction]``.
-INTERACTION_KINDS = ("slater", "kanamori", "density_density", "terms", "u4_file", "none")
-
 #: Double-counting variants, as sub-tables of ``[double_counting]``. ``mlft`` is not a
 #: double-counting *matrix* at all -- it is RSPt's charge-transfer correction ``c``, folded
 #: into ``h0`` with a ``+`` sign by ``ImpurityModel.from_shells`` -- which is exactly why it
@@ -214,10 +213,6 @@ DC_SCHEMES = (
     "fixed_gap",
     "none",
 )
-
-#: Schemes that run a search: each costs 1-15 full collective ground-state solves, all on the
-#: communicator the search is given (``ed/dc_sector_context.py``).
-DC_SEARCH_SCHEMES = ("fixed_occupation", "fixed_peak", "fixed_gap")
 
 #: Keys shared by every searching double-counting variant.
 _DC_SEARCH_KEYS = (
@@ -247,7 +242,7 @@ _DC_SEARCH_KEYS = (
         Kind.BOOL,
         False,
         "Accept a double counting found from charge-sector ground states that were stopped by the "
-        "memory guard rather than by convergence (printed as a warning). By default such a search is "
+        "memory limit rather than by convergence (printed as a warning). By default such a search is "
         "refused: its energies are those of whatever basis each expansion had reached.",
     ),
     Key("occ_tol", Kind.DIMENSIONLESS, 1e-2, "Occupation convergence tolerance.", minimum=0.0),
@@ -295,6 +290,35 @@ _DC_ENERGY_DIFFERENCE_KEYS = (
         minimum=0.0,
     ),
 )
+
+#: What an input file calls the kinds of :class:`~impurityModel.ed.options.OptionSpec`.
+_OPTION_KINDS = {
+    "int": Kind.COUNT,
+    "float": Kind.DIMENSIONLESS,
+    "enum": Kind.ENUM,
+    "bool": Kind.BOOL,
+    "cap": Kind.AUTO_COUNT,
+}
+
+
+def _option_keys(group):
+    """One key for every registered option of ``group`` ("basis" or "solver") that a file may set."""
+    defaults = {f.name: f.default for f in fields({"basis": BasisOptions, "solver": SolverOptions}[group])}
+    keys = []
+    for spec in OPTION_SPECS:
+        if spec.group != group or not spec.in_input:
+            continue
+        kind = Kind.ENERGY if spec.energy else _OPTION_KINDS[spec.kind]
+        default, choices, minimum = defaults[spec.name], spec.choices or None, None
+        if spec.kind in ("int", "float", "cap"):
+            minimum = spec.minimum if spec.kind == "int" else float(spec.minimum)
+        if spec.kind == "cap":
+            default, choices = "auto", ("auto", "unlimited", "inf", "none")
+        elif spec.name == "mixed_valence":  # a word as well as a boolean
+            kind = Kind.TRISTATE
+        keys.append(Key(spec.name, kind, default, spec.help, choices=choices, minimum=minimum))
+    return tuple(keys)
+
 
 _TABLE_LIST = [
     Table(
@@ -492,7 +516,8 @@ _TABLE_LIST += [
         "hamiltonian.archive",
         "Reconstruct the model from an impurityModel_data.h5 archive written by the RSPt "
         "interface. The archive supplies the model, both frequency meshes and the recorded "
-        "basis/solver options, so tables it covers must not also appear in this file.",
+        "basis/solver options, so tables of the model must not also appear in this file. What the file "
+        "does write in [many_body_basis], [solver] and the frequency tables replaces what was recorded.",
         (
             Key("path", Kind.PATH, UNSET, "Archive file."),
             Key("cluster", Kind.STRING, None, "Cluster label; default is the first group."),
@@ -930,181 +955,13 @@ _TABLE_LIST += [
         "How the many-body determinant basis is built. Named for the determinant basis "
         "specifically: 'basis' alone means both the single-particle orbital basis (a .h0 "
         "header declares one) and this, and both appear in one input file.",
-        (
-            Key(
-                "truncation_threshold",
-                Kind.AUTO_COUNT,
-                "auto",
-                "Cap on determinants per basis. 'auto' sizes it from available memory, "
-                "separately for the ground state and the Green's-function units, and lets the "
-                "measured-memory guard hold a basis lower at run time. 'unlimited' (alias 'inf'; "
-                "'none' is accepted for older inputs) sets no cap; the memory guards stay active. A "
-                "positive integer (e.g. 2000 or 2e6) is final: never lowered, only warned about.",
-                choices=("auto", "unlimited", "inf", "none"),
-                minimum=1,
-            ),
-            Key(
-                "cost_budget",
-                Kind.DIMENSIONLESS,
-                None,
-                "Hopping-cost budget alpha: bath excitations cost by the coupling distance of the orbital "
-                "from the impurity (nearest site free), bounded by COST_KAPPA * alpha * -log(slater_weight_min) "
-                "(COST_KAPPA = 8) "
-                "and widened for the Green's-function bases to contain the ground-state basis. "
-                "Absent disables it. Positive.",
-                minimum=0.0,
-            ),
-            Key("chain_restrict", Kind.BOOL, True, "Apply chain occupation restrictions."),
-            Key(
-                "occ_cutoff",
-                Kind.DIMENSIONLESS,
-                None,
-                "Occupation cutoff deciding filled/partial/empty bath classification, i.e. the "
-                "variational space -- not cosmetic. Per-calculation default.",
-                minimum=0.0,
-            ),
-            Key("slater_weight_min", Kind.DIMENSIONLESS, None, "Minimum determinant weight retained.", minimum=0.0),
-            Key(
-                "e_pt2_tol",
-                Kind.ENERGY,
-                None,
-                _E_PT2_TOL_DOC + " Here: the production ground state, and the default for the "
-                "double-counting search. Absent is the solver's default, 1e-5 eV. Must be "
-                "positive.",
-                minimum=0.0,
-            ),
-            Key(
-                "de2_min",
-                Kind.ENERGY,
-                None,
-                _DE2_MIN_DOC + " Here: the production ground state, and the default for the "
-                "double-counting search. Absent is no floor.",
-                minimum=0.0,
-            ),
-            Key(
-                "dN",
-                Kind.COUNT,
-                None,
-                "Impurity occupation window (+-dN) for the excited bases. Note the sentinel "
-                "means different things per driver: the spectroscopy path substitutes 2, the "
-                "Green's-function path treats absent as NO window at all.",
-                minimum=0,
-            ),
-            Key(
-                "mixed_valence",
-                Kind.TRISTATE,
-                None,
-                "Grand-canonical multi-sector (charge-sector ensemble) switch: true/'on' or false/'off' ('auto' is "
-                "accepted and means on). Unset means on for every driver. A refused ensemble never raises: it is "
-                "cut at the failing member, or falls back to the winning sector, with a warning. A legacy integer "
-                "is read as off (0) or on (non-zero); it no longer widens the seed.",
-            ),
-        ),
+        _option_keys("basis"),
     ),
     Table(
         "solver",
         "Green's-function kernel and eigensolver settings.",
         (
-            Key(
-                "gf_prune_tol",
-                Kind.DIMENSIONLESS,
-                None,
-                "Importance-pruned growth of the block-Lanczos Green's function: a step admits a new determinant "
-                "only if its largest amplitude on the normalised step block exceeds this, so a capped unit reaches "
-                "a greater H-depth where the amplitude is. A deferred determinant is not banned: it re-enters when "
-                "a stronger path reaches it. Absent is 1e-3; 0 switches pruning "
-                "off (the unit then grows until it closes or hits the determinant cap).",
-                minimum=0.0,
-            ),
-            Key(
-                "gf_first_shell_tol",
-                Kind.DIMENSIONLESS,
-                None,
-                "With gf_prune_tol: the same cut for the first H-shell of the seeds, which is kept whole by "
-                "default (the moments of G through H^2, hence the self-energy tail, stay exact). Absent takes 0. "
-                "Not with gf_prune_tol = 0.",
-                minimum=0.0,
-            ),
-            Key(
-                "gf_pt2_tol",
-                Kind.DIMENSIONLESS,
-                None,
-                "Second-order growth rule, replacing the amplitude rule gf_prune_tol: a frontier determinant is "
-                "scored by its coherent second-order weight over the unit's real-frequency window, and the growth "
-                "admits the highest scores until the score mass left out is at most this fraction (a budget on the "
-                "relative error of the unit's G). Absent: 1e-3, the default growth rule, unless gf_prune_tol or "
-                "gf_first_shell_tol is set (the amplitude rule); 0 switches it off. Not with gf_prune_tol or "
-                "gf_first_shell_tol.",
-                minimum=0.0,
-            ),
-            Key(
-                "gf_refine_rounds",
-                Kind.COUNT,
-                None,
-                "Swap refinement of a Green's-function unit the determinant cap froze: up to this many rounds of "
-                "scoring the retained and the discovered determinants and swapping the least important retained "
-                "for the most important discovered ones at the same cap, then one recurrence on the final support. "
-                "Absent is 3; 0 is off. Needs the discovered matrix (more memory than the retained one) and costs "
-                "minutes per capped unit; a unit the cap does not bind is left alone.",
-                minimum=0,
-            ),
-            Key(
-                "gf_refine_tol",
-                Kind.DIMENSIONLESS,
-                None,
-                "Stop refining when the estimated remaining first-order gain is below this fraction of the largest "
-                "|G| on the scoring shifts. Absent is 1e-3. In (0, 1). Needs gf_refine_rounds.",
-                minimum=0.0,
-            ),
-            Key(
-                "gf_refine_swap",
-                Kind.DIMENSIONLESS,
-                None,
-                "The largest fraction of the cap one refinement round swaps. Absent is 0.1. In (0, 0.5]. Needs "
-                "gf_refine_rounds.",
-                minimum=0.0,
-            ),
-            Key(
-                "gf_tol",
-                Kind.DIMENSIONLESS,
-                None,
-                "Convergence tolerance of the block-Lanczos Green's function (relative change of G) on "
-                "every evaluation axis. Absent takes "
-                "max(slater_weight_min^2, 1e-6).",
-                minimum=0.0,
-            ),
-            Key(
-                "gf_real_tol",
-                Kind.DIMENSIONLESS,
-                None,
-                "The same tolerance on the real-frequency axis only. Absent takes "
-                "the gf_tol value. When only the Matsubara self-energy drives the DMFT loop, a looser "
-                "real-axis tolerance shortens every Green's-function unit without changing the "
-                "Matsubara accuracy.",
-                minimum=0.0,
-            ),
-            Key(
-                "gf_min_weight",
-                Kind.DIMENSIONLESS,
-                None,
-                "Drop thermal states whose normalised Boltzmann weight is below this from the "
-                "Green's function and self-energy (whole degenerate manifolds; the ground manifold "
-                "is always kept; the rest is renormalised). Absent keeps every state of the "
-                "eigensolver's energy window, each of which costs a full set of Green's-function units.",
-                minimum=0.0,
-            ),
-            Key(
-                "sigma_causality_tol",
-                Kind.DIMENSIONLESS,
-                None,
-                "Relative tolerance of the self-energy causality check (Im Sigma_ii <= 0, per diagonal "
-                "orbital). A violation below it is reported as a warning and the run continues; above it "
-                "the run fails. Absent: 1e-3, above roundoff but below the lobes a real artifact gives. "
-                "0 always fails on a violation.",
-                minimum=0.0,
-            ),
-            Key("dense_cutoff", Kind.COUNT, 500, "Use a dense eigensolver below this matrix size.", minimum=1),
-            Key("sparse_green", Kind.BOOL, True, "Use the sparse block-Lanczos Green's-function path."),
+            *_option_keys("solver"),
             Key(
                 "auto_block_structure",
                 Kind.BOOL,

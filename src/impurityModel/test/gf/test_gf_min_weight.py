@@ -112,22 +112,6 @@ def test_dropping_a_manifold_moves_sigma_by_the_order_of_its_weight():
             assert 0.0 < change < 10 * dropped_weight, f"{key}: relative change {change:.3e}"
 
 
-def test_the_truncation_check_judges_the_whole_ensemble(monkeypatch):
-    """With the filter on, ``get_Greens_function`` must still be handed the unfiltered energies."""
-    from impurityModel.ed import selfenergy
-
-    seen = {}
-    real = selfenergy.get_Greens_function
-
-    def recording(*args, **kwargs):
-        seen["es"], seen["ensemble_es"] = list(kwargs["es"]), list(kwargs["ensemble_es"])
-        return real(*args, **kwargs)
-
-    monkeypatch.setattr(selfenergy, "get_Greens_function", recording)
-    _run({"gf_min_weight": 1e-2})
-    assert len(seen["es"]) == 2 and len(seen["ensemble_es"]) == 4
-
-
 # --- the front ends ---------------------------------------------------------------------------------
 
 
@@ -139,16 +123,11 @@ def test_solver_options_validate_the_cutoff():
             SolverOptions(gf_min_weight=bad)
 
 
-def test_the_toml_and_cli_take_the_cutoff(tmp_path):
+def test_the_toml_takes_the_cutoff(tmp_path):
     from impurityModel.inputformat.build import build
     from impurityModel.inputformat.reader import load_input
-    from impurityModel.scripts import selfenergy as cli
     from impurityModel.test.inputformat.test_build import GOLDEN_H0, SELFENERGY
-    from impurityModel.test.misc.test_cli import _parse
 
     path = tmp_path / "in.toml"
     path.write_text(SELFENERGY.format(h0=GOLDEN_H0) + "\n[solver]\ngf_min_weight = 1e-3\n")
     assert build(load_input(path)).solver.gf_min_weight == 1e-3
-
-    args = _parse(cli.add_arguments, ["h0.pickle", "--gf-min-weight", "1e-3"])
-    assert cli.apply_solver_overrides(SolverOptions(), args).gf_min_weight == 1e-3

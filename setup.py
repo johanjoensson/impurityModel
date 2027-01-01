@@ -84,7 +84,7 @@ else:
     # -march/-mtune=native: the binary is then valid only for this CPU. Building per
     # node on a heterogeneous cluster gives different instruction selection (FMA,
     # AVX-512) and therefore different rounding, which breaks the bitwise-identical-
-    # across-ranks contract cipsi_solver.py:1129 relies on -- ranks that disagree do
+    # across-ranks contract CIPSISolver.get_eigenvectors relies on -- ranks that disagree do
     # not return different answers, they enter an Allreduce with different shapes.
     # Within one build on one machine every rank runs identical code, so this is safe
     # for a single node and for CI, and is why `safe` exists for anything else.

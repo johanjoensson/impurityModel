@@ -13,11 +13,12 @@ import itertools
 
 import numpy as np
 
-from impurityModel.ed import atomic_physics, groundstate
+from impurityModel.ed import atomic_physics, groundstate, gs_ensemble
 from impurityModel.ed.average import energy_cut
 from impurityModel.ed.interaction_models import kanamori_u4
 from impurityModel.ed.lie_algebra import tensors_to_operator
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant, applyOp
+from impurityModel.test.support.ground_state import solve_ground_state
 from impurityModel.test.support.testtol import ORACLE_E_PT2_TOL
 
 
@@ -33,8 +34,6 @@ def popcount(d):
 
 
 def exact_spectra(h_op, n_orb):
-    h_op.set_restrictions(None)
-    h_op.set_weighted_restrictions(None)
     out = {}
     for n in range(n_orb + 1):
         dets = [det(o) for o in itertools.combinations(range(n_orb), n)]
@@ -146,11 +145,11 @@ def check_model(h_op, imp, bath, N0, n_orb, *, comm=None, tau=0.05, spectra=None
         e_pt2_tol=ORACLE_E_PT2_TOL,
     )
     kw.update(options)
-    groundstate.solve_sector = recording
+    groundstate.solve_sector = gs_ensemble.solve_sector = recording
     try:
-        gs = groundstate.solve_ground_state(h_op, imp, bath, dict(N0), **kw)
+        gs = solve_ground_state(h_op, imp, bath, dict(N0), **kw)
     finally:
-        groundstate.solve_sector = real_solve
+        groundstate.solve_sector = gs_ensemble.solve_sector = real_solve
     es = np.sort(np.real(np.asarray(gs.es)))
     counts = _gather_counts(gs.basis, comm)
     if len(counts) != 1:

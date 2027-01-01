@@ -20,6 +20,7 @@ from impurityModel.ed.dc_sector_context import (
     _warn_if_a_neighbour_sector_is_thermal,
 )
 from impurityModel.ed.dc_static import with_bathless_shells_at_nominal_fll
+from impurityModel.ed.utils import V_SUMMARY, Reporter
 
 
 def fixed_peak_dc(
@@ -60,8 +61,8 @@ def fixed_peak_dc(
     found by the shared secant/bisection search :func:`_solve_dc_shift`.
 
     At every trial ``mu`` the *center* sector ``N`` is not the input ``model.impurity_orbitals``
-    occupation: it is found by :func:`groundstate.find_ground_state_sector`, the identical
-    HF-seed-then-walk search :func:`groundstate.calc_gs` uses for the selfenergy/spectra solve.
+    occupation: it is found by :func:`sector_search.find_ground_state_sector`, the identical
+    HF-seed-then-walk search the ground-state stage uses.
     A peak measured relative to a different center than the one calc_selfenergy later finds would
     not approximate the requested peak position, it would misplace it -- the same reasoning that
     drives :func:`fixed_occupation_dc`'s sector determination. The ``N +- 1`` sectors are then
@@ -88,11 +89,9 @@ def fixed_peak_dc(
         electron on/off the impurity *as a whole*, so no group is singled out), mixed valence,
         spin-flip determinants,
         temperature and the determinant budget. ``truncation_threshold=None`` (the default)
-        derives the cap from available per-rank memory (collective on ``comm``,
-        :func:`impurityModel.ed.memory_estimate.resolve_cap_policy`) at the same safety
-        fraction ``calc_gs`` uses -- the three sector solves are sequential, so the live peak is
-        the centre walk's own retained sector, which is the peak ``calc_gs`` has too; ``numpy.inf``
-        disables capping.
+        derives the cap from the memory each rank may take (collective on ``comm``,
+        :func:`impurityModel.ed.cap_policy.resolve_cap_policy`), as for one ground
+        state: the three sector solves run one after another. ``numpy.inf`` disables capping.
     solver : impurityModel.ed.model.SolverOptions
         Provides the dense-eigensolver cutoff.
     peak_position : float
@@ -161,6 +160,7 @@ def fixed_peak_dc(
             cap_ledger=cap_ledger,
         )
         rank, verbose, tau = ctx.rank, ctx.verbose, ctx.tau
+        say = Reporter(verbose, rank)
 
         # The residual *is* a sector energy difference, so it inherits the E_F = 0 convention every
         # sector comparison silently depends on -- the same reason fixed_occupation_dc checks it.
@@ -204,12 +204,11 @@ def fixed_peak_dc(
             e_upper = ctx.sector_energy(h_op, mu, n_upper)
             e_lower = ctx.sector_energy(h_op, mu, n_lower)
             if e_upper is None or e_lower is None:
-                if verbose and rank == 0:
+                if say.enabled(V_SUMMARY):
                     missing = "N+1" if e_upper is None else "N-1"
-                    print(f"mu={mu:.6f} n_center={n_center} {missing} sector unreachable: peak undefined here")
+                    say(f"mu={mu:.6f} n_center={n_center} {missing} sector unreachable: peak undefined here")
                 return None
-            if verbose and rank == 0:
-                print(f"mu={mu:.6f} n_center={n_center} E_upper - E_lower={e_upper - e_lower:.6f}")
+            say(f"mu={mu:.6f} n_center={n_center} E_upper - E_lower={e_upper - e_lower:.6f}")
             return e_upper - e_lower
 
         # `ctx.bandwidth` is the one-body spectrum's own spread -- not a penalty value divided by the

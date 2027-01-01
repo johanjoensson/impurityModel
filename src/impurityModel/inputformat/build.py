@@ -16,7 +16,7 @@ scalars. So this returns a per-calculation bundle shaped like the driver it feed
 """
 
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Optional
 
 import numpy as np
@@ -27,8 +27,8 @@ from impurityModel.ed.atomic_physics import (
     exchange_array_length,
     octahedral_level_structure,
 )
+from impurityModel.ed.cap_policy import parse_truncation_threshold
 from impurityModel.ed.hamiltonian_io import cf_bath_blocks, cf_parameter_names
-from impurityModel.ed.memory_estimate import parse_truncation_threshold
 from impurityModel.ed.sector_ensemble import resolve_mixed_valence
 from impurityModel.inputformat.reader import InputError, shell_name
 
@@ -491,11 +491,6 @@ def _build_model(resolved, header, notes, rank, verbose):
     from impurityModel.ed.model import load_model
     from impurityModel.ed.spectroscopy import build_spectra_model
 
-    shells = resolved.shells
-    valence = next(shell for shell in shells if shell["role"] == "valence")
-    core = next((shell for shell in shells if shell["role"] == "core"), None)
-    slater = _slater_arrays(resolved, None if core is None else core["l"], valence["l"])
-
     source = resolved.hamiltonian_source
     if source == "archive":
         table = resolved.tables["hamiltonian.archive"]
@@ -504,6 +499,11 @@ def _build_model(resolved, header, notes, rank, verbose):
         )
         notes.append(f"Model, meshes and recorded options taken from the archive (cluster {cluster!r}).")
         return model, {"archive": (meshes, basis, solver, cluster)}
+
+    shells = resolved.shells
+    valence = next(shell for shell in shells if shell["role"] == "valence")
+    core = next((shell for shell in shells if shell["role"] == "core"), None)
+    slater = _slater_arrays(resolved, None if core is None else core["l"], valence["l"])
 
     if resolved.calculation == "spectroscopy" and source not in ("file", "crystal_field"):
         # Ahead of the blocks/matrix branch below, which returns early: behind it, this guard
@@ -683,27 +683,61 @@ def _build_basis(resolved):
     # Every driver forms the ensemble now; a malformed value is an input error here, on every rank, before any solve.
     resolve_mixed_valence(mixed, driver_default="on")
 
-    threshold = table["truncation_threshold"]
     if table["cost_budget"] is not None and not table["cost_budget"] > 0:
         raise InputError(f"[many_body_basis] cost_budget: must be > 0, got {table['cost_budget']}")
-    kwargs = dict(
-        nominal_occ=nominal,
-        mixed_valence=mixed,
-        dN=table["dN"],
-        # One vocabulary with the CLI and the RSPt solver line: "auto" -> None (sized at the
-        # collective call site), "unlimited"/"inf"/"none" -> infinity, a count -> itself (final).
-        truncation_threshold=parse_truncation_threshold(threshold),
-        chain_restrict=table["chain_restrict"],
-        tau=resolved.tables["temperature"]["tau"],
-        cost_budget=table["cost_budget"],
+    return BasisOptions(
+        nominal_occ=nominal, tau=resolved.tables["temperature"]["tau"], **_option_values(table, "basis")
     )
-    if table["occ_cutoff"] is not None:
-        kwargs["occ_cutoff"] = table["occ_cutoff"]
-    if table["slater_weight_min"] is not None:
-        kwargs["slater_weight_min"] = table["slater_weight_min"]
-    kwargs["e_pt2_tol"] = _positive_e_pt2_tol(table["e_pt2_tol"], "many_body_basis")
-    kwargs["de2_min"] = table["de2_min"]
-    return BasisOptions(**kwargs)
+
+
+def _option_values(table, group, only=None):
+    """The registered options of ``group`` ("basis" or "solver") in ``table``, as keywords of the option class;
+    ``only``: a collection of names to restrict it to."""
+    from impurityModel.ed.options import OPTION_SPECS
+
+    values = {}
+    for spec in OPTION_SPECS:
+        if spec.group != group or not spec.in_input or (only is not None and spec.name not in only):
+            continue
+        value = table[spec.name]
+        if spec.kind == "cap":
+            # One vocabulary with the RSPt solver line: "auto" -> None (sized where the memory is known),
+            # "unlimited"/"inf"/"none" -> infinity, a count -> itself (final).
+            value = parse_truncation_threshold(value)
+        elif spec.name == "e_pt2_tol":
+            value = _positive_e_pt2_tol(value, "many_body_basis")
+        values[spec.name] = value
+    return values
+
+
+def _recorded_with_overrides(resolved, basis, solver, meshes):
+    """What an archive recorded, with what the file writes itself in its place."""
+    written = resolved.provided
+    try:
+        basis = replace(
+            basis, **_option_values(resolved.tables["many_body_basis"], "basis", written.get("many_body_basis", ()))
+        )
+        solver = replace(solver, **_option_values(resolved.tables["solver"], "solver", written.get("solver", ())))
+    except ValueError as error:
+        raise InputError(f"[many_body_basis] / [solver] together with the archive's options: {error}") from error
+    if resolved.calculation == "susceptibility":
+        # Its own meshes, always: the archive's Matsubara mesh is fermionic.
+        return basis, solver, _build_meshes(resolved)
+    real_axis = resolved.tables["selfenergy.real_axis"]
+    wrote = written.get("selfenergy.real_axis", ())
+    if "mesh" in wrote:
+        meshes = replace(meshes, w=_mesh_array(real_axis["mesh"]))
+    if not real_axis["enabled"]:
+        meshes = replace(meshes, w=None)
+    if "broadening" in wrote:
+        meshes = replace(meshes, delta=real_axis["broadening"])
+    if written.get("selfenergy.matsubara"):
+        table = resolved.tables["selfenergy.matsubara"]
+        n_points = table["n_points"] if table["enabled"] else 0
+        meshes = replace(meshes, iw=_fermionic_matsubara(basis.tau, n_points) if n_points else None)
+    if meshes.w is None and meshes.iw is None:
+        raise InputError("[selfenergy]: neither the archive nor this file asks for a frequency mesh.")
+    return basis, solver, meshes
 
 
 def _positive_e_pt2_tol(value, where):
@@ -717,30 +751,12 @@ def _positive_e_pt2_tol(value, where):
 def _build_solver(resolved):
     from impurityModel.ed.model import SolverOptions
 
-    table = resolved.tables["solver"]
     try:
-        return _solver_options_from(SolverOptions, table)
+        return SolverOptions(**_option_values(resolved.tables["solver"], "solver"))
     except ValueError as error:
         # A combination the options refuse (a threshold without the policy it belongs to) is a mistake in
         # the file: say where, not a traceback.
         raise InputError(f"[solver]: {error}") from error
-
-
-def _solver_options_from(SolverOptions, table):
-    """One keyword per registered solver option; the TOML key is the field name."""
-    from impurityModel.ed.options import OPTION_SPECS
-
-    kwargs = {}
-    for spec in OPTION_SPECS:
-        if spec.group != "solver":
-            continue
-        value = table[spec.name]
-        if spec.kind == "onoff":  # "auto" -> None (the option's own default), "on" / "off" explicit
-            value = {"auto": None, "on": True, "off": False}[value]
-        elif spec.auto_none is not None and value == spec.auto_none:
-            value = None
-        kwargs[spec.name] = value
-    return SolverOptions(**kwargs)
 
 
 def _build_spectra_requests(resolved):
@@ -851,8 +867,11 @@ def _build_meshes(resolved):
     return Meshes(iw=iw, w=w, delta=real_axis["broadening"])
 
 
-def apply_double_counting(resolved, model, basis, solver, notes, comm, verbosity):
+def apply_double_counting(resolved, model, basis, solver, notes, comm, verbosity, restart=None):
     """Compute the double counting and attach it to the model.
+
+    A ``restart`` (:class:`impurityModel.ed.restart.RestartFolder`) supplies the result of a search an earlier,
+    stopped run of the same calculation finished.
 
     ``mlft`` never reaches here: it is a scalar folded into ``h0`` by the spectroscopy model
     builder with a ``+`` sign, not a matrix that gets subtracted, and the reader refuses it on
@@ -863,14 +882,11 @@ def apply_double_counting(resolved, model, basis, solver, notes, comm, verbosity
     unconditionally on every rank of ``comm``: never behind a rank-local test, and any decision
     about the outcome comes from a broadcast value.
     """
-    from dataclasses import replace
-
-    from impurityModel.ed import dc_gap, dc_occupation, dc_peak, dc_static
-    from impurityModel.ed.dc_search import DoubleCountingUnreachable
+    from impurityModel.ed import dc_static
     from impurityModel.ed.lie_algebra import tensors_to_operator
+    from impurityModel.ed.restart import facts_of
 
-    # `build` takes comm=None for a run without MPI: the static schemes then print as rank 0, and a search
-    # runs serially on this process (COMM_SELF is what "no communicator" means one layer down).
+    # `build` takes comm=None for a run without MPI: the static schemes then print as rank 0.
     rank = 0 if comm is None else comm.rank
     scheme = resolved.dc_scheme
     if scheme in ("none", "mlft"):
@@ -891,6 +907,25 @@ def apply_double_counting(resolved, model, basis, solver, notes, comm, verbosity
             matrix = dc_static.nominal_dc(model, nominal, rank=rank, u=table["u"], j=table["j"])
         notes.append(f"Double counting from the {scheme} scheme (no ground-state solve).")
         return replace(model, dc=tensors_to_operator(np.asarray(matrix, dtype=complex)).to_dict())
+
+    def search():
+        return _search_double_counting(scheme, table, model, basis, solver, comm, verbosity)
+
+    def facts():
+        return facts_of(model, basis, dense_cutoff=solver.dense_cutoff, scheme=scheme, **{"double counting": table})
+
+    dc, found = search() if restart is None else restart.double_counting(facts, search)
+    notes.extend(found)
+    return replace(model, dc=dc)
+
+
+def _search_double_counting(scheme, table, model, basis, solver, comm, verbosity):
+    """The searching schemes: ``(dc, notes)``, the double counting as ``model.dc`` holds it and what to tell the user.
+
+    Collective on ``comm`` (see :func:`apply_double_counting`)."""
+    from impurityModel.ed import dc_gap, dc_occupation, dc_peak
+    from impurityModel.ed.dc_search import DoubleCountingUnreachable
+    from impurityModel.ed.lie_algebra import tensors_to_operator
 
     search = {
         "fixed_occupation": dc_occupation.fixed_occupation_dc,
@@ -921,18 +956,19 @@ def apply_double_counting(resolved, model, basis, solver, notes, comm, verbosity
     seeded = model if guess == 0.0 else replace(model, dc=_uniform_dc(model, guess))
     from mpi4py import MPI
 
-    search_comm = MPI.COMM_SELF if comm is None else comm
+    search_comm = MPI.COMM_SELF if comm is None else comm  # what "no communicator" means one layer down
     try:
         matrix = search(seeded, basis, solver, comm=search_comm, verbosity=verbosity, **target)
     except DoubleCountingUnreachable:
         if table["on_unreachable"] != "keep_guess":
             raise
-        notes.append(
+        note = (
             f"The {scheme} target has no solution (a plateau, or a target the observable steps "
             "across at a charge-sector boundary -- the expected outcome for a charge-transfer "
             'insulator). Keeping the guess, as on_unreachable = "keep_guess" asked.'
         )
-        return seeded
+        return seeded.dc, [note]
+    notes = []
 
     damping = table["damping"]
     if damping != 1.0:
@@ -940,7 +976,7 @@ def apply_double_counting(resolved, model, basis, solver, notes, comm, verbosity
         matrix = previous + damping * (np.asarray(matrix) - previous)
         notes.append(f"Double counting damped by {damping} against the guess.")
     notes.append(f"Double counting from the {scheme} search.")
-    return replace(model, dc=tensors_to_operator(np.asarray(matrix, dtype=complex)).to_dict())
+    return tensors_to_operator(np.asarray(matrix, dtype=complex)).to_dict(), notes
 
 
 def _uniform_dc(model, value):
@@ -961,7 +997,7 @@ def _dense_dc(model, n_imp):
     return dense
 
 
-def build(resolved, comm=None, verbosity=0):
+def build(resolved, comm=None, verbosity=0, restart=None):
     """Turn a resolved input file into everything its driver needs.
 
     Parameters
@@ -969,6 +1005,8 @@ def build(resolved, comm=None, verbosity=0):
     resolved : impurityModel.inputformat.reader.ResolvedInput
     comm : MPI communicator, optional
     verbosity : int, optional
+    restart : impurityModel.ed.restart.RestartFolder, optional
+        Keeps the result of a double-counting search in case the run is stopped.
 
     Returns
     -------
@@ -978,15 +1016,16 @@ def build(resolved, comm=None, verbosity=0):
     notes = list(resolved.warnings)
 
     header = read_h0_header(resolved)
-    check_header_agreement(resolved, header, notes)
-    deduce_bath_counts(resolved, header, notes)
+    if resolved.hamiltonian_source != "archive":
+        check_header_agreement(resolved, header, notes)
+        deduce_bath_counts(resolved, header, notes)
 
     model, archived = _build_model(resolved, header, notes, rank, verbosity > 0)
 
     if archived:
         meshes, basis, solver, cluster = archived["archive"]
-        solver = _build_solver(resolved)
-        extra = {"cluster_label": cluster}
+        basis, solver, meshes = _recorded_with_overrides(resolved, basis, solver, meshes)
+        extra = {} if "cluster" in resolved.provided[resolved.calculation] else {"cluster_label": cluster}
     else:
         basis = _build_basis(resolved)
         solver = _build_solver(resolved)
@@ -1008,7 +1047,7 @@ def build(resolved, comm=None, verbosity=0):
             matsubara = resolved.tables["susceptibility.matsubara"]
             extra["n_matsubara"] = matsubara["n_points"] if matsubara["enabled"] else 0
 
-    model = apply_double_counting(resolved, model, basis, solver, notes, comm, verbosity)
+    model = apply_double_counting(resolved, model, basis, solver, notes, comm, verbosity, restart)
 
     return Built(
         model=model,

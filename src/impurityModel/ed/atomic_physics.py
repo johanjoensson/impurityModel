@@ -565,8 +565,7 @@ def _check_slater_length(name, values, expected, lv, lc):
 def slater_condon_Uop(lv, lc, Fvv, Fcc=None, Fcv=None, Gcv=None):
     r"""Return the Coulomb operator for a valence shell plus an optional core shell.
 
-    Shell-agnostic replacement for :func:`get2p3dSlaterCondonUop`: the angular momenta are
-    passed in explicitly rather than inferred from the array lengths. Inference would be
+    The angular momenta are passed in explicitly rather than inferred from the array lengths. Inference would be
     ambiguous exactly where it matters -- an omitted (``None``) array carries no length, and
     a zero-filled placeholder carries the *wrong* one -- so ``lv``/``lc`` are the single
     source of truth and the lengths are only cross-checked against them.
@@ -618,44 +617,6 @@ def slater_condon_Uop(lv, lc, Fvv, Fcc=None, Fcv=None, Gcv=None):
         U = addOps([U, getUop(l1=lc, l2=lv, l3=lc, l4=lv, R=Gcv)])
         U = addOps([U, getUop(l1=lv, l2=lc, l3=lv, l4=lc, R=Gcv)])
     return U
-
-
-def get2p3dSlaterCondonUop(Fdd=(9, 0, 8, 0, 6), Fpp=(20, 0, 8), Fpd=(10, 0, 8), Gpd=(0, 3, 0, 2)):
-    """
-    Return a 2p-3d U operator containing a sum of
-    different Slater-Condon proccesses.
-
-    Parameters
-    ----------
-    Fdd : tuple
-    Fpp : tuple
-    Fpd : tuple
-    Gpd : tuple
-
-    """
-    # Calculate F_dd^{0,2,4}
-    FddOp = {}
-    if Fdd is not None:
-        FddOp = getUop(l1=2, l2=2, l3=2, l4=2, R=Fdd)
-    # Calculate F_pp^{0,2}
-    FppOp = {}
-    if Fpp is not None:
-        FppOp = getUop(l1=1, l2=1, l3=1, l4=1, R=Fpp)
-    # Calculate F_pd^{0,2}
-    FpdOp = {}
-    if Fpd is not None:
-        FpdOp1 = getUop(l1=1, l2=2, l3=2, l4=1, R=Fpd)
-        FpdOp2 = getUop(l1=2, l2=1, l3=1, l4=2, R=Fpd)
-        FpdOp = addOps([FpdOp1, FpdOp2])
-    # Calculate G_pd^{1,3}
-    GpdOp = {}
-    if Gpd is not None:
-        GpdOp1 = getUop(l1=1, l2=2, l3=1, l4=2, R=Gpd)
-        GpdOp2 = getUop(l1=2, l2=1, l3=2, l4=1, R=Gpd)
-        GpdOp = addOps([GpdOp1, GpdOp2])
-    # Add operators
-    uOp = addOps([FddOp, FppOp, FpdOp, GpdOp])
-    return uOp
 
 
 def getSOCop(xi, l=2):

@@ -8,9 +8,10 @@ import numpy as np
 import pytest
 from mpi4py import MPI
 
-from impurityModel.ed import cipsi_solver, sector_certify
+from impurityModel.ed import cipsi_budget, sector_certify
 from impurityModel.ed.cipsi_solver import CIPSISolver
-from impurityModel.ed.manybody_basis import PackedKeys
+from impurityModel.ed.node_memory import MemoryLimit
+from impurityModel.ed.packed_keys import PackedKeys
 from impurityModel.ed.sector_certify import (
     RANK_FLOOR,
     CertificationJob,
@@ -118,11 +119,12 @@ def test_pass_2_continues_a_capped_class_by_its_frozen_verdict_and_not_by_the_fa
             verdict = _capped(job, -0.5, 0.001)
         else:  # pass 2: class 1 (and its partner) converge 0.03 lower
             verdict = ClassVerdict(job, -1.03, 200, 0.0, False, False)
-        return verdict, np.array([verdict.energy]), None, SimpleNamespace(_keys={}, weighted_restrictions=None), None
+        ended_on = SimpleNamespace(packed_keys=lambda: [], window=None)
+        return verdict, np.array([verdict.energy]), None, ended_on, None
 
     monkeypatch.setattr(sector_certify, "_expand_job", fake_expand_job)
-    basis = SimpleNamespace(is_distributed=False, comm=None, weighted_restrictions=None, truncation_threshold=1000)
-    h_op = SimpleNamespace(set_weighted_restrictions=lambda w: None)
+    basis = SimpleNamespace(is_distributed=False, comm=None, window=None, truncation_threshold=1000)
+    h_op = None
     certify_sector(h_op, basis, plan, expand_kwargs={}, dense_cutoff=1000, slater_weight_min=0, ranking_cap=100)
     assert sorted(k for k, ranking in calls if not ranking) == [1, 2], calls
     assert all(ranking for k, ranking in calls if k == 3) and (3, False) not in calls
@@ -176,11 +178,11 @@ def test_a_class_that_memory_stops_in_pass_1_is_bounded_like_one_at_the_ranking_
         return out
 
     monkeypatch.setattr(sector_certify, "_expand_job", spy)
-    monkeypatch.setattr(cipsi_solver, "reset_peak_rss", lambda: True)
-    monkeypatch.setattr(cipsi_solver, "resident_set_bytes", lambda: 10)
-    monkeypatch.setattr(cipsi_solver, "peak_resident_set_bytes", lambda: 2000 if ranking[0] else peak_in_pass_2)
+    monkeypatch.setattr(cipsi_budget, "reset_peak_rss", lambda: 1)
+    monkeypatch.setattr(MemoryLimit, "held", lambda self: 10)
+    monkeypatch.setattr(MemoryLimit, "peak", lambda self, since=None: 2000 if ranking[0] else peak_in_pass_2)
     es, *_, verdicts = certify_sector(
-        h_op, basis, plan, expand_kwargs=EXPAND | {"memory_budget_bytes": 1000}, dense_cutoff=1000, slater_weight_min=0,
+        h_op, basis, plan, expand_kwargs=EXPAND | {"memory": MemoryLimit(1000)}, dense_cutoff=1000, slater_weight_min=0,
         ranking_cap=1000,
     )  # fmt: skip
     pass_1 = [v for ranked, v in seen if ranked]
@@ -227,8 +229,8 @@ def test_a_cubic_d6_level_keeps_all_fifteen_states_when_its_classes_are_ranked_u
     monkeypatch, cap, ranking_cap
 ):
     from impurityModel.ed.eigensolvers import Within
-    from impurityModel.ed.groundstate import solve_sector
     from impurityModel.test.support.cubic_d_shell import cubic_d_shell
+    from impurityModel.test.support.sectors import solve_sector
 
     monkeypatch.setenv("GS_RANKING_CAP", str(ranking_cap))
     _h, h_op, imp, baths = cubic_d_shell(n_bath_sets=1, real_cubic=True)
@@ -292,7 +294,7 @@ def test_a_pass_2_solve_replaces_the_pass_1_solve_of_the_same_class_even_when_it
 
     def fake_expand_job(h_op, basis, plan, job, finished, *args, rank=False, keys=None, window=None, **_):
         verdict = _capped(job, -1.0, 0.02) if rank else ClassVerdict(job, -1.0 + 1e-10, 200, 0.0, False, False)
-        marker = Marker(_keys={}, weighted_restrictions=None, truncation_threshold=100 if rank else 1000)
+        marker = Marker(packed_keys=lambda: [], window=None, truncation_threshold=100 if rank else 1000)
         marker.pass_2 = not rank
         if rank:
             from_pass_1.append(weakref.ref(marker))
@@ -301,8 +303,8 @@ def test_a_pass_2_solve_replaces_the_pass_1_solve_of_the_same_class_even_when_it
         return verdict, np.array([verdict.energy]), None, marker, None
 
     monkeypatch.setattr(sector_certify, "_expand_job", fake_expand_job)
-    basis = SimpleNamespace(is_distributed=False, comm=None, weighted_restrictions=None, truncation_threshold=1000)
-    h_op = SimpleNamespace(set_weighted_restrictions=lambda w: None)
+    basis = SimpleNamespace(is_distributed=False, comm=None, window=None, truncation_threshold=1000)
+    h_op = None
     _es, _psis, winner, _solver, verdicts = certify_sector(
         h_op, basis, plan, expand_kwargs={}, dense_cutoff=1000, slater_weight_min=0, ranking_cap=100
     )
@@ -328,7 +330,7 @@ def test_a_capped_partner_of_a_converged_lowest_class_is_continued_with_it():
 def test_a_malformed_ranking_cap_raises_and_the_cap_line_survives_it(monkeypatch, setting):
     from types import SimpleNamespace as NS
 
-    from impurityModel.ed.memory_estimate import describe_gs_cap
+    from impurityModel.ed.cap_policy import describe_gs_cap
 
     monkeypatch.setenv("GS_RANKING_CAP", setting)
     with pytest.raises(ValueError, match="GS_RANKING_CAP"):
@@ -340,7 +342,7 @@ def test_a_malformed_ranking_cap_raises_and_the_cap_line_survives_it(monkeypatch
 def test_the_cap_line_names_the_ranking_cap(monkeypatch):
     from types import SimpleNamespace as NS
 
-    from impurityModel.ed.memory_estimate import describe_gs_cap
+    from impurityModel.ed.cap_policy import describe_gs_cap
 
     monkeypatch.setenv("GS_RANKING_CAP", "auto")
     assert "first ranked at 125,000" in describe_gs_cap(NS(source="auto", gs=1_000_000))

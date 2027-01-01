@@ -14,6 +14,7 @@ from impurityModel.ed import h0_format
 from impurityModel.ed.h0_format import H0FormatError
 from impurityModel.ed.hamiltonian_io import flat_h0_to_labelled, read_h0_operator
 from impurityModel.ed.operator_algebra import c2i, i2c
+from impurityModel.test.support.h0_writer import write_h0_file
 
 
 def _d_shell_file(tmp_path, *, l=2, n_bath=4, name="d_shell.h0", **header_extra):
@@ -29,7 +30,7 @@ def _d_shell_file(tmp_path, *, l=2, n_bath=4, name="d_shell.h0", **header_extra)
     header_extra.setdefault("spin_ordering", "down_first")
     header_extra.setdefault("energy_reference", "fermi")
     header_extra.setdefault("impurity_l", l)
-    h0_format.write_h0_file(out, h, impurity_orbitals={0: list(range(n_imp))}, **header_extra)
+    write_h0_file(out, h, impurity_orbitals={0: list(range(n_imp))}, **header_extra)
     return out, h
 
 
@@ -138,7 +139,7 @@ def test_flat_h0_to_labelled_kramers_warning_gated_on_contains_soc(tmp_path, cap
         if contains_soc is not None:
             header_extra["contains_soc"] = contains_soc
         path = tmp_path / f"kramers_{contains_soc}.h0"
-        h0_format.write_h0_file(path, h, impurity_orbitals={0: list(range(n_imp))}, **header_extra)
+        write_h0_file(path, h, impurity_orbitals={0: list(range(n_imp))}, **header_extra)
         parsed = h0_format.read_h0_file(path)
 
         capsys.readouterr()  # clear any prior iteration's capture

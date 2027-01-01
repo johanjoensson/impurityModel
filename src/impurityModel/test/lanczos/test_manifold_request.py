@@ -1,10 +1,8 @@
 """``CIPSISolver.expand``'s eigenstate request: ask for the manifold that is there, not twice it.
 
-``expand`` used to request ``2 * len(psi_refs)`` eigenstates per CIPSI cycle. The request -- not
-the kept count -- is what sizes the eigensolver: ``_size_subspace`` turns it into roughly
-``4 * num_wanted`` retained Krylov columns, and ``get_eigenvectors`` holds that many residuals to
-``tol``. The doubling existed to keep the ``need_more`` re-solve loop from firing, and it is a
-permanent cost paid against an occasional one.
+The request -- not the kept count -- is what sizes the eigensolver: it becomes roughly
+``4 * num_wanted`` retained Krylov columns. An early version asked for ``2 * len(psi_refs)``
+eigenstates in every CIPSI cycle, a permanent cost paid against an occasional one.
 
 On the SrMnO3 double-counting reproduction the doubling is worse than a flat 2x: cycle 0 runs the
 *dense* branch on the 120-determinant seed basis, where 86 of 120 states sit inside the 0.23 eV
@@ -26,7 +24,7 @@ from mpi4py import MPI
 
 from impurityModel.ed import cipsi_solver
 from impurityModel.ed.cipsi_solver import _EIGENSTATE_PAD, CIPSISolver, _manifold_request
-from impurityModel.ed.eigensolvers import Within
+from impurityModel.ed.eigensolvers import EigenResult, Within
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import SlaterDeterminant
 
@@ -98,6 +96,55 @@ def test_the_request_beats_the_old_doubling_on_a_settled_manifold():
             assert _manifold_request(n_kept, prev_kept) < 2 * n_kept
 
 
+def _solver_with_windows(monkeypatch, *windows):
+    """A solver whose window solves "find" these energies, and the list of what each was asked to retain."""
+    basis = Basis.from_occupation(IMPURITY_ORBITALS, BATH_STATES, nominal_impurity_occ={0: 1}, comm=None, verbose=False)
+    basis.add_states([_det(occ) for occ in itertools.combinations(range(N_SPIN_ORBITALS), N_OCCUPIED)])
+    solver, windows, asked = CIPSISolver(basis), list(windows), []
+
+    def solve(h_mat, comm, hashes, num_wanted, **kwargs):
+        asked.append(num_wanted)
+        energies = np.asarray(windows.pop(0), dtype=float)
+        vectors = np.eye(len(hashes), len(energies), dtype=complex)
+        vectors[len(energies), :] = 1e-3
+        return EigenResult(energies, vectors, len(energies), True, 1, "converged", 1)
+
+    monkeypatch.setattr(cipsi_solver, "solve_window", solve)
+    monkeypatch.setattr(solver, "_build_h_matrix", lambda H: None)
+
+    def window(width=1.0, **kwargs):
+        e_ref, states = solver.get_eigenvectors(_diagonal_hop(), Within(width), dense_cutoff=1, **kwargs)
+        assert states.width == len(e_ref)
+        return e_ref, states
+
+    return solver, window, asked
+
+
+def test_a_solve_is_prepared_for_what_the_last_windows_held(monkeypatch):
+    """The first one goes by :meth:`CIPSISolver.expect_window`, which says nothing about growth."""
+    states = [np.arange(n) * 1e-2 for n in (3, 9, 4, 4)]
+    solver, window, asked = _solver_with_windows(monkeypatch, *states)
+    solver.expect_window(states=7, copies=1)
+    for _ in states:
+        window()
+    assert asked == [7 + _EIGENSTATE_PAD, 3 + _EIGENSTATE_PAD, 9 + 2 * (9 - 3), 4 + _EIGENSTATE_PAD]
+
+
+def test_the_last_window_is_used_again_only_where_it_holds_the_answer(monkeypatch):
+    energies = np.append([0.0, 0.1], np.linspace(0.8, 0.9, 10))
+    _solver, window, asked = _solver_with_windows(monkeypatch, *[energies] * 3)
+    window()
+    whole, states = window()
+    e_ref, few = window(0.5, reuse_last=True)
+    assert len(asked) == 2 and list(e_ref) == [0.0, 0.1]
+    assert states.width == 12 and len(few) == 3  # the two determinants these states are on, and the one all share
+    again, _states = window(reuse_last=True)
+    assert len(asked) == 2 and np.array_equal(again, whole)
+    window(reuse_last=True, slaterWeightMin=1e-2)  # its states have lost smaller amplitudes
+    assert len(asked) == 3
+    assert asked[2] == 12 + _EIGENSTATE_PAD  # by the two solves before: what was used again is no window of its own
+
+
 # ---------------------------------------------------------------------------------------
 # End to end: the kept manifold is unchanged
 # ---------------------------------------------------------------------------------------
@@ -105,7 +152,7 @@ def test_the_request_beats_the_old_doubling_on_a_settled_manifold():
 
 def _run_expand(comm, request_rule, tau):
     """One full ``expand`` under a given request rule; return (kept energies, basis size)."""
-    basis = Basis(
+    basis = Basis.from_occupation(
         IMPURITY_ORBITALS,
         BATH_STATES,
         nominal_impurity_occ={0: 1},
@@ -131,7 +178,6 @@ def _run_expand(comm, request_rule, tau):
         Within.thermal(tau),
         dense_cutoff=1,
         slaterWeightMin=0,
-        psi_refs=solver.psi_refs,
     )
     return np.sort(np.real(es)), basis.size
 

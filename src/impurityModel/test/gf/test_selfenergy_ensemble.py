@@ -72,7 +72,6 @@ def _run(comm, mixed_valence, tau, gf_min_weight=None):
     )
     solver = SolverOptions(
         dense_cutoff=500,
-        sparse_green=True,
         gf_min_weight=gf_min_weight,
     )
     out = io.StringIO()
@@ -169,15 +168,6 @@ def test_a_partly_dropped_member_ensemble_stays_close_to_the_exact_one_without_t
         assert "dropped 2 of 4" in res["stdout"] and "dropped 5 of 6" in res["stdout"]
         exact = _exact_gc_green(tau, _meshes().iw, dropped=(2.2804, 2.2804, 1.5402, 1.5402, 1.5402, 2.5026, 3.8234))
         assert np.abs(_g00(res) - exact).max() < 5e-4
-
-
-def test_a_later_member_inherits_the_pinned_gf_caps_except_those_below_its_own_support():
-    """One cap per calculation, but never a cap below a member's ground-state basis (units would freeze at seeds)."""
-    from impurityModel.ed.selfenergy import _inherit_gf_caps
-
-    shared = {"small": (100, 1), "large": (10_000, 2)}
-    assert _inherit_gf_caps(500, shared) == {"large": (10_000, 2)}
-    assert _inherit_gf_caps(500, None) == {}  # the first member sizes its own
 
 
 def test_a_later_member_that_realised_the_lowest_energy_keeps_its_ground_manifold():

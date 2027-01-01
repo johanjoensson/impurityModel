@@ -129,8 +129,6 @@ class SplitProduct:
         """Overwrite ``out`` with this rank's rows of ``H X``. ``X`` has a row for each of the plan's determinants, in
         the order the plan was given them."""
         p = X.shape[1]
-        if self.comm is not None:
-            agreed_block_width(self.comm, p)
         if p > self.width:
             raise ValueError(f"made for blocks of up to {self.width} columns, not {p}")
         out[...] = 0.0
@@ -156,13 +154,13 @@ class SplitProduct:
         return self.plan.nbytes + sum(r.slots.nbytes + r.own_slots.nbytes for r in self.rounds)
 
 
-def split_product(op, keys, chunks_per_state, comm, width, place, buffers):
-    """The :class:`SplitProduct` of ``op`` on this rank's determinants ``keys`` (packed ``uint64`` words), or ``None``
-    on every rank when the operator, or some rank's determinants, are not for :class:`SplitPlan`. Every rank raises
-    when one has no memory left for its plan. **Collective**."""
+def split_product(op, keys, chunks_per_state, comm, width, place, buffers, window):
+    """The :class:`SplitProduct` of ``op`` inside ``window`` on this rank's determinants ``keys`` (packed ``uint64``
+    words), or ``None`` on every rank when the operator, or some rank's determinants, are not for :class:`SplitPlan`.
+    Every rank raises when one has no memory left for its plan. **Collective**."""
     plan, error = None, None
     try:
-        plan = SplitPlan(op, keys, chunks_per_state, 1 if comm is None else comm.size)
+        plan = SplitPlan(op, keys, chunks_per_state, 1 if comm is None else comm.size, None, window)
     except (ValueError, MemoryError) as e:
         error = e
     worst = 0 if error is None else 2 if isinstance(error, MemoryError) else 1
@@ -176,39 +174,38 @@ def split_product(op, keys, chunks_per_state, comm, width, place, buffers):
     return SplitProduct(plan, comm, width, place, buffers)
 
 
-def rows_reached(op, keys, X, chunks_per_state, comm, first=()):
-    """``op X`` on whatever determinants it reaches, for a single product: ``(index, amplitudes)``.
+def rows_reached(op, keys, chunks_per_state, comm, width, first=(), *, window):
+    """The determinants ``op`` reaches from others, and the product with their amplitudes: ``(index, product)``.
 
     Parameters
     ----------
     op : ManyBodyOperator
     keys : np.ndarray
-        This rank's determinants, packed; row ``i`` of ``X`` belongs to the ``i``-th.
-    X : np.ndarray
-        Complex, as wide on every rank.
+        This rank's determinants, packed.
     chunks_per_state : int
     comm : mpi4py communicator or None
+    width : int
+        The widest block of amplitudes the product will be asked for, equal on every rank.
     first : np.ndarray, optional
         Determinants of this rank that get the first rows, reached or not.
+    window : OccupationWindow or None
+        Which determinants ``op`` may reach.
 
     Returns
     -------
     index : KeyIndex
         The row of every determinant this rank owns: those of ``first``, then the others.
-    amplitudes : np.ndarray
+    product : SplitProduct
+        ``product(X, out)`` overwrites ``out``, which has a row for each determinant of ``index``, with ``op X``. Row
+        ``i`` of ``X`` belongs to the ``i``-th of ``keys``.
 
     ``None`` on every rank when the operator or some rank's determinants are not for :class:`SplitPlan`.
-    **Collective**.
+    **Collective**, and so is every product.
     """
     index = KeyIndex(chunks_per_state)
     if len(first):
         index.add(first)
-    width = X.shape[1]
     product = split_product(
-        op, keys, chunks_per_state, comm, width, lambda rows: index.add(rows).astype(np.int32), Buffers()
+        op, keys, chunks_per_state, comm, width, lambda rows: index.add(rows).astype(np.int32), Buffers(), window
     )
-    if product is None:
-        return None
-    amplitudes = np.empty((len(index), width), dtype=complex)
-    product(X, amplitudes)
-    return index, amplitudes
+    return None if product is None else (index, product)

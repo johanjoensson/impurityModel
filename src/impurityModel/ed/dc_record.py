@@ -1,16 +1,14 @@
 """The one block of output a double-counting calculation leaves behind.
 
-Every criterion -- the three searches in :mod:`dc_criteria` and the four closed forms in
-:mod:`dc_static` -- ends by emitting a single delimited ``key = value`` record on rank 0. It is
+Every criterion -- the three searches (:mod:`dc_peak`, :mod:`dc_gap`, :mod:`dc_occupation`) and the four
+closed forms in :mod:`dc_static` -- ends by emitting a single delimited ``key = value`` record on rank 0. It is
 unconditional: not gated on ``verbosity``, because the double counting is the *answer* of the call
 and a run whose log does not say what it decided cannot be audited afterwards, and not gated on
 ``DC_DIAGNOSTICS`` either, which turns on the per-``mu`` cost table and the full ``dc`` matrix dumps
-instead (:func:`dc_search._report_dc_trace`, the ``matrix_print`` calls in :mod:`dc_criteria`).
+instead (:func:`dc_search._report_dc_trace`, :func:`dc_sector_context._dump_dc_matrices`).
 
-What it replaced was a handful of ``if verbose and rank == 0`` summary lines, each written in a
-different order with a different set of quantities, plus two matrix dumps per call. The record is
-the same fields for every criterion, in the same order, so a grep over a charge-self-consistency log
-returns a table rather than a reading exercise.
+The record is the same fields for every criterion, in the same order, so a grep over a
+charge-self-consistency log returns a table rather than a reading exercise.
 
 **The keys are a closed vocabulary** (:data:`_FIELDS`). The searches fill their record from
 :func:`dc_search._solve_dc_shift`'s internal ``report`` dict, which carries working state
@@ -29,6 +27,8 @@ import time
 from contextlib import contextmanager
 
 import numpy as np
+
+from impurityModel.ed.utils import Reporter
 
 RECORD_HEADER = "=== impurityModel double-counting ==="
 RECORD_FOOTER = "====================================="
@@ -86,7 +86,6 @@ _FIELDS = (
     ("dc_cap_drift", "{:.2e}"),
     ("dc_cap_bound", "{}"),
     ("dc_memory_bound", "{}"),
-    ("dc_cap_check", "{:.2e}"),
     ("slope", "{:.4f}"),
     ("mu_tol_effective", "{:.2e}"),
     ("alpha", "{:.3g}"),
@@ -102,23 +101,15 @@ _FIELDS = (
 #: does. ``nominal_sector`` follows ``sector`` on its line, and ``n_ref_kind`` says which of the
 #: two very different fillings ``n_ref`` is -- a DFT reference read off the bath fit, or the
 #: nominal integer ``nominal_dc`` was handed. Same key, same units, incomparable provenance.
-#: ``dc_cap_parity`` and ``dc_cap_status`` follow ``dc_cap`` (the memory-derived cap the calibrated
-#: ladder gave up, so the record can say what a run without the ladder would have used; and which
-#: of the ladder's three exits produced the cap, which neither the cap nor the drift determines --
-#: a ladder that gave up on its last rung and one that converged on it report the same two
-#: numbers); ``dc_cap_mu`` and
-#: ``dc_cap_retried`` follow ``dc_cap_check`` (where in ``mu`` the cap was re-checked, and whether
-#: that check failed and forced a retry) -- not yet written by any caller (:mod:`dc_search`'s
-#: cap ladder has no cache-reuse/retry mechanism wired in yet), but part of the same annotation
-#: group as ``dc_cap`` and ported together with it so the group does not fragment across commits.
+#: ``dc_cap_parity`` and ``dc_cap_status`` follow ``dc_cap``: the cap the memory allows, and which of
+#: :func:`dc_search.resolve_cap_at_max`'s three exits produced the cap, which neither the cap nor the
+#: drift determines.
 _ANNOTATIONS = frozenset(
     {
         "nominal_sector",
         "n_ref_kind",
         "dc_cap_parity",
         "dc_cap_status",
-        "dc_cap_mu",
-        "dc_cap_retried",
     }
 )
 
@@ -278,8 +269,7 @@ def _annotate(record, key, text):
         # The exact, per-sector, single-run answer to "is the cap the limiting factor here" --
         # `cap_ever_hit(CIPSISolver.truncation_report)` false means the expansion ran out of candidates above
         # `de2_min` rather than out of budget, so its basis is already the one any larger cap
-        # would build. That is why running at the ceiling needs no ladder in the unbound case.
-        # An unbound expansion is converged IN THE CAP, not exact: what remains is the
+        # would build. An unbound expansion is converged IN THE CAP, not exact: what remains is the
         # PT2 residual (`e_pt2_tol`) / `slaterWeightMin` truncation, which no cap will improve.
         if record.get(key) == "no":
             return f"{text}   (no sector hit the cap; raising it cannot move this answer)"
@@ -287,44 +277,25 @@ def _annotate(record, key, text):
             return f"{text}   (not probed; the cap was treated as binding, the conservative reading)"
         return f"{text}   (a sector was stopped by the cap; the answer may not be converged in it)"
     if key == "dc_cap":
-        # The cap is now a *measured* quantity, not the memory maximum, so the record has to say
-        # both what it settled on and what it gave up. `dc_cap_parity` is the memory-derived cap
-        # the run would otherwise have used: the DC is determined on a smaller variational space
-        # than `calc_selfenergy` will use at this dc, and that gap is the price of not spending a
-        # cap the answer cannot distinguish. Reported, never silent.
+        # `dc_cap_parity` is the cap the memory allows. It differs from the cap used when the ceiling
+        # could not be evaluated: the DC is then determined on a smaller variational space than
+        # `calc_selfenergy` will use at this dc. Reported, never silent.
         parity = record.get("dc_cap_parity")
-        retried = (
-            "; RAISED after the check at the answer failed, and not re-checked" if record.get("dc_cap_retried") else ""
-        )
-        # Which exit produced the cap. "calibrated against tol" is a claim only the settled exit
-        # earns: the other two stopped for a reason that has nothing to do with the answer having
-        # converged, and reporting them the same way is what let a ceiling-limited SrMnO3 cap read
-        # as a converged one. `None` on a record written before this field existed, or by hand.
+        # Which exit produced the cap: a cap that stopped a sector must not read as a converged one.
+        # `None` on a record written by hand.
         how = {
             "unbound": "run at the memory ceiling; no sector was stopped by it",
             "cap_bound": "run at the memory ceiling and a sector was stopped by it; drift measured against "
             "the half-cap run",
             "memory_retreat": "NOT converged -- the ceiling could not be evaluated and the cap was halved; "
             "the dc is truncation-limited here",
-        }.get(record.get("dc_cap_status"), "calibrated against tol")
-        if parity is None:
-            return f"{text}   ({how}{retried})"
-        return f"{text}   ({how}; the memory budget allowed {parity}{retried})"
-    if key == "dc_cap_check":
-        # The cap ladder certifies at mu = 0, i.e. at the *guess*; the cap is consumed at the mu
-        # the search returns. This is the one number that speaks to the cap's adequacy THERE:
-        # how far the controlled quantity moves when the cap is doubled, measured at the answer.
-        # Not yet written by any caller -- the post-search re-verification/retry mechanism this
-        # annotates is its own future phase (see doc/plans/dc_smo_performance.md's Phase 5 note).
-        at = record.get("dc_cap_mu")
-        where = "" if at is None else f" at mu = {at:.6f}"
-        return f"{text}   (movement on doubling the cap{where} -- the cap checked at the answer)"
+        }.get(record.get("dc_cap_status"))
+        notes = [how, None if parity is None else f"the memory allowed {parity}"]
+        note = "; ".join(n for n in notes if n is not None)
+        return f"{text}   ({note})" if note else text
     if key == "dc_cap_drift":
-        # The SPAN over the rungs that certified the cap, not one pairwise step. A pairwise
-        # difference understated it 7x on the workload this was measured on (6.4e-5 reported for
-        # an accepted cap whose distance to the top rung was 4.7e-4) -- and this is the number a
-        # reader divides by |chi| to get the truncation term of the error on dc.
-        return f"{text}   (span of the controlled quantity over the rungs that certified the cap)"
+        # A reader divides this by |chi| to get the truncation term of the error on dc.
+        return f"{text}   (change of the controlled quantity between half the cap and the cap; 0 if no sector was cut)"
     if key == "slope":
         return f"{text}   (d(observable)/dmu = -(delta_+ + delta_-)/2, measured, not assumed)"
     if key == "mu_tol_effective":
@@ -333,7 +304,7 @@ def _annotate(record, key, text):
         # into the answer. Both `chi` and `delta_sum` can be missing at once: the NiO 5-bath
         # archive already satisfies `|g0| <= tol` at `mu = 0`, so a one-evaluation search returns
         # with no secant and no eigenvector measurement either
-        # (`dc_criteria.sector_occupation`'s own docstring). `delta_sum` is not independent of
+        # (`dc_sector_context._SectorContext.sector_occupation`'s own docstring). `delta_sum` is not independent of
         # `chi` either -- it falls back to `-2*chi` at a sector edge where the direct measurement
         # is undefined -- so `per_mu` below still needs its own `None` fallback and this field can
         # legitimately be absent from the record.
@@ -476,7 +447,7 @@ def recording(criterion, *, rank, report=None):
                 report.update(record)
             emit(record, rank=rank)
         except Exception as exc:
-            print(f"WARNING: could not format the double-counting record ({exc!r}); the calculation is unaffected.")
+            Reporter(0).warn(f"could not format the double-counting record ({exc!r}); the calculation is unaffected.")
 
 
 def project_search_report(record, search_report):

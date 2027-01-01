@@ -9,17 +9,6 @@
 
 namespace mpi_utils {
 
-// Partition and pack a vector of SlaterDeterminants
-void pack_determinants(const std::vector<SlaterDeterminant<uint64_t>> &dets,
-                       int comm_size, std::vector<int64_t> &send_counts,
-                       std::vector<uint64_t> &state_buf);
-
-// Unpack into a vector of vectors (one per rank) of SlaterDeterminants
-std::vector<std::vector<SlaterDeterminant<uint64_t>>>
-unpack_determinants(int comm_size, const std::vector<int64_t> &recv_counts,
-                    const std::vector<uint64_t> &state_buf,
-                    size_t chunks_per_state);
-
 // Block-state variants: one entry per shared-support ROW, serialized as
 // [state: chunks_per_state x uint64][p x complex amp] — no per-entry psi index
 // (the column position within the row identifies the vector), so the wire cost

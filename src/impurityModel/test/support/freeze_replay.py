@@ -33,9 +33,6 @@ for _var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
 
 import numpy as np  # noqa: E402
 
-#: Per-orbital quantities :func:`grade` reports, in print order.
-GRADE_FIELDS = ("mats_abs", "real_abs", "real_vs_headroom", "g_real_rel", "g_mats_rel", "worst_im_ref", "worst_im_new")
-
 
 def headroom(sigma_ref, tol):
     r"""``h_i(w) = -Im Sigma_ref,ii(w) + tol * max_w |Im Sigma_ref,ii|`` -- the room the causality guard leaves.
@@ -160,7 +157,7 @@ def _solve_only(units, comm):
                 print(
                     f"UNIT {u}: blocks {len(a)} retained {cap_stats.get('retained_size')} "
                     f"cap_hit {cap_stats.get('cap_hit')} memory_frozen {cap_stats.get('memory_frozen')} "
-                    f"engine {cap_stats.get('engine')} converged {conv_stats.get('converged')}",
+                    f"converged {conv_stats.get('converged')}",
                     flush=True,
                 )
                 if cap_stats.get("refine") is not None:
@@ -174,7 +171,7 @@ def _solve_only(units, comm):
 def cap_policy(cap, gs_cap=None, gf_cap=None):
     """The ``truncation_threshold`` a replay hands the driver: ``cap`` unless a separate GS / GF cap is named.
 
-    ``gs_cap`` / ``gf_cap`` give a :class:`~impurityModel.ed.memory_estimate.CapPolicy`, an unset side being
+    ``gs_cap`` / ``gf_cap`` give a :class:`~impurityModel.ed.cap_policy.CapPolicy`, an unset side being
     ``inf``. This is how a Green's-function cap that binds is pinned on a model whose ground state converges below
     it, with the ground state left alone -- ``cap`` alone pins both, which on a cap-bound ground state truncates
     it too. With both sides finite the caps are final (``from_memory=False``, the measured-RSS guards do not move
@@ -183,7 +180,7 @@ def cap_policy(cap, gs_cap=None, gf_cap=None):
     """
     if gs_cap is None and gf_cap is None:
         return cap
-    from impurityModel.ed.memory_estimate import CapPolicy
+    from impurityModel.ed.cap_policy import CapPolicy
 
     inf = float("inf")
     return CapPolicy(
@@ -194,8 +191,7 @@ def cap_policy(cap, gs_cap=None, gf_cap=None):
 
 
 def _solver_overrides(
-    prune_tol,
-    first_shell_tol,
+    pt2_tol,
     refine_rounds,
     refine_tol,
     refine_swap,
@@ -204,18 +200,13 @@ def _solver_overrides(
 
     :func:`real_workload.build_options`'s rule, on built options.
     """
-    out = {}
-    if prune_tol is not None:
-        out["gf_prune_tol"] = prune_tol
-    for key, value in (
-        ("gf_first_shell_tol", first_shell_tol),
-        ("gf_refine_rounds", refine_rounds),
-        ("gf_refine_tol", refine_tol),
-        ("gf_refine_swap", refine_swap),
-    ):
-        if value is not None:
-            out[key] = value
-    return out
+    values = {
+        "gf_pt2_tol": pt2_tol,
+        "gf_refine_rounds": refine_rounds,
+        "gf_refine_tol": refine_tol,
+        "gf_refine_swap": refine_swap,
+    }
+    return {key: value for key, value in values.items() if value is not None}
 
 
 def _toml_inputs(path, comm, verbosity, *, swm, cap, cost_budget, solver_overrides):
@@ -252,11 +243,9 @@ def _run(
     swm=None,
     comm=None,
     verbosity=1,
-    matrix_mode="auto",
     cap="archive",
     units=None,
-    prune_tol=None,
-    first_shell_tol=None,
+    pt2_tol=None,
     cost_budget=None,
     refine_rounds=None,
     refine_tol=None,
@@ -278,7 +267,7 @@ def _run(
     ``units`` (a list of global unit indices, or ``"heaviest"``) solves
     only those Green's-function units and returns ``None`` after printing one ``UNIT`` line each.
 
-    ``prune_tol`` / ``first_shell_tol`` run pruned growth (``gf_prune_tol`` / ``gf_first_shell_tol``).
+    ``pt2_tol`` is ``SolverOptions.gf_pt2_tol``.
     ``refine_rounds`` / ``refine_tol`` / ``refine_swap`` swap-refine the units the cap froze;
     ``refine_stop_rtol`` / ``refine_max_shifts`` / ``refine_weighted`` set ``gf_refinement.REFINE_STOP_RTOL`` /
     ``REFINE_MAX_SHIFTS`` / ``REFINE_WEIGHTED`` (the residual the recurrence-fed scoring solutions must reach, the
@@ -288,11 +277,8 @@ def _run(
     from impurityModel.ed import selfenergy
 
     selfenergy.DEFAULT_CAUSALITY_TOL = 1e9  # non-fatal: the Sigma comes out whatever it is
-    from impurityModel.ed import gf_solvers
-    from impurityModel.test.support import real_workload as rw
-
-    gf_solvers._MATRIX_MODE = matrix_mode  # harness switch, identical on every rank
     from impurityModel.ed import gf_refinement
+    from impurityModel.test.support import real_workload as rw
 
     for name, value in (
         ("REFINE_STOP_RTOL", refine_stop_rtol),
@@ -319,8 +305,7 @@ def _run(
             cap=cap,
             cost_budget=cost_budget,
             solver_overrides=_solver_overrides(
-                prune_tol,
-                first_shell_tol,
+                pt2_tol,
                 refine_rounds,
                 refine_tol,
                 refine_swap,
@@ -353,8 +338,7 @@ def _run(
                 truncation_threshold=cap,
                 gf_tol="archive",
                 gf_real_tol="archive",
-                gf_prune_tol=prune_tol,
-                gf_first_shell_tol=first_shell_tol,
+                gf_pt2_tol=pt2_tol,
                 cost_budget=cost_budget,
                 gf_refine_rounds=refine_rounds,
                 gf_refine_tol=refine_tol,
@@ -406,12 +390,11 @@ def main(argv=None):
     r.add_argument("--iteration", type=int, default=1)
     r.add_argument("--cluster", default=None)
     r.add_argument("--swm", type=float, default=None)
-    r.add_argument("--matrix-mode", default="auto", choices=["auto", "discovered", "retained", "none"])
     r.add_argument("--cap", default="archive", help="pin truncation_threshold to this integer")
     r.add_argument("--gs-cap", default=None, type=int, help="ground-state determinant cap (separate from --gf-cap)")
     r.add_argument("--gf-cap", default=None, type=int, help="Green's-function unit cap (separate from --gs-cap)")
     r.add_argument("--units", default=None, help="comma list of GF unit indices, or 'heaviest': solve only those")
-    r.add_argument("--prune-tol", type=float, default=None, help="gf_prune_tol: pruned growth")
+    r.add_argument("--pt2-tol", type=float, default=None, help="gf_pt2_tol: tolerance of the pruned growth")
     r.add_argument("--refine-rounds", type=int, default=None, help="gf_refine_rounds: swap refinement of capped units")
     r.add_argument("--refine-tol", type=float, default=None, help="gf_refine_tol (needs --refine-rounds)")
     r.add_argument("--refine-swap", type=float, default=None, help="gf_refine_swap (needs --refine-rounds)")
@@ -426,7 +409,6 @@ def main(argv=None):
         help="weight each scoring shift's scores by |G0^-1|^2 (default off)",
     )
     r.add_argument("--cost-budget", type=float, default=None, help="BasisOptions.cost_budget (alpha); off when absent")
-    r.add_argument("--first-shell-tol", type=float, default=None, help="gf_first_shell_tol (needs --prune-tol)")
     r.add_argument(
         "--delta", type=float, default=None, help="real-axis broadening replacing the archive's (archive replays)"
     )
@@ -457,11 +439,9 @@ def main(argv=None):
         a.swm,
         MPI.COMM_WORLD,
         a.verbosity,
-        a.matrix_mode,
         cap,
         units,
-        a.prune_tol,
-        a.first_shell_tol,
+        a.pt2_tol,
         a.cost_budget,
         a.refine_rounds,
         a.refine_tol,

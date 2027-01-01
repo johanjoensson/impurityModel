@@ -3,10 +3,8 @@ import numpy as np
 from impurityModel.ed.block_structure import (
     BlockStructure,
     build_block_structure,
-    build_matrix,
     get_equivalent_blocks,
     get_equivalent_orbs,
-    print_block_structure,
 )
 
 
@@ -53,36 +51,6 @@ def test_get_equivalent_blocks():
     assert eq_orbs == [[0, 1, 2, 3], [4]]
 
 
-def test_build_matrix():
-    bs = BlockStructure(
-        blocks=[[0, 1], [2, 3]],
-        identical_blocks=[[0, 1], []],
-        transposed_blocks=[[], []],
-        particle_hole_blocks=[[], []],
-        particle_hole_transposed_blocks=[[], []],
-        inequivalent_blocks=[0],
-    )
-    b1 = np.array([[1.0, 0.5], [0.5, 2.0]])
-    mat = build_matrix([b1], bs)
-    assert np.allclose(mat[0:2, 0:2], b1)
-    assert np.allclose(mat[2:4, 2:4], b1)
-
-
-def test_print_block_structure(capsys):
-    bs = BlockStructure(
-        blocks=[[0, 1], [2, 3]],
-        identical_blocks=[[0, 1], []],
-        transposed_blocks=[[], []],
-        particle_hole_blocks=[[], []],
-        particle_hole_transposed_blocks=[[], []],
-        inequivalent_blocks=[0],
-    )
-    print_block_structure(bs)
-    captured = capsys.readouterr()
-    assert "0   0   +   +" in captured.out
-    assert "+   +   0   0" in captured.out
-
-
 def test_build_block_structure_G():
     G = np.zeros((1, 7, 7), dtype=complex)
     b1 = np.array([[[1.0, 0.5], [0.5, 2.0]]])
@@ -102,3 +70,15 @@ def test_build_block_structure_G():
     assert bs.identical_blocks[0] == [0, 1]
     # Check that particle-hole blocks for block 0 include block 3
     assert 3 in bs.particle_hole_blocks[0] or 3 in bs.particle_hole_transposed_blocks[0]
+
+
+def test_a_class_with_the_value_zero_keeps_its_representative():
+    """Each class needs one block to be solved, also the one that is its own particle-hole image."""
+    values = [0.6 + 0.3j, 0.6 + 0.3j, 0.0, 0.0, 0.0] * 2  # eg, t2g
+    full = np.diag(values).astype(complex)
+    bs = build_block_structure(None, mat=full)
+    assert bs.inequivalent_blocks == [0, 2]
+    assert {frozenset(g) for g in get_equivalent_blocks(bs)} == {
+        frozenset({0, 1, 5, 6}),
+        frozenset({2, 3, 4, 7, 8, 9}),
+    }

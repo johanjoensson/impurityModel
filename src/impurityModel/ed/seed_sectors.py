@@ -49,9 +49,9 @@ import scipy.sparse as sps
 from mpi4py import MPI
 
 from impurityModel.ed import config
-from impurityModel.ed.DistributedSparseMatrix import DistributedSparseMatrix
 from impurityModel.ed.ManyBodyUtils import ManyBodyState, SlaterDeterminant, applyOp
-from impurityModel.ed.mpi_root import on_root
+from impurityModel.ed.mpi_root import from_root
+from impurityModel.ed.utils import V_DETAIL, Reporter
 
 #: Relative size of an off-diagonal element, in the eigenbasis of ``X``, that joins two seed
 #: eigenvectors into one class. Exact symmetry zeros sit at roundoff (~1e-15 relative), genuine
@@ -114,21 +114,22 @@ def gather_seed(basis):
     return sorted(det for part in parts for det in part)
 
 
-def _images(op, det):
-    """``op |det>`` as ``{chunk tuple: amplitude}``, with whatever restrictions ``op`` carries."""
-    out = applyOp(op, ManyBodyState({SlaterDeterminant(det): 1.0}), cutoff=0)
+def _images(op, det, window):
+    """``op |det>`` inside ``window`` as ``{chunk tuple: amplitude}``."""
+    out = applyOp(op, ManyBodyState({SlaterDeterminant(det): 1.0}), 0, window)
     return {tuple(int(chunk) for chunk in key): complex(row[0]) for key, row in out.items()}
 
 
-def seed_matrices(h_op, seed):
-    """``A = P H P`` and ``M = P H Q H P`` in canonical seed coordinates, plus ``H`` on the first shell."""
+def seed_matrices(h_op, seed, window=None):
+    """``A = P H P`` and ``M = P H Q H P`` in canonical seed coordinates, plus ``H`` on the first shell,
+    inside ``window``."""
     index = {det: i for i, det in enumerate(seed)}
     n0 = len(seed)
     a = np.zeros((n0, n0), dtype=complex)
     outside = {}
     rows, cols, vals = [], [], []
     for j, det in enumerate(seed):
-        for key, amp in _images(h_op, det).items():
+        for key, amp in _images(h_op, det, window).items():
             i = index.get(key)
             if i is not None:
                 a[i, j] += amp
@@ -276,14 +277,9 @@ def seed_class_plan(h_op, basis, *, max_seed=1000, verbose=False):
     if n0 == 0 or n0 > max_seed:
         return None
     seed = gather_seed(basis)
-    rank = comm.rank if comm is not None else 0
-    # On every rank, not only on the one that builds the plan: whatever applies ``h_op`` next must
-    # see the same operator everywhere.
-    h_op.set_restrictions(basis.restrictions)
-    h_op.set_weighted_restrictions(basis.weighted_restrictions)
 
     def _build_plan():
-        a, m, _b, _outside = seed_matrices(h_op, seed)
+        a, m, _b, _outside = seed_matrices(h_op, seed, basis.window)
         classes, ok = _build_classes(a, m)
         evals_a = np.linalg.eigvalsh(a)
         width = float(evals_a[-1] - evals_a[0]) if n0 > 1 else 0.0
@@ -293,33 +289,28 @@ def seed_class_plan(h_op, basis, *, max_seed=1000, verbose=False):
         penalty = PENALTY_FACTOR * max(width, window, 1e-6 * scale)
         return SeedClassPlan(seed, classes, window, penalty, ok)
 
-    # A rank-0 failure is raised on every rank before the broadcast of the plan.
-    plan = on_root(comm, _build_plan)
-    if comm is not None:
-        plan = comm.bcast(plan, root=0)
-    if verbose and rank == 0:
-        print_plan(plan)
+    plan = from_root(comm, _build_plan)
+    print_plan(plan, Reporter.on(comm, verbose))
     return plan
 
 
-def print_plan(plan):
+def print_plan(plan, say):
     n_exp = len(plan.expanded)
-    print(
+    say(
         f"Seed symmetry classes: {len(plan.classes)} found over {len(plan.seed)} seed determinants, "
         f"{n_exp} outside a partner set (window {plan.window:.4g})",
-        flush=True,
+        level=V_DETAIL,
     )
     if not plan.coupled_ok:
-        print(
-            "warning: every draw of the class-finding combination hit an accidental degeneracy; "
-            "two symmetry classes may have been merged, and one of them is then not expanded.",
-            flush=True,
+        say.warn(
+            "every draw of the class-finding combination hit an accidental degeneracy; "
+            "two symmetry classes may have been merged, and one of them is then not expanded."
         )
     e0 = plan.classes[0].energy
     for k, c in enumerate(plan.classes):
-        print(
+        say(
             f"  class {k:3d}: dim={c.span.shape[1]:4d} E_seed-E_min={c.energy - e0:.6f} sigma={c.sigma:.4g} {c.status}",
-            flush=True,
+            level=V_DETAIL,
         )
 
 
@@ -360,31 +351,21 @@ class ClassPenalty:
         return np.eye(len(idx), dtype=complex) - kept @ kept.conj().T
 
     def __call__(self, basis, h_mat):
-        n = len(basis)
-        offset = getattr(basis, "offset", 0) or 0
-        n_local = len(basis.local_basis)
-        local = h_mat.to_scipy().tocsc()
         present = np.fromiter(basis.contains(self.seed), dtype=bool, count=len(self.seed))
         dets = [det for det, p in zip(self.seed, present) if p]
-        idx = np.flatnonzero(present)
-        if dets:
-            rows = np.fromiter(basis.index(dets), dtype=np.int64, count=len(dets))
-            mine = (rows >= offset) & (rows < offset + n_local)
-            block = self.lam * self._pi_on(idx)[:, mine]
-            rr, cc = np.nonzero(block)
-            pen = sps.csc_array(
-                (block[rr, cc], (rows[rr], rows[mine][cc] - offset)),
-                shape=(n, n_local),
-            )
-            local = local + pen
-        return DistributedSparseMatrix.from_scipy(local, h_mat.comm, offset)
+        if not dets:
+            return h_mat
+        rows = np.fromiter(basis.index(dets), dtype=np.int64, count=len(dets))
+        return h_mat.plus(rows, self.lam * self._pi_on(np.flatnonzero(present)))
 
 
 def class_weight(plan, cls, basis, psis):
-    """Fraction of the state's seed weight that lies inside ``cls``'s span (collective)."""
-    (state,) = psis.select([0]).to_states() if psis.width > 1 else psis.to_states()
-    local = {tuple(int(c) for c in det): complex(row[0]) for det, row in state.items()}
-    vec = np.array([local.get(det, 0.0) for det in plan.seed], dtype=complex)
+    """Fraction of the seed weight of the first state of ``psis`` that lies inside ``cls``'s span (collective)."""
+    words = basis.chunks_per_state
+    rows = psis.find_rows_packed(np.array(plan.seed, dtype=np.uint64).reshape(-1), words)
+    here = rows < len(psis)
+    vec = np.zeros(len(plan.seed), dtype=complex)
+    vec[here] = np.asarray(psis).reshape(len(psis), psis.width)[rows[here], 0]
     comm = _comm_of(basis)
     if comm is not None:
         comm.Allreduce(MPI.IN_PLACE, vec, op=MPI.SUM)

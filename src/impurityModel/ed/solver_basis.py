@@ -6,17 +6,12 @@ from typing import Optional, cast
 import numpy as np
 
 from impurityModel.ed.basis_generation import SeedWindow
+from impurityModel.ed.lie_algebra import extract_tensors
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator
 from impurityModel.ed.observables import resolve_shell_ls, shell_index_of_orbitals
 from impurityModel.ed.spin_pairs import spin_layout as resolve_spin_layout
-from impurityModel.ed.symmetries import (
-    classify_bath_occupation,
-    discover_one_body_symmetries,
-    extract_tensors,
-    group_orbitals_by_blocks,
-    impurity_block_structure,
-)
-from impurityModel.ed.utils import format_index_ranges
+from impurityModel.ed.symmetries import classify_bath_occupation, group_orbitals_by_blocks, impurity_block_structure
+from impurityModel.ed.utils import V_RESULT, V_SUMMARY, Reporter, format_index_ranges
 
 
 @dataclass(frozen=True)
@@ -241,6 +236,7 @@ def prepare_solver_basis(
     non-impurity orbitals exactly once raises ``ValueError``.
     """
     # construct local, interacting, hamiltonian (in the caller's input/correlated basis B)
+    say = Reporter(verbosity, rank)
     h_input = assemble_interacting_operator(h0, dc, u)
     # The *non-interacting part of the Hamiltonian actually diagonalised* -- h0 with the double
     # counting already removed, not the raw KS block. This is what the self-energy is extracted
@@ -271,7 +267,6 @@ def prepare_solver_basis(
     # Derive the bath orbitals (complement of the impurity set) and their initial occupation: the caller's
     # split when there is one, else the filled-bath density matrix (a bath orbital at least half filled is
     # valence, initially occupied; the rest are conduction, initially empty).
-    say = (lambda msg: print(msg, flush=True)) if rank == 0 and verbosity > 0 else None
     derived_valence, derived_conduction = classify_bath_occupation(
         h, impurity_indices, n_orb=n_spin_orbitals, h0_matrix=h_matrix, report=say if bath_split is None else None
     )
@@ -280,7 +275,7 @@ def prepare_solver_basis(
     else:
         valence_flat, conduction_flat = _flatten_bath_split(bath_split, impurity_indices, n_spin_orbitals)
         differ = sorted(set(valence_flat) ^ set(derived_valence))
-        if differ and say is not None:
+        if differ:
             say(
                 "Bath split supplied by the caller differs from the filled-bath occupation rule for orbitals "
                 + format_index_ranges(differ)
@@ -294,7 +289,7 @@ def prepare_solver_basis(
         impurity_indices,
         h0_matrix=h_matrix,
         interaction_merges_blocks=interaction_merges_blocks,
-        report=(lambda msg: print(msg, flush=True)) if rank == 0 and verbosity > 0 else None,
+        report=say,
     )
 
     # Group the flat orbital lists into orbital-symmetry manifolds (the inequivalent blocks and
@@ -313,15 +308,13 @@ def prepare_solver_basis(
         h0_matrix=h_matrix,
         merged=merged_groups,
     )
-    if merged_groups and rank == 0:
-        # Printed at every verbosity: it changes what the per-group occupation windows mean.
-        for parts in merged_groups:
-            print(
-                "Impurity orbital groups "
-                + " and ".join(format_index_ranges(orbs) for orbs in parts)
-                + " merged: one bath component hops to both, so no window can be set per group.",
-                flush=True,
-            )
+    for parts in merged_groups:  # at every verbosity: it changes what the per-group occupation windows mean
+        say(
+            "Impurity orbital groups "
+            + " and ".join(format_index_ranges(orbs) for orbs in parts)
+            + " merged: one bath component hops to both, so no window can be set per group.",
+            level=V_RESULT,
+        )
     impurity_shell_index = shell_has_bath = active_impurity_indices = None
     if multishell:
         local = shell_index_of_orbitals(rot_to_spherical, shell_ls)
@@ -344,19 +337,19 @@ def prepare_solver_basis(
         for i in valence_baths
     }
 
-    if verbosity > 0 and rank == 0:
+    if say.enabled(V_SUMMARY):
         # The group keys below are the labels every later occupation report speaks in (the
         # occupation search, the basis-generation windows, the frozen-shell notes). Printed
         # once, here, where the grouping is derived -- without this legend an integer key says
         # nothing about which orbitals it stands for.
-        print(f"Block structure: {len(block_structure.blocks)} blocks, solving in the basis supplied by the caller")
-        print("Impurity orbital groups:")
-        print(f"  {'group':>5}  {'orbitals':<20} {'imp':>4} {'val':>4} {'con':>4} {'nominal':>7}")
+        say(f"Block structure: {len(block_structure.blocks)} blocks, solving in the basis supplied by the caller")
+        say("Impurity orbital groups:")
+        say(f"  {'group':>5}  {'orbitals':<20} {'imp':>4} {'val':>4} {'con':>4} {'nominal':>7}")
         for i in sorted(impurity_orbitals):
             orbs = sorted(orb for block in impurity_orbitals[i] for orb in block)
             n_val = sum(len(block) for block in valence_baths[i])
             n_con = sum(len(block) for block in conduction_baths[i])
-            print(f"  {i:>5}  {format_index_ranges(orbs):<20} {len(orbs):>4} {n_val:>4} {n_con:>4} {nominal_occ[i]:>7}")
+            say(f"  {i:>5}  {format_index_ranges(orbs):<20} {len(orbs):>4} {n_val:>4} {n_con:>4} {nominal_occ[i]:>7}")
     if multishell:
         shell_has_bath = dict.fromkeys(range(len(shell_ls)), False)
         for k in impurity_orbitals:
@@ -428,177 +421,3 @@ def solver_basis_for(model, basis, *, comm, verbosity):
         bath_split=model.bath_states,
         operators=model.operators,
     )
-
-
-def _one_body_commutant_generators(h_op, impurity_orbitals, bath_states):
-    """The continuous commutant of the *one-body* block, propagated along the bath chain.
-
-    Correct exactly when ``H`` has no two-body part: then the commutant of ``h`` really is a
-    symmetry algebra. With a Coulomb interaction it is far too large -- a degenerate manifold
-    yields the whole of ``u(n)``, arbitrary orbital and spin rotations inside it, and a
-    Slater-Condon ``U`` breaks essentially all of them (measured on a cubic d-shell: 36 of 36
-    fail ``[H, g] = 0`` with residuals 0.86 to 2.57). Kept because it is the only source of
-    *orbital* generators, and gated by the consumer against the full ``H``, which is what makes
-    the over-production harmless.
-
-    .. note:: Two known limitations, both of which make this return fewer generators than it
-       should rather than wrong ones (the consumer's gate covers the rest):
-
-       * the bath site map is built per bath index ``k`` while looping over the valence and
-         conduction dicts in turn, so on a model with **both** the conduction entries overwrite
-         the valence ones and every generator then fails the commutator test -- i.e. ``[]``;
-       * ``imp_map`` keys on ``(group, index-within-block)``, so a group holding several blocks
-         (``eg`` and ``t2g``: precisely a cubic d-shell) collides -- 10 orbitals collapse onto 6
-         keys -- and the propagation pairs impurity orbitals with the wrong bath partners.
-    """
-    imp_orbs = []
-    if impurity_orbitals:
-        for orbs in impurity_orbitals.values():
-            for o in orbs:
-                imp_orbs.extend(o)
-
-    h, _, _ = extract_tensors(h_op, two_body=False)
-
-    if imp_orbs:
-        imp = sorted(set(imp_orbs))
-        h_imp = h[np.ix_(imp, imp)]
-        imp_generators = discover_one_body_symmetries(h_imp)
-
-        imp_map = {}
-        for group, imp_blocks in impurity_orbitals.items():
-            for imp_blk in imp_blocks:
-                for idx_in_grp, o in enumerate(imp_blk):
-                    imp_map[o] = (group, idx_in_grp)
-
-        generators = []
-        for g_imp in imp_generators:
-            g_full = np.zeros_like(h, dtype=complex)
-            for i, oi in enumerate(imp):
-                for j, oj in enumerate(imp):
-                    g_full[oi, oj] = g_imp[i, j]
-
-            n_bath = 0
-            for bath_dict in bath_states:
-                if bath_dict:
-                    n_bath = max(n_bath, max((len(blks) for blks in bath_dict.values()), default=0))
-
-            site_maps = [{i: imp[i] for i in range(len(imp))}]
-
-            for k in range(n_bath):
-                site_k_map = {}
-                for bath_dict in bath_states:
-                    if not bath_dict:
-                        continue
-                    for i, o_imp in enumerate(imp):
-                        if o_imp not in imp_map:
-                            continue
-                        group, idx_in_grp = imp_map[o_imp]
-                        if group in bath_dict and k < len(bath_dict[group]) and idx_in_grp < len(bath_dict[group][k]):
-                            site_k_map[i] = bath_dict[group][k][idx_in_grp]
-                site_maps.append(site_k_map)
-
-                for i in range(len(imp)):
-                    if i not in site_k_map:
-                        continue
-                    oi = site_k_map[i]
-                    for j in range(len(imp)):
-                        if j not in site_k_map:
-                            continue
-                        oj = site_k_map[j]
-
-                        propagated = False
-                        for prev_map in reversed(site_maps[:-1]):
-                            if i not in prev_map or j not in prev_map:
-                                continue
-                            prev_oi = prev_map[i]
-                            prev_oj = prev_map[j]
-
-                            t_j = h[oj, prev_oj]
-                            t_i = h[oi, prev_oi]
-
-                            # Chain hoppings decay geometrically along the fit, so an absolute gap
-                            # test (e.g. < 1e-6) treats t_i=1e-9, t_j=1e-10 -- a 10x mismatch -- as
-                            # equal; scale by the larger hopping.
-                            if (
-                                abs(t_j) > 1e-12
-                                and abs(t_i) > 1e-12
-                                and abs(abs(t_i) - abs(t_j)) < 1e-6 * max(abs(t_i), abs(t_j))
-                            ):
-                                g_full[oi, oj] = g_full[prev_oi, prev_oj] * (t_j / t_i)
-                                propagated = True
-                                break
-                        if not propagated:
-                            g_full[oi, oj] = 0.0
-
-            # Absolute commutator tolerance is scale-dependent: a core level at -6000 eV vs
-            # bath hoppings fit to ~1e-6 eV precision means the same 1e-9 cut either accepts
-            # noise (large ||h||) or rejects true symmetries (small ||[h,g]|| relative to the
-            # fit residual). Normalize by ||h||*||g|| so the cut is scale-free.
-            norm_h = np.linalg.norm(h)
-            norm_g = np.linalg.norm(g_full)
-            if norm_h > 0 and norm_g > 0 and np.linalg.norm(h @ g_full - g_full @ h) / (norm_h * norm_g) < 1e-9:
-                generators.append(g_full)
-    else:
-        generators = discover_one_body_symmetries(h)
-    return generators
-
-
-def get_symmetry_generators(
-    h_op, impurity_orbitals, bath_states, n_orb=None, tol=1e-6, rot_to_spherical=None, spin_layout=None
-):
-    r"""Operators the CIPSI closure may use to complete a determinant's symmetry orbit.
-
-    Returns the **total** spin ladder operators :math:`\hat S_+ = \sum_a c^\dagger_{a\uparrow}
-    c_{a\downarrow}` and :math:`\hat S_-`, summed over impurity *and* bath, or ``[]`` when the
-    spin labelling cannot be trusted.
-
-    **Why these and not the commutant of the one-body block.** The previous implementation
-    handed back ``discover_one_body_symmetries(h_imp)`` -- the continuous (Lie) commutant of the
-    impurity one-body block, propagated to the bath. For a degenerate manifold that is the whole
-    of ``u(n)``: arbitrary orbital *and* spin rotations inside it. A Slater-Condon ``U`` breaks
-    essentially all of them. Measured on a cubic d-shell (``eg``/``t2g`` crystal field,
-    ``F0,F2,F4 = 9,8,6``, bath propagation included): all 36 generators fail ``[H, g] = 0`` with
-    residuals of 0.86 to 2.57 -- O(1), not roundoff. They are simply not symmetries.
-
-    Nor could they be. The orbital symmetry of a cubic system is the octahedral point group
-    ``O_h``, which is **discrete** and has no continuous generators, so it cannot be expressed as
-    a Lie commutant at all. With spin-orbit coupling off, the continuous symmetries of a cubic
-    shell with a Slater interaction are total charge and total spin -- and on that same model
-    ``N_total`` and ``S_z_total`` both commute with the full ``H`` to exactly ``0``.
-
-    Of those, only the ladder operators are *useful here*: the closure completes orbits by
-    applying an operator to a determinant, and ``N`` and ``S_z`` are diagonal -- they return the
-    determinant they were given and generate nothing. ``S_\pm`` flip one spin, so their orbit is
-    the spin multiplet, which is what makes the retained space spin-adapted and the multiplet
-    degeneracy exact rather than approximate.
-
-    The pairing is the run's :class:`~impurityModel.ed.spin_pairs.SpinLayout` (``spin_layout``;
-    resolved here from ``rot_to_spherical`` when ``None``), and the ladder operators are offered only
-    at grade ``"su2"``, where ``[H, S_+] = 0`` was verified on the full operator. The consumer
-    (:meth:`cipsi_solver.CIPSISolver.expand`) re-checks it all the same.
-
-    The one-body commutant is still offered alongside them, via
-    :func:`_one_body_commutant_generators`: it is the only source of *orbital* generators, and
-    it is exactly right when ``H`` has no two-body part. Over-production there is harmless
-    precisely because the consumer gates on the full ``H``.
-
-    Returns
-    -------
-    list
-        ``[S_+, S_-]`` (``ManyBodyOperator``) followed by any one-body commutant generators
-        (plain matrices). Empty when neither source yields anything trustworthy.
-    """
-    from impurityModel.ed.observables import make_spin_operators
-
-    generators = []
-    layout = spin_layout
-    if layout is None:
-        if n_orb is None:
-            n_orb = extract_tensors(h_op, two_body=False)[0].shape[0]
-        layout = resolve_spin_layout(h_op, impurity_orbitals, bath_states, rot_to_spherical, n_orb, tol)
-    if layout.su2:
-        s_plus, s_minus, _s_z = make_spin_operators(layout.pairs)
-        generators += [s_plus, s_minus]
-    # Otherwise: spin-orbit coupling or a spin-polarized bath. S_+- is then not a symmetry --
-    # better no closure than a wrong one.
-    return generators + _one_body_commutant_generators(h_op, impurity_orbitals, bath_states)

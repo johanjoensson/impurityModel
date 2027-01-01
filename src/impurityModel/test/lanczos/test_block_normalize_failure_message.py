@@ -63,8 +63,8 @@ def test_a_healthy_block_still_normalizes():
 def test_a_breakdown_raises_the_dedicated_type_and_is_still_a_value_error():
     """The recovery paths catch :class:`BlockBreakdown`, not ``ValueError``.
 
-    Every caller that *recovers* from a breakdown (``irlm``'s three lock/restart sites,
-    ``cipsi_solver._normalize_start_block``'s cold-start fallback) sits around a collective
+    The caller that *recovers* from a breakdown (``eigensolvers``' start block, with random columns
+    instead) sits around a collective
     call, and the recovery is MPI-safe only because this failure is rank-symmetric -- it is
     decided by ``block_tsqr``'s ``k``, which TSQR replicates bitwise. Subclassing ``ValueError``
     keeps every handler that predates the type working.

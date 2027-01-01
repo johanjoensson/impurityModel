@@ -17,7 +17,10 @@ from mpi4py import MPI
 from impurityModel.ed.greens_function import get_Greens_function, get_greens_function_moments, impurity_operator_family
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator
+from impurityModel.ed.options import Meshes
 from impurityModel.ed.sigma import get_hcorr_v_hbath, get_Sigma_moments
+from impurityModel.ed.sigma_estimators import ImprovedEstimator
+from impurityModel.ed.thermal_states import ThermalStates
 from impurityModel.test.support.gf_branch_oracle import LehmannOracle, cached_oracle, distribute, two_orbital_model
 
 TAU = 0.3
@@ -37,30 +40,16 @@ def family_reference(oracle, removal_ops, idx, z):
     return g_add - np.transpose(g_rem, (0, 2, 1))
 
 
-def run_gf(comm, families, *, sparse=True, model=1):
+def run_gf(comm, families, *, model=1):
     oracle, (hOp, imp, baths, _n_orb, _n0, blocks) = cached_oracle(model)
     idx, es = oracle.thermal_states(N_STATES)
     basis = Basis(imp, baths, initial_basis=oracle.gs.dets, comm=comm, verbose=False)
     psis = distribute(basis, oracle.psis(idx))
     with contextlib.redirect_stdout(io.StringIO()):
         gs_iw, gs_w, report = get_Greens_function(
-            matsubara_mesh=IW,
-            omega_mesh=W,
-            psis=psis,
-            es=list(es),
-            tau=TAU,
-            basis=basis,
-            hOp=hOp,
-            delta=DELTA,
-            blocks=blocks,
-            verbose=False,
-            verbose_extra=False,
-            reort=None,
-            dN=None,
-            occ_cutoff=1e-12,
-            slaterWeightMin=0.0,
-            sparse=sparse,
-            num_wanted=N_STATES,
+            ThermalStates(hOp, psis, list(es), TAU, basis, occ_cutoff=1e-12),
+            Meshes(IW, W, DELTA),
+            blocks,
             operator_families=families,
         )
     return oracle, idx, blocks, gs_iw, gs_w, report
@@ -110,16 +99,10 @@ def test_an_explicit_plain_family_is_bitwise_the_default(comm_kind):
     root_verdict(comm, check)
 
 
-KERNELS = [True, False]
-
-
-# The array cells also guard ledger C12: block [2, 3]'s bath column deflates inside the growing
-# basis, which the expansion probe used to miss.
-@pytest.mark.parametrize("sparse", KERNELS)
 @pytest.mark.parametrize("comm_kind", ["self", pytest.param("world", marks=pytest.mark.mpi)])
-def test_a_wider_family_resolves_its_full_greens_function(sparse, comm_kind):
+def test_a_wider_family_resolves_its_full_greens_function(comm_kind):
     comm = MPI.COMM_SELF if comm_kind == "self" else MPI.COMM_WORLD
-    oracle, idx, blocks, gs_iw, gs_w, report = run_gf(comm, _with_bath, sparse=sparse)
+    oracle, idx, blocks, gs_iw, gs_w, report = run_gf(comm, _with_bath)
 
     def check():
         for block, g_iw, g_w in zip(blocks, gs_iw, gs_w):
@@ -146,21 +129,8 @@ def test_a_family_narrower_than_its_block_is_rejected():
 
 
 # --------------------------------------------------------------------------------------------
-# The improved-estimator family through the seam (test-only stub; the estimator itself is a
-# later campaign). X = [c, q] with q_m = [c_m, H_int]: the removal side is 2n wide.
+# The improved estimator's family [c, q'] with q' = [c, H_int] - static c.
 # --------------------------------------------------------------------------------------------
-
-
-class ImprovedEstimatorStub:
-    """The operator family of the symmetric improved estimator, and nothing else."""
-
-    name = "improved-stub"
-
-    def operator_families(self, block, solver_basis):
-        c = [ManyBodyOperator({((orb, "a"),): 1}) for orb in block]
-        q = [c_m.commutator(solver_basis.h_int) for c_m in c]
-        removal = c + q
-        return [op.adjoint() for op in removal], removal
 
 
 def _split_model(u):
@@ -171,95 +141,95 @@ def _split_model(u):
 
 
 @functools.lru_cache(maxsize=None)
-def _stub_oracle(u):
+def _split_oracle(u):
     hOp, h0, h_int, imp, baths, n_orb, n0, blocks = _split_model(u)
     return LehmannOracle(hOp, imp, baths, n_orb, n0), (hOp, h0, h_int, imp, baths, n_orb, n0, blocks)
 
 
-def _run_stub(comm, u, iw, w=None, sparse=True):
-    oracle, (hOp, _h0, h_int, imp, baths, _n, _n0, blocks) = _stub_oracle(u)
-    stub = ImprovedEstimatorStub()
-    solver_basis = types.SimpleNamespace(h_int=h_int)
+def _run_improved(comm, u, iw, w=None, *, taken_out=1.0):
+    """The Green's functions of the improved estimator's operators, with this fraction of the static self-energy taken
+    out of ``[c, H_int]``, and what they are compared with."""
+    oracle, (hOp, h0, h_int, imp, baths, _n, _n0, blocks) = _split_oracle(u)
     idx, es = oracle.thermal_states(N_STATES)
     basis = Basis(imp, baths, initial_basis=oracle.gs.dets, comm=comm, verbose=False)
     psis = distribute(basis, oracle.psis(idx))
+    # Production's own static self-energy, M1 - hcorr from the exact moments, in the solver basis and unmasked.
+    n_imp = sum(len(b) for b in imp[0])
+    n_bath = sum(len(b) for side in baths for b in side[0])
+    M = get_greens_function_moments(psis, list(es), TAU, basis, hOp, list(range(n_imp)))
+    hcorr, v, _vd, h_bath = get_hcorr_v_hbath(h0, {0: n_imp}, {0: n_bath})
+    sigma_inf, sigma_1, _ = get_Sigma_moments(M, hcorr, v, h_bath)
+    estimator = ImprovedEstimator(taken_out * sigma_inf)
+    solver_basis = types.SimpleNamespace(h_int=h_int)
     with contextlib.redirect_stdout(io.StringIO()):
-        gs_iw, gs_w, _report = get_Greens_function(
-            matsubara_mesh=iw,
-            omega_mesh=w,
-            psis=psis,
-            es=list(es),
-            tau=TAU,
-            basis=basis,
-            hOp=hOp,
-            delta=DELTA,
-            blocks=blocks,
-            verbose=False,
-            verbose_extra=False,
-            reort=None,
-            dN=None,
-            occ_cutoff=1e-12,
-            slaterWeightMin=0.0,
-            sparse=sparse,
-            num_wanted=N_STATES,
-            operator_families=lambda block: stub.operator_families(block, solver_basis),
+        gs_iw, gs_w, report = get_Greens_function(
+            ThermalStates(hOp, psis, list(es), TAU, basis, occ_cutoff=1e-12),
+            Meshes(iw, w, DELTA),
+            blocks,
+            operator_families=lambda block: estimator.operator_families(block, solver_basis),
         )
-    families = [stub.operator_families(block, solver_basis)[1] for block in blocks]
-    return oracle, idx, blocks, families, basis, psis, es, gs_iw, gs_w
+    families = [estimator.operator_families(block, solver_basis)[1] for block in blocks]
+    return types.SimpleNamespace(
+        oracle=oracle,
+        idx=idx,
+        blocks=blocks,
+        families=families,
+        gs_iw=gs_iw,
+        gs_w=gs_w,
+        report=report,
+        sigma_inf=sigma_inf,
+        sigma_1=sigma_1,
+    )
 
 
 @pytest.mark.parametrize("u", [2.5, 0.0])
-@pytest.mark.parametrize("sparse", [True, False])
 @pytest.mark.parametrize("comm_kind", ["self", pytest.param("world", marks=pytest.mark.mpi)])
-def test_the_improved_estimator_family_resolves_its_full_greens_function(u, sparse, comm_kind):
-    """All four ``n x n`` blocks of the ``[c, q]`` Green's function match the oracle.
+def test_the_improved_estimator_family_resolves_its_full_greens_function(u, comm_kind):
+    """All four ``n x n`` blocks of the ``[c, q']`` Green's function match the oracle.
 
-    Comparing only the ``c`` block would pass with ``q`` of the wrong sign or adjoint; the cross
-    blocks are what pins them. At ``u = 0`` every ``q`` is zero, half of each seed deflates, and
-    the ``q`` rows and columns must come back zero -- with an empty half on some rank at ``-n 3``.
+    Comparing only the ``c`` block would pass with ``q'`` of the wrong sign or adjoint; the cross
+    blocks are what pins them. At ``u = 0`` every ``q'`` is zero, half of each seed deflates, and
+    the ``q'`` rows and columns must come back zero -- with an empty half on some rank at ``-n 3``.
     """
     comm = MPI.COMM_SELF if comm_kind == "self" else MPI.COMM_WORLD
-    oracle, idx, blocks, families, *_, gs_iw, gs_w = _run_stub(comm, u, IW, W, sparse=sparse)
+    run = _run_improved(comm, u, IW, W)
 
     def check():
-        for block, removal, g_iw, g_w in zip(blocks, families, gs_iw, gs_w):
+        for block, removal, g_iw, g_w in zip(run.blocks, run.families, run.gs_iw, run.gs_w):
             n = len(block)
             assert g_iw.shape == (len(IW), 2 * n, 2 * n)
             for g, z in ((g_iw, IW), (g_w, W + 1j * DELTA)):
-                ref = family_reference(oracle, removal, idx, z)
+                ref = family_reference(run.oracle, removal, run.idx, z)
                 np.testing.assert_allclose(g, ref, rtol=0, atol=2e-6 * np.max(np.abs(ref)))
-                np.testing.assert_allclose(g[:, :n, :n], oracle.greens_function(block, idx, TAU, z), rtol=0, atol=1e-5)
+                exact = run.oracle.greens_function(block, run.idx, TAU, z)
+                np.testing.assert_allclose(g[:, :n, :n], exact, rtol=0, atol=1e-5)
                 if u == 0.0:
                     assert np.max(np.abs(g[:, n:, :])) == 0 and np.max(np.abs(g[:, :, n:])) == 0
 
     root_verdict(comm, check)
 
 
+@pytest.mark.parametrize("taken_out", [0.0, 1.0])
 @pytest.mark.parametrize("comm_kind", ["self", pytest.param("world", marks=pytest.mark.mpi)])
-def test_the_improved_family_seed_gram_cross_block_is_the_static_self_energy(comm_kind):
-    """``<{q_a, c_b^dag}>`` -- the ``1/z`` tail of the ``(q, c)`` block -- is ``sigma_static``.
+def test_the_total_weight_of_the_improved_family_is_the_moments_of_the_self_energy(taken_out, comm_kind):
+    """``<{q', c^dag}>`` is what is left of the static self-energy in ``q'``, and the rest of ``<{q', q'^dag}>`` the
+    first moment of the self-energy. The references are production's, from the exact spectral moments.
 
-    The reference is production's own static self-energy, ``M1 - hcorr`` from the exact spectral
-    moments (:func:`get_greens_function_moments`, :func:`get_Sigma_moments`), in the solver basis
-    and unmasked. Holding by construction once ``H_int = H - h0``, this pins the wiring: the
-    ``H_int`` the family is built from is the interaction the Dyson estimator subtracts ``h0`` for.
+    Holding by construction once ``H_int = H - h0``, this pins the wiring: the ``H_int`` the family is built from is the
+    interaction the Dyson estimator subtracts ``h0`` for. The report's weights must be the ``1/z`` tail of the function.
     """
     comm = MPI.COMM_SELF if comm_kind == "self" else MPI.COMM_WORLD
     z = np.array([1e6j])
-    _oracle, _idx, blocks, _f, basis, psis, es, gs_iw, _ = _run_stub(comm, 2.5, z)
-    _o, (hOp, h0, _hi, imp, baths, _n, _n0, _b) = _stub_oracle(2.5)
-    n_imp = sum(len(b) for b in imp[0])
-    n_bath = sum(len(b) for side in baths for b in side[0])
-    M = get_greens_function_moments(psis, list(es), TAU, basis, hOp, list(range(n_imp)))
-    hcorr, v, _vd, h_bath = get_hcorr_v_hbath(h0, {0: n_imp}, {0: n_bath})
-    sigma_inf = get_Sigma_moments(M, hcorr, v, h_bath)[0]
+    run = _run_improved(comm, 2.5, z, taken_out=taken_out)
 
     def check():
-        assert np.max(np.abs(sigma_inf)) > 0.1  # the interaction is on, so this is not 0 == 0
-        for block, g in zip(blocks, gs_iw):
-            n = len(block)
-            gram = z[0] * g[0]  # z G(z) = M0 + O(1/z)
-            np.testing.assert_allclose(gram[:n, :n], np.eye(n), atol=1e-4)
-            np.testing.assert_allclose(gram[n:, :n], sigma_inf[np.ix_(block, block)], atol=1e-4)
+        assert np.max(np.abs(run.sigma_inf)) > 0.1  # the interaction is on, so this is not 0 == 0
+        for block, g, weight in zip(run.blocks, run.gs_iw, run.report.weights):
+            n, ix = len(block), np.ix_(block, block)
+            left = (1 - taken_out) * run.sigma_inf[ix]
+            np.testing.assert_allclose(z[0] * g[0], weight, atol=1e-4)
+            np.testing.assert_allclose(weight[:n, :n], np.eye(n), atol=1e-10)
+            np.testing.assert_allclose(weight[n:, :n], left, atol=2e-6)  # the static part is taken out rounded
+            np.testing.assert_allclose(weight[n:, n:] - left @ left, run.sigma_1[ix], atol=1e-5)
 
     root_verdict(comm, check)

@@ -1,25 +1,17 @@
 """A sector basis must hold exactly one total electron number.
 
 ``calc_energy(N0)`` is used to compare *charge sectors* -- by the ground-state occupation walk
-and, in ``dc_criteria``, to form ``E[N+1] - E[N]`` and ``E[N] - E[N-1]``. ``H`` conserves the
+and, in the double-counting criteria, to form ``E[N+1] - E[N]`` and ``E[N] - E[N-1]``. ``H`` conserves the
 total electron number, so if the generated basis spans several total-N sectors the returned
 "energy of sector N" is really the minimum over the whole window, and every trial in the window
 returns the same number: the sector comparison goes blind and the peak observable collapses to
 a constant.
 
-``generate_initial_basis`` builds each determinant as
-``impurity_occupation + valence_occupation + conduction_occupation`` per group, with
-
-    impurity_occupation = nominal_occ + delta_valence - delta_conduction
-    valence_occupation  = len(valence) - delta_valence
-    conduction_occupation = delta_conduction
-
-so the ``delta_*`` (dN) mechanism is total-conserving by construction -- an electron moved onto
-the impurity is taken off the bath. Widening ``nominal_occ`` itself is not: it adds impurity
-electrons out of nowhere. Mixed valence therefore has to be expressed through the bath.
+The seed basis therefore puts exactly the nominal number of electrons on the impurity and leaves the baths full and
+empty; mixed valence comes in through the bath, when ``H`` expands the basis.
 """
 
-from impurityModel.ed.basis_generation import generate_initial_basis
+from impurityModel.ed.basis_generation import SpinOrbitals, generate_initial_basis
 
 
 def _layout():
@@ -72,15 +64,9 @@ def test_basis_holds_a_single_total_electron_number():
     ``min(E[N-1], E[N], E[N+1])`` for every trial, and ``E[N+1] - E[N]`` comes out as exactly ``0.0``.
     """
     impurity_orbitals, bath_states = _layout()
-    basis, _n_spin_orbitals = generate_initial_basis(
-        impurity_orbitals,
-        bath_states,
-        delta_valence_occ=None,
-        delta_conduction_occ=None,
-        delta_impurity_occ=None,
-        n_bytes=1,
+    basis = generate_initial_basis(
+        SpinOrbitals(impurity_orbitals, bath_states),
         nominal_impurity_occ={0: 1},
-        verbose=False,
     )
 
     histogram = _total_n_histogram(basis)
@@ -95,15 +81,9 @@ def test_the_impurity_occupation_is_pinned_without_a_window():
     impurity_orbitals, bath_states = _layout()
     impurity_mask = 0b11000000
 
-    basis, _ = generate_initial_basis(
-        impurity_orbitals,
-        bath_states,
-        delta_valence_occ=None,
-        delta_conduction_occ=None,
-        delta_impurity_occ=None,
-        n_bytes=1,
+    basis = generate_initial_basis(
+        SpinOrbitals(impurity_orbitals, bath_states),
         nominal_impurity_occ={0: 1},
-        verbose=False,
     )
     occupations = {bin(bytes(det.to_bytearray())[0] & impurity_mask).count("1") for det in basis}
 
@@ -118,15 +98,9 @@ def test_the_split_impurity_path_also_fixes_the_total():
     it is the leaf filter that pins it.
     """
     impurity_orbitals, bath_states = _two_group_layout()
-    basis, _ = generate_initial_basis(
-        impurity_orbitals,
-        bath_states,
-        delta_valence_occ=None,
-        delta_conduction_occ=None,
-        delta_impurity_occ=None,
-        n_bytes=2,
+    basis = generate_initial_basis(
+        SpinOrbitals(impurity_orbitals, bath_states),
         nominal_impurity_occ={0: 1, 1: 3},
-        verbose=False,
     )
 
     impurity_occupations, totals = _occupations_and_totals(basis, impurity_orbs=[0, 1, 2, 3, 4, 5], n_orbitals=16)

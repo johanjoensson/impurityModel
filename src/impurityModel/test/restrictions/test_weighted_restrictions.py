@@ -2,7 +2,9 @@
 
 import numpy as np
 
-from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant
+from impurityModel.ed.basis_restrictions import ShellChanges
+from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, OccupationWindow, SlaterDeterminant
+from impurityModel.ed.thermal_states import ThermalStates
 
 # 4 spin-orbitals: 0=dn0, 1=up0, 2=dn1, 3=up1.
 _UP = [1, 3]
@@ -38,15 +40,15 @@ def test_weighted_restriction_Sz():
     psi = ManyBodyState({_sd([0, 2]): 1.0, _sd([0, 1]): 1.0, _sd([1, 3]): 1.0})
 
     # Restrict to S_z = 0 (2*S_z in [0, 0]).
-    n_total.set_weighted_restrictions([(_SZ2_WEIGHTS, (0, 0))])
-    survivors = [_occset(d) for d, _ in n_total(psi).items()]
+    window = OccupationWindow(None, [(_SZ2_WEIGHTS, (0, 0))])
+    survivors = [_occset(d) for d, _ in n_total(psi, 0, window).items()]
     assert all(_two_sz(occ) == 0 for occ in survivors)
     assert {0, 1} in survivors  # the S_z=0 determinant is kept
     assert {0, 2} not in survivors and {1, 3} not in survivors  # other sectors removed
 
     # Restrict to maximal S_z (2*S_z in [2, 2]): only {1,3} (both up) survives.
-    n_total.set_weighted_restrictions([(_SZ2_WEIGHTS, (2, 2))])
-    survivors = [_occset(d) for d, _ in n_total(psi).items()]
+    window = OccupationWindow(None, [(_SZ2_WEIGHTS, (2, 2))])
+    survivors = [_occset(d) for d, _ in n_total(psi, 0, window).items()]
     assert survivors == [{1, 3}]
 
 
@@ -58,8 +60,8 @@ def test_weighted_restriction_roundtrip():
 
     psi = ManyBodyState({_sd(list(occ)): 1.0 for occ in combinations(range(4), 2)})
 
-    n_total.set_weighted_restrictions([(_SZ2_WEIGHTS, (0, 0))])
-    survivors = {frozenset(_occset(d)) for d, _ in n_total(psi).items()}
+    window = OccupationWindow(None, [(_SZ2_WEIGHTS, (0, 0))])
+    survivors = {frozenset(_occset(d)) for d, _ in n_total(psi, 0, window).items()}
     # 2-electron S_z=0 determinants: one up + one down -> {dn,up} pairs.
     expected = {frozenset(occ) for occ in combinations(range(4), 2) if _two_sz(occ) == 0}
     assert survivors == expected
@@ -73,9 +75,9 @@ def test_weighted_and_subset_restrictions_combine():
     psi = ManyBodyState({_sd(list(occ)): 1.0 for occ in combinations(range(4), 2)})
 
     # Total occupation exactly 2 (subset = all orbitals) AND S_z = 0.
-    n_total.set_restrictions({frozenset(range(4)): (2, 2)})
-    n_total.set_weighted_restrictions([(_SZ2_WEIGHTS, (0, 0))])
-    survivors = {frozenset(_occset(d)) for d, _ in n_total(psi).items()}
+    window = OccupationWindow({frozenset(range(4)): (2, 2)})
+    window = window.with_weighted([(_SZ2_WEIGHTS, (0, 0))])
+    survivors = {frozenset(_occset(d)) for d, _ in n_total(psi, 0, window).items()}
     expected = {frozenset(occ) for occ in combinations(range(4), 2) if _two_sz(occ) == 0}
     assert survivors == expected
 
@@ -107,12 +109,12 @@ def test_automatic_restrictions_Sz():
     # impurity_spin_pairs gives (0,2),(1,3): up = {2,3}, dn = {0,1}.
     weights, bounds = sz_weighted_restriction(pairs, two_sz_target=0)
     assert weights == {2: 1, 3: 1, 0: -1, 1: -1}
-    n_total.set_weighted_restrictions([(weights, bounds)])
+    window = OccupationWindow(None, [(weights, bounds)])
 
     def two_sz(occ):
         return len(occ & {2, 3}) - len(occ & {0, 1})
 
-    survivors = {frozenset(_occset(d)) for d, _ in n_total(psi).items()}
+    survivors = {frozenset(_occset(d)) for d, _ in n_total(psi, 0, window).items()}
     expected = {frozenset(occ) for occ in combinations(range(4), 2) if two_sz(set(occ)) == 0}
     assert survivors == expected
 
@@ -142,7 +144,7 @@ def test_weighted_restriction_in_basis_expand():
     def two_sz(occ):
         return len(occ & {2, 3}) - len(occ & {0, 1})
 
-    restricted = Basis(initial_basis=list(seed), weighted_restrictions=[sz], **kw)
+    restricted = Basis(initial_basis=list(seed), window=OccupationWindow(None, [sz]), **kw)
     restricted.expand(op)
     assert all(two_sz(_occset(d)) == 0 for d in restricted.local_basis)
 
@@ -154,9 +156,9 @@ def test_weighted_restriction_in_basis_expand():
 def test_calc_gs_weighted_sz_restriction():
     """calc_gs with a weighted S_z restriction keeps the whole ground state in-sector."""
     from impurityModel.ed.block_structure import BlockStructure
-    from impurityModel.ed.gs_calc import calc_gs
     from impurityModel.ed.spin_pairs import bath_spin_pairs, impurity_spin_pairs
     from impurityModel.ed.symmetries import sz_weighted_restriction
+    from impurityModel.test.support.ground_state import calc_gs
 
     # SIAM 6 orbitals: 0,1=imp(dn,up); 2,3=val bath(dn,up); 4,5=cond bath(dn,up).
     ed, U, ev, ec, V = -2.0, 6.0, -4.0, 4.0, 1.0
@@ -225,42 +227,28 @@ def test_greens_function_weighted_restriction_unchanged():
     psi = ManyBodyState({_sd([0, 3]): 1.0})
     tOp = ManyBodyOperator({((0, "a"),): 1.0})  # remove dn0
 
-    def run(weighted, sparse):
+    def run(weighted):
         basis = Basis(
             impurity_orbitals=imp,
             bath_states=({0: [[]]}, {0: [[]]}),
             initial_basis=[bytes(_sd([0, 3]).to_bytearray())],
             comm=MPI.COMM_SELF,
-            weighted_restrictions=weighted,
+            window=OccupationWindow(None, weighted),
         )
         return calc_Greens_function_with_offdiag(
-            hOp=hOp,
-            tOps=[tOp],
-            psis=[psi],
-            es=[0.0],
-            block_basis=basis,
-            delta=0.01,
-            dN=2,
-            occ_cutoff=1e-6,
-            slaterWeightMin=0.0,
-            verbose=False,
-            sparse=sparse,
+            ThermalStates(hOp, [psi], [0.0], 1.0, basis, occ_cutoff=1e-6),
+            [tOp],
+            0.01,
+            ShellChanges.within(2, basis.impurity_orbitals),
         )
 
     # GS is in 2*S_z = 0 sector; restrict to it (the GF widens by one orbital weight).
     sz0 = sz_weighted_restriction(pairs, two_sz_target=0)
-    # Both the sparse and the dense (basis-expanding) paths must be unchanged by the
-    # weighted restriction (the dense path also exercises the block_green_impl fix).
-    for sparse in (True, False):
-        a0, b0, r0 = run(None, sparse)
-        a1, b1, r1 = run([sz0], sparse)
-        assert len(a0) == len(a1)
-        for x0, x1 in zip(a0, a1):
-            np.testing.assert_allclose(x0, x1, atol=1e-10)
-        for y0, y1 in zip(b0, b1):
-            np.testing.assert_allclose(y0, y1, atol=1e-10)
-        for z0, z1 in zip(r0, r1):
-            np.testing.assert_allclose(z0, z1, atol=1e-10)
+    a0, b0, r0 = run(None)
+    a1, b1, r1 = run([sz0])
+    assert len(a0) == len(a1)
+    for x0, x1 in zip((*a0, *b0, *r0), (*a1, *b1, *r1)):
+        np.testing.assert_allclose(x0, x1, atol=1e-10)
 
 
 def test_weighted_parts_is_the_one_unpacker_of_an_entry():
@@ -294,6 +282,5 @@ def test_an_admission_tail_survives_widening_and_the_symmetry_check_and_is_refus
     assert widen_weighted_restrictions([(dict(_SZ2_WEIGHTS), (0, 0))]) == [(_SZ2_WEIGHTS, (-1, 1))]
     assert preserves_restrictions(identity, None, [entry])
     assert not preserves_restrictions(swap, None, [entry]), "weights flip sign under the swap: not preserved"
-    n_total = ManyBodyOperator({((0, "c"), (0, "a")): 1.0})
     with pytest.raises(ValueError, match="admission tail"):
-        n_total.set_weighted_restrictions([entry])
+        OccupationWindow(None, [entry])

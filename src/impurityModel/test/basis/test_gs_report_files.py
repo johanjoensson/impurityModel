@@ -1,13 +1,13 @@
-"""Persistence of the ground-state report: ``ReportFiles``, the text report and the legacy ``stats_path``."""
+"""The files of the ground-state report: ``ReportFiles``, the text report and the JSON data."""
 
 import json
 import os
 
 import pytest
 
-from impurityModel.ed.gs_calc import calc_gs
 from impurityModel.ed.gs_report import ReportFiles
 from impurityModel.test.basis.test_calc_gs_ensemble import COMMS, _setup
+from impurityModel.test.support.ground_state import calc_gs
 
 
 def _rank(comm):
@@ -46,18 +46,6 @@ def test_the_default_writes_nothing(comm, tmp_path, monkeypatch):
     if comm is not None:
         comm.Barrier()
     assert os.listdir(tmp_path) == []
-
-
-@pytest.mark.mpi
-@pytest.mark.parametrize("comm", COMMS)
-def test_the_legacy_stats_path_warns_and_writes_only_the_json(comm, tmp_path):
-    h_op, setup, bs, rot, _, _ = _setup(20, comm, "on")
-    with pytest.warns(DeprecationWarning, match="stats_path"):
-        calc_gs(h_op, setup, bs, rot, 0, slaterWeightMin=1e-12, stats_path=str(tmp_path / "gs.json"))
-    if comm is not None:
-        comm.Barrier()
-    if _rank(comm) == 0:
-        assert sorted(os.listdir(tmp_path)) == ["gs.json"]
 
 
 @pytest.mark.mpi

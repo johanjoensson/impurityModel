@@ -14,6 +14,7 @@ from impurityModel.ed.cipsi_solver import DEFAULT_E_PT2_TOL, CIPSISolver
 from impurityModel.ed.eigensolvers import Lowest, Within
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator
+from impurityModel.test.support.ground_state import solve_ground_state
 
 N_VAL, N_CON = 5, 4
 _rng = np.random.default_rng(7)
@@ -42,16 +43,13 @@ def _hamiltonian():
 
 def _expand(comm=None, **kwargs):
     """``(e0, basis size, solver)`` of one expansion from the narrow seed basis."""
-    basis = Basis(
+    basis = Basis.from_occupation(
         {0: [[0, 1]]},
         ({0: [VALENCE]}, {0: [CONDUCTION]}),
         nominal_impurity_occ={0: 1},
         tau=0.001,
         comm=comm,
         verbose=False,
-        delta_impurity_occ={0: 1},
-        delta_valence_occ={0: 1},
-        delta_conduction_occ={0: 1},
     )
     solver = CIPSISolver(basis)
     solver.expand(_hamiltonian(), Within.thermal(solver.basis.tau), dense_cutoff=1000, **kwargs)
@@ -144,7 +142,7 @@ def test_an_uncapped_report_describes_the_returned_basis():
 
 
 def _capped_solver(cap):
-    basis = Basis(
+    basis = Basis.from_occupation(
         {0: [[0, 1]]},
         ({0: [VALENCE]}, {0: [CONDUCTION]}),
         nominal_impurity_occ={0: 1},
@@ -152,9 +150,6 @@ def _capped_solver(cap):
         comm=None,
         verbose=False,
         truncation_threshold=cap,
-        delta_impurity_occ={0: 1},
-        delta_valence_occ={0: 1},
-        delta_conduction_occ={0: 1},
     )
     solver = CIPSISolver(basis)
     solver.expand(_hamiltonian(), Within.thermal(solver.basis.tau), dense_cutoff=1000, e_pt2_tol=TIGHT)
@@ -172,7 +167,7 @@ def test_converged_energy_and_residual_are_rank_invariant(exact_e0):
 
 
 def _solve_ground_state():
-    return groundstate.solve_ground_state(
+    return solve_ground_state(
         _hamiltonian(),
         {0: [[0, 1]]},
         ({0: [VALENCE]}, {0: [CONDUCTION]}),
@@ -180,7 +175,7 @@ def _solve_ground_state():
         tau=0.001,
         slaterWeightMin=0,
         dense_cutoff=1000,
-        use_hf_seed=False,
+        every_sector=True,
     )
 
 
@@ -225,8 +220,8 @@ def test_calc_selfenergy_hands_the_basis_tolerance_to_the_ground_state(e_pt2_tol
 
     seen = {}
 
-    def capture(*args, **kwargs):
-        seen.update(kwargs)
+    def capture(model, *args, **kwargs):
+        seen.update(e_pt2_tol=model.e_pt2_tol, de2_min=model.de2_min)
         raise _Captured
 
     monkeypatch.setattr(gs_stage, "solve_charge_sector_ensemble", capture)

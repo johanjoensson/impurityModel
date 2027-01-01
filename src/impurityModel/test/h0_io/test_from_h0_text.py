@@ -11,6 +11,7 @@ import pytest
 from impurityModel.ed import h0_format
 from impurityModel.ed.model import ImpurityModel, atomic_u4
 from impurityModel.ed.operator_algebra import c2i
+from impurityModel.test.support.h0_writer import write_h0_file
 
 FIXTURES = Path(__file__).parent
 INDEX_FIXTURE = FIXTURES / "golden_h0_v1_index.h0"
@@ -35,7 +36,7 @@ def _d_shell_file(tmp_path, name="d_shell.h0", **header_extra):
 
     header_extra.setdefault("contains_soc", False)
     out = tmp_path / name
-    h0_format.write_h0_file(out, h, impurity_orbitals={2: list(range(n_imp))}, **header_extra)
+    write_h0_file(out, h, impurity_orbitals={2: list(range(n_imp))}, **header_extra)
     return out, h
 
 
@@ -149,7 +150,7 @@ def test_from_h0_text_dressing_matches_from_h0_file(tmp_path):
         pickle.dump(labelled_h0, f)
 
     flat_path = tmp_path / "flat.h0"
-    h0_format.write_h0_file(
+    write_h0_file(
         flat_path,
         h_bare,
         impurity_orbitals={l: list(range(2 * mmsize))},

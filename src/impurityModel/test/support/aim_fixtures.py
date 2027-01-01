@@ -226,11 +226,6 @@ def nio_like_h1(n_b, U=8.0, J=1.0, delta_ct=4.0, bath_center=0.0, width=3.0, v_e
     return h1, kanamori_terms(U, J, n_b)
 
 
-def nio_like_operator(n_b, **kwargs):
-    """Hamiltonian of the F-NiO fixture."""
-    return operator_from(*nio_like_h1(n_b, **kwargs))
-
-
 def _n_imp_weights(aim, vec, dets):
     """Probability of each impurity electron count in a ground-state vector over ``dets``."""
     counts = {}
@@ -357,10 +352,6 @@ def semicircle_h1(n_b, U, D, v):
             h1[b, b] = eps
             h1[m, b] = h1[b, m] = w
     return h1, hubbard_terms(U)
-
-
-def semicircle_operator(n_b, U, D, v):
-    return operator_from(*semicircle_h1(n_b, U, D, v))
 
 
 def build_semicircle_siam(n_b=7, U=0.5, D=0.5, v=0.5, gs_keep=None):
@@ -665,15 +656,6 @@ def _keep_for_weight(vec, lost_weight):
     weight = np.sort(vec**2)[::-1]
     tail = 1.0 - np.cumsum(weight)  # weight lost keeping the first k+1
     return int(np.argmax(tail <= lost_weight)) + 1 if np.any(tail <= lost_weight) else len(weight)
-
-
-def keep_for_weight(aim, lost_weight):
-    """The smallest ``keep`` whose top-``keep`` determinants of the exact ground state lose at most ``lost_weight``.
-
-    This is how a CIPSI ground state is sized: by the accuracy wanted, not by a fixed count -- and the
-    count it needs depends strongly on the orbital basis (see :func:`geometry_variants`).
-    """
-    return _keep_for_weight(aim._sector_cache[aim.sector0][3][:, 0], lost_weight)
 
 
 BASES = ("star", "chain", "natural", "natural-chains")  # the self-contained bath bases

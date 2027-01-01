@@ -15,8 +15,10 @@ directly (no per-call imports on the hot path).
 """
 
 import time as _time
+from mmap import mmap
 import numpy as np
 cimport numpy as np
+from cpython.ref cimport Py_REFCNT
 from scipy.linalg.cython_blas cimport zgemm
 import scipy.linalg as la
 import scipy.sparse as sps
@@ -27,23 +29,21 @@ from mpi4py import MPI
 
 # The machine constant and the deflation floors are defined once, in the TSQR leaf that
 # applies them; a second literal here would be a second source of truth. ``DEFLATE_TOL``
-# itself is only read by callers, who import it straight from ``TSQR`` (cython-lint has no
-# noqa escape for a pure re-export).
+# itself is only read by callers, who import it straight from ``TSQR``.
 from impurityModel.ed import config
 from impurityModel.ed.DistributedSparseMatrix import DistributedSparseMatrix
 from impurityModel.ed.manybody_basis import collective_top_k_mask
+from impurityModel.ed.paged_array import give_back, paged_zeros
 from impurityModel.ed.TSQR import (
     EPS,
-    DEFLATE_EVAL_TOL,
     BREAKDOWN_TOL,
     spectral_norm,
     tsqr,
 )
 
 cdef double EPS_VAL = EPS
-# DEFLATE_TOL (~3.67e-11, the rank floor on the block's singular values), its squared
-# counterpart DEFLATE_EVAL_TOL for tests on a Gram matrix, and BREAKDOWN_TOL are imported
-# from TSQR above, which is where the reasoning for their values lives.
+# DEFLATE_TOL (~3.67e-11, the rank floor on the block's singular values) and BREAKDOWN_TOL
+# live in TSQR, which is where the reasoning for their values is.
 BETA_BLOWUP_FACTOR = 1e3           # ||beta_i|| above this * max(||beta||, ||alpha||) ⇒ divergence
 # Default convergence tolerance for TRLM's public entry points (the max wanted
 # Ritz residual at which a restart loop stops); single-sourced so every dispatcher's
@@ -186,7 +186,7 @@ def eigh_block_tridiagonal(alphas, betas, block_widths=None, eigvals_only=False)
     Builds the lower-banded storage straight from the ``alphas``/``betas`` blocks (no dense T,
     see :func:`_build_banded_lower`) and calls ``scipy.linalg.eig_banded``. Use this instead of
     ``_build_full_T(...) + scipy.linalg.eigh(...)`` whenever T is a genuine block-tridiagonal
-    (the Lanczos recurrence, an implicit-QR/IRLM restart) — i.e. *not* a thick-restart arrowhead,
+    (the Lanczos recurrence) — i.e. *not* a thick-restart arrowhead,
     which is not banded and must stay dense.
 
     Args:

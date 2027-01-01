@@ -510,9 +510,7 @@ def test_tsqr_mpi_matches_serial(empty_last):
 @pytest.mark.mpi
 @pytest.mark.parametrize("empty_last", [False, True])
 def test_tsqr_mpi_is_bitwise_identical_across_ranks(empty_last):
-    """Every rank decides the deflated block width from ``R`` on its own — so ``R`` must be
-    bit-identical, not merely close, or two ranks can pick different widths and the
-    shrinking-block recurrence desynchronizes."""
+    """The ranks go on with the same numbers, not merely close ones: ``R``, the width and ``beta``."""
     comm = MPI.COMM_WORLD
     A = _conditioned_block(200, 4, 1e5, seed=73)
     A_local = _row_slice(A, comm, empty_last)
@@ -555,6 +553,33 @@ def test_tsqr_mpi_deflation_agrees_on_every_rank():
     gram = np.ascontiguousarray(Q.conj().T @ Q)
     comm.Allreduce(MPI.IN_PLACE, gram, op=MPI.SUM)
     np.testing.assert_allclose(gram, np.eye(k), atol=1e-12)
+
+
+@pytest.mark.mpi
+def test_rank_0_decides_the_block_width_for_all(monkeypatch):
+    """Singular values that another rank calculates differently, or not at all, change nothing; where rank 0 cannot
+    calculate them, every rank raises."""
+    import scipy.linalg as sla
+
+    comm = MPI.COMM_WORLD
+    A = _block(120, 3, seed=81)
+    A_local = _row_slice(np.hstack([A, A[:, :1] - 3.0 * A[:, 2:3]]), comm)
+    _q, beta, k, sv = tsqr(A_local, comm)
+
+    def failing(*_args, **_kwargs):
+        raise np.linalg.LinAlgError("SVD did not converge")
+
+    with monkeypatch.context() as patch:
+        if comm.rank != 0:
+            patch.setattr(sla, "svd", failing)
+        _q, beta_again, k_again, sv_again = tsqr(A_local, comm)
+    assert k == k_again == 3
+    np.testing.assert_array_equal(beta_again, beta)
+    np.testing.assert_array_equal(sv_again, sv)
+    if comm.rank == 0:
+        monkeypatch.setattr(sla, "svd", failing)
+    with pytest.raises(np.linalg.LinAlgError):
+        tsqr(A_local, comm)
 
 
 @pytest.mark.mpi

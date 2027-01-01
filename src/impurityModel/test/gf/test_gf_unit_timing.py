@@ -9,13 +9,13 @@ def test_the_summary_names_the_makespan_the_busy_share_and_the_longest_unit():
     lines = format_unit_timing(records, [2, 1])
     assert len(lines) == 1
     assert "makespan 14.0 s" in lines[0] and "['100%', '14%']" in lines[0]
-    assert "#3 10.0 s (71% of the makespan) on colour 0" in lines[0]
+    assert "#3 10.0 s (71% of the makespan) on group 0" in lines[0]
 
 
 def test_verbose_adds_one_line_per_unit_with_its_colour():
     records = [(3, 0.0, 10.0), (0, 0.0, 2.0)]
     lines = format_unit_timing(records, [1, 1], verbose=True)
-    assert len(lines) == 3 and "unit #0: colour 1" in lines[2]
+    assert len(lines) == 3 and "unit #0: group 1" in lines[2]
 
 
 def test_no_units_no_lines():

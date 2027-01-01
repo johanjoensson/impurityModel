@@ -6,10 +6,9 @@ ground-state ensemble loop. This script records what that changes, one run per p
 and the two JSON files compared:
 
 * per Green's-function call (one per member, plus any settle retry): its peak RSS
-  (:func:`memory_estimate.measured_phase`, reset on entry, so it is the call's own peak and not the
+  (:func:`node_memory.measured_phase`, reset on entry, so it is the call's own peak and not the
   ground state's ``VmHWM``), ``anon`` resident before and after, and its units -- how many hit the cap,
   froze on memory, the largest retained support;
-* the matvec mode every unit chose (:func:`gf_recurrence.choose_matrix_mode`);
 * the layout lines the run printed (``GF split``, ``determinant cap: GF``, colour cuts, memory guard,
   refusals);
 * the ensemble (members, weights) and the self-energy arrays (``.npz`` next to the JSON), so a
@@ -21,7 +20,7 @@ It uses only interfaces that exist before the split (``calc_selfenergy``, the mo
 Run (one leg; see the plan for the full matrix)::
 
     timeout 3h systemd-run --user --scope -p MemoryMax=8G -p MemorySwapMax=0 \
-      env OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 GS_MEMORY_BUDGET_SAFETY=0 \
+      env OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MEMORY_FRACTION=0 \
       mpiexec -n 2 python -m impurityModel.test.support.gs_stage_probe ARCHIVE.h5 \
         --cluster "Ni 1" --iteration 4 --cap 20000 --static --json out/leg.json
 
@@ -46,9 +45,9 @@ _LAYOUT_MARKERS = (
     "GF split",
     "determinant cap: GF",
     "memory cut this from",
-    "memory guard",
+    "memory limit",
     "refus",
-    "Ranks per color",
+    "Ranks per group",
     "mixed_valence",
 )
 
@@ -108,21 +107,20 @@ def _units_summary(report):
 
 
 def install_probes(record, comm):
-    """Wrap the per-member Green's-function call and the matvec-mode choice; return an undo function."""
-    from impurityModel.ed import gf_recurrence, memory_estimate, selfenergy
+    """Wrap the per-member Green's-function call ; return an undo function."""
+    from impurityModel.ed import node_memory, selfenergy
 
     original_gf = selfenergy.get_Greens_function
-    original_mode = gf_recurrence.choose_matrix_mode
 
     def probed_gf(*args, **kwargs):
         basis = kwargs.get("basis")
         gf_comm = basis.comm if basis is not None and basis.comm is not None else comm
-        anon_before = memory_estimate.rss_breakdown()["anon"]
+        anon_before = node_memory.rss_breakdown()["anon"]
         t0 = time.perf_counter()
-        with memory_estimate.measured_phase("gs_stage_probe_gf", gf_comm) as phase:
+        with node_memory.measured_phase("gs_stage_probe_gf", gf_comm) as phase:
             out = original_gf(*args, **kwargs)
         seconds = time.perf_counter() - t0
-        anon_after = memory_estimate.rss_breakdown()["anon"]
+        anon_after = node_memory.rss_breakdown()["anon"]
         anon_before = gf_comm.allreduce(int(anon_before), op=MPI.MAX)
         anon_after = gf_comm.allreduce(int(anon_after), op=MPI.MAX)
         if gf_comm.rank == 0:
@@ -141,18 +139,10 @@ def install_probes(record, comm):
             )
         return out
 
-    def probed_mode(*args, **kwargs):
-        mode = original_mode(*args, **kwargs)
-        if comm.rank == 0:
-            record["matrix_modes"].append(mode)
-        return mode
-
     selfenergy.get_Greens_function = probed_gf
-    gf_recurrence.choose_matrix_mode = probed_mode
 
     def undo():
         selfenergy.get_Greens_function = original_gf
-        gf_recurrence.choose_matrix_mode = original_mode
 
     return undo
 
@@ -169,7 +159,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     comm = MPI.COMM_WORLD
-    from impurityModel.ed import gf_units, memory_estimate
+    from impurityModel.ed import gf_units, node_memory
     from impurityModel.ed.archive import load_selfenergy_archive
     from impurityModel.ed.selfenergy import calc_selfenergy
 
@@ -185,9 +175,8 @@ def main(argv=None):
         "label": label,
         "cap": args.cap,
         "scheduler": gf_units._SCHEDULER,
-        "env": {k: os.environ.get(k) for k in ("GS_MEMORY_BUDGET_SAFETY", "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS")},
+        "env": {k: os.environ.get(k) for k in ("MEMORY_FRACTION", "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS")},
         "gf_calls": [],
-        "matrix_modes": [],
     }
     tee = _Tee(sys.stdout) if comm.rank == 0 else None
     if tee is not None:
@@ -203,8 +192,8 @@ def main(argv=None):
         if tee is not None:
             sys.stdout = tee.stream
     record["seconds"] = time.perf_counter() - t0
-    record["peak_rss_bytes"] = comm.allreduce(int(memory_estimate.peak_rss_bytes()), op=MPI.MAX)
-    record["anon_end"] = comm.allreduce(int(memory_estimate.rss_breakdown()["anon"]), op=MPI.MAX)
+    record["peak_rss_bytes"] = comm.allreduce(int(node_memory.peak_rss_bytes(0)), op=MPI.MAX)
+    record["anon_end"] = comm.allreduce(int(node_memory.rss_breakdown()["anon"]), op=MPI.MAX)
 
     if comm.rank == 0:
         record["layout_lines"] = [line for line in tee.lines() if any(m in line for m in _LAYOUT_MARKERS)]

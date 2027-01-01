@@ -1,5 +1,5 @@
 """Tests for the truncation_threshold cap on the sparse-kernel Green's function
-(_CappedBasisProxy: freeze-growth + importance-ranked boundary admission).
+(SupportPolicy: freeze-growth + importance-ranked boundary admission).
 
 The strong oracle: once the cap freezes the recurrence support, the returned
 continued fraction must equal the dense resolvent of H projected onto the retained
@@ -9,27 +9,25 @@ import numpy as np
 import pytest
 from mpi4py import MPI
 
+from impurityModel.ed import gf_recurrence, gf_solvers, node_memory
 from impurityModel.ed.basis_transcription import build_dense_matrix
-from impurityModel.ed.gf_solvers import block_Green_sparse
-from impurityModel.ed.greens_function import _CappedBasisProxy, calc_G
+from impurityModel.ed.gf_primitives import SupportDecisions
+from impurityModel.ed.gf_recurrence import block_Green
+from impurityModel.ed.greens_function import SupportPolicy, calc_G
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant
+from impurityModel.ed.memory_estimate import K_OVER_P_ESTIMATE, matrix_need_bytes
+from impurityModel.ed.node_memory import MemoryLimit
+from impurityModel.test.support.comms import COMMS
 from impurityModel.test.support.gf_switches import set_gf_switches
 
 DELTA = 0.1
 OMEGA = np.linspace(-8.0, 8.0, 41)
 
 
-@pytest.fixture(autouse=True)
-def _shipped_defaults(monkeypatch):
-    """The knobs these tests set per case are read lazily from the environment: start each test
-    from the shipped defaults, whatever the shell exports."""
-    for knob in ("GF_FROZEN_CSR", "APPLY_ROW_CHUNKS", "GF_SHARED_MEMORY_PER_NODE"):
-        monkeypatch.delenv(knob, raising=False)
-
-
-#: The matvec modes of the recurrence (``gf_recurrence``), forced through ``set_gf_switches(matrix_mode=...)``.
-_MODES = ["discovered", "retained", "none"]
+#: ``gf_convergence.GF_FULL_REORT_MAX``: as shipped, a support as small as here is solved again, exactly; with 0 the
+#: recurrence goes on without reorthogonalization, as on a large one.
+_FULL_REORT_MAX = pytest.param(None, id="small"), pytest.param(0, id="as if large")
 
 
 def _det(occupied):
@@ -96,25 +94,23 @@ def _redistribute_as_width1(basis, states, n):
     return [blk.to_states()[0] for blk in basis.redistribute_psis(*blocks)]
 
 
-def _run_capped(cap, reort=None, comm=None, basis_attrs=None, **kwargs):
+def _run_capped(cap, reort=None, comm=None, memory=None, **kwargs):
     basis = _excited_basis(cap, comm=comm)
-    for name, value in (basis_attrs or {}).items():
-        setattr(basis, name, value)
+    basis.memory_limit = memory
     # redistribute_psis SUMS per-rank contributions (production seeds are partial per
     # rank), so only rank 0 may provide the full amplitudes here.
     seeds_full = _seeds()
     seeds = _redistribute_as_width1(basis, seeds_full if comm is None or comm.rank == 0 else None, len(seeds_full))
-    info = {}
     kwargs.setdefault("verbose", False)
-    alphas, betas, r = block_Green_sparse(
+    alphas, betas, r, report = block_Green(
         _siam_6(),
         seeds,
         basis,
         DELTA,
         reort=reort,
-        cap_info=info,
         **kwargs,
     )
+    info = vars(report)
     return calc_G(alphas, betas, r, OMEGA, 0.0, DELTA), info
 
 
@@ -133,16 +129,8 @@ def _dense_reference_on(retained_keys, comm=None):
     return G
 
 
-def test_cap_above_reachable_space_is_identity(monkeypatch):
-    """A cap the recurrence never reaches must not change the result at all -- bit for bit,
-    which is a property of the one-shot matvec specifically (APPLY_ROW_CHUNKS=1): the
-    uncapped run never redistributes at all in serial (no proxy, no caps_growth), while the
-    capped-but-never-binding run does one redistribute through _CappedBasisProxy, and
-    APPLY_ROW_CHUNKS's default since 2026-09-14 is 4 chunks, whose accumulate (`+=`)
-    changes floating-point summation order relative to that single one-shot call (see
-    test_gf_apply_row_chunking.py's test_chunked_matches_one_shot_above_the_reachable_space,
-    which pins that difference to ~1e-15 explicitly instead of asserting it away)."""
-    monkeypatch.setenv("APPLY_ROW_CHUNKS", "1")
+def test_cap_above_reachable_space_is_identity():
+    """A cap the recurrence never reaches must not change the result at all -- bit for bit."""
     g_uncapped, info_u = _run_capped(np.inf)
     g_capped, info_c = _run_capped(1000)
     assert not info_u["cap_hit"] and not info_c["cap_hit"]
@@ -154,51 +142,45 @@ def test_uncapped_matches_dense_full_sector():
     g, _ = _run_capped(np.inf)
     # the reachable space: run once capped-with-huge-cap to collect the retained keys
     _, info = _run_capped(1000)
-    retained = info["proxy"].retained_keys()
+    retained = info["support"].retained_keys()
     # H conserves N_up and N_dn separately; the seeds span (N_dn, N_up) = (2,1) + (1,2),
     # two 9-determinant sectors of the 20-determinant N=3 space.
     assert len(retained) == 18
     np.testing.assert_allclose(g, _dense_reference_on(retained), atol=1e-10)
 
 
-@pytest.mark.parametrize("chunks", ["1", "4"])
-@pytest.mark.parametrize("mode", _MODES)
+@pytest.mark.parametrize("full_reort_max", _FULL_REORT_MAX)
 @pytest.mark.parametrize("reort", [None, True])
 @pytest.mark.parametrize("cap", [6, 12, 17])
-def test_capped_gf_equals_dense_php_resolvent(cap, reort, mode, chunks, monkeypatch):
-    """The oracle: the capped GF is the exact GF of H projected on the retained set -- in every matvec mode (the
-    matrix over every discovered key, the operator applied each step with the ``P H P`` matrix built at the freeze,
-    the operator applied every block)."""
-    set_gf_switches(monkeypatch, matrix_mode=mode)
-    monkeypatch.setenv("APPLY_ROW_CHUNKS", chunks)
+def test_capped_gf_equals_dense_php_resolvent(cap, reort, full_reort_max, monkeypatch):
+    """The oracle: the capped GF is the exact GF of H projected on the retained set."""
+    set_gf_switches(monkeypatch, full_reort_max=full_reort_max)
     g, info = _run_capped(cap, reort=reort)
     assert info["cap_hit"]
-    assert info["engine"] == mode
     assert info["retained_size"] <= cap
-    retained = info["proxy"].retained_keys()
+    retained = info["support"].retained_keys()
     assert len(retained) == info["retained_size"]
     np.testing.assert_allclose(g, _dense_reference_on(retained), atol=1e-9)
     # causality: Im G_ii <= 0 on the retarded mesh
     assert np.all(np.diagonal(g.imag, axis1=1, axis2=2) <= 1e-12)
 
 
-@pytest.mark.parametrize("mode", _MODES)
-def test_cap_at_seed_size_freezes_immediately(mode, monkeypatch):
+@pytest.mark.parametrize("full_reort_max", _FULL_REORT_MAX)
+def test_cap_at_seed_size_freezes_immediately(full_reort_max, monkeypatch):
     """cap == initial basis size: nothing new is ever admitted; still exact on P."""
-    set_gf_switches(monkeypatch, matrix_mode=mode)
+    set_gf_switches(monkeypatch, full_reort_max=full_reort_max)
     basis = _excited_basis(np.inf)
     seed_size = basis.size
     g, info = _run_capped(seed_size)
     assert info["cap_hit"] and info["retained_size"] <= seed_size
-    assert info["engine"] == mode
-    np.testing.assert_allclose(g, _dense_reference_on(info["proxy"].retained_keys()), atol=1e-9)
+    np.testing.assert_allclose(g, _dense_reference_on(info["support"].retained_keys()), atol=1e-9)
 
 
 def test_admission_prefers_large_amplitude_rows():
     """Unit test of the overflow bisection on a hand-built proxy (no MPI)."""
 
     class _FakeBasis:
-        comm = None
+        comm = memory_limit = None
         is_distributed = False
 
         def __init__(self, local):
@@ -213,7 +195,7 @@ def test_admission_prefers_large_amplitude_rows():
             return list(blocks)
 
     seed_dets = [_det([0, 1, 2])]
-    proxy = _CappedBasisProxy(_FakeBasis(seed_dets), cap=3)
+    proxy = SupportPolicy(_FakeBasis(seed_dets), cap=3)
     incoming = ManyBodyState.from_states(
         [
             ManyBodyState(
@@ -246,7 +228,7 @@ def test_a_tied_slot_at_the_cap_goes_to_the_smaller_key(order):
     made larger."""
 
     class _FakeBasis:
-        comm = None
+        comm = memory_limit = None
         is_distributed = False
 
         def __init__(self, local):
@@ -261,7 +243,7 @@ def test_a_tied_slot_at_the_cap_goes_to_the_smaller_key(order):
     tied = [_det([0, 1, 3]), _det([0, 1, 4])]
     eps = np.finfo(float).eps
     amps = [0.5 * (1 + eps), 0.5 * (1 - eps)]
-    proxy = _CappedBasisProxy(_FakeBasis([seed]), cap=2)
+    proxy = SupportPolicy(_FakeBasis([seed]), cap=2)
     rows = {tied[i]: complex(amps[j]) for i, j in zip((0, 1), order)}
     rows[_det([0, 2, 3])] = 0.1 + 0j
     proxy.redistribute_block(ManyBodyState.from_states([ManyBodyState(rows)]))
@@ -289,7 +271,7 @@ def test_the_cap_crossing_step_is_decided_on_full_amplitudes_whatever_the_chunki
     """
 
     class _FakeBasis:
-        comm = None
+        comm = memory_limit = None
         is_distributed = False
 
         def __init__(self, local):
@@ -302,7 +284,7 @@ def test_the_cap_crossing_step_is_decided_on_full_amplitudes_whatever_the_chunki
 
     names = {"A": _det([0, 1, 3]), "B": _det([0, 1, 4]), "C": _det([0, 1, 5])}
     seed = _det([0, 1, 2])
-    proxy = _CappedBasisProxy(_FakeBasis([seed]), cap=2)
+    proxy = SupportPolicy(_FakeBasis([seed]), cap=2)
     proxy.begin_step()
     wp = None
     for chunk in chunks:
@@ -317,21 +299,20 @@ def test_the_cap_crossing_step_is_decided_on_full_amplitudes_whatever_the_chunki
 
 
 @pytest.mark.mpi
-@pytest.mark.parametrize("mode", _MODES)
-def test_capped_gf_mpi_matches_dense_php(mode, monkeypatch):
+@pytest.mark.parametrize("full_reort_max", _FULL_REORT_MAX)
+def test_capped_gf_mpi_matches_dense_php(full_reort_max, monkeypatch):
     """Distributed run: cap respected, collective decisions consistent, oracle holds.
 
     With 2+ ranks and a small cap, some rank will own few or zero retained rows —
     the empty-rank edge case must not deadlock or diverge."""
-    set_gf_switches(monkeypatch, matrix_mode=mode)
+    set_gf_switches(monkeypatch, full_reort_max=full_reort_max)
     comm = MPI.COMM_WORLD
     for cap in (6, 12):
         g, info = _run_capped(cap, comm=comm)
         assert info["cap_hit"]
-        assert info["engine"] == mode
         assert info["retained_size"] <= cap
         # retained keys are rank-local; gather for the dense reference
-        local = info["proxy"].retained_keys()
+        local = info["support"].retained_keys()
         gathered = comm.allgather(local)
         retained = sorted({k for part in gathered for k in part})
         assert len(retained) == info["retained_size"]
@@ -350,296 +331,116 @@ def test_capped_gf_mpi_matches_serial():
     assert info["retained_size"] == info_serial["retained_size"]
 
 
-def test_array_path_probe_respects_cap():
-    """block_Green (array kernel): the probe loop must stop within ONE H-application
-    batch of crossing truncation_threshold, not run all five probe rounds first."""
-    from impurityModel.ed.gf_solvers import block_Green
-
-    cap = 5
-    basis = _excited_basis(cap)
-    hOp = _siam_6()
-    # One full H fanout from the initial basis: the largest support any single
-    # probe batch can add before the in-loop cap check fires.
-    probe = ManyBodyState.from_states([ManyBodyState(dict.fromkeys(basis.local_basis, 1.0 + 0j))])
-    one_fanout = set(basis.local_basis) | set(hOp.apply_block(probe, 0).support_keys(0.0))
-    assert cap < len(one_fanout) < 18  # the cap must bind inside the first probe round
-
-    alphas, betas, r = block_Green(hOp, _seeds(), basis, DELTA, False, verbose=False)
-    assert basis.size > cap  # the cap was crossed (expansion did happen)
-    assert basis.size <= len(one_fanout)  # ...but by at most one apply batch
-    g = calc_G(alphas, betas, r, OMEGA, 0.0, DELTA)
-    assert np.all(np.diagonal(g.imag, axis1=1, axis2=2) <= 1e-12)
-
-
-def _kernel_on_proxy(cap, stop_on_freeze, comm=None, max_iter=50):
-    """Run the bare sparse kernel on a capped proxy; returns (alphas, betas, status, proxy, resume state)."""
-    from impurityModel.ed.basis_transcription import build_state
-    from impurityModel.ed.BlockLanczosCore import block_lanczos
-    from impurityModel.ed.gf_primitives import _distributed_seed_qr
-
-    basis = _excited_basis(np.inf, comm=comm)
-    seeds_full = _seeds()
-    seeds = _redistribute_as_width1(basis, seeds_full if comm is None or comm.rank == 0 else None, len(seeds_full))
-    psi_local, _ = _distributed_seed_qr(basis, seeds, 0)
-    psi = build_state(basis, psi_local.T, slaterWeightMin=0)
-    proxy = _CappedBasisProxy(basis, cap)
-    proxy.stop_on_freeze = stop_on_freeze
-    alphas, betas, Q, widths, status = block_lanczos(
-        psi,
-        _siam_6(),
-        proxy,
-        lambda *a, **k: False,
-        verbose=False,
-        max_iter=max_iter,
-        return_widths=True,
-        return_status=True,
-        store_krylov=False,
-        reort=False,
-    )
-    return alphas, betas, status, proxy, (psi, Q, widths)
-
-
-def test_kernel_stops_at_the_freeze_and_resumes_bit_identically(monkeypatch):
-    """``stop_on_freeze`` ends the recurrence on the step that froze the support, with a state the
-    usual resume protocol continues from: stop + resume == one uninterrupted run, bit for bit."""
-    from impurityModel.ed.BlockLanczosCore import block_lanczos
-
-    monkeypatch.setenv("APPLY_ROW_CHUNKS", "1")
-    # Below the block where the 12-row capped support closes (6 with the local pass: an exact invariant subspace,
-    # which the run without it never detected), so the uninterrupted run is a budget stop.
-    n_total = 5
-    a_full, b_full, status_full, proxy_full, _ = _kernel_on_proxy(12, stop_on_freeze=False, max_iter=n_total)
-    assert proxy_full.cap_hit and status_full == "max_iter" and len(a_full) == n_total
-
-    a_stop, b_stop, status, proxy, (psi, Q, widths) = _kernel_on_proxy(12, stop_on_freeze=True, max_iter=n_total)
-    assert status == "frozen" and proxy.frozen
-    assert 0 < len(a_stop) < n_total
-    proxy.stop_on_freeze = False
-    a_res, b_res, *_rest, status_res = block_lanczos(
-        psi,
-        _siam_6(),
-        proxy,
-        lambda *a, **k: False,
-        verbose=False,
-        max_iter=n_total - len(a_stop),
-        return_widths=True,
-        return_status=True,
-        alphas_init=a_stop,
-        betas_init=b_stop,
-        Q_init=Q,
-        block_widths_init=widths,
-        store_krylov=False,
-        reort=False,
-    )
-    assert status_res == "max_iter"
-    np.testing.assert_array_equal(np.asarray(a_res), np.asarray(a_full))
-    np.testing.assert_array_equal(np.asarray(b_res), np.asarray(b_full))
-
-
-def test_kernel_without_stop_on_freeze_runs_through_the_freeze():
-    _, _, status, proxy, _ = _kernel_on_proxy(12, stop_on_freeze=False)
-    assert proxy.frozen and status != "frozen"
-
-
-@pytest.mark.mpi
-def test_kernel_stops_at_the_freeze_on_the_same_step_on_every_rank():
-    comm = MPI.COMM_WORLD
-    alphas, _, status, _proxy, _ = _kernel_on_proxy(6, stop_on_freeze=True, comm=comm)
-    assert status == "frozen"
-    assert len(set(comm.allgather(len(alphas)))) == 1
-
-
 def _assert_php_oracle(g, info, comm=None):
-    local = info["proxy"].retained_keys()
+    local = info["support"].retained_keys()
     retained = sorted({k for part in (comm.allgather(local) if comm is not None else [local]) for k in part})
     np.testing.assert_allclose(g, _dense_reference_on(retained), atol=1e-9)
 
 
-def test_the_frozen_matrix_matches_the_operator_applied_every_block_to_rounding(monkeypatch):
-    """Same model, same cap, same retained set: the frozen ``P H P`` matrix and the matrix-free unit agree."""
-    monkeypatch.setenv("APPLY_ROW_CHUNKS", "1")
-    set_gf_switches(monkeypatch, matrix_mode="none")
-    g_sparse, info_sparse = _run_capped(12, reort=True)
-    set_gf_switches(monkeypatch, matrix_mode="retained")
-    g_csr, info_csr = _run_capped(12, reort=True)
-    assert info_csr["engine"] == "retained" and info_sparse["engine"] == "none"
-    assert set(info_csr["proxy"].retained_keys()) == set(info_sparse["proxy"].retained_keys())
-    np.testing.assert_allclose(g_csr, g_sparse, atol=1e-10)
-
-
-def test_frozen_csr_under_importance_pruning(monkeypatch):
-    """A unit the cap froze under ``prune_tol`` continues on the frozen ``P H P`` matrix, exact on its
-    retained set."""
-    monkeypatch.setenv("APPLY_ROW_CHUNKS", "1")
-    g, info = _run_capped(12, prune_tol=0.05)
-    assert info["cap_hit"] and info["csr_fallback"]
+def test_a_pruned_unit_that_the_cap_froze_is_exact_on_what_it_kept():
+    g, info = _run_capped(12, pt2_tol=0.05)
+    assert info["cap_hit"]
     _assert_php_oracle(g, info)
 
 
-def test_a_memory_guard_freeze_without_room_for_the_matrix_applies_the_operator_every_block():
-    """RSS is at budget when the guard freezes; with no looser frozen-CSR budget no matrix fits on top of it, and
-    the unit is priced matrix-free."""
-    g, info = _run_capped(1000, memory_budget=1)
-    assert info["cap_hit"] and info["memory_frozen"]
-    assert info["engine"] == "none"
+@pytest.mark.parametrize("rule", [{}, {"pt2_tol": 1e-3}])
+def test_a_unit_that_memory_froze_is_exact_on_what_it_kept(rule, monkeypatch):
+    """With room for the start but none to grow into."""
+    monkeypatch.setattr(SupportDecisions, "memory_for", lambda self, n_new, *more: 0)
+    g, info = _run_capped(1000, memory=MemoryLimit(2**62), **rule)
+    assert info["memory_frozen"] and info["retained_size"] == _excited_basis(np.inf).size
     _assert_php_oracle(g, info)
 
 
-def test_a_memory_guard_freeze_runs_the_frozen_matrix_when_it_fits():
-    """The guard froze the unit, but the frozen-CSR budget has room for the matrix on top of the
-    current RSS: the restart runs, and is exact on the retained set."""
-    g, info = _run_capped(1000, memory_budget=1, basis_attrs={"gf_csr_memory_budget": 2**62})
-    assert info["cap_hit"] and info["memory_frozen"]
-    assert info["engine"] == "retained"
-    _assert_php_oracle(g, info)
+@pytest.mark.parametrize("comm", COMMS)
+@pytest.mark.parametrize("rule", [{}, {"pt2_tol": 1e-3}])
+def test_a_unit_without_the_memory_to_grow_at_all_runs_on_its_seeds(rule, comm, monkeypatch, empty_node):
+    """The rows outside the basis are then never made: only ``P H P`` on the seeds, which the ground state left room
+    for. A cap that the user has set is final: such a unit grows to it all the same."""
+    from impurityModel.ed import DistributedSparseMatrix as matrices
+
+    made, products = [], []
+    real = gf_recurrence.DistributedSparseMatrix
+
+    def spy(*args, **kwargs):
+        made.append(real(*args, **kwargs))
+        return made[-1]
+
+    def matvec(self, *args, rows="all", **kwargs):
+        products.append(rows)
+        return multiply(self, *args, rows=rows, **kwargs)
+
+    multiply = matrices.DistributedSparseMatrix.matvec
+    monkeypatch.setattr(matrices.DistributedSparseMatrix, "matvec", matvec)
+    monkeypatch.setattr(gf_recurrence, "DistributedSparseMatrix", spy)
+    seeds = _excited_basis(np.inf).size
+    ranks = 1 if comm is None else comm.size
+    basis = _excited_basis(np.inf, comm=comm)
+    n_p = int(np.ceil(seeds / ranks))
+    n_k = int(K_OVER_P_ESTIMATE * n_p)
+    fanout = gf_solvers.mean_fanout(basis, _siam_6())
+    need = int(matrix_need_bytes(n_p, n_k, fanout, n_k * ranks, ranks, len(_seeds())))
+    g, info = _run_capped(1000, memory=MemoryLimit(need - 1, node_ranks=ranks), comm=comm, **rule)
+    assert set(products) == {"P"}
+    assert info["memory_frozen"] and info["cap_hit"] and info["retained_size"] == seeds
+    assert [m.keep_frontier for m in made] == [False] and made[0].n_k_local == made[0].n_p_local
+    _assert_php_oracle(g, info, comm)
+    for enough in (MemoryLimit(need, node_ranks=ranks), MemoryLimit(1, node_ranks=ranks, enforced=False)):
+        made.clear()
+        monkeypatch.setattr(SupportDecisions, "memory_for", lambda self, n_new, *more: n_new)
+        _g, info = _run_capped(1000, memory=enough, comm=comm, **rule)
+        assert not info["memory_frozen"] and info["retained_size"] > seeds, enough
 
 
-@pytest.mark.parametrize("cap", [6, 12])
-def test_a_matrix_that_does_not_fit_leaves_the_operator_applied_every_block(cap):
-    """When no matrix fits the budget the unit runs matrix-free and the result is still exact on P."""
-    g, info = _run_capped(cap, reort=True, memory_budget=1)
-    assert info["cap_hit"] and info["engine"] == "none"
-    _assert_php_oracle(g, info)
+@pytest.mark.parametrize("comm", COMMS)
+def test_rows_outside_a_final_basis_are_dropped_from_the_matrix(comm, monkeypatch):
+    """Nobody reads them any more, and they are most of what a product would scatter. A closed basis has none."""
+    set_gf_switches(monkeypatch, full_reort_max=0)
+    for reort in (None, True):
+        g, info = _run_capped(12, reort=reort, comm=comm)
+        assert info["cap_hit"] and not info["matrix"].keep_frontier
+        _assert_php_oracle(g, info, comm)
 
 
-def test_a_retained_unit_whose_matrix_no_longer_fits_at_the_freeze_continues_matrix_free(monkeypatch):
-    """The mode is priced before the first step; the freeze re-measures the worst rank's actual ``P`` and the
-    resident set then (a memory-guard freeze arrives with it at the guard's budget), and a matrix that does not fit
-    is not built: the unit keeps its answer and reports the mode it ran."""
-    set_gf_switches(monkeypatch, matrix_mode="retained")
-    _g, info = _run_capped(12, memory_budget=10**12)
-    assert info["engine"] == "retained" and info["csr_fallback"]
-    g_tight, info_tight = _run_capped(1000, memory_budget=1)
-    assert info_tight["memory_frozen"] and info_tight["engine"] == "none" and not info_tight["csr_fallback"]
-    _assert_php_oracle(g_tight, info_tight)
+@pytest.fixture
+def empty_node(monkeypatch):
+    """The process holds nothing and the node has all the memory there is: a limit is then what is left of it."""
+    monkeypatch.setattr(MemoryLimit, "held", lambda self: 0)
+    monkeypatch.setattr(node_memory, "node_available_bytes", lambda: 2**60)
 
 
-def test_csr_fallback_means_the_frozen_recurrence_ran_on_a_stored_matrix(monkeypatch):
-    for mode, cap, want in (("retained", 12, True), ("discovered", 12, True), ("none", 12, False)):
-        set_gf_switches(monkeypatch, matrix_mode=mode)
-        assert _run_capped(cap)[1]["csr_fallback"] is want, (mode, cap)
-    set_gf_switches(monkeypatch, matrix_mode="retained")
-    _g, info = _run_capped(1000)
-    # Below the cap the fixture's 18 reachable determinants close the support, which freezes it as final: the frozen
-    # recurrence then runs on the stored matrix as after a cap freeze, without the unit being cap-bound.
-    assert info["closed"] and not info["cap_hit"] and info["csr_fallback"]
-
-
-def test_the_csr_fit_check_compares_the_estimate_with_the_budget(monkeypatch):
-    from impurityModel.ed import gf_solvers
-
-    basis = _excited_basis(np.inf)
-    assert gf_solvers._frozen_csr_fits(basis, _siam_6(), None, None)
-    monkeypatch.setattr(gf_solvers, "resident_set_bytes", lambda: 10**9)
-    assert gf_solvers._frozen_csr_fits(basis, _siam_6(), 2 * 10**9, None)
-    assert not gf_solvers._frozen_csr_fits(basis, _siam_6(), 10**9 + 1, None)
-
-
-def test_the_csr_fit_check_reports_what_it_decided_on(monkeypatch):
-    from impurityModel.ed import gf_solvers
-
-    basis = _excited_basis(np.inf)
-    monkeypatch.setattr(gf_solvers, "resident_set_bytes", lambda: 10**9)
-    report = {}
-    assert gf_solvers._frozen_csr_fits(basis, _siam_6(), 10**10, None, report=report)
-    assert report["n_local"] == len(basis.local_basis)
-    assert report["rss"] == 10**9 and report["budget"] == 10**10
-    assert report["fanout"] > 0.0
-    expected = gf_solvers._frozen_matrix_need(report["n_local"], report["fanout"], basis.size, 1, 1)
-    assert report["need"] == pytest.approx(expected)
-    # The guard off decides nothing, so there is nothing to report.
-    empty = {}
-    assert gf_solvers._frozen_csr_fits(basis, _siam_6(), None, None, report=empty)
-    assert empty == {}
+def test_the_frozen_matrix_is_compared_with_what_is_left(empty_node):
+    basis, op = _excited_basis(np.inf), _siam_6()
+    assert gf_solvers._frozen_matrix_fits(basis, op, 1, 4), "no limit"
+    need = gf_solvers._frozen_matrix_need(
+        len(basis.local_basis), gf_solvers.mean_fanout(basis, op), basis.size, 1, 1, 4
+    )
+    for left, fits in ((need, True), (need - 1, False)):
+        basis.memory_limit = MemoryLimit(left)
+        assert gf_solvers._frozen_matrix_fits(basis, op, 1, 4) == fits
 
 
 def test_the_frozen_matrix_need_counts_the_exchange_buffers_on_more_than_one_rank():
     """The graph exchange holds row-sized send and receive buffers, at least one column wide: up to
     every other rank's rows out and this rank's rows in from each other rank. With almost no stored
     elements they are what the need is made of; a serial run has none."""
-    from impurityModel.ed import gf_solvers
-
     n_global, n_local, ranks = 4_000_000, 1_000_000, 4
-    serial = gf_solvers._frozen_matrix_need(n_local, 1e-6, n_local, 1, 1)
-    distributed = gf_solvers._frozen_matrix_need(n_local, 1e-6, n_global, ranks, 1)
+    serial = gf_solvers._frozen_matrix_need(n_local, 1e-6, n_local, 1, 1, 4)
+    distributed = gf_solvers._frozen_matrix_need(n_local, 1e-6, n_global, ranks, 1, 4)
     exchange = 16 * ((n_global - n_local) + n_local * (ranks - 1) + n_local)
     assert distributed - serial == pytest.approx(exchange, rel=1e-6)
 
 
 @pytest.mark.mpi
-def test_the_csr_fit_check_runs_on_every_rank_including_empty_ones(monkeypatch):
-    """A rank that owns no determinant still enters both reductions, and all ranks agree."""
-    from impurityModel.ed import gf_solvers
-
+def test_the_frozen_matrix_fits_on_all_ranks_or_none_including_empty_ones(empty_node):
+    """A rank that owns no determinant still enters every reduction, and all ranks agree: the fan-out is the mean over
+    all of them, and the need the mean on a node."""
     comm = MPI.COMM_WORLD
-    basis = _excited_basis(np.inf, comm=comm)
-    monkeypatch.setattr(gf_solvers, "resident_set_bytes", lambda: 10**9)
-    for budget in (10**10, 10**9 + 1):
-        report = {}
-        fits = gf_solvers._frozen_csr_fits(basis, _siam_6(), budget, comm, report=report)
-        assert len(set(comm.allgather(fits))) == 1, "the decision must be the same on every rank"
-        reports = comm.allgather(report)
-        assert all(r == reports[0] for r in reports), "the report is the reduced worst case, identical everywhere"
-        assert reports[0]["n_local"] == max(comm.allgather(len(basis.local_basis)))
-    assert fits is False and reports[0]["need"] > 1
-
-
-@pytest.mark.mpi
-def test_a_decision_line_is_printed_on_accept_and_decline(monkeypatch, capsys):
-    from impurityModel.ed import memory_estimate
-
-    comm = MPI.COMM_WORLD
-    monkeypatch.setattr(memory_estimate, "current_rss_bytes", lambda: 10**9)
-    # Auto never pre-commits to "none" from the cap-priced estimate: both budgets are announced as "retained".
-    # (This tiny P may or may not fit at the freeze (it does at -n 1, the freeze declines it at -n 2); the decline
-    # is pinned by test_the_decision_uses_the_csr_budget_the_gf_stage_put_on_the_basis, the freeze fallback by
-    # test_auto_prices_retained_and_the_freeze_falls_back_to_matrix_free_when_p_does_not_fit.)
-    for budget, announced, ran in ((10**10, "retained", ("retained",)), (10**9 + 1, "retained", ("retained", "none"))):
-        capsys.readouterr()
-        _g, info = _run_capped(12, comm=comm, memory_budget=budget, verbose=True)
-        out = capsys.readouterr().out
-        assert info["engine"] in ran
-        if comm.rank == 0:
-            assert f"GF matvec mode {announced}" in out and "fan-out" in out and "need" in out
-
-
-@pytest.mark.mpi
-@pytest.mark.parametrize("chunks", ["1", "4"])
-def test_frozen_csr_mpi_matches_the_matrix_free_unit(chunks, monkeypatch):
-    """Multi-rank: the frozen distributed matrix (empty ranks at -n 3) equals the operator applied every block."""
-    comm = MPI.COMM_WORLD
-    monkeypatch.setenv("APPLY_ROW_CHUNKS", chunks)
-    set_gf_switches(monkeypatch, matrix_mode="none")
-    g_sparse, _ = _run_capped(6, reort=True, comm=comm)
-    set_gf_switches(monkeypatch, matrix_mode="retained")
-    g_csr, info = _run_capped(6, reort=True, comm=comm)
-    assert info["engine"] == "retained"
-    np.testing.assert_allclose(g_csr, g_sparse, atol=1e-9)
-    _assert_php_oracle(g_csr, info, comm)
-
-
-def test_frozen_csr_starts_from_a_bounded_block_budget(monkeypatch):
-    """The array kernel preallocates its coefficient buffers at its block budget, and ``ceil(N/p)``
-    at a 10M-determinant frozen basis is GiBs. The handoff starts small and doubles: a 1-block
-    floor on a seed-frozen unit still ends exact on P. (Above ``GF_FULL_REORT_MAX``, forced here: a small frozen
-    support is solved by a reorthogonalized restart and never reaches the handoff.)"""
-    from impurityModel.ed import BlockLanczosCore, gf_solvers
-
-    set_gf_switches(monkeypatch, full_reort_max=0)
-
-    budgets = []
-    real_kernel = BlockLanczosCore.block_lanczos
-
-    def recording_kernel(*args, **kwargs):
-        budgets.append(kwargs["max_iter"])
-        return real_kernel(*args, **kwargs)
-
-    monkeypatch.setattr(gf_solvers, "_CSR_INITIAL_BLOCKS", 1)
-    monkeypatch.setattr(BlockLanczosCore, "block_lanczos", recording_kernel)
-    set_gf_switches(monkeypatch, matrix_mode="retained")
-    seed_size = _excited_basis(np.inf).size
-    g, info = _run_capped(seed_size, reort=None)
-    assert info["engine"] == "retained"
-    assert budgets[0] == 1 and len(budgets) > 1
-    assert budgets == sorted(budgets)
-    _assert_php_oracle(g, info)
+    basis, op = _excited_basis(np.inf, comm=comm), _siam_6()
+    fanout = gf_solvers.mean_fanout(basis, op)
+    assert len(set(comm.allgather(fanout))) == 1 and fanout > 1
+    need = gf_solvers._frozen_matrix_need(len(basis.local_basis), fanout, basis.size, comm.size, 1, 4)
+    mean = sum(comm.allgather(int(need))) / comm.size
+    for left, fits in ((mean + 1, True), (mean - 1, False)):
+        basis.memory_limit = MemoryLimit(left, node_ranks=comm.size)
+        assert comm.allgather(gf_solvers._frozen_matrix_fits(basis, op, 1, 4)) == [fits] * comm.size

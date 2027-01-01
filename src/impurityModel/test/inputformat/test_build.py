@@ -6,12 +6,14 @@ the file be short -- and, just as importantly, that a deduction which disagrees 
 user wrote is an error rather than a quiet override.
 """
 
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
 import pytest
 from mpi4py import MPI
 
+from impurityModel.ed.h0_format import RY_TO_EV
 from impurityModel.ed.spectroscopy import build_spectra_model
 from impurityModel.inputformat.build import NO_ZEEMAN, build
 from impurityModel.inputformat.reader import InputError, load_input
@@ -557,23 +559,12 @@ def test_the_gf_tolerance_keys_reach_the_solver_options(written):
     assert build(load_input(written(SELFENERGY))).solver.gf_real_tol is None
 
 
-def test_the_prune_keys_reach_the_solver_options(written):
-    solver = build(load_input(written(SELFENERGY))).solver
-    assert solver.gf_prune_tol is None and solver.gf_first_shell_tol is None
-    text = SELFENERGY + "\n[solver]\ngf_prune_tol = 1e-4\ngf_first_shell_tol = 1e-6\n"
-    solver = build(load_input(written(text))).solver
-    assert (solver.gf_prune_tol, solver.gf_first_shell_tol) == (1e-4, 1e-6)
-
-
-@pytest.mark.parametrize(
-    "body,match",
-    [
-        ("gf_prune_tol = 0\ngf_first_shell_tol = 1e-3\n", "pruning is switched off"),
-    ],
-)
-def test_the_prune_keys_refuse_a_contradiction_by_name(written, body, match):
-    with pytest.raises(InputError, match=match):
-        build(load_input(written(SELFENERGY + "\n[solver]\n" + body)))
+def test_the_growth_tolerance_reaches_the_solver_options(written):
+    assert build(load_input(written(SELFENERGY))).solver.gf_pt2_tol is None
+    text = SELFENERGY + "\n[solver]\ngf_pt2_tol = 1e-4\n"
+    assert build(load_input(written(text))).solver.gf_pt2_tol == 1e-4
+    with pytest.raises(InputError, match="must lie in"):
+        build(load_input(written(SELFENERGY + "\n[solver]\ngf_pt2_tol = 1.5\n")))
 
 
 def test_the_cost_budget_reaches_the_basis_options(written):
@@ -606,3 +597,110 @@ def test_load_spectroscopy_requests_returns_what_build_puts_in_built_spectra(wri
     built = build(load_input(path))
     assert [type(r) for r in requests] == [type(r) for r in built.spectra]
     assert np.array_equal(requests[-1].w_in, built.spectra[-1].w_in)
+
+
+def test_a_finished_search_is_not_repeated_when_the_run_is_started_again(tmp_path, monkeypatch):
+    """The search solves many ground states. Its result is kept for the same calculation only."""
+    from impurityModel.ed.dc_search import DoubleCountingUnreachable
+    from impurityModel.ed.restart import RestartFolder
+
+    calls = _stub_occupation_search(monkeypatch, lambda model: np.diag([0.7, 0.9]))
+    table = "[double_counting.fixed_occupation]\noccupation = 1.0\nguess = 0.3\ndamping = 0.5\n"
+
+    def run(text):
+        return build(load_input(_dc_input(tmp_path, text)), restart=RestartFolder(tmp_path / "restart", None))
+
+    first, again = run(table), run(table)
+    assert len(calls) == 1
+    np.testing.assert_allclose(_dense_impurity_dc(first.model), np.diag([0.5, 0.6]))
+    assert again.model.dc == first.model.dc and again.notes == first.notes and len(again.notes) >= 2
+
+    run(table.replace("occupation = 1.0", "occupation = 1.1"))
+    run(table.replace("guess = 0.3", "guess = 0.4"))
+    assert len(calls) == 3, "another target or another starting point is another calculation"
+    run(table + "\n[solver]\ngf_tol = 1e-5\n")
+    assert len(calls) == 4, "only the last search is kept"
+    run(table + "\n[solver]\ngf_tol = 1e-4\n")
+    assert len(calls) == 4, "the search does not depend on the Green's function's settings"
+    monkeypatch.setenv("DC_GAP_LEVER_MIN", "0")
+    run(table + "\n[solver]\ngf_tol = 1e-4\n")
+    assert len(calls) == 5, "this setting can turn a refused search into a result"
+
+    def unreachable(model):
+        raise DoubleCountingUnreachable("stub: plateau")
+
+    calls = _stub_occupation_search(monkeypatch, unreachable)
+    table += 'on_unreachable = "keep_guess"\n'
+    first, again = run(table), run(table)
+    assert len(calls) == 1 and again.notes == first.notes
+    np.testing.assert_allclose(_dense_impurity_dc(again.model), 0.3 * np.eye(2))
+
+
+# ------------------------------------------------------------------------- a start from an archive
+
+ARCHIVE = """
+[format]
+version = [1, 0]
+[units]
+energy = "Ry"
+[hamiltonian.archive]
+path = "{h0}"
+[selfenergy]
+"""
+
+
+@pytest.fixture
+def archive(tmp_path):
+    from impurityModel.test.misc.test_model import _write_synthetic_archive
+
+    path = tmp_path / "impurityModel_data.h5"
+    _write_synthetic_archive(path, {"truncation_threshold": 500, "e_pt2_tol": 1e-7}, {"gf_tol": 1e-8})
+    return path
+
+
+def _same(a, b):
+    return (a is None and b is None) or np.array_equal(a, b)
+
+
+def test_an_archive_starts_a_run_with_what_it_recorded(written, archive):
+    from impurityModel.ed.archive import load_selfenergy_archive
+
+    model, meshes, basis, solver, cluster = load_selfenergy_archive(archive)
+    built = build(load_input(written(ARCHIVE, archive)))
+    assert (built.basis, built.solver, built.extra["cluster_label"]) == (basis, solver, cluster)
+    assert basis.truncation_threshold == 500 and solver.gf_tol == 1e-8
+    assert _same(built.meshes.w, meshes.w) and _same(built.meshes.iw, meshes.iw) and built.meshes.delta == meshes.delta
+    assert built.model.h0 == model.h0
+
+
+def test_what_the_file_writes_replaces_what_the_archive_recorded(written, archive):
+    recorded = build(load_input(written(ARCHIVE, archive)))
+    text = ARCHIVE + "cluster = 'mine'\n[selfenergy.real_axis]\nbroadening = 0.01\n"
+    text += "[selfenergy.matsubara]\nenabled = true\nn_points = 3\n"
+    text += "[many_body_basis]\ntruncation_threshold = 'auto'\ne_pt2_tol = 1e-6\n[solver]\ngf_real_tol = 1e-4\n"
+    built = build(load_input(written(text, archive)))
+    assert built.basis == replace(recorded.basis, truncation_threshold=None, e_pt2_tol=built.basis.e_pt2_tol)
+    assert built.basis.e_pt2_tol == pytest.approx(1e-6 * RY_TO_EV)
+    assert built.solver == replace(recorded.solver, gf_real_tol=1e-4)
+    assert built.extra["cluster_label"] == "mine"
+    assert _same(built.meshes.w, recorded.meshes.w), "the mesh was not written, so it stays"
+    assert built.meshes.delta == pytest.approx(0.01 * RY_TO_EV)
+    assert built.meshes.iw == pytest.approx(1j * np.pi * built.basis.tau * np.array([1, 3, 5]))
+
+
+def test_an_option_that_contradicts_the_archive_is_an_input_error(written, archive):
+    text = ARCHIVE + "[solver]\ngf_refine_rounds = 0\ngf_refine_tol = 1e-3\n"
+    with pytest.raises(InputError, match="gf_refine_rounds"):
+        build(load_input(written(text, archive)))
+
+
+def test_a_susceptibility_starts_from_an_archive_with_its_own_meshes(written, archive):
+    text = ARCHIVE.replace("[selfenergy]", "[susceptibility.real_axis]\nmesh = {{ min = -1.0, max = 1.0, n = 3 }}")
+    built = build(load_input(written(text, archive)))
+    assert built.meshes.w == pytest.approx(RY_TO_EV * np.array([-1, 0, 1]))
+    assert built.meshes.iw is None and built.extra["n_matsubara"] == 64
+
+
+def test_an_archive_cannot_start_a_spectroscopy_run(written, archive):
+    with pytest.raises(InputError, match="no core shell"):
+        load_input(written(ARCHIVE.replace("[selfenergy]", "[spectroscopy]"), archive))

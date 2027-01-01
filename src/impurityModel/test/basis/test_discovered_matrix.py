@@ -66,7 +66,7 @@ def _oracle(op, dets):
 
 
 def _matrix(op, comm, owned):
-    mat = DistributedSparseMatrix(op, chunks_per_state=1, comm=comm)
+    mat = DistributedSparseMatrix(op, chunks_per_state=1, comm=comm, window=None)
     mat.grow(owned)
     return mat
 
@@ -113,7 +113,7 @@ def test_one_application_per_admitted_key_in_any_arrival_order(comm):
     op = _operator()
     admitted = _admitted(120)
     mine = _owned(admitted, comm)
-    mat = DistributedSparseMatrix(op, 1, comm, batch=200)  # several lookup batches
+    mat = DistributedSparseMatrix(op, 1, comm, batch=200, window=None)  # several lookup batches
     half = len(mine) // 2
     mat.grow(mine[:half])
     mat.grow(mine[:half])  # a repeat admits nothing
@@ -132,13 +132,13 @@ def test_new_rows_take_the_next_slots_and_no_older_slot_moves(comm):
     names its row by slot, so a slot that moved would silently relabel old columns."""
     op = _operator()
     admitted = _admitted(30)
-    mat = DistributedSparseMatrix(op, chunks_per_state=1, comm=comm)
+    mat = DistributedSparseMatrix(op, chunks_per_state=1, comm=comm, window=None)
     known = []
     for part in (admitted[:3], admitted[3:11], admitted[11:]):
         fresh = sorted(set(_owned(part, comm)) - set(known))
         reached = {k for d in part for k in applyOp(op, ManyBodyState({d: 1.0}), cutoff=0).keys()}
         mat.grow(_owned(part, comm))
-        now = mat.keys_of(np.arange(mat.n_k_local))
+        now = list(mat.keys_of(np.arange(mat.n_k_local)))
         n = len(known) + len(fresh)
         assert now[:n] == known + fresh
         assert sorted(now[n:]) == sorted(set(_owned(sorted(reached), comm)) - set(now[:n]))
@@ -164,8 +164,8 @@ def test_the_number_of_words_per_determinant_changes_nothing_but_the_keys(monkey
             if d[0] >> (63 - o) & 1:
                 words[spread(o) // 64] |= 1 << (63 - spread(o) % 64)
         wide_dets.append(SlaterDeterminant(tuple(words)))
-    one = DistributedSparseMatrix(narrow, chunks_per_state=1, batch=50)
-    three = DistributedSparseMatrix(wide, chunks_per_state=3, batch=50)
+    one = DistributedSparseMatrix(narrow, chunks_per_state=1, batch=50, window=None)
+    three = DistributedSparseMatrix(wide, chunks_per_state=3, batch=50, window=None)
     for part in (slice(0, 15), slice(10, 40)):
         one.grow(dets[part])
         three.grow(wide_dets[part])
@@ -176,13 +176,15 @@ def test_the_number_of_words_per_determinant_changes_nothing_but_the_keys(monkey
         (one._p_kslot, three._p_kslot),
     ):
         np.testing.assert_array_equal(a, b)
-    for (c0, indptr, packed, data), (c1, indptr_3, packed_3, data_3) in zip(
+    np.testing.assert_array_equal(one.diagonal(), three.diagonal())
+    np.testing.assert_array_equal(one._table.values(), three._table.values())
+    for (c0, indptr, packed, numbers), (c1, indptr_3, packed_3, numbers_3) in zip(
         one._segments, three._segments, strict=True
     ):
         assert c0 == c1
         np.testing.assert_array_equal(indptr, indptr_3)
         np.testing.assert_array_equal(packed, packed_3)
-        np.testing.assert_array_equal(data, data_3)
+        np.testing.assert_array_equal(numbers, numbers_3)
 
 
 @pytest.mark.mpi
@@ -240,7 +242,7 @@ def test_without_the_frontier_the_matrix_is_p_h_p(comm):
     op = _operator()
     admitted = _admitted(150)
     mine = _owned(admitted, comm)
-    mat = DistributedSparseMatrix(op, 1, comm, keep_frontier=False)
+    mat = DistributedSparseMatrix(op, 1, comm, keep_frontier=False, window=None)
     mat.grow(mine)
     assert mat.n_k_local == mat.n_p_local, "K must stay equal to P"
     alive_keys = mat.p_keys()
@@ -257,9 +259,9 @@ def test_without_the_frontier_the_matrix_is_p_h_p(comm):
 def test_columns_built_after_admission_equal_columns_grown_with_it(comm):
     op = _operator()
     mine = _owned(_admitted(120, seed=8), comm)
-    grown = DistributedSparseMatrix(op, 1, comm, keep_frontier=False)
+    grown = DistributedSparseMatrix(op, 1, comm, keep_frontier=False, window=None)
     grown.grow(mine)
-    late = DistributedSparseMatrix(op, 1, comm, keep_frontier=False)
+    late = DistributedSparseMatrix(op, 1, comm, keep_frontier=False, window=None)
     late.admit_keys(mine)
     assert late.n_applied == 0 and late.nnz == 0
     late.build_columns()
@@ -269,24 +271,6 @@ def test_columns_built_after_admission_equal_columns_grown_with_it(comm):
     np.testing.assert_allclose(late.matvec(X, rows="all"), grown.matvec(X, rows="all"), atol=1e-13)
 
 
-def test_the_identity_translation_is_recognised_per_rank_block():
-    """``_is_identity`` is true exactly when every K row of every rank maps to the P slot of the same number."""
-    from impurityModel.ed.DistributedSparseMatrix import _is_identity
-
-    goff = np.array([0, 3, 5], dtype=np.int64)  # ranks hold 3, 2 and 4 K rows
-    identity = np.array([0, 1, 2, 0, 1, 0, 1, 2, 3], dtype=np.int64)
-    assert _is_identity(goff, identity)
-    assert _is_identity(goff, np.zeros(0, dtype=np.int64))
-    dead = identity.copy()
-    dead[4] = -1  # a K row outside P
-    assert not _is_identity(goff, dead)
-    shifted = identity.copy()
-    shifted[7] = 1  # a P slot that is not the row's own number
-    assert not _is_identity(goff, shifted)
-    global_numbering = np.arange(9, dtype=np.int64)  # numbered over all ranks, not per rank
-    assert not _is_identity(goff, global_numbering)
-
-
 @pytest.mark.parametrize("comm", COMMS)
 @pytest.mark.parametrize("slot_bits", [None, 0])
 def test_both_row_widths_give_the_same_matrix(comm, slot_bits):
@@ -294,7 +278,7 @@ def test_both_row_widths_give_the_same_matrix(comm, slot_bits):
     the matvec and ``to_scipy`` are the same either way."""
     op = _operator()
     admitted = _admitted(150)
-    mat = DistributedSparseMatrix(op, chunks_per_state=1, comm=comm)
+    mat = DistributedSparseMatrix(op, chunks_per_state=1, comm=comm, window=None)
     if slot_bits is not None:
         mat._slot_bits = slot_bits
     mat.grow(_owned(admitted, comm))
@@ -321,7 +305,7 @@ def test_sorting_the_p_slots_numbers_them_in_key_order_before_the_columns_are_bu
     that gives the product the matrix admitted in one sorted batch has, with the block carried by ``order``."""
     op = _operator()
     mine = _owned(_admitted(150), comm)
-    mat = DistributedSparseMatrix(op, 1, comm, keep_frontier=False)
+    mat = DistributedSparseMatrix(op, 1, comm, keep_frontier=False, window=None)
     mat.admit_keys(mine[: len(mine) // 3])
     mat.admit_keys(mine[len(mine) // 3 :])  # two batches: the slots are in arrival order
     old_keys = mat.p_keys()
@@ -330,12 +314,46 @@ def test_sorting_the_p_slots_numbers_them_in_key_order_before_the_columns_are_bu
     assert keys == sorted(keys)
     assert [_key(old_keys[i]) for i in order] == keys
     mat.build_columns()
-    ref = DistributedSparseMatrix(op, 1, comm, keep_frontier=False)
+    ref = DistributedSparseMatrix(op, 1, comm, keep_frontier=False, window=None)
     ref.admit_keys(mine)
     ref.build_columns()
     assert [_key(k) for k in ref.p_keys()] == keys
     X = _x_of(mat.p_keys())
     np.testing.assert_allclose(mat.matvec(X, rows="P"), ref.matvec(X, rows="P"), atol=1e-12)
+
+
+@pytest.mark.parametrize("comm", COMMS)
+def test_a_block_follows_its_determinants_onto_the_matrix(comm):
+    """``p_slots`` and the seed block of a recurrence: rows in any order land on the slot of their determinant, the rows
+    of the others are zero, and a determinant that has left the matrix is left out."""
+    from impurityModel.ed.gf_recurrence import _seed_block_on_final_slots
+
+    op = _operator()
+    mine = _owned(_admitted(120), comm)
+    seeds, later = mine[::3], [det for i, det in enumerate(mine) if i % 3]
+    block = _x_of(seeds)
+    mat = _matrix(op, comm, seeds)
+    mat.grow(later)
+    placed = _seed_block_on_final_slots(mat, seeds, block)
+    want = {_key(det): row for det, row in zip(seeds, block)}
+    for slot, det in enumerate(mat.p_keys()):
+        np.testing.assert_array_equal(placed[slot], want.get(_key(det), np.zeros(WIDTH)))
+    mat.set_p_keys(sorted(later + seeds[2:]))
+    slots = mat.p_slots(seeds)
+    assert (slots[:2] == -1).all() and (slots[2:] >= 0).all()
+    placed = _seed_block_on_final_slots(mat, seeds, block)
+    np.testing.assert_array_equal(placed[slots[2:]], block[2:])
+    assert np.count_nonzero(np.abs(placed).sum(axis=1)) == len(seeds[2:])
+
+
+@pytest.mark.mpi
+@pytest.mark.skipif(MPI.COMM_WORLD.size == 1, reason="one rank owns every determinant")
+def test_a_determinant_of_another_rank_is_refused():
+    comm = MPI.COMM_WORLD
+    mat = _matrix(_operator(), comm, [])
+    others = [det for det in _admitted(60) if det.routing_hash() % comm.size != comm.rank]
+    with pytest.raises(ValueError, match="the rank owns"):
+        mat.admit_keys(others)
 
 
 def _each_segment_cache_entry_is_its_own_owner_set(mat):
@@ -363,7 +381,7 @@ def test_owner_flags_cached_per_segment_equal_the_flags_recomputed_after_every_g
     op = _operator()
     admitted = _admitted(120)
     mine = _owned(admitted, comm)
-    mat = DistributedSparseMatrix(op, 1, comm, batch=200)
+    mat = DistributedSparseMatrix(op, 1, comm, batch=200, window=None)
     third = max(1, len(mine) // 3)
     for part in (mine[:third], mine[third : 2 * third], mine[2 * third :]):
         mat.grow(part)
@@ -384,7 +402,7 @@ def test_replaced_segments_are_not_kept_alive_by_the_owner_cache(comm):
     """After the freeze's sort (every segment replaced) and a rows="P" plan, nothing but live segments is held."""
     op = _operator()
     mine = _owned(_admitted(120), comm)
-    mat = DistributedSparseMatrix(op, 1, comm, batch=200, keep_frontier=True)
+    mat = DistributedSparseMatrix(op, 1, comm, batch=200, keep_frontier=True, window=None)
     third = max(1, len(mine) // 3)
     for part in (mine[:third], mine[third:]):
         mat.grow(part)
@@ -409,7 +427,7 @@ def test_dropping_the_frontier_keeps_the_p_rows_bitwise_and_needs_no_translation
     op = _operator()
     admitted = _admitted(150)
     mine = _owned(admitted, comm)
-    mat = DistributedSparseMatrix(op, 1, comm, batch=200)
+    mat = DistributedSparseMatrix(op, 1, comm, batch=200, window=None)
     third = max(1, len(mine) // 3)
     for part in (mine[:third], mine[third:]):
         mat.grow(part)

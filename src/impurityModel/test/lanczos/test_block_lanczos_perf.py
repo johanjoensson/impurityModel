@@ -1,23 +1,19 @@
 """Benchmark + memory baseline for the Block Lanczos loops.
 
-Phase 0 of ``doc/plans/blocklanczos_partial_perf_memory.md``: measures, on the same
-NiO d-shell CIPSI ground-state basis (the production PARTIAL-reorthogonalization
-workload), both loops that can run it:
+Measures, on the same NiO d-shell CIPSI ground-state basis, both loops that can run it:
 
-* ``test_partial_trlm_array_bench`` — the path CIPSI actually takes today
-  (``cipsi_solver.get_eigenvectors``): sparse CSR ``H_mat`` (column-sliced under
-  MPI) through the dispatching ``thick_restart_block_lanczos`` →
-  ``block_lanczos``.
-* ``test_partial_sparse_kernel_bench`` — the hash-distributed ``ManyBodyState``
+* ``test_trlm_array_bench`` — the path CIPSI takes
+  (``cipsi_solver.get_eigenvectors``): the stored matrix (column-sliced under
+  MPI) through ``trlm`` → ``block_lanczos``.
+* ``test_sparse_kernel_bench`` — the hash-distributed ``ManyBodyState``
   kernel ``block_lanczos`` (the memory-scalable alternative), with the
   per-phase time profile and the memory breakdown (Krylov-basis bytes, dense fill
   ratio, transient reort spikes).
 
 Both tests print a rank-0 report and assert correctness (orthonormality of the
-Krylov basis, ground-state energy agreement between the two kernels), so the
-harness doubles as a PARTIAL-mode regression.
+Krylov basis, ground-state energy agreement between the two kernels).
 
-Sizing knobs (environment):
+Sizing knobs (``--bench-opt KEY=VALUE``):
     BLBENCH_NBATHS   which ``h0/h0_NiO_<n>bath.pickle`` to load (default 10)
     BLBENCH_TRUNC    CIPSI basis-size cap / truncation threshold (default 30000)
     BLBENCH_MAXITER  sparse-kernel fixed iteration budget (default 40)
@@ -25,8 +21,8 @@ Sizing knobs (environment):
     BLBENCH_REPS     timing repetitions for the TRLM bench (default 3)
 
 Run:
-    python -m pytest -m benchmark -s src/impurityModel/test/test_block_lanczos_perf.py
-    mpiexec -n 2 python -m pytest -m benchmark --with-mpi -s src/impurityModel/test/test_block_lanczos_perf.py
+    python -m pytest -m benchmark -s src/impurityModel/test/lanczos/test_block_lanczos_perf.py
+    mpiexec -n 2 python -m pytest -m benchmark --with-mpi -s src/impurityModel/test/lanczos/test_block_lanczos_perf.py
 """
 
 import os
@@ -45,7 +41,7 @@ from impurityModel.ed.BlockLanczosCore import (
     block_normalize,
     eigh_block_tridiagonal,
 )
-from impurityModel.ed.groundstate import solve_ground_state
+from impurityModel.ed.lie_algebra import extract_tensors
 from impurityModel.ed.ManyBodyUtils import (
     ManyBodyOperator,
     ManyBodyState,
@@ -53,14 +49,10 @@ from impurityModel.ed.ManyBodyUtils import (
     support_stats,
 )
 from impurityModel.ed.selfenergy import _per_group_occupation
-from impurityModel.ed.symmetries import (
-    classify_bath_occupation,
-    extract_tensors,
-    group_orbitals_by_blocks,
-    impurity_block_structure,
-)
-from impurityModel.ed.trlm import thick_restart_block_lanczos
+from impurityModel.ed.symmetries import classify_bath_occupation, group_orbitals_by_blocks, impurity_block_structure
 from impurityModel.test.support.bench_opts import bench_opt
+from impurityModel.test.support.ground_state import solve_ground_state
+from impurityModel.test.support.lanczos_fixtures import thick_restart_block_lanczos
 
 pytestmark = pytest.mark.benchmark
 
@@ -132,8 +124,7 @@ def nio_workload():
 
     Mirrors the production plumbing: ``_nio_workload.build_selfenergy_inputs`` →
     ``calc_selfenergy``'s symmetry-rotation / bath-classification / orbital-grouping
-    preamble → ``solve_ground_state`` (both running
-    the PARTIAL restarted Lanczos, exactly like ``calc_gs``). The returned basis is
+    preamble → ``solve_ground_state``. The returned basis is
     then *frozen*: the benchmarks re-run the Lanczos loops on it under controlled
     settings.
     """
@@ -175,8 +166,6 @@ def nio_workload():
         de2_min=1e-6,
     )
     basis, _solver = ground_state.basis, ground_state.solver
-    if basis.restrictions is not None:
-        h.set_restrictions(basis.restrictions)
     return {"h": h, "basis": basis, "comm": comm, "shared": {}}
 
 
@@ -206,8 +195,8 @@ def _random_block(basis, comm, width):
     return psi0
 
 
-def test_partial_trlm_array_bench(nio_workload):
-    """Production path: TRLM (FULL) on the column-sliced CSR matrix (array kernel)."""
+def test_trlm_array_bench(nio_workload):
+    """Production path: TRLM on the column-sliced matrix (array kernel)."""
     h, basis, comm = nio_workload["h"], nio_workload["basis"], nio_workload["comm"]
 
     n_global = len(basis)
@@ -236,7 +225,6 @@ def test_partial_trlm_array_bench(nio_workload):
             tol=1e-8,
             max_restarts=100,
             verbose=False,
-            slaterWeightMin=SLATER_WEIGHT_MIN,
         )
         times.append(time.perf_counter() - t0)
     sampler.stop()
@@ -260,8 +248,8 @@ def test_partial_trlm_array_bench(nio_workload):
     )
 
 
-def test_partial_sparse_kernel_bench(nio_workload):
-    """Sparse ManyBodyState kernel: block_lanczos FULL, fixed iteration budget."""
+def test_sparse_kernel_bench(nio_workload):
+    """ManyBodyState kernel: block_lanczos with full reorthogonalization, fixed iteration budget."""
     h, basis, comm = nio_workload["h"], nio_workload["basis"], nio_workload["comm"]
 
     psi0 = _random_block(basis, comm, BLOCK)
@@ -290,7 +278,7 @@ def test_partial_sparse_kernel_bench(nio_workload):
     if comm is not None:
         comm.Allreduce(MPI.IN_PLACE, ov, op=MPI.SUM)
     orth_err = np.linalg.norm(ov - np.eye(len(Q_basis)))
-    assert orth_err < 1e-6, f"FULL lost semi-orthogonality: |Q^H Q - I| = {orth_err:.3e}"
+    assert orth_err < 1e-6, f"the Krylov basis lost orthogonality: |Q^H Q - I| = {orth_err:.3e}"
 
     eigvals, Z = eigh_block_tridiagonal(alphas, betas, block_widths=block_widths)
     k0 = int(np.argmin(eigvals))
@@ -298,7 +286,7 @@ def test_partial_sparse_kernel_bench(nio_workload):
     e0_trlm = nio_workload["shared"].get("e0_trlm")
 
     # The lowest Ritz pair has to be converged -- `||beta_last s_0||`, the same estimate
-    # `_trlm_core` gates its restart loop on. Measured 4.7e-4 at the default budget, three
+    # `trlm` gates its restart loop on. Measured 4.7e-4 at the default budget, three
     # orders below the 6.2 eV gap to the first excited state; 8.4 at max_iter=10 and 9.5 at
     # max_iter=4, so the knob moves it the honest way and the assertion only holds at the
     # default budget.
@@ -306,7 +294,7 @@ def test_partial_sparse_kernel_bench(nio_workload):
     # This replaces `abs(e0_sparse - e0_trlm) < 1e-4`, which could not hold and was failing:
     # the two kernels are not being asked about the same operator. `block_lanczos`'s
     # matvec discovers new determinants every step and the frozen `Basis` never sees them
-    # (see `_CappedBasisProxy`, which exists to bound exactly this on the GF path) -- here it
+    # (see `SupportPolicy`, which exists to bound exactly this on the GF path) -- here it
     # reaches 63504 determinants, 62419 of them outside the 1085-determinant basis. The array
     # kernel above solves H *projected onto* that basis. Both are right, and both were
     # verified against ARPACK on their own space: the array kernel returns -62.677413991
@@ -407,15 +395,12 @@ SWEEP_RESTARTS = 2
 
 def _sweep_solve(h, psi0, max_blocks, max_restarts):
     """One array-path TRLM solve that cannot converge, so it runs every restart it is given."""
-    from impurityModel.ed.trlm import _thick_restart_block_lanczos_array
 
     class _Basis:
         size = h.shape[0]
 
     t0 = time.perf_counter()
-    vals, _ = _thick_restart_block_lanczos_array(
-        psi0.copy(), h, _Basis(), 2 * SWEEP_P, max_blocks, 1e-300, max_restarts, False, None
-    )
+    vals, _ = thick_restart_block_lanczos(psi0.copy(), h, _Basis(), 2 * SWEEP_P, max_blocks, 1e-300, max_restarts)
     return time.perf_counter() - t0, vals
 
 

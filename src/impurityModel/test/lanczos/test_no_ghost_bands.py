@@ -1,286 +1,115 @@
-import functools
+"""A restarted block Lanczos solve invents no eigenvalues.
+
+Lost orthogonality or a wrongly filled projected matrix shows up as ghosts: a level that comes back more often than
+it occurs, or a value that is no eigenvalue at all, such as zero. The start block here has two columns, the restart
+subspace is tight, and the spectra have a three-fold level: a solve from ``p`` start vectors finds at most ``p``
+copies of an exactly degenerate level (``eigensolvers.solve_window`` widens the block for that), and must find the
+other levels in their place.
+"""
 
 import numpy as np
 import pytest
 import scipy.sparse as sps
+from mpi4py import MPI
 
-try:
-    from mpi4py import MPI
-
-    _has_mpi = True
-except ImportError:
-    _has_mpi = False
-
-from impurityModel.ed.BlockLanczosCore import block_normalize
-from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, inner_multi
-from impurityModel.ed.trlm import thick_restart_block_lanczos
-from impurityModel.test.support.lanczos_fixtures import _contiguous_counts_with_empty_last
+from impurityModel.ed.BlockLanczosCore import DenseKrylovStore, block_normalize, block_tsqr, project_small_columns
+from impurityModel.ed.trlm import trlm
+from impurityModel.test.support.lanczos_fixtures import _contiguous_counts_with_empty_last, thick_restart_block_lanczos
 from impurityModel.test.support.testtol import solver_atol
 
-
-def create_diagonal_system(eigvals, path, comm=None):
-    """Create a diagonal Hamiltonian and starting states.
-
-    If path == 'ManyBodyState', we return:
-      h_op (ManyBodyOperator), basis (Basis), psi0 (list of ManyBodyState), basis_states
-    If path == 'array', we return:
-      h_op (csr_matrix or ndarray), basis (mock or None), psi0 (ndarray), None
-    """
-    n_states = len(eigvals)
-    n_blocks = 2
-
-    if path == "array":
-        H_dense = np.diag(eigvals).astype(complex)
-        if comm is not None:
-            counts = _contiguous_counts_with_empty_last(n_states, comm.size)
-            offsets = np.array([sum(counts[:r]) for r in range(comm.size)], dtype=int)
-            c0 = offsets[comm.rank]
-            c1 = c0 + counts[comm.rank]
-            h_op = sps.csr_matrix(H_dense[:, c0:c1])
-
-            rng = np.random.default_rng(42)
-            psi0_full = rng.standard_normal((n_states, n_blocks)) + 1j * rng.standard_normal((n_states, n_blocks))
-            psi0_local = np.ascontiguousarray(psi0_full[c0:c1, :], dtype=complex)
-            psi0, _ = block_normalize(psi0_local, mpi=True, comm=comm)
-
-            class ArrayMockBasis:
-                def __init__(self, comm):
-                    self.comm = comm
-
-            basis = ArrayMockBasis(comm)
-        else:
-            np.random.seed(42)
-            psi0 = np.random.randn(n_states, n_blocks) + 1j * np.random.randn(n_states, n_blocks)
-            psi0, _ = block_normalize(psi0, mpi=False, comm=None)
-            h_op = H_dense
-            basis = None
-        return h_op, basis, psi0, None
-    else:
-        # ManyBodyState path
-        from impurityModel.ed.manybody_basis import Basis
-
-        states_bytes = [(1 << i).to_bytes(8, "little") for i in range(n_states)]
-        hop = {((i, "c"), (i, "a")): float(val) for i, val in enumerate(eigvals)}
-        h_op = ManyBodyOperator(hop)
-
-        if comm is not None:
-            basis = Basis(
-                impurity_orbitals={0: [list(range(n_states))]},
-                bath_states=({0: [[]]}, {0: [[]]}),
-                initial_basis=states_bytes,
-                verbose=False,
-                comm=comm,
-            )
-
-            if comm.rank == 0:
-                np.random.seed(42)
-                psi0_full = []
-                for _ in range(n_blocks):
-                    st = ManyBodyState()
-                    for s in states_bytes:
-                        st[basis.type.from_bytes(s)] = np.random.rand() + 1j * np.random.rand()
-                    psi0_full.append(st)
-            else:
-                psi0_full = [ManyBodyState(width=1) for _ in range(n_blocks)]
-
-            # Each seed goes through its own explicit width-1 block rather than a bare
-            # ManyBodyState() placeholder on the non-owning rank: once the flat and
-            # block classes merge (Phase 7 step 3), a bare placeholder is the width-0
-            # polymorphic zero, an asymmetric mismatch against the owning rank's
-            # populated (eventually width-1) seeds that would deadlock
-            # redistribute_psis' collective.
-            psi0_blocks = [ManyBodyState.from_states([psi]) for psi in psi0_full]
-            psi0 = [blk.to_states()[0] for blk in basis.redistribute_psis(*psi0_blocks)]
-            psi0, _ = block_normalize(psi0, mpi=True, comm=comm)
-        else:
-            basis = Basis(
-                impurity_orbitals={0: [list(range(n_states))]},
-                bath_states=({0: [[]]}, {0: [[]]}),
-                initial_basis=states_bytes,
-                verbose=False,
-            )
-            np.random.seed(42)
-            psi0 = []
-            for _ in range(n_blocks):
-                st = ManyBodyState()
-                for s in states_bytes:
-                    st[basis.type.from_bytes(s)] = np.random.rand() + 1j * np.random.rand()
-                psi0.append(st)
-            psi0, _ = block_normalize(psi0, mpi=False, comm=None)
-
-        return h_op, basis, psi0, None
-
-
-def assert_orthonormal(eigvecs, path, comm=None):
-    overlaps = np.conj(eigvecs.T) @ eigvecs if path == "array" else inner_multi(eigvecs, eigvecs)
-
-    if comm is not None:
-        overlaps = np.ascontiguousarray(overlaps, dtype=complex)
-        comm.Allreduce(MPI.IN_PLACE, overlaps, op=MPI.SUM)
-
-    N = overlaps.shape[0]
-    expected = np.eye(N, dtype=complex)
-    eps = np.finfo(float).eps
-    sqrt_eps = np.sqrt(eps)
-
-    np.testing.assert_allclose(overlaps, expected, atol=sqrt_eps)
-
-
-EXACT_DEGENERATE = np.array([1.0, 1.0, 2.0, 2.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0], dtype=float)
-NEAR_DEGENERATE = np.array(
-    [1.0, 1.0 + 1e-9, 2.0, 2.0 + 1e-9, 2.0 + 2e-9, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0], dtype=float
-)
-NUM_WANTED = 6
-
-
-def _exact_spectrum(spectrum_type):
-    return EXACT_DEGENERATE if spectrum_type == "exact_degenerate" else NEAR_DEGENERATE
-
-
-def _run_solver(solver, h_op, basis, psi0, comm):
-    kwargs = dict(
-        psi0=psi0,
-        h_op=h_op,
-        basis=basis,
-        num_wanted=NUM_WANTED,
-        max_subspace_blocks=5,  # force restarts
-        tol=1e-8,
-        max_restarts=50,
-        verbose=False,
-    )
-    assert solver == "TRLM"
-    return thick_restart_block_lanczos(**kwargs)
-
-
-@functools.cache
-def _serial_solve(path, solver, spectrum_type):
-    """One serial solve per cell, shared by ``test_no_ghost_bands`` and its Ritz-floor twin.
-
-    The two assert different invariants of the same run -- the multiplicity match (xfail on the
-    known-limited cells) and the spectral floor (never xfail) -- so they used to solve the same
-    restarted Lanczos twice. Neither mutates the result.
-    """
-    h_op, basis, psi0, _ = create_diagonal_system(_exact_spectrum(spectrum_type), path, comm=None)
-    return _run_solver(solver, h_op, basis, psi0, comm=None)
-
-
-def get_xfail_marker(path, solver, spectrum_type, mpi):
-    # On this 12-state spectrum with block size 2 and a tight restart subspace
-    # (max_subspace_blocks=5), the array path converges whenever the degeneracies are
-    # *split* (near_degenerate): each near-copy is then a distinct Ritz value the block
-    # recurrence can resolve one block at a time, so it returns the six lowest cleanly.
-    # Those cells run for real (and guard against regressions).
-    #
-    # The IRLM solver (since deleted) was excluded from that: it was xfail on near_degenerate too, because the
-    # rank floor sat *above* this spectrum's splitting. The eigenvalues here are 1e-9 apart
-    # in relative terms and DEFLATE_TOL was EPS**(1/3) ~ 6.06e-6, so the second copy of each
-    # near-degenerate pair looked rank-deficient and was deflated away -- leaving T_full
-    # partially filled and producing exactly the spurious Ritz values this test is named
-    # after. The floor is now EPS**(2/3) ~ 3.67e-11, below the splitting, and those ten
-    # cells (five here, five in the MPI variant) pass. See the DEFLATE_TOL comment in
-    # TSQR.pyx.
-    #
-    # The remaining cells hit a genuine restarted-block-Lanczos limitation, not a
-    # reorthogonalization bug and not a deflation threshold: an *exact* high-multiplicity
-    # degeneracy (eigenvalue 2.0 has multiplicity 3, exceeding the block size 2) cannot be
-    # fully captured inside the tight restart subspace, whatever the floor -- the discarded
-    # singular value is exactly zero. T_full is left partially filled and spurious (e.g.
-    # zero) Ritz values appear. Deflation itself works (see test_deflation_shrinking_block);
-    # this is tracked as future work. strict=False so that if a solver later resolves a
-    # cell it surfaces as XPASS rather than failing the suite.
-    if path == "array" and spectrum_type == "near_degenerate":
-        # TRLM always reorthogonalizes fully, so the Krylov basis stays orthogonal and this cell
-        # is not excluded -- it has not been observed to fail on any measured kernel/compiler.
-        return None
-    return pytest.mark.xfail(
-        strict=False,
-        reason="restarted block Lanczos cannot resolve a degeneracy exceeding the block "
-        "size within a tight restart subspace (partial T_full -> spurious Ritz values)",
-    )
-
-
-@pytest.mark.parametrize("path", ["array", "ManyBodyState"])
-@pytest.mark.parametrize("solver", ["TRLM"])
-@pytest.mark.parametrize("spectrum_type", ["exact_degenerate", "near_degenerate"])
-def test_no_ghost_bands(path, solver, spectrum_type, request):
-    marker = get_xfail_marker(path, solver, spectrum_type, mpi=False)
-    if marker is not None:
-        request.node.add_marker(marker)
-
-    eigvals, eigvecs = _serial_solve(path, solver, spectrum_type)
-
-    # Check eigenvalues match exact ones with multiplicity (sorted). Solver was asked for
-    # tol=1e-8; c=100 gives real headroom above that (not the literal 1e-6 this used to be
-    # tightened to before it was tied back to the solver's own criterion) -- see
-    # get_xfail_marker for why NONE on the near-degenerate array path are excused
-    # from this instead of margin-widened further.
-    np.testing.assert_allclose(
-        np.sort(eigvals), _exact_spectrum(spectrum_type)[:NUM_WANTED], atol=solver_atol(1e-8, c=100)
-    )
-
-    assert_orthonormal(eigvecs, path, comm=None)
-
-
-@pytest.mark.parametrize("path", ["array"])
-@pytest.mark.parametrize("solver", ["TRLM"])
-@pytest.mark.parametrize("spectrum_type", ["exact_degenerate", "near_degenerate"])
-def test_no_ghost_bands_ritz_floor(path, solver, spectrum_type):
-    """The hard invariant behind this module's name, asserted WITHOUT the xfail that
-    covers the exact-multiplicity-match assertion in ``test_no_ghost_bands``.
-
-    The 34 xfail(strict=False) nodes there assert nothing when they fail (the point of
-    ``strict=False`` is exactly to let a partial T_full through without breaking the
-    suite) -- but "the restart subspace was too tight to resolve every degenerate copy"
-    and "a spurious (e.g. zero) Ritz value appeared below the true ground state" are two
-    different failure modes, and only the second is the actual bug this module is named
-    after . This node is never
-    xfail-marked, so a regression here always fails the suite even when the multiplicity
-    assertion is (legitimately) letting a partial resolution through.
-
-    ``path`` is restricted to ``"array"`` -- restricted for a measured reason, not by
-    default. On this fixture's ``ManyBodyState`` branch (2026-08-18 measurement) the
-    floor invariant does NOT hold cleanly:
-
-    * with ``create_diagonal_system``'s all-positive ``np.random.rand()`` MBS seed (the
-      two p=2 seed columns have cosine ~0.75, condition ~2.6), TRLM/NONE on
-      ``exact_degenerate`` diverges outright: ``|beta|=4.5e4`` at iteration 4, Ritz value
-      -1775 (far below the true minimum 1.0) -- a bad-seed artifact, not a reort or
-      restart-logic bug: swapping to a signed ``randn`` seed (matching the array path
-      and ``lanczos_golden.py``'s ``_mbs_psi0``) removes the divergence.
-    * even with that signed seed, ``near_degenerate`` under ``False``
-      still lands Ritz values at -72.4 and -0.21 (below the true minimum 1.0); PARTIAL/
-      FULL settle to benign near-machine-zero artifacts (~1e-15) instead,
-      consistent with this module's documented "spurious zero Ritz value from a
-      partially-filled T_full" limitation, not a new divergence.
-
-    Net: the array path carries this invariant cleanly (20/20); the MBS path's story is
-    seed-condition-dependent enough to need its own
-    characterization, not a blanket floor assertion. Tracked for
-    ``doc/lanczos_invariants.md``'s "known open issues" section (R2).
-    """
-    eigvals, _eigvecs = _serial_solve(path, solver, spectrum_type)
-
-    lambda_min = _exact_spectrum(spectrum_type).min()
-    ev_min = np.min(np.asarray(eigvals).real)
-    assert ev_min >= lambda_min - 1e-6, f"spurious Ritz value {ev_min} < true spectral minimum {lambda_min}"
+BLOCK_WIDTH = 2
+TAIL = [3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]
+#: ``(spectrum, the six lowest values a two-column start block can find)``.
+CASES = {
+    "exact_degenerate": ([1.0, 1.0, 2.0, 2.0, 2.0, *TAIL], [1.0, 1.0, 2.0, 2.0, 3.0, 4.0]),
+    "near_degenerate": (
+        [1.0, 1.0 + 1e-9, 2.0, 2.0 + 1e-9, 2.0 + 2e-9, *TAIL],
+        [1.0, 1.0 + 1e-9, 2.0, 2.0 + 1e-9, 2.0 + 2e-9, 3.0],
+    ),
+}
 
 
 @pytest.mark.mpi
-@pytest.mark.parametrize("path", ["array", "ManyBodyState"])
-@pytest.mark.parametrize("solver", ["TRLM"])
-@pytest.mark.parametrize("spectrum_type", ["exact_degenerate", "near_degenerate"])
-def test_no_ghost_bands_mpi(path, solver, spectrum_type, request):
+@pytest.mark.parametrize("comm", [MPI.COMM_SELF, MPI.COMM_WORLD], ids=["self", "world"])
+@pytest.mark.parametrize("case", list(CASES))
+def test_no_ghost_bands(case, comm):
+    spectrum, expected = CASES[case]
+    n = len(spectrum)
+    counts = _contiguous_counts_with_empty_last(n, comm.size)
+    begin = sum(counts[: comm.rank])
+    mine = slice(begin, begin + counts[comm.rank])
+    h = sps.csr_matrix(np.diag(spectrum).astype(complex)[:, mine])
+    rng = np.random.default_rng(42)
+    start = rng.standard_normal((n, BLOCK_WIDTH)) + 1j * rng.standard_normal((n, BLOCK_WIDTH))
+    psi0, _ = block_normalize(np.ascontiguousarray(start[mine]), mpi=True, comm=comm)
+
+    class _Basis:
+        pass
+
+    _Basis.comm = comm
+    eigvals, eigvecs = thick_restart_block_lanczos(
+        psi0, h, _Basis, len(expected), max_subspace_blocks=5, tol=1e-8, max_restarts=50
+    )
+
+    np.testing.assert_allclose(np.sort(eigvals), expected, atol=solver_atol(1e-8, c=100))
+    overlaps = np.ascontiguousarray(np.conj(eigvecs.T) @ eigvecs)
+    comm.Allreduce(MPI.IN_PLACE, overlaps, op=MPI.SUM)
+    np.testing.assert_allclose(overlaps, np.eye(len(expected)), atol=np.sqrt(np.finfo(float).eps))
+
+
+@pytest.mark.mpi
+@pytest.mark.parametrize("with_locked", [False, True], ids=["free", "locked"])
+@pytest.mark.parametrize("seed", range(6))
+def test_a_tiny_residual_column_does_not_cost_orthogonality(seed, with_locked):
+    """Levels 1e-9 apart leave residual columns of about 1e-9, in the first sweep and after restarts.
+
+    Normalizing such a column magnifies its rounding a billion times, so without a second projection the returned
+    vectors overlap by up to 1e-7.
+    """
     comm = MPI.COMM_WORLD
-    marker = get_xfail_marker(path, solver, spectrum_type, mpi=True)
-    if marker is not None:
-        request.node.add_marker(marker)
+    spectrum = CASES["near_degenerate"][0]
+    if with_locked:
+        spectrum = [0.5, *spectrum]
+    n = len(spectrum)
+    counts = _contiguous_counts_with_empty_last(n, comm.size)
+    begin = sum(counts[: comm.rank])
+    mine = slice(begin, begin + counts[comm.rank])
+    h = sps.csr_matrix(np.diag(spectrum).astype(complex)[:, mine])
+    rng = np.random.default_rng(seed)
+    start = rng.standard_normal((n, BLOCK_WIDTH)) + 1j * rng.standard_normal((n, BLOCK_WIDTH))
+    locked = np.ascontiguousarray(np.eye(n, 1, dtype=complex)[mine]) if with_locked else None
+    res = trlm(np.ascontiguousarray(start[mine]), h, comm, num_wanted=6, max_subspace_blocks=5, tol=1e-8, locked=locked)
+    vecs = res.eigvecs if locked is None else np.hstack([locked, res.eigvecs])
+    overlaps = np.ascontiguousarray(np.conj(vecs.T) @ vecs)
+    comm.Allreduce(MPI.IN_PLACE, overlaps, op=MPI.SUM)
+    np.testing.assert_allclose(overlaps, np.eye(vecs.shape[1]), atol=1e-12)
 
-    eigvals_exact = _exact_spectrum(spectrum_type)
-    h_op, basis, psi0, _ = create_diagonal_system(eigvals_exact, path, comm=comm)
-    eigvals, eigvecs = _run_solver(solver, h_op, basis, psi0, comm=comm)
 
-    # Check eigenvalues match exact ones with multiplicity (sorted); see the serial
-    # variant above for why this margin is solver_atol(1e-8, c=100).
-    np.testing.assert_allclose(np.sort(eigvals), eigvals_exact[:NUM_WANTED], atol=solver_atol(1e-8, c=100))
+@pytest.mark.mpi
+def test_project_small_columns():
+    """The block keeps its product, loses its overlap with the store and, when it lay in the store, its columns."""
+    comm = MPI.COMM_WORLD
+    n = 30
+    rng = np.random.default_rng(3)
+    full, _ = np.linalg.qr(rng.standard_normal((n, 8)) + 1j * rng.standard_normal((n, 8)))
+    counts = _contiguous_counts_with_empty_last(n, comm.size)
+    begin = sum(counts[: comm.rank])
+    mine = slice(begin, begin + counts[comm.rank])
+    store = DenseKrylovStore(counts[comm.rank], capacity=6)
+    store.append_block(np.ascontiguousarray(full[mine, :6]))
 
-    assert_orthonormal(eigvecs, path, comm=comm)
+    def overlap(q):
+        out = np.ascontiguousarray(store.columns.conj().T @ q)
+        comm.Allreduce(MPI.IN_PLACE, out, op=MPI.SUM)
+        return np.abs(out).max()
+
+    # The second column is 1e-9 long and has 1e-16 of a stored one in it, as rounding leaves it.
+    w = np.column_stack([full[:, 6], 1e-9 * full[:, 7] + 1e-16 * full[:, 2]])[mine]
+    q, beta, k, sv = block_tsqr(np.ascontiguousarray(w), comm.size > 1, comm)
+    assert k == 2 and overlap(q) > 1e-8
+    q, beta, k = project_small_columns(q, beta, sv, store, None, comm.size > 1, comm, 1.0)
+    assert k == 2 and overlap(q) < 1e-14
+    np.testing.assert_allclose(q @ beta, w, atol=3e-16)
+
+    # Nothing small: the block is handed back as it is.
+    assert project_small_columns(q, beta, np.ones(2), store, None, comm.size > 1, comm, 1.0)[0] is q

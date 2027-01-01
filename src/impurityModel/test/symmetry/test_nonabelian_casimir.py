@@ -1,9 +1,10 @@
-"""Tests for non-abelian symmetry detection + Casimir reconstruction (companion plan)."""
+"""``S^2`` as an operator: its eigenvalues, its symmetry, and the labels it gives a degenerate manifold."""
 
 from itertools import combinations
 
 import numpy as np
 
+from impurityModel.ed.lie_algebra import discover_one_body_symmetries, is_abelian
 from impurityModel.ed.ManyBodyUtils import (
     ManyBodyOperator,
     ManyBodyState,
@@ -11,29 +12,14 @@ from impurityModel.ed.ManyBodyUtils import (
     applyOp,
     inner,
 )
-from impurityModel.ed.symmetries import (
-    apply_reconstructed_casimir,
-    discover_one_body_symmetries,
-    expect_reconstructed_casimir,
-    in_span,
-    is_abelian,
-    structure_constants,
-)
+from impurityModel.ed.observables import casimir_operator, make_spin_operators
 
 # Hubbard dimer, 4 spin-orbitals. Layout: orbital = spin*2 + site, up={0,1}, down={2,3}.
 T_HOP = 0.7
 _HSITE = np.array([[0.0, -T_HOP], [-T_HOP, 0.0]], dtype=complex)
 H_DIMER = np.kron(np.eye(2), _HSITE)  # spin-diagonal hopping
 
-# Single-particle spin operators (spatial pairs (up,dn) = (0,2) and (1,3)).
-_SZ = 0.5 * np.diag([1.0, 1.0, -1.0, -1.0]).astype(complex)
-_SX = np.zeros((4, 4), dtype=complex)
-_SY = np.zeros((4, 4), dtype=complex)
-for _u, _d in ((0, 2), (1, 3)):
-    _SX[_u, _d] += 0.5
-    _SX[_d, _u] += 0.5
-    _SY[_u, _d] += 0.5 / 1j
-    _SY[_d, _u] += -0.5 / 1j
+S2 = casimir_operator(*make_spin_operators([(2, 0), (3, 1)]))  # (dn, up) pairs
 
 
 def _sd(occ, n=4):
@@ -48,22 +34,8 @@ def _state(terms):
     return psi / psi.norm()
 
 
-def test_detect_nonabelian_su2():
-    """The Hubbard-dimer commutant is non-abelian; S_x,S_y,S_z form su(2)."""
-    gens = discover_one_body_symmetries(H_DIMER)
-    assert not is_abelian(gens)  # non-abelian symmetry present
-
-    # The three spin generators are all in the discovered algebra.
-    for s in (_SX, _SY, _SZ):
-        assert in_span(gens, s)
-
-    # Structure constants of {S_x, S_y, S_z} reproduce [S_a, S_b] = i eps_abc S_c.
-    f = structure_constants([_SX, _SY, _SZ])
-    eps = np.zeros((3, 3, 3))
-    for a, b, c in ((0, 1, 2), (1, 2, 0), (2, 0, 1)):
-        eps[a, b, c] = 1
-        eps[a, c, b] = -1
-    np.testing.assert_allclose(f, 1j * eps, atol=1e-10)
+def test_the_symmetries_of_a_spin_degenerate_model_do_not_commute():
+    assert not is_abelian(discover_one_body_symmetries(H_DIMER))
 
 
 def test_detect_abelian():
@@ -73,23 +45,20 @@ def test_detect_abelian():
     assert is_abelian(gens)
 
 
-def test_casimir_matches_handbuilt():
-    """Reconstructed S^2 = S_x^2+S_y^2+S_z^2 equals the hand-built S^2 (Phase 1.2)."""
-    from impurityModel.ed.observables import expect_casimir, make_spin_operators
+def test_s_squared_of_known_states():
+    """``S (S + 1)`` of the three triplet components, the singlet and a single electron.
 
-    s_plus, s_minus, s_z = make_spin_operators([(2, 0), (3, 1)])  # (dn, up) pairs
-
-    states = [
-        _state([([0, 1], 1.0)]),  # both up -> triplet S=1
-        _state([([2, 3], 1.0)]),  # both down -> triplet
-        _state([([0, 3], 1.0), ([1, 2], -1.0)]),  # singlet S=0
-        _state([([0, 3], 1.0), ([1, 2], 1.0)]),  # triplet S_z=0
-        _state([([0], 1.0)]),  # one electron -> doublet S=1/2
-    ]
-    for psi in states:
-        reconstructed = expect_reconstructed_casimir(psi, [_SX, _SY, _SZ])
-        handbuilt = expect_casimir(psi, s_plus, s_minus, s_z)
-        assert np.isclose(reconstructed, handbuilt, atol=1e-10)
+    ``S_-`` takes ``|0, 1>`` (both up) to ``|0, 3> - |1, 2>``, so the minus sign belongs to the triplet.
+    """
+    for terms, value in (
+        ([([0, 1], 1.0)], 2.0),
+        ([([0, 3], 1.0), ([1, 2], -1.0)], 2.0),
+        ([([2, 3], 1.0)], 2.0),
+        ([([0, 3], 1.0), ([1, 2], 1.0)], 0.0),
+        ([([0], 1.0)], 0.75),
+    ):
+        psi = _state(terms)
+        assert np.isclose(inner(psi, S2(psi, 0)), value, atol=1e-12)
 
 
 def _matrix(apply_fn, dets):
@@ -104,7 +73,7 @@ def _matrix(apply_fn, dets):
 
 
 def test_casimir_commutes_with_H():
-    """[S^2, H] = 0 for the reconstructed Casimir on a spin-symmetric interacting H."""
+    """[S^2, H] = 0 for a spin-symmetric interacting H."""
     # Hubbard dimer with on-site U (spin-symmetric).
     terms = {((a, "c"), (b, "a")): -T_HOP for a, b in ((0, 1), (1, 0), (2, 3), (3, 2))}
     for up, dn in ((0, 2), (1, 3)):
@@ -113,14 +82,12 @@ def test_casimir_commutes_with_H():
 
     dets = [_sd(list(o)) for ne in range(5) for o in combinations(range(4), ne)]
     h_mat = _matrix(lambda psi: applyOp(hOp, psi), dets)
-    c_mat = _matrix(lambda psi: apply_reconstructed_casimir(psi, [_SX, _SY, _SZ]), dets)
+    c_mat = _matrix(lambda psi: S2(psi, 0), dets)
     assert np.linalg.norm(h_mat @ c_mat - c_mat @ h_mat) < 1e-10
 
 
 def test_multiplet_labeling():
-    """A degenerate singlet+triplet manifold is labeled S=0 (x1) and S=1 (x3) by the
-    reconstructed Casimir, with degeneracy 2S+1."""
-    from impurityModel.ed.lie_algebra import reconstructed_casimir_operator
+    """A degenerate singlet+triplet manifold is labeled S=0 (x1) and S=1 (x3), with degeneracy 2S+1."""
     from impurityModel.ed.observables import casimir_to_quantum_number, manifold_observable_values
 
     # Two spatial orbitals (up:0/dn:2, up:1/dn:3), one electron each -> singlet + triplet.
@@ -134,8 +101,7 @@ def test_multiplet_labeling():
     )
     energies = np.zeros(4)  # degenerate manifold
 
-    casimir_op = reconstructed_casimir_operator([_SX, _SY, _SZ])
-    s2_vals = manifold_observable_values(manifold, energies, lambda blk: casimir_op.apply_block(blk, 0))
+    s2_vals = manifold_observable_values(manifold, energies, lambda blk: S2.apply_block(blk, 0))
     s_labels = sorted(round(casimir_to_quantum_number(v), 6) for v in s2_vals)
     assert s_labels == [0.0, 1.0, 1.0, 1.0]  # one singlet, one triplet (2S+1=3 states)
     assert sum(np.isclose(casimir_to_quantum_number(v), 1.0) for v in s2_vals) == 3
@@ -144,7 +110,6 @@ def test_multiplet_labeling():
 
 def test_manifold_matrices_reproduce_the_values_and_expose_the_blocks():
     """The k-th sorted eigenvalue of each block is the value written to slot k; the block is the Hermitian <m|S^2|n>."""
-    from impurityModel.ed.lie_algebra import reconstructed_casimir_operator
     from impurityModel.ed.observables import manifold_observable_matrices, manifold_observable_values
 
     manifold = ManyBodyState.from_states(
@@ -156,10 +121,9 @@ def test_manifold_matrices_reproduce_the_values_and_expose_the_blocks():
         ]
     )
     energies = np.zeros(4)
-    casimir_op = reconstructed_casimir_operator([_SX, _SY, _SZ])
 
     def apply_op(blk):
-        return casimir_op.apply_block(blk, 0)
+        return S2.apply_block(blk, 0)
 
     groups, blocks = manifold_observable_matrices(manifold, energies, apply_op)
     assert len(groups) == 1 and len(blocks) == 1

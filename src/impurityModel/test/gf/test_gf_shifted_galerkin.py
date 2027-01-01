@@ -10,7 +10,9 @@ import pytest
 
 from impurityModel.ed.gf_recurrence import lanczos_step
 from impurityModel.ed.gf_shift_recycling import ShiftedGalerkin, _shifted_tridiag_solutions
+from impurityModel.ed.node_memory import current_rss_bytes
 from impurityModel.ed.TSQR import DEFLATE_TOL_SEEDS
+from impurityModel.test.support.memory import leave_a_hole_in_the_heap, resident_peak
 
 N = 48
 ZS = [0.3 + 0.2j, -0.4 + 0.05j, 0.1 - 0.3j, -1.2 - 0.02j]  # both half planes (the removal side has Im z < 0)
@@ -135,7 +137,7 @@ def test_the_hook_in_the_recurrence_tracks_a_growing_support(cap, monkeypatch):
         return out
 
     monkeypatch.setattr(gf_recurrence, "block_lanczos_discovered", wrapped)
-    _a, _b, _r, info = run_chain(cap=cap, kernel=gf_recurrence.block_Green_discovered, matrix_mode="discovered")
+    _a, _b, _r, info = run_chain(cap=cap)
     g, matrix, q0 = made["last"], info["matrix"], made["q0"]
     sols = g.solutions()
     assert len(sols) == len(ZS) and sols[0].shape[1] == q0.shape[1]
@@ -275,6 +277,57 @@ def test_stepping_with_the_matvec_output_accumulates_H_X(deflating, drop):
     for z, rho in zip(zs, g.solutions()):
         want = h @ (v @ np.linalg.solve(z * np.eye(t.shape[0]) - t, e1))
         np.testing.assert_allclose(rho, want, atol=1e-10)
+
+
+def test_dropping_shifts_gives_their_memory_back():
+    """Also when the process has a hole in its heap where the accumulator would fit.
+
+    A copy of what stays in one of the two chunks would be an eighth of ``taken``. The rows on their way take up to
+    12 MB whatever the size, so the chunks are large enough for a tenth to be well above that."""
+    rows, n_z, w = 40_000, 40, 4
+    leave_a_hole_in_the_heap()
+    g = ShiftedGalerkin(np.arange(n_z) + 0.1j, rows)
+    g.step(np.ones((rows, w), dtype=complex), np.eye(w, dtype=complex))
+    wanted = [c[:, ::4].copy() for c in g._xc + g._pc]
+    held, taken = current_rss_bytes(), g.nbytes
+    _, more = resident_peak(lambda: g.keep(np.arange(n_z) % 4 == 0))
+    assert taken == 2 * 16 * rows * n_z * w
+    assert more < 0.1 * taken and held - current_rss_bytes() > 0.7 * taken
+    for kept, want in zip(g._xc + g._pc, wanted):
+        np.testing.assert_array_equal(kept, want)
+
+
+def test_shifts_are_dropped_in_the_accumulators_own_memory(monkeypatch):
+    """They go when the memory is used up, so a copy of what stays is out of the question. The rows in use keep their
+    numbers, the ones to come are zero, and what was freed is given back."""
+    from impurityModel.ed import gf_shift_recycling
+
+    monkeypatch.setattr(gf_shift_recycling, "_NARROW_ROWS", 3)
+    rng = np.random.default_rng(1)
+    zs, mask = np.linspace(-1, 1, 7) + 0.1j, np.array([True, False, True, False, True, False, True])
+    alpha, beta = np.diag([0.3, -0.4]).astype(complex), np.eye(2, dtype=complex)
+    blocks = [rng.standard_normal((n, 2)) + 0j for n in (10, 11, 11, 12, 14)]
+
+    def run(narrow_at, zs, rows=0):
+        g = ShiftedGalerkin(zs, rows, dtype=np.complex64)
+        for i, v in enumerate(blocks):
+            g.step(v, alpha, None if i == 0 else beta)
+            if i == narrow_at:
+                before = g.nbytes
+                assert len(g._xc) == 2 and g._capacity == g.n_rows + 1, "premise: rows that are not in use yet"
+                g.keep(mask)
+                assert g.nbytes == before * 4 // 7
+        return g
+
+    whole, narrowed, small = run(None, zs), run(2, zs), run(None, zs[mask])
+    for i, (x, y) in enumerate(zip(narrowed.solutions(), small.solutions())):
+        np.testing.assert_array_equal(x, y)
+        np.testing.assert_array_equal(x, whole.solutions()[2 * i])
+    # A rank without a row has nothing to move.
+    empty = ShiftedGalerkin(zs, 0)
+    empty.step(np.zeros((0, 2), dtype=complex), alpha)
+    empty.keep(mask)
+    assert empty.n_z == 4 and empty.nbytes == 0
 
 
 def test_keep_refuses_an_empty_or_misshapen_mask():

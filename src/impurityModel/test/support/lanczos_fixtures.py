@@ -10,10 +10,14 @@ import itertools
 
 import numpy as np
 
+from impurityModel.ed.BlockLanczosCore import DEFAULT_EIGEN_TOL
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant
+from impurityModel.ed.trlm import trlm
 
 
 class MockBasis:
+    window = None
+
     def __init__(self, size):
         self.size = size
         self.comm = None
@@ -104,11 +108,9 @@ def deflating_start_block(n=40, seed=7):
     blocks at the reduced width, ending with a live residual block.
 
     That is *deflation*, not closure of the block-Krylov space -- ``m_actual == m`` and the
-    trailing residual block is present -- and both restarted solvers used to conflate the
-    two. It is the smallest shape that separates them, so it is shared: TRLM must route it
-    to its (width-aware) restart loop rather than extracting directly, and IRLM, whose
-    uniform-width purge/restart genuinely cannot continue such a factorization, must report
-    only the pairs it actually converged instead of whatever the last factorization held.
+    trailing residual block is present -- and the two are easily conflated. It is the smallest
+    shape that separates them: TRLM must route it
+    to its (width-aware) restart loop rather than extracting directly.
 
     ``exact`` is the full sorted spectrum; the lowest ``k`` of it is the answer for any
     ``num_wanted = k``.
@@ -127,3 +129,34 @@ def deflating_start_block(n=40, seed=7):
     psi0[1, 1] = 1.0
     psi0[:, 2] = v
     return h, psi0, _np.sort(d)
+
+
+def thick_restart_block_lanczos(
+    psi0,
+    h_op,
+    basis,
+    num_wanted,
+    max_subspace_blocks,
+    tol=DEFAULT_EIGEN_TOL,
+    max_restarts=100,
+    verbose=False,
+    **options,
+):
+    """The lowest ``num_wanted`` eigenpairs from :func:`~impurityModel.ed.trlm.trlm`, on ``basis``'s communicator."""
+    res = trlm(
+        psi0,
+        h_op,
+        getattr(basis, "comm", None),
+        num_wanted=num_wanted,
+        max_subspace_blocks=max_subspace_blocks,
+        tol=tol,
+        max_restarts=max_restarts,
+        verbose=verbose,
+        **options,
+    )
+    return res.eigvals, res.eigvecs
+
+
+def build_qr(psi):
+    """The start block of a dense model: ``(q, r)`` with ``psi = q r`` and orthonormal columns in ``q``."""
+    return np.linalg.qr(psi)

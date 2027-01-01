@@ -3,7 +3,7 @@
 These exercise the (serial) statistics math directly: configuration bucketing,
 marginal occupation distributions, participation / entropy, natural-orbital
 occupations, top determinants, and the JSON round-trip. The MPI reduction path is a
-thin wrapper around the same partial results (see ``compute_gs_statistics``).
+thin wrapper around the same partial results.
 """
 
 import json
@@ -13,12 +13,18 @@ import numpy as np
 import pytest
 from mpi4py import MPI
 
+from impurityModel.ed.basis_generation import SpinOrbitals
 from impurityModel.ed.gs_statistics import (
     _det_participation,
     _marginal,
     _participation,
     _sorted_weight_rows,
-    compute_gs_statistics,
+    assemble_entanglement,
+    assemble_gs_statistics,
+    channel_indices_of,
+    compute_impurity_rdm,
+    entanglement_partials,
+    gs_statistics_partials,
     save_gs_statistics,
 )
 from impurityModel.ed.ManyBodyUtils import ManyBodyState, SlaterDeterminant
@@ -30,14 +36,28 @@ CONDUCTION = [4, 5]
 
 
 class _FakeBasis:
-    """Minimal stand-in for Basis exposing only what compute_gs_statistics needs."""
+    """Minimal stand-in for Basis exposing only what the statistics need."""
 
     num_spin_orbitals = N_ORBS
-    impurity_spin_orbital_indices = IMPURITY
-    valence_spin_orbital_indices = VALENCE
-    conduction_spin_orbital_indices = CONDUCTION
+    orbitals = SpinOrbitals({0: [IMPURITY]}, ({0: [VALENCE]}, {0: [CONDUCTION]}))
     is_distributed = False
-    comm = None
+    comm: MPI.Comm | None = None
+
+
+def _statistics(basis, psis, es, tau, thermal_rho, impurity_indices, top_k=10, **options):
+    """The statistics of the states ``psis`` as one member (rank 0; ``None`` on the others)."""
+    partials = gs_statistics_partials(basis, psis, es, tau, top_k)
+    if partials is None:
+        return None
+    channels = channel_indices_of(basis)
+    options["top_k"] = top_k
+    return assemble_gs_statistics([partials], [1.0], es, tau, thermal_rho, impurity_indices, channels, **options)
+
+
+def _entanglement(basis, psis, es, tau, **options):
+    """The entanglement data of the states ``psis`` as one member."""
+    blocks = compute_impurity_rdm(basis, psis, **options)
+    return assemble_entanglement([entanglement_partials(blocks, es, tau)], [1.0], None, es, tau)
 
 
 def _det(occupied):
@@ -63,7 +83,7 @@ def _stats():
     # es equal -> Boltzmann weights 0.5 / 0.5, giving exact, hand-checkable numbers.
     thermal_rho = np.zeros((N_ORBS, N_ORBS), dtype=complex)
     thermal_rho[np.ix_(IMPURITY, IMPURITY)] = np.array([[0.7, 0.1], [0.1, 0.3]], dtype=complex)
-    return compute_gs_statistics(
+    return _statistics(
         _FakeBasis(),
         _make_psis(),
         es=np.array([0.0, 0.0]),
@@ -139,7 +159,7 @@ def test_one_body_entropy_and_natural_vectors():
     # Trivial occupations (0/1) -> zero one-body entropy.
     thermal_rho = np.zeros((N_ORBS, N_ORBS), dtype=complex)
     thermal_rho[0, 0] = 1.0
-    stats0 = compute_gs_statistics(
+    stats0 = _statistics(
         _FakeBasis(), _make_psis(), es=np.array([0.0, 0.0]), tau=1.0, thermal_rho=thermal_rho, impurity_indices=IMPURITY
     )
     assert stats0["one_body_entropy"] == pytest.approx(0.0, abs=1e-9)
@@ -200,61 +220,53 @@ def test_json_round_trip(tmp_path):
 
 def test_entanglement_entropy_analytic():
     """Impurity-bath entanglement: product state -> 0, Bell states -> ln 2."""
-    from impurityModel.ed.gs_statistics import compute_entanglement_entropy
-
     tau = 1e-3
     # Product state: one impurity electron, one bath electron -> no entanglement.
     product = ManyBodyState({_det([0, 2]): 1.0})
-    ent = compute_entanglement_entropy(_FakeBasis(), [product], np.array([0.0]), tau)
+    ent = _entanglement(_FakeBasis(), [product], np.array([0.0]), tau)
     assert ent["per_state_entropy"][0] == pytest.approx(0.0, abs=1e-12)
     assert ent["per_state_norm"][0] == pytest.approx(1.0)
     assert ent["n_imp_sectors"] == [1]
 
     # Bell state within one impurity sector: S = ln 2.
     bell = ManyBodyState({_det([1, 2]): math.sqrt(0.5), _det([0, 3]): -math.sqrt(0.5)})
-    ent = compute_entanglement_entropy(_FakeBasis(), [bell], np.array([0.0]), tau)
+    ent = _entanglement(_FakeBasis(), [bell], np.array([0.0]), tau)
     assert ent["per_state_entropy"][0] == pytest.approx(math.log(2))
     assert ent["spectrum_top"][0][:2] == pytest.approx([0.5, 0.5])
 
     # Bell state across impurity sectors (valence fluctuation): S = ln 2, two sectors.
     mixed_valence = ManyBodyState({_det([0, 1]): math.sqrt(0.5), _det([0, 2]): math.sqrt(0.5)})
-    ent = compute_entanglement_entropy(_FakeBasis(), [mixed_valence], np.array([0.0]), tau)
+    ent = _entanglement(_FakeBasis(), [mixed_valence], np.array([0.0]), tau)
     assert ent["per_state_entropy"][0] == pytest.approx(math.log(2))
     assert ent["n_imp_sectors"] == [1, 2]
     assert ent["sector_weights"][0] == {1: pytest.approx(0.5), 2: pytest.approx(0.5)}
 
     # Superposition on the impurity over the SAME bath configuration stays pure: S = 0.
     coherent = ManyBodyState({_det([0, 2]): math.sqrt(0.5), _det([1, 2]): math.sqrt(0.5)})
-    ent = compute_entanglement_entropy(_FakeBasis(), [coherent], np.array([0.0]), tau)
+    ent = _entanglement(_FakeBasis(), [coherent], np.array([0.0]), tau)
     assert ent["per_state_entropy"][0] == pytest.approx(0.0, abs=1e-12)
 
 
 def test_entanglement_thermal_vs_mixture():
     """Two orthogonal product eigenstates: thermal entropy = pure mixture entropy."""
-    from impurityModel.ed.gs_statistics import compute_entanglement_entropy
-
     psis = [ManyBodyState({_det([0, 2]): 1.0}), ManyBodyState({_det([1, 3]): 1.0})]
     es = np.array([0.0, 0.5])
     tau = 1.0
-    ent = compute_entanglement_entropy(_FakeBasis(), psis, es, tau)
+    ent = _entanglement(_FakeBasis(), psis, es, tau)
     assert ent["per_state_entropy"] == pytest.approx([0.0, 0.0], abs=1e-12)
     assert ent["thermal_entropy"] == pytest.approx(ent["mixture_entropy"])
 
 
 def test_entanglement_sector_weights_match_config_marginal():
     """Tr rho_imp[N] reproduces the per-state impurity-occupation weights."""
-    from impurityModel.ed.gs_statistics import compute_entanglement_entropy
-
-    ent = compute_entanglement_entropy(_FakeBasis(), _make_psis(), np.array([0.0, 0.0]), 1.0)
+    ent = _entanglement(_FakeBasis(), _make_psis(), np.array([0.0, 0.0]), 1.0)
     # psi0: config (2,1,1) with weight 0.6 and (1,2,2) with weight 0.4.
     assert ent["sector_weights"][0] == {1: pytest.approx(0.4), 2: pytest.approx(0.6)}
     assert ent["sector_weights"][1] == {1: pytest.approx(1.0), 2: pytest.approx(0.0)}
 
 
 def test_entanglement_memory_guard():
-    from impurityModel.ed.gs_statistics import compute_entanglement_entropy
-
-    ent = compute_entanglement_entropy(_FakeBasis(), _make_psis(), np.array([0.0, 0.0]), 1.0, max_bytes=1)
+    ent = _entanglement(_FakeBasis(), _make_psis(), np.array([0.0, 0.0]), 1.0, max_bytes=1)
     assert ent is None
 
 
@@ -268,7 +280,6 @@ def test_entanglement_entropy_distributed_matches_serial():
     """
     from mpi4py import MPI
 
-    from impurityModel.ed.gs_statistics import compute_entanglement_entropy
     from impurityModel.ed.manybody_basis import Basis
 
     comm = MPI.COMM_WORLD
@@ -294,7 +305,7 @@ def test_entanglement_entropy_distributed_matches_serial():
     blocks = [ManyBodyState.from_states([psi]) for psi in (bell, mixed_valence)]
     psis = [blk.to_states()[0] for blk in basis.redistribute_psis(*blocks)]
 
-    ent = compute_entanglement_entropy(basis, psis, np.array([0.0, 1.0]), tau=0.5)
+    ent = _entanglement(basis, psis, np.array([0.0, 1.0]), tau=0.5)
     assert ent["per_state_entropy"] == pytest.approx([math.log(2), math.log(2)])
     assert ent["per_state_norm"] == pytest.approx([1.0, 1.0])
     assert ent["n_imp_sectors"] == [1, 2]
@@ -354,14 +365,14 @@ def _rdm_budgets():
 
 
 def test_rdm_guard_refuses_before_any_per_determinant_work(monkeypatch):
-    """A refusal must cost nothing. `_combination_rank` is called once per determinant in the
-    build; if the guard still reaches it, the guard is behind the work it exists to prevent."""
+    """A refusal must cost nothing. `_impurity_configurations` is the first step of the build; if the guard still
+    reaches it, the guard is behind the work it exists to prevent."""
     import impurityModel.ed.gs_statistics as gss
 
     def boom(*a, **k):
         raise AssertionError("per-determinant work ran before the memory guard refused")
 
-    monkeypatch.setattr(gss, "_combination_rank", boom)
+    monkeypatch.setattr(gss, "_impurity_configurations", boom)
     assert gss.compute_impurity_rdm(_FakeBasis(), _make_psis(), max_bytes=1) is None
 
 
@@ -391,9 +402,9 @@ def test_rdm_guard_refuses_without_communicating(monkeypatch):
     import impurityModel.ed.gs_statistics as gss
 
     def boom(*a, **k):
-        raise AssertionError("graph_alltoall ran before the memory guard refused")
+        raise AssertionError("exchange_rows ran before the memory guard refused")
 
-    monkeypatch.setattr(gss, "graph_alltoall", boom)
+    monkeypatch.setattr(gss, "exchange_rows", boom)
 
     class _DistBasis(_FakeBasis):
         is_distributed = True
@@ -410,9 +421,9 @@ _RDM_IMP = [0, 1, 2, 3]
 
 class _RdmBasis:
     num_spin_orbitals = _RDM_N_ORB
-    impurity_spin_orbital_indices = _RDM_IMP
+    orbitals = SpinOrbitals({0: [_RDM_IMP]}, ({0: []}, {0: []}))
     is_distributed = False
-    comm = None
+    comm: MPI.Comm | None = None
 
 
 def _rdm_det(occupied):
@@ -432,7 +443,9 @@ def _naive_impurity_rdm(psis, n_orb, imp_idx, width):
     from math import comb as _comb
 
     from impurityModel.ed import product_state_representation as _psr
-    from impurityModel.ed.gs_statistics import _combination_rank
+
+    def rank(positions):  # colex
+        return sum(_comb(p, i + 1) for i, p in enumerate(positions))
 
     imp_set = set(imp_idx)
     bath = [i for i in range(n_orb) if i not in imp_set]
@@ -444,7 +457,7 @@ def _naive_impurity_rdm(psis, n_orb, imp_idx, width):
         key = tuple(1 if bits[o] else 0 for o in bath)
         for n in range(width):
             if row[n] != 0:
-                groups.setdefault(key, []).append((n, len(positions), _combination_rank(positions), row[n]))
+                groups.setdefault(key, []).append((n, len(positions), rank(positions), row[n]))
                 observed.add(len(positions))
     blocks = [{n_e: np.zeros((_comb(len(imp_idx), n_e),) * 2, dtype=complex) for n_e in observed} for _ in range(width)]
     for entries in groups.values():
@@ -481,14 +494,15 @@ def _build_rdm_state(width, seed, zero_fraction=0.25):
     return ManyBodyState.from_keys_and_amps(block, amps)
 
 
+@pytest.mark.parametrize("at_once", [None, 1, 2])
 @pytest.mark.parametrize("width,zero_fraction", [(1, 0.25), (3, 0.25), (3, 0.0), (4, 0.0)])
-def test_rdm_matches_a_naive_bath_trace(width, zero_fraction):
+def test_rdm_matches_a_naive_bath_trace(width, zero_fraction, at_once):
     """Several bath groups, several impurity counts, and exact zeros in the amplitudes --
     none of which the 3-determinant fixtures above reach."""
     from impurityModel.ed.gs_statistics import compute_impurity_rdm
 
     psis = _build_rdm_state(width, seed=4, zero_fraction=zero_fraction)
-    got = compute_impurity_rdm(_RdmBasis(), psis, max_bytes=1 << 30)
+    got = compute_impurity_rdm(_RdmBasis(), psis, max_bytes=1 << 30, states_at_once=at_once)
     want = _naive_impurity_rdm(psis, _RDM_N_ORB, _RDM_IMP, width)
 
     assert got is not None
@@ -500,14 +514,80 @@ def test_rdm_matches_a_naive_bath_trace(width, zero_fraction):
     assert sum(np.trace(got[0][k]).real for k in got[0]) > 0, "oracle comparison ran on an all-zero RDM"
 
 
-def test_unique_rows_handles_zero_rows():
-    """A rank can own no determinants at all (only visible at three ranks or more), and
-    np.unique(axis=0) is not defined on a zero-row array."""
-    from impurityModel.ed.gs_statistics import _unique_rows
+def _spread(psis, comm):
+    """The part of the states ``psis`` that this rank gets when the determinants are dealt out, the last rank none."""
+    amps = np.array(np.asarray(psis))
+    amps[np.arange(len(amps)) % max(1, comm.size - 1) != comm.rank] = 0
+    mine = ManyBodyState.from_keys_and_amps(psis, amps)
+    mine.prune_rows(0.0)
+    return mine
 
-    uniq, inverse = _unique_rows(np.zeros((0, 3), dtype=np.uint8), np.zeros(0, dtype=np.int64))
-    assert uniq.shape == (0, 3)
-    assert inverse.shape == (0,)
+
+class _SpreadRdmBasis(_RdmBasis):
+    is_distributed = MPI.COMM_WORLD.size > 1
+    comm = MPI.COMM_WORLD
+
+
+@pytest.mark.mpi
+@pytest.mark.parametrize("at_once", [None, 1, 2])
+def test_the_impurity_rdm_does_not_depend_on_where_the_determinants_are(at_once):
+    psis = _build_rdm_state(3, seed=4)
+    got = compute_impurity_rdm(_SpreadRdmBasis(), _spread(psis, MPI.COMM_WORLD), states_at_once=at_once)
+    want = _naive_impurity_rdm(psis, _RDM_N_ORB, _RDM_IMP, 3)
+    for n in range(3):
+        assert set(got[n]) == set(want[n])
+        for n_e in got[n]:
+            np.testing.assert_allclose(got[n][n_e], want[n][n_e], atol=1e-12)
+
+
+def test_a_determinant_that_two_ranks_hold_is_an_error(monkeypatch):
+    """Its amplitude would be counted once, not added."""
+    import impurityModel.ed.gs_statistics as gss
+
+    psis, real = _build_rdm_state(1, seed=4), gss.key_words
+    monkeypatch.setattr(
+        gss, "key_words", lambda block, n_orb: np.repeat(real(block, n_orb)[::2], 2, axis=0)[: len(block)]
+    )
+    with pytest.raises(AssertionError, match="duplicate impurity configuration"):
+        gss.compute_impurity_rdm(_RdmBasis(), psis)
+
+
+@pytest.mark.mpi
+@pytest.mark.parametrize("rows_at_once", [7, 10_000])
+def test_statistics_match_a_count_of_every_determinant(rows_at_once, monkeypatch):
+    from impurityModel.ed import density_matrices
+
+    monkeypatch.setattr(density_matrices, "_ROWS_AT_ONCE", rows_at_once)
+    psis, comm = _build_rdm_state(3, seed=9), MPI.COMM_WORLD
+    valence, conduction = list(range(4, 18)), list(range(18, _RDM_N_ORB))
+    basis = _SpreadRdmBasis()
+    basis.orbitals = SpinOrbitals({0: [_RDM_IMP]}, ({0: [valence]}, {0: [conduction]}))
+    es, tau, top_k = np.array([0.0, 0.1, 0.3]), 0.2, 5
+    boltzmann = np.exp(-es / tau) / np.exp(-es / tau).sum()
+    states, thermal, dets = [{}, {}, {}], {}, []
+    for det, row in psis.items():
+        key = bytes(det.to_bytearray())
+        filled = [
+            [orb for orb in orbs if key[orb // 8] >> (7 - orb % 8) & 1] for orbs in (_RDM_IMP, valence, conduction)
+        ]
+        config, weight = tuple(map(len, filled)), np.abs(np.asarray(row)) ** 2
+        for n in range(3):
+            states[n][config] = states[n].get(config, 0.0) + weight[n]
+        thermal[config] = thermal.get(config, 0.0) + weight @ boltzmann
+        dets.append((weight @ boltzmann, (config, *filled)))
+    got = gs_statistics_partials(basis, _spread(psis, comm), es, tau, top_k)
+    assert (got is None) == (comm.rank != 0)
+    if got is None:
+        return
+    assert got["thermal_config"] == pytest.approx(thermal)
+    for n in range(3):
+        assert got["state_configs"][n] == pytest.approx(states[n])
+    top = sorted(got["top_candidates"], key=lambda item: -item[0])[:top_k]
+    expected = sorted(dets, key=lambda item: -item[0])[:top_k]
+    assert [info for _w, info in top] == [info for _w, info in expected]
+    assert [w for w, _info in top] == pytest.approx([w for w, _info in expected])
+    weights = np.array([w for w, _info in dets])
+    assert got["n_dets"] == len(dets) and got["sum_w2"] == pytest.approx((weights**2).sum())
 
 
 def test_numpy_bools_are_written_as_json_booleans(tmp_path):
@@ -531,18 +611,13 @@ def _member_split():
 
 
 def test_union_statistics_equal_the_scaled_member_partials():
-    from impurityModel.ed.gs_statistics import (
-        _boltzmann_weights,
-        assemble_gs_statistics,
-        channel_indices_of,
-        gs_statistics_partials,
-    )
+    from impurityModel.ed.gs_statistics import _boltzmann_weights
 
     a, ea, b, eb = _member_split()
     tau = 0.5
     es = np.concatenate([ea, eb])
     thermal_rho = np.zeros((N_ORBS, N_ORBS), dtype=complex)
-    union = compute_gs_statistics(_FakeBasis(), a + b, es, tau, thermal_rho, IMPURITY)
+    union = _statistics(_FakeBasis(), a + b, es, tau, thermal_rho, IMPURITY)
 
     w = _boltzmann_weights(es, tau)
     scales = [w[:1].sum(), w[1:].sum()]
@@ -576,30 +651,12 @@ def _numerically_equal(x, y, tol=1e-12):
     return x == y
 
 
-def test_a_lone_member_is_assembled_bit_identically():
-    from impurityModel.ed.gs_statistics import assemble_gs_statistics, channel_indices_of, gs_statistics_partials
-
-    a, _ea, b, _eb = _member_split()
-    psis, es, tau = a + b, np.array([-1.0, -0.7, -0.4]), 0.5
-    thermal_rho = np.zeros((N_ORBS, N_ORBS), dtype=complex)
-    one_shot = compute_gs_statistics(_FakeBasis(), psis, es, tau, thermal_rho, IMPURITY)
-    part = gs_statistics_partials(_FakeBasis(), psis, es, tau)
-    again = assemble_gs_statistics([part], [1.0], es, tau, thermal_rho, IMPURITY, channel_indices_of(_FakeBasis()))
-    assert json.dumps(one_shot, sort_keys=True, default=str) == json.dumps(again, sort_keys=True, default=str)
-
-
 def test_union_entanglement_equals_the_one_shot_entanglement():
-    from impurityModel.ed.gs_statistics import (
-        _boltzmann_weights,
-        assemble_entanglement,
-        compute_entanglement_entropy,
-        compute_impurity_rdm,
-        entanglement_partials,
-    )
+    from impurityModel.ed.gs_statistics import _boltzmann_weights
 
     a, ea, b, eb = _member_split()
     tau, es = 0.5, np.concatenate([ea, eb])
-    expected = compute_entanglement_entropy(_FakeBasis(), a + b, es, tau)
+    expected = _entanglement(_FakeBasis(), a + b, es, tau)
     parts = [entanglement_partials(compute_impurity_rdm(_FakeBasis(), m), e, tau) for m, e in ((a, ea), (b, eb))]
     w = _boltzmann_weights(es, tau)
     scales = [float(w[: len(ea)].sum()), float(w[len(ea) :].sum())]

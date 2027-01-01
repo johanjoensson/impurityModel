@@ -9,10 +9,11 @@ import numpy as np
 import pytest
 from mpi4py import MPI
 
-from impurityModel.ed import groundstate
+from impurityModel.ed import groundstate, sector_search
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator
 from impurityModel.ed.sector_ensemble import resolve_mixed_valence
 from impurityModel.test.support.comms import COMMS
+from impurityModel.test.support.ground_state import solve_ground_state
 
 IMPURITY = {0: [[0, 1]]}
 BATHS = ({0: [[2, 3]]}, {0: [[4, 5]]})
@@ -59,7 +60,12 @@ def test_the_low_level_entries_no_longer_take_the_switch():
 
     from impurityModel.ed.solver_basis import prepare_solver_basis
 
-    for fn in (groundstate.find_ground_state_sector, groundstate.solve_ground_state, prepare_solver_basis):
+    for fn in (
+        sector_search.find_ground_state_sector,
+        groundstate.solve_sector,
+        groundstate.SectorModel,
+        prepare_solver_basis,
+    ):
         assert "mixed_valence" not in inspect.signature(fn).parameters, fn.__name__
 
 
@@ -85,7 +91,7 @@ def test_every_rank_rejects_a_malformed_switch_at_the_susceptibility_entry(comm)
 @pytest.mark.mpi
 def test_the_convergence_report_carries_the_sector_diagnostics():
     """MV 3: how firmly the winner beat its neighbours reaches ``convergence_report``, which the JSON reads."""
-    gs = groundstate.solve_ground_state(
+    gs = solve_ground_state(
         _model(), IMPURITY, BATHS, {0: 1}, tau=0.1, slaterWeightMin=1e-12, truncation_threshold=np.inf, verbose=False
     )
     d = gs.solver.convergence_report["sector_diagnostics"]
@@ -105,13 +111,13 @@ def test_a_neighbour_inside_the_thermal_window_is_warned_about(capsys):
     """P9: the toy's N_imp = 0 winner has an N_imp = 1 neighbour 0.9 above; a tau of 1 puts it in the window."""
     kw = dict(slaterWeightMin=1e-12, truncation_threshold=np.inf, verbose=False)
     capsys.readouterr()
-    gs = groundstate.solve_ground_state(_model(), IMPURITY, BATHS, {0: 1}, tau=1.0, **kw)
+    gs = solve_ground_state(_model(), IMPURITY, BATHS, {0: 1}, tau=1.0, **kw)
     out = capsys.readouterr().out
     gaps = gs.solver.convergence_report["sector_diagnostics"]["neighbour_gaps_tau"]
-    assert gaps and min(gaps.values()) < groundstate.NEIGHBOUR_GAP_WARN
+    assert gaps and min(gaps.values()) < sector_search.NEIGHBOUR_GAP_WARN
     assert "lies within the thermal window" in out  # comm=None: each rank is its own solve
     capsys.readouterr()
-    groundstate.solve_ground_state(_model(), IMPURITY, BATHS, {0: 1}, tau=1e-3, **kw)
+    solve_ground_state(_model(), IMPURITY, BATHS, {0: 1}, tau=1e-3, **kw)
     assert "lies within the thermal window" not in capsys.readouterr().out
 
 
@@ -122,7 +128,7 @@ def test_the_warning_can_be_silenced_and_the_report_is_strict_json(capsys):
 
     kw = dict(slaterWeightMin=1e-12, truncation_threshold=np.inf, verbose=False)
     capsys.readouterr()
-    gs = groundstate.solve_ground_state(_model(), IMPURITY, BATHS, {0: 1}, tau=1.0, warn_neighbours=False, **kw)
+    gs = solve_ground_state(_model(), IMPURITY, BATHS, {0: 1}, tau=1.0, warn_neighbours=False, **kw)
     assert "lies within the thermal window" not in capsys.readouterr().out
     d = gs.solver.convergence_report["sector_diagnostics"]
     json.dumps(d, allow_nan=False)

@@ -1,7 +1,7 @@
 """Truncation-threshold reliability sweep (opt-in benchmark).
 
 Measures how capping the many-body basis (``truncation_threshold``) degrades the NiO
-d-shell self-energy, across reorthogonalization modes, and what it buys in memory —
+d-shell self-energy, and what it buys in memory —
 the empirical basis for the HPC sizing heuristics in
 ``doc/plans/truncation_reliability.md``.
 
@@ -12,20 +12,17 @@ its saved ``.npz``. Typical ladder::
 
     OUT=truncation-bench
     for T in inf 4000 2000 1000 500 250; do
-      for R in none partial full; do
-        TRUNCATION_BENCH_TRUNC=$T TRUNCATION_BENCH_REORT=$R \\
-        TRUNCATION_BENCH_OUTDIR=$OUT pytest -s -m benchmark \\
-            src/impurityModel/test/test_truncation_reliability.py
-      done
+        pytest -s -m benchmark --bench-opt TRUNCATION_BENCH_TRUNC=$T \\
+            --bench-opt TRUNCATION_BENCH_OUTDIR=$OUT \\
+            src/impurityModel/test/restrictions/test_truncation_reliability.py
     done
 
 and the same under ``mpiexec -n 2 ... --with-mpi`` / ``-n 3`` (results land in
 per-rank-count JSON rows). Render the accumulated table with::
 
-    python -m impurityModel.test.test_truncation_reliability $OUT
+    python -m impurityModel.test.restrictions.test_truncation_reliability $OUT
 
-Tunables (env): ``TRUNCATION_BENCH_TRUNC`` (required: ``inf`` or an int),
-``TRUNCATION_BENCH_REORT`` (``none``/``partial``/``full``; default ``none``),
+Settings (``--bench-opt``): ``TRUNCATION_BENCH_TRUNC`` (required: ``inf`` or an int),
 ``TRUNCATION_BENCH_NBATH`` (10; use 20 for caps that actually bind),
 ``TRUNCATION_BENCH_NW`` (500), ``TRUNCATION_BENCH_DENSE_CUTOFF`` (500 — the
 production Lanczos ground-state path), ``TRUNCATION_BENCH_OUTDIR`` (default
@@ -51,10 +48,10 @@ def _env(name, default):
 
 
 def _peak_rss_bytes():
-    """Process high-water-mark RSS (VmHWM) in bytes."""
-    from impurityModel.ed.memory_estimate import peak_rss_bytes
+    """The most the process has held so far, in bytes."""
+    from impurityModel.ed.node_memory import peak_rss_bytes
 
-    return peak_rss_bytes()
+    return peak_rss_bytes(0)
 
 
 def _reference_path(outdir, nbaths, ranks):
@@ -66,7 +63,7 @@ def _results_path(outdir):
 
 
 def test_truncation_reliability_config():
-    """Run one (threshold, reort) configuration and record metrics vs the reference."""
+    """Run one threshold and record metrics vs the reference."""
     # Deferred (like test_selfenergy_perf): default CI runs skip this module and must
     # not pay the heavy solver imports.
     from mpi4py import MPI
@@ -82,9 +79,8 @@ def test_truncation_reliability_config():
     rank = comm.rank
 
     trunc_env = _env("TRUNCATION_BENCH_TRUNC", None)
-    assert trunc_env is not None, "Set TRUNCATION_BENCH_TRUNC=inf (reference) or an integer cap."
+    assert trunc_env is not None, "Give --bench-opt TRUNCATION_BENCH_TRUNC=inf (reference) or an integer cap."
     threshold = np.inf if trunc_env.lower() in ("inf", "ref") else int(float(trunc_env))
-    reort = _env("TRUNCATION_BENCH_REORT", "none").lower()
     nbaths = int(_env("TRUNCATION_BENCH_NBATH", "10"))
     n_omega = int(_env("TRUNCATION_BENCH_NW", "500"))
     # 500 exercises the production Lanczos eigensolver for the ground state; the
@@ -100,7 +96,6 @@ def test_truncation_reliability_config():
         n_omega=n_omega,
         dense_cutoff=dense_cutoff,
         truncation_threshold=threshold,
-        reort=None if reort == "none" else reort,
         rank=rank,
     )
     t0 = time.perf_counter()
@@ -125,7 +120,6 @@ def test_truncation_reliability_config():
     ref_file = _reference_path(outdir, nbaths, ranks)
     row = {
         "threshold": None if is_reference else int(threshold),
-        "reort": reort,
         "nbaths": nbaths,
         "ranks": ranks,
         "e0": e0,
@@ -156,7 +150,7 @@ def test_truncation_reliability_config():
         f", GS cap {row['gs_cap_retained']} ({row['gs_cap_cycles']} cyc)" if row["gs_cap_hit"] else ", GS uncapped"
     )
     print(
-        f"[truncation-bench] T={trunc_env} reort={reort} ranks={ranks}: "
+        f"[truncation-bench] T={trunc_env} ranks={ranks}: "
         f"e0={e0:.6f} (err {row['e0_err']:.2e}), sigma max dev {row['sigma_max_dev']:.2e}, "
         f"causality {causality_violation:.1e}, peak RSS {peak_rss / 2**20:.0f} MiB, {wall:.1f} s{gs_note}",
         flush=True,
@@ -168,9 +162,9 @@ def render_table(outdir):
     rows = []
     with open(_results_path(outdir)) as f:
         rows = [json.loads(line) for line in f if line.strip()]
-    rows.sort(key=lambda r: (r["ranks"], r["reort"], -(r["threshold"] or 10**18)))
+    rows.sort(key=lambda r: (r["ranks"], -(r["threshold"] or 10**18)))
     header = (
-        f"{'ranks':>5} {'reort':>8} {'threshold':>10} {'e0_err':>10} {'sig_max':>10} "
+        f"{'ranks':>5} {'threshold':>10} {'e0_err':>10} {'sig_max':>10} "
         f"{'sig_l2':>10} {'causal':>9} {'RSS_MiB':>8} {'wall_s':>8} {'GS_cap':>10}"
     )
     lines = [header, "-" * len(header)]
@@ -178,7 +172,7 @@ def render_table(outdir):
         thr = "inf" if r["threshold"] is None else str(r["threshold"])
         gs_cap = f"{r.get('gs_cap_retained')}/{r.get('gs_cap_cycles')}c" if r.get("gs_cap_hit") else "-"
         lines.append(
-            f"{r['ranks']:>5} {r['reort']:>8} {thr:>10} {r.get('e0_err', float('nan')):>10.2e} "
+            f"{r['ranks']:>5} {thr:>10} {r.get('e0_err', float('nan')):>10.2e} "
             f"{r.get('sigma_max_dev', float('nan')):>10.2e} {r.get('sigma_l2_dev', float('nan')):>10.2e} "
             f"{r['causality_violation']:>9.1e} {r['peak_rss_bytes'] / 2**20:>8.0f} {r['wall_s']:>8.1f} {gs_cap:>10}"
         )

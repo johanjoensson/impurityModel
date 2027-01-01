@@ -1,4 +1,4 @@
-"""``measure_member`` + ``finalize_members`` against the one-shot ``report_ground_state`` over the merged members.
+"""``measure_member`` + ``finalize_members`` against ``report_ground_state``, which measures all states at once.
 
 One member must reproduce the one-shot report bit for bit; several must agree to rounding (the union's weights
 are rebuilt from the members', and the per-state tables follow the union's energy order).
@@ -13,13 +13,13 @@ from impurityModel.ed.gs_report import (
     ReportFiles,
     finalize_members,
     measure_member,
-    report_ground_state,
     sharpen_for_report,
 )
 from impurityModel.ed.gs_statistics import _NumpyEncoder
 from impurityModel.ed.ManyBodyUtils import ManyBodyState
 from impurityModel.test.basis.test_calc_gs_ensemble import _setup
 from impurityModel.test.support.comms import COMMS
+from impurityModel.test.support.ground_state import ground_state_problem, report_ground_state
 
 
 def _merged(captured, comm):
@@ -75,10 +75,11 @@ def _redistributed(basis, psis):
 @pytest.mark.parametrize("comm", COMMS)
 @pytest.mark.parametrize("index, n_members, tol", [(20, 1, 0.0), (3, 2, 1e-10)])
 def test_members_replayed_equal_the_one_shot_report(comm, index, n_members, tol, tmp_path):
-    from impurityModel.ed.gs_stage import _run_stage
+    from impurityModel.ed.gs_stage import solve_ground_state_stage
 
     h_op, setup, bs, rot, _, _ = _setup(index, comm, "on")
-    result = _run_stage(h_op, setup, bs, rot, 0, 1e-12, None, None, ReportFiles(json=str(tmp_path / "gs.json")))
+    problem = ground_state_problem(h_op, setup, bs, rot, 1e-12)
+    result = solve_ground_state_stage(problem, verbose=0, report_files=ReportFiles(json=str(tmp_path / "gs.json")))
     # Each member's thermal states as the stage keeps them (redistributed, sharpened), in the order it solved them.
     captured = [
         (m.total, m.basis, np.array(m.es), _redistributed(m.basis, m.states).to_states())
@@ -103,9 +104,8 @@ def test_members_replayed_equal_the_one_shot_report(comm, index, n_members, tol,
         )
     for m in members:  # a measurement is small replicated per-state data: no state, no block, anywhere in it
         assert not _holds_states(m.tape)
-    none, es_new, _b, rho_new, info_new = finalize_members(h_op, members, tau, bs, rot, **common)
+    es_new, rho_new, info_new = finalize_members(h_op, members, tau, bs, rot, **common)
 
-    assert none is None
     assert _numerically_equal(es_new, es_ref, tol) and _numerically_equal(rho_new, rho_ref, tol)
     assert _numerically_equal(info_new["rhos"], info_ref["rhos"], tol)
     for key in ("correlation_diagnostics", "screening_diagnostics", "energy_decomposition", "chi_spin_zz"):

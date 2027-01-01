@@ -10,9 +10,11 @@ import numpy as np
 from mpi4py import MPI
 
 from impurityModel.ed.basis_transcription import build_dense_matrix
-from impurityModel.ed.greens_function import _CappedBasisProxy, get_Greens_function
+from impurityModel.ed.greens_function import SupportPolicy, get_Greens_function
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant, block_inner_cy
+from impurityModel.ed.options import Meshes
+from impurityModel.ed.thermal_states import ThermalStates
 
 DELTA = 0.15
 OMEGA = np.linspace(-8.0, 8.0, 21)
@@ -97,10 +99,10 @@ def _dense_G_on(dets, z_values, comm=None, seeds=None):
 
 def _capped_solve_with(solver, cap, z, comm=None):
     """The cap-oracle harness, parametrized over the linear solver (BiCGSTAB / GMRES):
-    solve ``(z - H) X = seeds`` through a fresh ``_CappedBasisProxy`` and return the
+    solve ``(z - H) X = seeds`` through a fresh ``SupportPolicy`` and return the
     seed-projected ``G`` plus the proxy (whose retained keys define ``P``)."""
     basis = _seed_basis(comm=comm)
-    proxy = _CappedBasisProxy(basis, cap)
+    proxy = SupportPolicy(basis, cap)
     # redistribute_psis SUMS per-rank contributions, so only rank 0 provides amplitudes.
     # Each seed goes through its own explicit width-1 block rather than a bare
     # ManyBodyState() placeholder on the non-owning ranks: once the flat and block
@@ -147,7 +149,7 @@ def _hyb_hop():
     )
 
 
-def _run_driver(reort, comm=None, extra=None):
+def _run_driver(reort, comm=None, extra=None, gf_pt2_tol=None):
     state_bytes = [b"\xa0", b"\x50"]  # {0, 2} and {1, 3}
     basis = Basis(
         impurity_orbitals={0: [[0, 1]]},
@@ -166,23 +168,7 @@ def _run_driver(reort, comm=None, extra=None):
             [ManyBodyState.from_states([p]) for p in psis] if owns_psis else [ManyBodyState(width=1) for _ in psis]
         )
         psis = [blk.to_states()[0] for blk in basis.redistribute_psis(*psi_blocks)]
-    gs_mat, gs_real, report = get_Greens_function(
-        matsubara_mesh=1j * np.pi * 0.5 * (2 * np.arange(12) + 1),
-        omega_mesh=np.linspace(-2.0, 2.0, 25),
-        psis=psis,
-        es=[-0.2, 0.3],
-        tau=1.0,
-        basis=basis,
-        hOp=_hyb_hop(),
-        delta=0.1,
-        blocks=[[0, 1]],
-        verbose=False,
-        verbose_extra=False,
-        reort=reort,
-        dN=1,
-        occ_cutoff=1e-6,
-        slaterWeightMin=0.0,
-        sparse=True,
-        **(extra or {}),
-    )
+    states = ThermalStates(_hyb_hop(), psis, [-0.2, 0.3], 1.0, basis, occ_cutoff=1e-6, gf_pt2_tol=gf_pt2_tol)
+    meshes = Meshes(1j * np.pi * 0.5 * (2 * np.arange(12) + 1), np.linspace(-2.0, 2.0, 25), 0.1)
+    gs_mat, gs_real, report = get_Greens_function(states, meshes, [[0, 1]], reort=reort, dN=1, **(extra or {}))
     return gs_mat, gs_real, report

@@ -6,7 +6,7 @@ pulling in any many-body machinery.
 
 import math
 import re
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import Any, Optional, Union
 
 import numpy as np
@@ -62,46 +62,11 @@ class BasisOptions:
         scalar/total that the solver distributes by energetic filling. For a multi-shell model
         (``ImpurityModel.shell_ls``) the keys are shell indices ``a`` and the values the nominal
         occupation of shell ``a``.
-    mixed_valence : None, bool, int, str or dict
-        The charge-sector ensemble switch: ``"auto"``, ``"on"``/``True`` or ``"off"``/``False`` (``None`` takes
-        the driver's default). A legacy int / ``{group: int}`` is read as off (0) or on. See
-        :func:`~impurityModel.ed.sector_ensemble.resolve_mixed_valence`.
-    dN : int or None
-        Allowed impurity occupation window (+-dN) for the Green's-function excited bases.
-    truncation_threshold : int, float or None
-        Global cap on the number of determinants per basis. ``None`` derives the cap from
-        available per-rank memory; ``numpy.inf`` disables capping.
-    chain_restrict : bool
-        Whether to apply chain occupation restrictions.
-    occ_cutoff : float
-        Occupation cutoff.
-    slater_weight_min : float
-        Minimum Slater-determinant weight retained.
     tau : float
         Fundamental temperature ``k_B * T`` (eV).
-    cost_budget : float or None
-        ``alpha`` of the hopping-cost budget: a weighted restriction whose per-bath-orbital cost is
-        ``round(8 * (d(o) - d_min))`` on the coupling distance ``d`` (``-log`` of the best-path product of
-        hoppings), bounded by ``round(COST_KAPPA * alpha * -log(slater_weight_min))`` and widened for the
-        Green's-function bases to contain the whole ground-state basis. ``None`` (default) disables it.
-    e_pt2_tol : float or None
-        Residual Epstein-Nesbet PT2 energy the ground-state CIPSI expansion is converged to (the
-        *summed* PT2 contribution of every determinant left out, which is what the energy error
-        follows; see ``doc/plans/cipsi_pt2_convergence.md``). ``None`` uses
-        :data:`groundstate.GS_E_PT2_TOL` (``1e-5``). The double-counting search's charge-sector
-        solves inherit it unless the double-counting line sets their own.
-    de2_min : float or None
-        Optional per-determinant Epstein-Nesbet PT2 floor for the same expansion. It *loosens* a
-        solve -- it bounds each refused determinant, not their sum -- and an expansion it stops
-        short of ``e_pt2_tol`` warns with the residual it left. ``None`` uses
-        :data:`groundstate.GS_DE2_MIN` (0, no floor). Inherited by the double-counting search
-        like ``e_pt2_tol``.
-    interaction_merges_blocks : bool
-        ``True`` (default): an interaction that couples one-body blocks merges them into one
-        Green's-function block. ``False``: the one-body blocks are authoritative and such
-        couplings are neglected (reported). Set it when the one-body part was deliberately
-        truncated to block-diagonal form. Only the RSPt interface sets it; the standalone scripts
-        (spectra, selfenergy, susceptibility) and input files keep the default.
+
+    The other fields are options, described where they are declared (:data:`OPTION_SPECS`):
+
     """
 
     nominal_occ: Any
@@ -126,101 +91,27 @@ class BasisOptions:
             raise ValueError(f"cost_budget must be positive (or None to disable it), got {self.cost_budget}")
 
 
-#: The Green's-function support options a run uses when the options leave them unset (always):
-#: importance-pruned growth at this tolerance and this many swap-refinement rounds (a unit the cap does not bind is
-#: not refined). ``0`` switches either off. An unset option is an absent archive attribute and reads back as
-#: unset, so a replay uses these defaults.
-DEFAULT_GF_PRUNE_TOL = 1e-3
+#: What a run uses when these options are left unset. An unset option is an absent archive attribute and reads back as
+#: unset, so a replay uses these defaults. The refinement is of units that the cap binds.
 DEFAULT_GF_REFINE_ROUNDS = 3
-#: The second-order growth rule's tolerance when the options leave both growth rules unset: the default growth rule
-#: (2026-11-25). Measured on SMO removal units 4/5/7: max dG 7e-5..1.2e-4, causal self-energy, dSigma 7.6x below the
-#: amplitude rule at 1e-3. The amplitude rule (``DEFAULT_GF_PRUNE_TOL``) is its fallback where the rule cannot run (no
-#: real-frequency window, no memory even for a halved mesh) and what an explicit ``gf_prune_tol`` asks for.
+#: Measured on SMO removal units 4/5/7: max dG 7e-5..1.2e-4, causal self-energy.
 DEFAULT_GF_PT2_TOL = 1e-3
 
 
 @dataclass(frozen=True)
 class SolverOptions:
-    """Green's-function kernel and eigensolver knobs.
+    """Settings of the Green's functions and the eigensolver.
 
-    Attributes
-    ----------
-    dense_cutoff : int
-        Use a dense eigensolver below this matrix size.
-    sparse_green : bool
-        Whether the Green's function uses the sparse block-Lanczos path.
-    gf_tol : float or None
-        Convergence tolerance of the block-Lanczos Green's function (relative change of ``G``
-        between checks) on every evaluation axis. ``None`` (default):
-        ``max(slaterWeightMin**2, 1e-6)``.
-    gf_real_tol : float or None
-        The same tolerance on the real-frequency axis only; ``None`` (default):
-        the ``gf_tol`` value. A looser real-axis tolerance shortens the recurrence without
-        touching the Matsubara accuracy. In RSPt the real-axis self-energy still feeds the next
-        bath fit, so loosen it moderately (e.g. ``1e-5``) rather than drop it. Before 2026-12 the
-        block recurrence had a real-axis floor near ``1e-6`` of ``max|G|`` that a looser value
-        worked around; local reorthogonalization removed it, so the default is now reachable.
-    gf_min_weight : float or None
-        Drop thermal states whose normalised Boltzmann weight is below this from the Green's
-        function, the self-energy and its moments (whole degenerate manifolds only; the ground
-        manifold is always kept, and the remaining weights are renormalised). ``None`` (default)
-        keeps every state of the eigensolver's energy window ``-tau*ln(1e-4)``, each of which costs
-        a full set of Green's-function work units whatever its weight. The ground-state report and
-        the returned ``thermal_rho`` / ``rhos`` keep the whole ensemble: they describe the thermal
-        state itself, not the subset the Green's function was built from.
-    gf_prune_tol : float or None
-        Importance-pruned growth of the sparse block-Lanczos Green's function: a step admits a new determinant only
-        if its largest amplitude on the normalised step block exceeds this (the ``mass`` prune rule reads it as a
-        fraction of the step's frontier weight instead), so a capped unit reaches a greater H-depth where the
-        amplitude is. A deferred determinant is not banned: it re-enters when a stronger path reaches it. ``None``
-        (default): :data:`DEFAULT_GF_PRUNE_TOL` (1e-3); ``0``: off (the unit then
-        grows until it closes or hits the determinant cap).
-    gf_pt2_tol : float or None
-        Second-order importance rule for the pruned growth, **replacing** the amplitude rule: a frontier determinant is
-        scored by its coherent second-order weight, maximised over the unit's real-frequency window, and the growth
-        admits the highest scores until the score mass left out is at most this fraction (one collective tail cut).
-        A budget on the relative error of the unit's ``G``. In ``(0, 1)``, or ``0`` for off (the amplitude rule).
-        ``None`` (default): :data:`DEFAULT_GF_PT2_TOL` (1e-3), unless ``gf_prune_tol`` or ``gf_first_shell_tol`` is
-        set, which asks for the amplitude rule. Cannot be combined with ``gf_prune_tol`` (either value) or
-        ``gf_first_shell_tol``: the first shell is kept whole. A unit with no real-frequency window, or without the
-        memory for even a halved scoring mesh, grows by the amplitude rule at :data:`DEFAULT_GF_PRUNE_TOL` and says
-        so on its summary line. See ``doc/plans/pt2_growth_rule.md``.
-    gf_first_shell_tol : float or None
-        With ``gf_prune_tol``: the same cut for the seeds' first H-shell, which is kept whole by default (the
-        moments of G through ``H^2``, hence the self-energy tail, stay exact). ``>= 0``; ``None``:
-        0 by default. Needs ``gf_prune_tol``.
-    gf_refine_rounds : int or None
-        Swap refinement of a unit the determinant cap froze: up to this many rounds of scoring the retained and the
-        discovered determinants on the discovered matrix and swapping the least important retained for the most
-        important discovered ones at a fixed cap, then one recurrence on the final support. ``None`` (default):
-        :data:`DEFAULT_GF_REFINE_ROUNDS` (3); ``0``: off.
-        A unit the cap does not bind, one the memory guard froze, and a complex Hamiltonian are left alone. Needs
-        the discovered matrix (more memory than the retained one) and costs minutes per capped unit.
-    gf_refine_tol : float or None
-        Stop refining when the estimated remaining first-order gain (the summed Epstein-Nesbet scores of the swap
-        set) is below this fraction of the largest ``|G|`` on the scoring shifts. ``None``: 1e-3. Needs
-        ``gf_refine_rounds``.
-    gf_refine_swap : float or None
-        The largest fraction of the cap one round swaps, in (0, 0.5]. ``None``: 0.1. Needs ``gf_refine_rounds``.
-    sigma_causality_tol : float or None
-        Relative tolerance of the self-energy causality check (per diagonal orbital, ``Im Sigma_ii <= 0``).
-        A violation below it is printed as a warning and tolerated; above it the run fails. ``None``: 1e-3;
-        ``0`` always fails on a violation.
-    sigma_method : {"dyson"}
-        Self-energy estimator (:mod:`impurityModel.ed.sigma_estimators`): which operator family
-        the Green's-function engine resolves and how the self-energy is read off it. Only the
-        Dyson estimator exists today; the field is the extension point, not yet a user knob.
+    The fields are options, described where they are declared (:data:`OPTION_SPECS`):
+
     """
 
     dense_cutoff: int = config.DEFAULT_DENSE_CUTOFF
-    sparse_green: bool = True
     sigma_method: str = "dyson"
     gf_tol: Optional[float] = None
     gf_real_tol: Optional[float] = None
     gf_min_weight: Optional[float] = None
     sigma_causality_tol: Optional[float] = None
-    gf_prune_tol: Optional[float] = None
-    gf_first_shell_tol: Optional[float] = None
     gf_pt2_tol: Optional[float] = None
     gf_refine_rounds: Optional[int] = None
     gf_refine_tol: Optional[float] = None
@@ -241,12 +132,8 @@ class SolverOptions:
             )
         if self.sigma_causality_tol is not None and not self.sigma_causality_tol >= 0.0:
             raise ValueError(f"sigma_causality_tol must be >= 0 (got {self.sigma_causality_tol!r})")
-        for name in ("gf_prune_tol", "gf_first_shell_tol"):
-            value = getattr(self, name)
-            if value is None or (value == 0.0 and name == "gf_prune_tol"):
-                continue  # 0 is the explicit off
-            if not (math.isfinite(value) and value >= 0.0):
-                raise ValueError(f"{name} must be non-negative and finite (got {value!r}); omit it for the default")
+        if self.sigma_method not in config.SIGMA_METHODS:
+            raise ValueError(f"sigma_method must be one of {config.SIGMA_METHODS} (got {self.sigma_method!r})")
         if self.gf_refine_rounds is not None and (
             isinstance(self.gf_refine_rounds, bool)
             or not isinstance(self.gf_refine_rounds, int)
@@ -261,44 +148,15 @@ class SolverOptions:
             raise ValueError(f"gf_refine_tol must be in (0, 1) (got {self.gf_refine_tol!r})")
         if self.gf_refine_swap is not None and not (0.0 < self.gf_refine_swap <= 0.5):
             raise ValueError(f"gf_refine_swap must be in (0, 0.5] (got {self.gf_refine_swap!r})")
-        if self.gf_pt2_tol is not None and self.gf_pt2_tol != 0.0:
-            if not (math.isfinite(self.gf_pt2_tol) and 0.0 < self.gf_pt2_tol < 1.0):
-                raise ValueError(
-                    f"gf_pt2_tol must lie in (0, 1), or be 0 for the amplitude rule (got {self.gf_pt2_tol!r})"
-                )
-            if self.gf_prune_tol is not None:
-                raise ValueError(
-                    "gf_pt2_tol replaces the amplitude rule gf_prune_tol; set one of them "
-                    f"(got gf_pt2_tol={self.gf_pt2_tol!r}, gf_prune_tol={self.gf_prune_tol!r})"
-                )
-            if self.gf_first_shell_tol is not None:
-                raise ValueError("gf_first_shell_tol does not apply to gf_pt2_tol: the first shell is kept whole")
-        if self.gf_first_shell_tol is not None and self.gf_prune_tol == 0.0:
-            raise ValueError("gf_first_shell_tol relaxes the first shell of pruned growth; pruning is switched off")
+        if self.gf_pt2_tol is not None and not 0.0 <= self.gf_pt2_tol < 1.0:
+            raise ValueError(f"gf_pt2_tol must lie in (0, 1), or be 0 for off (got {self.gf_pt2_tol!r})")
 
     @property
     def resolved_gf_pt2_tol(self):
-        """The second-order rule's tolerance a run uses, or ``None`` for the amplitude rule: ``gf_pt2_tol`` when set
-        (``0``: off), else :data:`DEFAULT_GF_PT2_TOL` unless an amplitude-rule option (``gf_prune_tol``,
-        ``gf_first_shell_tol``) is set."""
-        if self.gf_pt2_tol is not None:
-            return None if self.gf_pt2_tol == 0.0 else self.gf_pt2_tol
-        if self.gf_prune_tol is not None or self.gf_first_shell_tol is not None:
-            return None
-        return DEFAULT_GF_PT2_TOL
-
-    @property
-    def resolved_gf_prune_tol(self):
-        """The pruned-growth tolerance a run uses; ``None`` leaves pruning off.
-
-        An unset ``gf_prune_tol`` is :data:`DEFAULT_GF_PRUNE_TOL`, except under the second-order rule
-        (:attr:`resolved_gf_pt2_tol`), which replaces the amplitude rule (``0.0``: the amplitude rule is off).
-        """
-        if self.resolved_gf_pt2_tol is not None:
-            return 0.0
-        if self.gf_prune_tol is not None:
-            return self.gf_prune_tol
-        return DEFAULT_GF_PRUNE_TOL
+        """The second-order rule's tolerance a run uses, :data:`DEFAULT_GF_PT2_TOL` when unset; ``None``: off (0)."""
+        if self.gf_pt2_tol is None:
+            return DEFAULT_GF_PT2_TOL
+        return self.gf_pt2_tol or None
 
     @property
     def resolved_gf_refine_rounds(self):
@@ -527,11 +385,15 @@ class OptionSpec:
         What the header shows for ``None``; ``None`` shows the raw value.
     choices : tuple of str
         The words an ``"enum"`` takes; ``auto_none`` is read as ``None``.
-    cli : str or None
-        The ``impurityModel selfenergy`` command-line flag (``None``: not a flag).  A ``"bool"``
-        field is a store-false switch (``--no-chain-restrict``); the others take a value.
     help : str
-        The flag's help text.
+        What the option does, for the user: the input-file reference, the starter file and the docstrings of the
+        option classes show it.
+    energy : bool
+        The value is an energy: an input file gives it in its own unit.
+    minimum : int
+        The smallest value an input file may give.
+    in_input : bool
+        ``False`` for what only the RSPt interface sets.
     """
 
     name: str
@@ -546,8 +408,10 @@ class OptionSpec:
     choices: tuple = ()
     auto_none: Optional[str] = None
     positive: bool = False
-    cli: Optional[str] = None
     help: str = ""
+    energy: bool = False
+    minimum: int = 0
+    in_input: bool = True
 
     @property
     def attr_name(self):
@@ -562,26 +426,27 @@ def _spec(name, group, kind, label, **kw):
     return OptionSpec(name, group, kind, label, **kw)
 
 
+#: Every option once: solver line, input file, archive record, header and documentation follow from these rows.
 #: In header print order: the Green's-function kernel first, then the basis construction.
 OPTION_SPECS = (
-    _spec("interaction_merges_blocks", "basis", "bool", "Interaction merges GF blocks"),
-    _spec("dense_cutoff", "solver", "int", "Dense matrix size cutoff", token="dense_cutoff"),
-    _spec("sparse_green", "solver", "bool", "Sparse Green's function", flags={"dense_green": False}),
     _spec(
-        "gf_prune_tol",
-        "solver",
-        "float",
-        "GF pruned growth threshold",
-        token="gf_prune_tol",
-        unset="default (1e-3)",
+        "interaction_merges_blocks",
+        "basis",
+        "bool",
+        "Interaction merges GF blocks",
+        in_input=False,
+        help="on: an interaction that couples one-body blocks merges them into one Green's-function block. off: the "
+        "one-body blocks are kept and such couplings are neglected (and reported), for a one-body part that was "
+        "deliberately cut to block-diagonal form. Only the RSPt interface sets it.",
     ),
     _spec(
-        "gf_first_shell_tol",
+        "dense_cutoff",
         "solver",
-        "float",
-        "GF first-shell threshold",
-        token="gf_first_shell_tol",
-        unset="whole shell",
+        "int",
+        "Dense matrix size cutoff",
+        token="dense_cutoff",
+        minimum=1,
+        help="Use a dense eigensolver below this matrix size.",
     ),
     _spec(
         "gf_pt2_tol",
@@ -589,7 +454,12 @@ OPTION_SPECS = (
         "float",
         "GF second-order growth tolerance",
         token="gf_pt2_tol",
-        unset="1e-3 (amplitude rule with gf_prune_tol / gf_first_shell_tol; 0 = off)",
+        unset="default (1e-3)",
+        help="Growth rule of the Green's functions' bases: a determinant that H reaches is scored by its coherent "
+        "second-order weight over the frequencies, and the growth admits the highest scores until the score mass "
+        "left out is at most this fraction (a budget on the relative error of the unit's G). What H reaches from "
+        "the seeds in one step is always kept. In (0, 1). Absent is 1e-3; 0 switches the rule off (the basis then "
+        "grows until it is complete or at the determinant cap). See doc/plans/pt2_growth_rule.md.",
     ),
     _spec(
         "gf_refine_rounds",
@@ -598,6 +468,11 @@ OPTION_SPECS = (
         "GF swap refinement rounds",
         token="gf_refine_rounds",
         unset="default (3)",
+        help="Swap refinement of a Green's-function unit the determinant cap froze: up to this many rounds of scoring "
+        "the retained and the discovered determinants and swapping the least important retained for the most "
+        "important discovered ones at the same cap, then one recurrence on the final support. Absent is 3; 0 is "
+        "off. Needs the discovered matrix (more memory than the retained one) and costs minutes per capped unit; a "
+        "unit that the cap does not bind, or that the memory limit stopped, is left alone.",
     ),
     _spec(
         "gf_refine_tol",
@@ -606,6 +481,8 @@ OPTION_SPECS = (
         "GF refinement stop (x max|G|)",
         token="gf_refine_tol",
         unset="default",
+        help="Stop refining when the estimated remaining first-order gain is below this fraction of the largest |G| on "
+        "the scoring shifts. Absent is 1e-3. In (0, 1). Needs gf_refine_rounds.",
     ),
     _spec(
         "gf_refine_swap",
@@ -614,11 +491,68 @@ OPTION_SPECS = (
         "GF refinement swap fraction",
         token="gf_refine_swap",
         unset="default",
+        help="The largest fraction of the cap one refinement round swaps. Absent is 0.1. In (0, 0.5]. Needs "
+        "gf_refine_rounds.",
     ),
-    _spec("cost_budget", "basis", "float", "Hopping-cost budget", token="cost_budget", unset="off"),
-    _spec("gf_tol", "solver", "float", "GF convergence tolerance", token="gf_tol", unset="default"),
-    _spec("gf_real_tol", "solver", "float", "GF real-axis tolerance", token="gf_real_tol", unset="default"),
-    _spec("gf_min_weight", "solver", "float", "GF minimal thermal weight", token="gf_min_weight", unset="off"),
+    _spec(
+        "cost_budget",
+        "basis",
+        "float",
+        "Hopping-cost budget",
+        token="cost_budget",
+        unset="off",
+        help="Hopping-cost budget alpha: bath excitations cost round(8 * (d - d_min)) on the coupling distance d of "
+        "the orbital from the impurity (-log of the best product of hoppings; nearest site free), bounded by "
+        "round(COST_KAPPA * alpha * -log(slater_weight_min)) (COST_KAPPA = 8) and widened for the Green's-function "
+        "bases to contain the ground-state basis. Absent disables it. Positive. See "
+        "doc/plans/gf_relevant_support.md.",
+    ),
+    _spec(
+        "gf_tol",
+        "solver",
+        "float",
+        "GF convergence tolerance",
+        token="gf_tol",
+        unset="default",
+        help="Convergence tolerance of the block-Lanczos Green's function (relative change of G) on every evaluation "
+        "axis. In (0, 1). Absent takes max(slater_weight_min^2, 1e-6).",
+    ),
+    _spec(
+        "gf_real_tol",
+        "solver",
+        "float",
+        "GF real-axis tolerance",
+        token="gf_real_tol",
+        unset="default",
+        help="The same tolerance on the real-frequency axis only. Absent takes the gf_tol value. When only the "
+        "Matsubara self-energy drives the DMFT loop, a looser real-axis tolerance shortens every Green's-function "
+        "unit without changing the Matsubara accuracy. In RSPt the real-axis self-energy still feeds the next bath "
+        "fit, so loosen it moderately (e.g. 1e-5).",
+    ),
+    _spec(
+        "gf_min_weight",
+        "solver",
+        "float",
+        "GF minimal thermal weight",
+        token="gf_min_weight",
+        unset="off",
+        help="Drop thermal states whose normalised Boltzmann weight is below this from the Green's function and "
+        "self-energy (whole degenerate manifolds; the ground manifold is always kept; the rest is renormalised). "
+        "The ground-state report keeps them all. In (0, 1). Absent keeps every state of the eigensolver's energy "
+        "window, each of which costs a full set of Green's-function units.",
+    ),
+    _spec(
+        "sigma_method",
+        "solver",
+        "enum",
+        "Self-energy estimator",
+        token="sigma_method",
+        choices=config.SIGMA_METHODS,
+        help="How the self-energy is computed. dyson: G0^-1 - G^-1; blocks of orbitals where that is not causal (see "
+        "sigma_causality_tol) are computed again with the improved estimator. improved: the symmetric improved "
+        "estimator for all blocks. Its self-energy is causal whatever determinants are left out, and less "
+        "sensitive to errors, for a few times the work.",
+    ),
     _spec(
         "sigma_causality_tol",
         "solver",
@@ -626,9 +560,29 @@ OPTION_SPECS = (
         "Self-energy causality tolerance",
         token="sigma_causality_tol",
         unset="default (1e-3)",
+        help="How large a positive imaginary part of the self-energy may be, relative to the largest imaginary part of "
+        "the orbitals it occurs in. It is judged by the eigenvalues of the anti-Hermitian part, so a violation "
+        "between orbitals counts too. A smaller one is reported as a warning and kept. With a larger one the block "
+        "is computed again with the improved estimator. Absent: 1e-3.",
     ),
-    _spec("occ_cutoff", "basis", "float", "Occupation cutoff", token="occ_cutoff"),
-    _spec("dN", "basis", "int", "dN", token="dn"),
+    _spec(
+        "occ_cutoff",
+        "basis",
+        "float",
+        "Occupation cutoff",
+        token="occ_cutoff",
+        help="Occupation cutoff deciding filled/partial/empty bath classification, i.e. the variational space -- not "
+        "cosmetic.",
+    ),
+    _spec(
+        "dN",
+        "basis",
+        "int",
+        "dN",
+        token="dn",
+        help="Impurity occupation window (+-dN) for the excited bases. Note that absent means different things per "
+        "driver: the spectroscopy path substitutes 2, the Green's-function path has NO window at all.",
+    ),
     _spec(
         "mixed_valence",
         "basis",
@@ -637,8 +591,19 @@ OPTION_SPECS = (
         flags={"no_mv": False},
         attr="mv",
         unset="auto (default)",
+        help="Grand-canonical multi-sector (charge-sector ensemble) switch: true/'on' or false/'off' ('auto' is "
+        "accepted and means on). Unset means on for every driver. A refused ensemble never raises: it is cut at "
+        "the failing member, or falls back to the winning sector, with a warning. A legacy integer is read as off "
+        "(0) or on (non-zero); it no longer widens the seed.",
     ),
-    _spec("chain_restrict", "basis", "bool", "Chain occ. restrictions", flags={"no_chain_restrict": False}),
+    _spec(
+        "chain_restrict",
+        "basis",
+        "bool",
+        "Chain occ. restrictions",
+        flags={"no_chain_restrict": False},
+        help="Apply chain occupation restrictions.",
+    ),
     _spec(
         "slater_weight_min",
         "basis",
@@ -647,6 +612,7 @@ OPTION_SPECS = (
         token="slater_min",
         aliases=("slater_weight_min",),
         attr="slater_min",
+        help="Minimum determinant weight retained.",
     ),
     _spec(
         "e_pt2_tol",
@@ -657,8 +623,26 @@ OPTION_SPECS = (
         aliases=("e_pt2_tol",),
         unset="default",
         positive=True,
+        energy=True,
+        help="Residual Epstein-Nesbet PT2 energy the CIPSI expansion is converged to: the SUMMED PT2 contribution of "
+        "every determinant left out, which is what the energy error follows (it predicted the true error to 2% "
+        "against exact diagonalization). THE accuracy control. Here: the production ground state, and the default "
+        "for the double-counting search. Absent is the solver's default, 1e-5 eV. Must be positive.",
     ),
-    _spec("de2_min", "basis", "float", "GS per-determinant PT2 floor", token="de2_min", unset="default"),
+    _spec(
+        "de2_min",
+        "basis",
+        "float",
+        "GS per-determinant PT2 floor",
+        token="de2_min",
+        unset="default",
+        energy=True,
+        help="Optional per-determinant PT2 floor: candidates below it are refused whatever the residual. It bounds "
+        "each refused determinant, not their sum, so it LOOSENS a solve rather than converging one -- at 1e-8 alone it "
+        "left SrMnO3 5.0e-5 above its converged energy. An expansion it stops short of e_pt2_tol warns with the "
+        "residual it left. Here: the production ground state, and the default for the double-counting search. "
+        "Absent is no floor.",
+    ),
     _spec(
         "truncation_threshold",
         "basis",
@@ -666,76 +650,13 @@ OPTION_SPECS = (
         "Determinant cap (truncation_threshold)",
         token="truncation_threshold",
         unset="auto",
+        minimum=1,
+        help="Cap on determinants per basis. 'auto' sizes one for the ground state from the memory that is free, and "
+        "sets none for the Green's functions: they grow until they have converged or the memory is used up. "
+        "'unlimited' (alias 'inf'; 'none' is accepted for older inputs) sets no cap at all; the memory limit stays "
+        "active. A positive integer (e.g. 2000 or 2e6) is final: never lowered, only warned about.",
     ),
 )
-
-#: ``impurityModel selfenergy`` flags: ``{field: (flag, help)}``.  Kept beside the rows so that a new
-#: option is one place; ``scripts/selfenergy.py`` builds its arguments and overrides from them.
-_CLI = {
-    "dN": ("--dN", "Impurity occupation window (+-dN) for the excited bases."),
-    "cost_budget": (
-        "--cost_budget",
-        "Hopping-cost budget alpha: bath excitations cost round(8*(d-d_min)) on the coupling distance, "
-        "bounded by round(COST_KAPPA*alpha*-log(slater_weight_min)), COST_KAPPA = 8. "
-        "default: off (see doc/plans/gf_relevant_support.md).",
-    ),
-    "chain_restrict": ("--no-chain-restrict", "Disable chain occupation restrictions."),
-    "dense_cutoff": ("--dense-cutoff", "Use a dense eigensolver below this size."),
-    "sparse_green": ("--no-sparse-green", "Disable the sparse block-Lanczos path."),
-    "gf_prune_tol": (
-        "--gf-prune-tol",
-        "Importance-pruned growth of the block-Lanczos Green's function: a step admits a new determinant only if "
-        "its largest amplitude on the normalised step block exceeds this. Deferred determinants are not banned. "
-        "(default: 1e-3; 0 is off; an archive that did not set it replays with the default).",
-    ),
-    "gf_first_shell_tol": (
-        "--gf-first-shell-tol",
-        "With pruning on: prune the seeds' first H-shell by this cut too (0 keeps it whole, the default; "
-        "the self-energy tail stays exact only then).",
-    ),
-    "gf_pt2_tol": (
-        "--gf-pt2-tol",
-        "Second-order growth rule replacing the amplitude rule: admit the determinants with the highest coherent "
-        "second-order weight until the weight left out is at most this fraction (a budget on the relative error "
-        "of G). In (0, 1), or 0 for the amplitude rule; not with --gf-prune-tol or --gf-first-shell-tol "
-        "(default: 1e-3, or the amplitude rule when either of those is given).",
-    ),
-    "gf_refine_rounds": (
-        "--gf-refine-rounds",
-        "Swap refinement of a unit the determinant cap froze: up to this many rounds of swapping the least "
-        "important retained determinants for the most important discovered ones at the same cap (default: 3; 0 "
-        "is off; an archive that did not set it replays with the default). Needs the discovered matrix; costs "
-        "minutes per capped unit.",
-    ),
-    "gf_refine_tol": (
-        "--gf-refine-tol",
-        "With --gf-refine-rounds: stop when the estimated remaining gain is below this fraction of |G| (1e-3).",
-    ),
-    "gf_refine_swap": (
-        "--gf-refine-swap",
-        "With --gf-refine-rounds: the largest fraction of the cap one round swaps, in (0, 0.5] (0.1).",
-    ),
-    "gf_tol": (
-        "--gf-tol",
-        "Block-Lanczos Green's-function convergence tolerance (relative change of G) on every axis "
-        "(default: max(slater_weight_min^2, 1e-6), or the archive's).",
-    ),
-    "gf_real_tol": ("--gf-real-tol", "The same tolerance on the real-frequency axis only (default: --gf-tol's value)."),
-    "gf_min_weight": (
-        "--gf-min-weight",
-        "Drop thermal states (whole degenerate manifolds, never the ground one) whose normalised "
-        "Boltzmann weight is below this from the Green's function and self-energy (default: keep all).",
-    ),
-    "sigma_causality_tol": (
-        "--sigma-causality-tol",
-        "Relative tolerance of the self-energy causality check; smaller violations only warn (default: 1e-3).",
-    ),
-}
-OPTION_SPECS = tuple(
-    replace(spec, cli=_CLI[spec.name][0], help=_CLI[spec.name][1]) if spec.name in _CLI else spec
-    for spec in OPTION_SPECS
-)
-assert set(_CLI) <= {spec.name for spec in OPTION_SPECS}
 
 #: Fields that were never options: ``nominal_occ`` and ``tau`` are the caller's, the rest of
 #: ``BasisOptions`` is reached through :data:`OPTION_SPECS`.
@@ -746,6 +667,18 @@ for _s in OPTION_SPECS:
     for _w, _v in _s.flags.items():
         _SPEC_BY_WORD[_w] = (_s, _v)
 del _s, _w
+
+
+def _describe_fields(cls, group):
+    """Append the registry's description of its fields to an option class's docstring."""
+    for spec in OPTION_SPECS:
+        if spec.group == group:
+            cls.__doc__ += f"\n    - ``{spec.name}``: {spec.help}"
+    cls.__doc__ += "\n"
+
+
+_describe_fields(BasisOptions, "basis")
+_describe_fields(SolverOptions, "solver")
 
 
 def _read_number(word, text):
@@ -783,7 +716,7 @@ def _read_value(spec, word, text):
             return None
         return lowered  # the dataclass refuses a word it does not know, with the reason
     if kind == "cap":
-        from impurityModel.ed.memory_estimate import parse_truncation_threshold
+        from impurityModel.ed.cap_policy import parse_truncation_threshold
 
         return parse_truncation_threshold(text)
     raise ValueError(f"'{word}' cannot take a value")
@@ -867,7 +800,7 @@ def _show(spec, value):
         return "on" if value else "off"
     if spec.kind == "cap":
         return "unlimited" if not value < float("inf") else f"{int(value):,} (final)"
-    if spec.name in ("gf_prune_tol", "gf_refine_rounds") and value == 0:
+    if spec.name in ("gf_pt2_tol", "gf_refine_rounds") and value == 0:
         return "off"
     return value
 

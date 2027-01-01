@@ -113,16 +113,8 @@ def matvec_cut_after_sum(bint redistributes, double cutoff):
     return redistributes
 
 
-cdef object _apply_through(object H, object V, double cutoff, object keep):
-    """``H.apply_block`` with ``keep`` passed only when there is one, so an operator stand-in with the
-    two-argument signature (the benchmarks' counting wrappers) still works on every unfiltered path."""
-    if keep is None:
-        return H.apply_block(V, cutoff)
-    return H.apply_block(V, cutoff, keep)
-
-
 # Opt-in matvec stage timer (``IMPMOD_MATVEC_PROF=1``, via ``config``): per-process seconds and call counts per stage of
-# ``apply_and_redistribute``, printed by ``matvec_prof_report``. Measurement aid only -- no collective inside.
+# ``apply_and_redistribute``, printed to stderr every 30 s. Measurement aid only -- no collective inside.
 cdef dict _MATVEC_PROF = {}
 
 
@@ -158,25 +150,21 @@ cdef void _matvec_prof_dump(Py_ssize_t rows_in, Py_ssize_t rows_out) except *:
     print("PROF ----", file=sys.stderr, flush=True)
 
 
-def matvec_prof_report(reset=True):
-    """Return (and by default clear) ``{stage: (seconds, calls)}`` of the opt-in matvec timer."""
-    out = {k: (v[0], v[1]) for k, v in _MATVEC_PROF.items()}
-    if reset:
-        _MATVEC_PROF.clear()
-    return out
-
-
 def apply_and_redistribute(
-    object H, object V, object basis, double cutoff, bint redistribute, int n_chunks=1, object prof=None,
+    object H, object V, object basis, double cutoff, bint redistribute, object window, int n_chunks=1,
+    object prof=None,
 ):
     """``H V`` for a shared-support block, routed onto ``basis``'s owners when ``redistribute``.
+
+    ``window`` (an ``OccupationWindow`` or ``None``) says which determinants may come out: ``basis.window`` for a
+    recurrence in that basis.
 
     The one recurrence matvec: the block-Lanczos step, and the BiCGSTAB/GMRES matvec
     go through here. The ``cutoff`` row prune is made on each row's summed amplitude, so the result does
     not depend on how ``V``'s rows are spread over the ranks or chunks. Collective when ``redistribute`` is set.
 
     ``basis`` is either a plain basis (the null policy: redistribute, then cut) or a support policy
-    (``gf_primitives._CappedBasisProxy``, recognised by ``decide``), which owns every decision on which rows
+    (``gf_primitives.SupportPolicy``, recognised by ``decide``), which owns every decision on which rows
     may carry amplitude: it is armed with ``begin_step``, each chunk goes through ``transport``, and the cut
     and the admission both happen in ``decide``, once, on the summed output
     (``doc/gf_support_pipeline.md``). A capping policy must admit on the cut rows, not on the sub-cutoff ones
@@ -210,7 +198,7 @@ def apply_and_redistribute(
         if policy.frozen:
             keep_filter = policy.apply_filter
     if not redistribute or n_chunks <= 1:
-        W = _apply_through(H, V, apply_cutoff, keep_filter)
+        W = H.apply_block(V, apply_cutoff, keep_filter, window)
         if prof is not None:
             prof("matvec_apply", t0)
         t1 = _time.perf_counter()
@@ -235,7 +223,7 @@ def apply_and_redistribute(
             # full-size duplicate of V per chunk, which is why chunking once measured slower with a HIGHER peak).
             part = V.row_slice(lo, hi)
             t2 = _time.perf_counter()
-            raw = _apply_through(H, part, apply_cutoff, keep_filter)
+            raw = H.apply_block(part, apply_cutoff, keep_filter, window)
             del part
             if timed:
                 _matvec_prof_add("chunk_apply", t2)
@@ -286,12 +274,13 @@ cpdef object block_apply(object H, object V, object basis=None, bint mpi=False, 
         # there); apply_block is the block-native counterpart, near-flat cost in
         # width vs. apply_multi's linear scaling.
         return apply_and_redistribute(
-            H, V, basis, slaterWeightMin, mpi and basis is not None and getattr(basis, "comm", None) is not None
+            H, V, basis, slaterWeightMin, mpi and basis is not None and getattr(basis, "comm", None) is not None,
+            None if basis is None else basis.window,
         )
     else:
         redistribute = mpi and basis is not None and basis.comm is not None
         after = matvec_cut_after_sum(redistribute, slaterWeightMin)
-        wp = H.apply_multi(V, cutoff=0.0 if after else slaterWeightMin)
+        wp = H.apply_multi(V, 0.0 if after else slaterWeightMin, None if basis is None else basis.window)
         if redistribute:
             wp = basis.redistribute_psis(*wp)
         if after:
@@ -354,32 +343,22 @@ cpdef object block_combine(object Q, object Y, double slaterWeightMin=0.0):
         return block_combine_array(Q, Y)
     elif isinstance(Q, SparseKrylovDense):
         # Columnar Krylov store: one zgemm over the dense buffer + scatter directly into
-        # ONE block over the union of nonzero rows (combine_block) — every current caller
-        # of this branch (selective_orthogonalize) immediately feeds the result into
-        # block_inner/block_add_scaled, which need a ManyBodyState, not a
-        # list[ManyBodyState] (see combine() vs combine_block() on SparseKrylovDense).
+        # ONE block over the union of nonzero rows (see combine() vs combine_block() on
+        # SparseKrylovDense).
         return Q.combine_block(Y, slaterWeightMin=slaterWeightMin)
     elif isinstance(Q, ManyBodyState):
-        # Already a shared-support block: combine_columns is the block-native "self @ Y"
-        # (bit-for-bit the same j-ascending accumulation as add_scaled_multi, see
-        # test_combine_columns_matches_dense_reference).
+        # Already a shared-support block: combine_columns is the block-native "self @ Y".
         out = Q.combine_columns(Y)
         if slaterWeightMin > 0:
-            # slaterWeightMin reaches this path from live TRLM callers (unlike
-            # combine_block's caller, which always passes 0.0), so the pruning semantics
-            # must be per-column, not per-row. prune_rows is row-granularity (a row
-            # survives if ANY column is above cutoff) -- not the same thing, see
-            # combine_block's docstring -- so we take the round trip through each output
-            # state's own per-column prune instead.
+            # Per column, not per row: prune_rows keeps a row if ANY column is above the
+            # cutoff -- not the same thing, see combine_block's docstring -- so take the
+            # round trip through each output state's own prune.
             pruned = out.to_states()
             for st in pruned:
                 st.prune(slaterWeightMin)
             out = ManyBodyState.from_states(pruned)
         return out
     else:
-        # Defensive only: TRLM's psi0 seed is converted to a ManyBodyState at the
-        # entry point before ever reaching this dispatcher, and the store_krylov=False
-        # Q_basis shape (list[ManyBodyState]) never reaches block_combine either.
         raise TypeError(f"block_combine: unsupported Q type {type(Q)!r}")
 
 cpdef tuple block_orthogonalize(object wp, object Q, object overlaps=None, bint mpi=False, object comm=None):
@@ -389,8 +368,7 @@ cpdef tuple block_orthogonalize(object wp, object Q, object overlaps=None, bint 
         return block_orthogonalize_array(wp, Q, overlaps, comm if mpi else None)
     elif isinstance(wp, ManyBodyState):
         # Both operands must be blocks (the caller's responsibility, same as every other
-        # block-native pairing in this module, e.g. selective_orthogonalize's ritz_blk/
-        # q_next): block_inner/block_add_scaled dispatch on their first argument only, so
+        # block-native pairing in this module): block_inner/block_add_scaled dispatch on their first argument only, so
         # a stray list Q here would silently reach inner_multi/add_scaled_multi with a
         # ManyBodyState instead of raising.
         if overlaps is None:
@@ -398,19 +376,18 @@ cpdef tuple block_orthogonalize(object wp, object Q, object overlaps=None, bint 
         wp = block_add_scaled(wp, Q, -overlaps)
         return wp, overlaps
     else:
-        # Defensive only: see the matching branch in block_combine -- TRLM's psi0
-        # is converted to a block at the entry point before reaching this dispatcher.
+        # Defensive only: every caller passes an array or a ManyBodyState.
         raise TypeError(f"block_orthogonalize: unsupported wp type {type(wp)!r}")
 
 
 class BlockBreakdown(ValueError):
     """The rank code came back non-positive: ``block_normalize`` could not orthonormalize.
 
-    A distinct type because the callers that *recover* from a breakdown (``irlm``'s three
-    lock/restart sites, ``cipsi_solver._normalize_start_block``'s cold-start fallback) all sit
-    around a **collective** call, and their recovery is only MPI-safe because this particular
-    failure is rank-symmetric: it is decided by ``block_tsqr``'s ``k``, which TSQR replicates
-    bitwise. A bare ``except ValueError`` there was wider than that argument. ``block_normalize``
+    A distinct type because the callers that *recover* from a breakdown (a warm start in
+    ``eigensolvers`` falls back to a cold one) sit around a **collective** call, and
+    their recovery is only MPI-safe because this particular failure is rank-symmetric: it is
+    decided by ``block_tsqr``'s ``k``, which TSQR decides on rank 0 for all. A bare ``except ValueError``
+    is wider than that argument. ``block_normalize``
     also raises before ever reaching the collective -- ``ManyBodyState.from_states`` rejects a
     width-0 block, and *that* is a rank-local condition (a rank whose local support is empty
     builds the polymorphic zero while its peers do not). Caught, it would send one rank into the
@@ -428,9 +405,7 @@ cpdef tuple block_normalize(object wp, bint mpi=False, object comm=None, double 
     The columns here are already O(1) (a starting block, a restart block), so the
     breakdown reference is 1 rather than an operator norm; a block that collapses
     raises instead of returning a rank, because its callers have no shrinking-block
-    path to fall back on. Absorbs the former block_normalize_array (dense arrays) and
-    block_normalize_sparse (ManyBodyState / list[ManyBodyState], via block_tsqr's own
-    representation dispatch) into one function -- they were the same 5-line body twice.
+    path to fall back on.
     """
     if is_array(wp):
         q_next, beta_j, active_k, sv = tsqr(wp, comm if mpi else None, 1.0)
@@ -446,10 +421,8 @@ cdef str _block_normalize_failure(object wp, int active_k, object sv):
 
     ``tsqr`` distinguishes them deliberately -- ``k == 0`` is a numerically zero block (a
     genuine invariant subspace / closed Krylov space), ``k == -1`` is a **non-finite** factor,
-    i.e. a corrupted recurrence upstream -- and this raise used to flatten both into one
-    "Block collapsed to zero rank", which sent a production SrMnO3 double-counting crash
-    (:mod:`impurityModel.ed.dc_criteria`'s cap ladder, a 262-column warm-started CIPSI start
-    block) down the wrong diagnosis for want of one integer.
+    i.e. a corrupted recurrence upstream. The message must keep them apart: one text for both
+    sent a production SrMnO3 crash down the wrong diagnosis.
 
     ``active_k`` and ``sv`` are replicated (``block_tsqr`` returns the same ``k``/``sv`` on
     every rank), so every rank raises together: this builds a *message*, it never decides
@@ -581,6 +554,35 @@ def check_divergence(double beta_norm, double alpha_norm, bint first_step,
     return diverged, t_norm_max, h_norm_est
 
 
+#: A residual block with a singular value below this fraction of the operator's scale is projected a second time.
+REPROJECT_BELOW = 1e-3
+
+
+def project_small_columns(object q, object beta, object sv, object store, object locked, bint mpi, object comm,
+                          double h_scale):
+    """Project a factored residual block ``q @ beta`` once more when one of its columns was very small.
+
+    The residual is orthogonal to the stored basis to rounding *of the operator's scale*. Normalizing divides by the
+    singular values ``sv``, so a column of size 1e-9 comes out orthogonal to 1e-7 only, and everything built on it stays
+    so. Projecting the normalized block removes that. Full reorthogonalization only: ``store`` must hold the whole basis.
+
+    Returns ``(q, beta, k)``, where ``k`` is the width that is left (0: the block lay in the stored space, ``q`` and
+    ``beta`` are ``None``). Collective on ``comm`` when it acts. Each rank decides that from ``sv`` and ``h_scale``,
+    which must therefore be the same to the last bit on all of them.
+    """
+    cdef int k = block_cols(q)
+    if float(sv[k - 1]) >= REPROJECT_BELOW * h_scale:
+        return q, beta, k
+    q = apply_full_reort(q, store, mpi, comm)
+    if locked is not None and block_cols(locked) > 0:
+        for _ in range(2):
+            q = block_add_scaled(q, locked, -block_inner(locked, q, mpi, comm))
+    q, again, k, _ = block_tsqr(q, mpi, comm, 1.0)
+    if k <= 0:
+        return None, None, 0
+    return q, again @ beta, k
+
+
 def factor_residual(object wp, bint mpi, object comm, double h_scale, double deflate_tol=-1.0):
     """TSQR-factor the residual block (phase 5), shared by both kernels -- ``block_tsqr``
     under a name that matches the algorithmic step. The three-way active_k
@@ -594,9 +596,7 @@ def factor_residual(object wp, bint mpi, object comm, double h_scale, double def
 def pack_lanczos_result(alphas_out, betas_out, Q_basis, block_widths, termination,
                         bint return_widths, bint return_status):
     """The return_widths/return_status opt-in arity ladder, shared by both kernels'
-    return-tuple assembly. Each caller finishes its own basis representation first (MBS
-    substitutes the store_krylov=False two-block tail; the array kernel trims its growth
-    buffer) before calling this."""
+    return-tuple assembly."""
     if return_widths:
         if return_status:
             return alphas_out, betas_out, Q_basis, block_widths, termination

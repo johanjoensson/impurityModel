@@ -1,22 +1,13 @@
 r"""Convergence and consistency diagnostics for the interacting Green's function.
 
-The exact-diagonalization self-energy pipeline (``selfenergy.calc_selfenergy`` ->
-``greens_function.get_Greens_function``) can silently produce a wrong result in two ways
-that no longer go unnoticed thanks to this module:
-
-* **Truncated thermal ground-state ensemble.** The eigensolver is asked for a fixed number
-  of low-lying states (``num_wanted``) and keeps those within
-  :math:`\Delta E_{\mathrm{cut}} = -\tau\ln(\epsilon_{\mathrm{B}})` (:func:`average.energy_cut`,
-  :data:`average.BOLTZMANN_DESIGN_WEIGHT`).  A dense / near-degenerate low-energy spectrum can
-  hold *more* thermal states than were computed, so the highest retained state still carries a
-  non-negligible Boltzmann weight and the thermal average is biased.
-* **Under-resolved block Lanczos.** The continued fraction can stop before the spectral
-  function is converged, or the real-frequency mesh can fail to cover the spectral support.
+A Green's function can be wrong without looking wrong: the continued fraction can stop before the
+spectral function is converged, the determinant cap or the memory can cut the basis short, and the
+real-frequency mesh can miss part of the spectrum. The checks here make that visible. (Whether the thermal
+ensemble is complete is not among them: the ground-state solve certifies that itself.)
 
 Each check returns a :class:`Diagnostic` (``OK`` / ``WARN`` / ``FAIL`` plus a measured value,
 threshold, human-readable message, and a concrete suggestion).  A :class:`DiagnosticReport`
-collects them per Green's-function block and renders one compact table, and exposes the
-aggregate ``needs_more_states`` / ``needs_more_iterations`` flags.
+collects them per Green's-function block and renders one compact table.
 
 Severity policy: checks are advisory (``WARN``) by default; ``FAIL`` is reserved for results
 that are outright unphysical (a violated exact sum rule, a non-causal Green's function).
@@ -37,6 +28,7 @@ from typing import Optional
 
 import numpy as np
 
+from impurityModel.ed.causality import find_violation
 from impurityModel.ed.truncation_flags import is_cap_bound
 
 
@@ -62,8 +54,6 @@ class Diagnostic:
         threshold: The value beyond which the check is no longer ``OK``.
         message: One-line human-readable summary of the outcome.
         suggestion: Concrete, actionable hint shown when ``severity`` is not ``OK``.
-        needs_more_states: Hint to the auto-retry that the thermal ensemble is too small.
-        needs_more_iterations: Hint to the auto-retry that the Lanczos run was too short.
     """
 
     name: str
@@ -72,8 +62,6 @@ class Diagnostic:
     threshold: float
     message: str
     suggestion: str = ""
-    needs_more_states: bool = False
-    needs_more_iterations: bool = False
 
 
 class DiagnosticReport:
@@ -83,6 +71,8 @@ class DiagnosticReport:
         self._by_block: dict[str, list[Diagnostic]] = {}
         #: Per-work-unit records (:class:`UnitRecord`), set by the Green's-function driver on the root rank.
         self.units: list[UnitRecord] = []
+        #: Per block the total weight of its Green's function (:func:`total_weight`), set there too.
+        self.weights: list[np.ndarray] = []
 
     def add(self, block_label: str, diagnostic: Diagnostic) -> None:
         """Record ``diagnostic`` under ``block_label`` (creating the group if needed)."""
@@ -102,16 +92,6 @@ class DiagnosticReport:
     def worst_severity(self) -> Severity:
         """The highest :class:`Severity` over all recorded diagnostics."""
         return max((d.severity for d in self.diagnostics), default=Severity.OK)
-
-    @property
-    def needs_more_states(self) -> bool:
-        """True if any non-OK diagnostic asks for a larger thermal ensemble."""
-        return any(d.needs_more_states and d.severity != Severity.OK for d in self.diagnostics)
-
-    @property
-    def needs_more_iterations(self) -> bool:
-        """True if any non-OK diagnostic asks for more Lanczos iterations."""
-        return any(d.needs_more_iterations and d.severity != Severity.OK for d in self.diagnostics)
 
     def render(self, only_problems: bool = False) -> str:
         """Return a compact aligned table of the recorded diagnostics.
@@ -170,12 +150,23 @@ def _thermal_seed_weight(r_list, es, e0, tau) -> float:
     return float(sum(np.exp(-(e - e0) / tau) * _seed_weight(r_s) for e, r_s in zip(es, r_list)))
 
 
+def total_weight(r_add, r_rem, es, e0, tau):
+    r"""The matrix :math:`\langle\{X_a, X_b^\dagger\}\rangle` of a family ``X``: what :math:`z G(z)` tends to.
+
+    ``r_add`` and ``r_rem`` hold, for every thermal state, the QR factors of the seeds :math:`X_a^\dagger|s\rangle` and
+    :math:`X_a|s\rangle`.
+    """
+    boltzmann = np.exp(-(np.real(np.asarray(es)) - np.real(e0)) / tau)
+    parts = [np.conj(add).T @ add + (np.conj(rem).T @ rem).T for add, rem in zip(r_add, r_rem)]
+    return np.tensordot(boltzmann / boltzmann.sum(), np.asarray(parts), axes=1)
+
+
 # --------------------------------------------------------------------------- #
 # Checks                                                                       #
 # --------------------------------------------------------------------------- #
 
 
-def check_spectral_sum_rule(r_IPS_list, r_PS_list, es, e0, tau, block_dim, rtol: float = 1e-6) -> Diagnostic:
+def check_spectral_sum_rule(r_IPS_list, r_PS_list, block_dim, rtol: float = 1e-6) -> Diagnostic:
     r"""Exact anticommutator sum rule per thermal state: addition + removal weight = orbitals.
 
     For every thermal state :math:`|s\rangle` and orbital :math:`i` in the block,
@@ -188,8 +179,6 @@ def check_spectral_sum_rule(r_IPS_list, r_PS_list, es, e0, tau, block_dim, rtol:
 
     Args:
         r_IPS_list, r_PS_list: Per-thermal-state QR seed factors for addition / removal.
-        es: Thermal-state energies (only their count/order must match the seed lists).
-        e0, tau: Ground energy and temperature scale (unused except for signature symmetry).
         block_dim: Number of orbitals in the block (the expected per-state weight sum).
         rtol: Relative tolerance on the deviation from ``block_dim``.
 
@@ -331,67 +320,18 @@ def check_integrated_weight(
     )
 
 
-def check_thermal_weight_cutoff(
-    es, e0, tau, n_returned: int, num_wanted=None, boltzmann_floor: float = 1e-3
-) -> Diagnostic:
-    r"""Detect a truncated thermal ensemble from the highest retained state's weight.
-
-    The eigensolver keeps states up to
-    :math:`\Delta E_{\mathrm{cut}}=-\tau\ln(\epsilon_{\mathrm{B}})` (design weight
-    :math:`\epsilon_{\mathrm{B}}=\texttt{BOLTZMANN\_DESIGN\_WEIGHT}`).  If the window had been
-    filled, the highest state would carry weight :math:`\approx\epsilon_{\mathrm{B}}`.  A
-    *much larger* highest-state weight together with ``n_returned == num_wanted`` (the
-    energy cut never bound — the solver simply ran out of requested states) means thermal
-    states beyond what was computed were dropped.
-
-    Args:
-        es: Retained thermal-state energies.
-        e0: Ground-state energy (``min(es)``).
-        tau: Temperature scale.
-        n_returned: Number of states the eigensolver actually returned.
-        num_wanted: Number of states that were requested.
-        boltzmann_floor: Highest-state weight above which truncation is suspected.
-
-    Returns:
-        Diagnostic: ``WARN`` + ``needs_more_states`` when truncation is suspected.
-    """
-    es = np.real(np.asarray(es))
-    w_highest = float(np.exp(-(np.max(es) - e0) / tau)) if len(es) else 0.0
-    # The energy cut did not bind (the solver returned everything it was asked for, so more
-    # states may lie within the window). Only decidable when ``num_wanted`` is known: if the
-    # cut had bound, the solver would have returned *fewer* than requested.
-    window_unfilled = num_wanted is not None and n_returned >= num_wanted
-    truncated = (w_highest > boltzmann_floor) and window_unfilled
-    return Diagnostic(
-        name="thermal_cut",
-        severity=Severity.WARN if truncated else Severity.OK,
-        value=w_highest,
-        threshold=boltzmann_floor,
-        message=(
-            "highest thermal state has negligible weight"
-            if not truncated
-            else "highest thermal state still thermally relevant (ensemble truncated)"
-        ),
-        suggestion="" if not truncated else "increase num_wanted so the energy window -tau*ln(eps) is fully populated",
-        needs_more_states=truncated,
-    )
-
-
 def check_lanczos_convergence(
     converged: bool, d_g: float, n_blocks: int, tol: float, status: Optional[str] = None
 ) -> Diagnostic:
     r"""Surface the block-Lanczos Green's-function solver's *own* convergence verdict.
 
     ``converged``/``d_g``/``n_blocks`` come straight from the runtime monitor
-    (:func:`gf_convergence._make_gf_convergence_monitor`, threaded out via the ``info`` dict
-    of :func:`gf_solvers.block_Green_sparse`/:func:`gf_solvers.block_green_impl`) -- this is
-    the actual decision the solver made, tested on the caller's own evaluation mesh
-    (``eval_meshes``), not a post-hoc recompute. Neither GF kernel exposes a raisable
-    iteration cap: :func:`gf_solvers.block_Green_sparse` only stops unconverged when its
-    divergence guard truncates a corrupted tail (``status == "diverged"``), and the dense/array
-    kernel (:func:`gf_solvers.block_green_impl`) only by exhausting the entire reachable Krylov
-    dimension. So a ``WARN`` here means the recurrence itself gave up, not that some
-    configurable budget was too small.
+    (:class:`gf_convergence.ConvergenceMonitor`, threaded out via the ``info`` dict of
+    :func:`gf_recurrence.block_Green`) -- this is the actual decision the solver made, tested on the caller's own
+    evaluation mesh (``eval_meshes``), not a post-hoc recompute. There is no iteration cap to raise: it only stops
+    unconverged when its divergence guard truncates a corrupted tail (``status == "diverged"``) or when it has made
+    several times as many vectors as there are determinants (``"exhausted"``). So a ``WARN`` here means the recurrence
+    itself gave up, not that some configurable budget was too small.
 
     Args:
         converged: Whether the GF Lanczos reached its convergence tolerance.
@@ -399,12 +339,12 @@ def check_lanczos_convergence(
         n_blocks: Number of Lanczos blocks actually run.
         tol: The relative-change tolerance the monitor was testing against
             (:func:`gf_convergence._gf_rel_tol`).
-        status: The recurrence's exit status, when known. ``"exhausted"`` (the Krylov space used up
-            without full reorthogonalization: |P| vectors spent, past which only ghosts follow); ``"plateau"`` (stopped
+        status: The recurrence's exit status, when known. ``"exhausted"`` (several times as many
+            Lanczos vectors as determinants, without full reorthogonalization); ``"plateau"`` (stopped
             because ``G`` stopped moving while the change per block stayed above ``tol``) is a converged verdict.
 
     Returns:
-        Diagnostic: ``OK`` if converged, else ``WARN`` + ``needs_more_iterations``.
+        Diagnostic: ``OK`` if converged, else ``WARN``.
     """
     value = float(d_g) if d_g is not None and np.isfinite(d_g) else float("nan")
     return Diagnostic(
@@ -421,8 +361,8 @@ def check_lanczos_convergence(
             )
             if converged
             else (
-                f"Krylov space exhausted after {n_blocks} block(s): the recurrence has spent |P| vectors without "
-                "meeting the tolerance (past that, without full reorthogonalization, it only re-finds ghosts)"
+                f"Krylov space exhausted after {n_blocks} block(s): the recurrence has made several times as many "
+                "vectors as there are determinants without meeting the tolerance"
                 if status == "exhausted"
                 else f"not converged after {n_blocks} block(s)"
             )
@@ -436,7 +376,6 @@ def check_lanczos_convergence(
                 "the recurrence can reach ends the unit earlier"
             )
         ),
-        needs_more_iterations=not converged,
     )
 
 
@@ -451,7 +390,7 @@ def check_lanczos_band_resolution(d_g_band: float, tol: float) -> Diagnostic:
     resolved Ritz spectrum) so spectral weight sitting outside the caller's mesh -- and so never
     charged to the recurrence -- is still visible somewhere in the report. It is purely
     informational: a solver that converged on its own mesh is not deficient for not having
-    resolved spectrum nobody asked it to evaluate, so this never asks for more iterations.
+    resolved spectrum nobody asked it to evaluate.
 
     Args:
         d_g_band: Worst band-wide relative change over the addition/removal sides
@@ -459,8 +398,7 @@ def check_lanczos_band_resolution(d_g_band: float, tol: float) -> Diagnostic:
         tol: The same relative-change tolerance :func:`check_lanczos_convergence` used.
 
     Returns:
-        Diagnostic: ``OK`` if the band-wide change is below ``tol``, else ``WARN``
-        (``needs_more_iterations=False`` -- this is not an iteration shortfall).
+        Diagnostic: ``OK`` if the band-wide change is below ``tol``, else ``WARN``.
     """
     value = float(d_g_band) if d_g_band is not None and np.isfinite(d_g_band) else float("nan")
     ok = np.isfinite(value) and value < tol
@@ -475,7 +413,6 @@ def check_lanczos_band_resolution(d_g_band: float, tol: float) -> Diagnostic:
             if ok
             else "informational: G is converged where it is evaluated; widen omega_mesh to resolve the outlying weight"
         ),
-        needs_more_iterations=False,
     )
 
 
@@ -487,7 +424,8 @@ class UnitRecord:
     ``side`` is ``"addition"`` or ``"removal"``; ``states`` the thermal-state indices the unit stacks;
     ``e_minus_e0`` / ``boltzmann`` their energies above the ground state and normalised weights;
     ``seed_weight`` the summed ``|r|^2`` of its seeds (electrons added or removed, weighted); ``retained`` the
-    unit's final support (``None`` when untracked); ``n_blocks`` the unit's block count.
+    unit's final support (``None`` when untracked); ``n_blocks`` the unit's block count; ``seeds`` how many
+    determinants it started from; ``converged`` whether its Green's function is, on the basis it had.
     ``cap_hit`` / ``memory_frozen`` mark the lossy freezes; ``closed`` a support that is the whole space ``H``
     reaches (final, and lossless)."""
 
@@ -503,6 +441,28 @@ class UnitRecord:
     cap_hit: bool
     memory_frozen: bool
     closed: bool = False
+    seeds: Optional[int] = None
+    converged: bool = True
+
+    @property
+    def stopped_by(self) -> Optional[str]:
+        """The limit that kept the unit's basis from growing further, in words; ``None`` when there was none."""
+        if self.memory_frozen:
+            return "the memory limit"
+        return "the determinant cap (truncation_threshold)" if self.cap_hit else None
+
+    def summary(self, blocks) -> dict:
+        """What the output file says about the unit, ready for JSON. ``blocks`` are the orbitals of each block."""
+        return {
+            "orbitals": [int(orbital) for orbital in blocks[self.block]],
+            "side": self.side,
+            "states": [int(state) for state in self.states],
+            "weight": float(sum(self.boltzmann)),
+            "n_seeds": None if self.seeds is None else int(self.seeds),
+            "n_determinants": None if self.retained is None else int(self.retained),
+            "converged": self.converged,
+            "stopped_by": self.stopped_by,
+        }
 
     def describe(self) -> str:
         """``unit 4, removal, state 1 (E-E0 0.000, weight 0.33, seed 0.22 e)``: what a reader needs to find it."""
@@ -521,14 +481,10 @@ def check_basis_truncation(
     r"""Surface a Green's-function basis frozen by ``truncation_threshold``.
 
     When the excited-basis determinant cap is hit, the recurrence continues as an exact
-    block Lanczos of the projected operator :math:`PHP` (see
-    ``greens_function._CappedBasisProxy``): the result is causal and exact *on the
+    block Lanczos of the projected operator :math:`PHP`: the result is causal and exact *on the
     retained subspace*, but spectral weight reachable only through the discarded
     determinants is missing.  That is a resource limit, not a solver failure, so this is
-    a ``WARN``.  It deliberately does **not** set ``needs_more_states`` — that flag
-    triggers the thermal-ensemble eigensolver retry (more eigenstates), which cannot
-    widen the retained subspace; the remedy is a larger ``truncation_threshold`` (more
-    memory or more ranks).
+    a ``WARN``; the remedy is a larger ``truncation_threshold`` (more memory or more ranks).
 
     Args:
         cap_hit: Whether any of the block's GF solves froze at the cap.
@@ -539,8 +495,7 @@ def check_basis_truncation(
             union over its block's operators (and stacked eigenstates), up to ``w * |supp psi|``.
             When that union reaches the cap the recurrence freezes at its first step and ``G`` is
             exact only on the span of the seeds -- the regime of the SrMnO3 acausal Sigma.
-        memory_frozen: Whether a solve was frozen by the measured memory guard (an auto cap)
-            before reaching its cap.
+        memory_frozen: Whether a solve stopped growing because the memory was used up.
 
     Returns:
         Diagnostic: ``OK`` if the cap never bound, else ``WARN``.
@@ -560,10 +515,7 @@ def check_basis_truncation(
             severity=Severity.WARN,
             value=float(retained) if retained is not None else float("nan"),
             threshold=cap_value,
-            message=(
-                f"GF basis held at {int(retained or 0):,} determinants by the memory guard, below its cap "
-                "(measured memory reached the budget)"
-            ),
+            message=f"GF basis stopped at {int(retained or 0):,} determinants, where the memory was used up",
             suggestion="more memory per rank (fewer ranks per node) or more nodes",
         )
     if seed_frozen:
@@ -578,8 +530,8 @@ def check_basis_truncation(
                 "weight are missing)"
             ),
             suggestion=(
-                "with a truncation_threshold you set, raise it well above the ground-state basis size; "
-                "with 'auto', give each rank more memory (fewer ranks per node) or add nodes"
+                "raise truncation_threshold well above the ground-state basis size, or use 'auto', which sets "
+                "no cap for the Green's functions"
             ),
         )
     return Diagnostic(
@@ -598,10 +550,10 @@ def check_basis_truncation(
 def check_ground_state_truncation(truncation, convergence) -> Diagnostic:
     r"""Surface a truncated ground state in the self-energy report.
 
-    A ground state held below convergence -- by its cap or by the memory guard -- is variationally
+    A ground state held below convergence -- by its cap or by the memory limit -- is variationally
     too high by roughly its residual PT2 energy :math:`\delta`, and is not an eigenstate of
-    :math:`H`. The Green's-function units are sized for their own path (and are typically larger),
-    so this truncation is no longer shared with them and does not cancel: addition poles move down
+    :math:`H`. The Green's-function units have a memory limit of their own (and are typically larger),
+    so this truncation is not shared with them and does not cancel: addition poles move down
     and removal poles up by about :math:`\delta`, and the gap shrinks by up to about
     :math:`2\delta`. ``residual_pt2`` is summed over a degenerate ground manifold, so ``2 *
     residual`` is an upper bound, not an estimate; and it is only a measurement of the kept basis
@@ -614,7 +566,7 @@ def check_ground_state_truncation(truncation, convergence) -> Diagnostic:
         convergence: Its ``convergence_report`` (``residual_pt2``, ``residual_is_current``).
 
     Returns:
-        Diagnostic: ``OK`` unless the cap or the memory guard bound the ground state.
+        Diagnostic: ``OK`` unless the cap or the memory limit bound the ground state.
     """
     memory_bound = bool(truncation and truncation.get("memory_bound"))
     cap_bound = is_cap_bound(truncation)
@@ -641,7 +593,7 @@ def check_ground_state_truncation(truncation, convergence) -> Diagnostic:
         else "residual PT2 not measured on the kept basis"
     )
     if memory_bound:
-        why = "by the memory guard"
+        why = "by the memory limit"
         suggestion = (
             "more memory per rank (fewer ranks per node) or more nodes. To make the truncation "
             f"deliberate instead, set truncation_threshold <= {retained:,}; a cap you set is never "
@@ -668,34 +620,23 @@ def check_ground_state_truncation(truncation, convergence) -> Diagnostic:
 
 
 def check_causality(G, label: str = "G") -> Diagnostic:
-    r"""Causality: every diagonal spectral weight must be non-negative.
-
-    The retarded Green's function has :math:`\operatorname{Im}G_{ii}(\omega)\le 0` (the
-    advanced/Matsubara conventions flip the sign).  This mirrors the existing
-    ``selfenergy.check_greens_function`` but returns a :class:`Diagnostic` (``FAIL``) rather
-    than raising, so it composes with the rest of the report; the orchestrator still treats
-    a ``FAIL`` as fatal.
+    r"""Causality: the spectral weight of no combination of orbitals may be negative (:func:`causality.find_violation`).
 
     Args:
-        G: Green's function of shape ``(len(mesh), n, n)``.
+        G: Retarded (or Matsubara, at positive frequencies) function of shape ``(len(mesh), n, n)``.
         label: Name used in the message.
 
     Returns:
         Diagnostic: ``OK`` if causal, ``FAIL`` otherwise.
     """
-    G = np.asarray(G)
-    diag_imag = np.imag(np.diagonal(G, axis1=1, axis2=2))
-    # Retarded convention used throughout the pipeline: Im G_ii <= 0 (matches
-    # selfenergy.check_greens_function, which raises on any positive diagonal Im).
-    worst_pos = float(np.max(diag_imag)) if diag_imag.size else 0.0
-    tol = 1e-8 * max(np.max(np.abs(G)), 1.0)
-    causal = worst_pos <= tol
+    violation = find_violation(np.asarray(G))
+    causal = violation is None
     return Diagnostic(
         name="causality",
         severity=Severity.OK if causal else Severity.FAIL,
-        value=max(worst_pos, 0.0),
-        threshold=tol,
-        message=(f"{label} diagonal Im <= 0 (causal)" if causal else f"{label} has a positive Im on the diagonal"),
+        value=0.0 if causal else violation.ratio,
+        threshold=0.0,
+        message=f"{label} is causal" if causal else f"{label} has a positive imaginary part",
         suggestion="" if causal else "result is unphysical; check thermal ensemble / Lanczos convergence above",
     )
 
@@ -787,8 +728,3 @@ def kms_pole_check(
             else "a sector's ensemble weight c_s is off or a thermally relevant sector was dropped; check the members"
         ),
     )
-
-
-def addition_removal_peak_check(*args, **kwargs):
-    r"""Superseded by :func:`kms_pole_check` (kept so the old name fails with a pointer)."""
-    raise NotImplementedError("use gf_diagnostics.kms_pole_check (pole-residue form, sector ensembles only)")

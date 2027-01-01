@@ -19,26 +19,26 @@ import numpy as np
 
 from impurityModel.ed import config
 from impurityModel.ed.block_structure import BlockStructure
-from impurityModel.ed.gf_units import gf_run_scope
+from impurityModel.ed.cap_policy import resolve_cap_policy
 from impurityModel.ed.groundstate import GS_DE2_MIN, GS_E_PT2_TOL
+from impurityModel.ed.gs_connectivity import measure_gs_connectivity
 from impurityModel.ed.gs_report import ReportFiles
 from impurityModel.ed.gs_stage import (
     GroundStateProblem,
     GroundStateResult,
     GroundStateSpec,
     OrbitalLayout,
-    clear_masks,
     solve_ground_state_stage,
 )
+from impurityModel.ed.lie_algebra import extract_tensors
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator
 from impurityModel.ed.model import load_model
 
 # Local stuff
-from impurityModel.ed.mpi_root import raise_together
+from impurityModel.ed.mpi_root import on_every_rank
 from impurityModel.ed.observables import shell_column_slices, shell_index_of_orbitals
 from impurityModel.ed.options import SolverOptions
 from impurityModel.ed.sector_ensemble import resolve_mixed_valence
-from impurityModel.ed.sigma import UnphysicalGreensFunctionError
 from impurityModel.ed.solver_basis import _flatten_bath_split, assemble_interacting_operator
 from impurityModel.ed.spectra_techniques import (
     IndexedOperators,
@@ -49,11 +49,7 @@ from impurityModel.ed.spectra_techniques import (
     ordered_requests,
     run_techniques,
 )
-from impurityModel.ed.symmetries import (
-    classify_bath_occupation,
-    extract_tensors,
-    impurity_block_structure,
-)
+from impurityModel.ed.symmetries import classify_bath_occupation, impurity_block_structure
 from impurityModel.ed.utils import V_RESULT, Reporter
 
 
@@ -466,8 +462,7 @@ def calc_spectroscopy(
     basis : BasisOptions
         Nominal occupation, determinant budget and ``tau = k_B * T``.
     solver : SolverOptions, optional
-        Supplies ``dense_cutoff`` and ``gf_pt2_tol``. ``None`` uses ``config.GS_DENSE_CUTOFF`` and the
-        amplitude rule.
+        Supplies ``dense_cutoff`` and ``gf_pt2_tol``. ``None``: the defaults of :class:`SolverOptions`.
     comm : mpi4py communicator
         The communicator every collective runs on.
     verbosity : int, optional
@@ -510,13 +505,15 @@ def solve_spectroscopy_ground_state(
     cluster_label="cluster",
     report_dir=None,
     auto_block_structure=True,
+    restart=None,
 ):
     """The first stage of :func:`calc_spectroscopy`: the ground state the requested spectra are calculated on.
 
     Collective on ``comm``. ``requests`` decide the block structure and the core shell, so they are fixed here and
     carried to :func:`spectroscopy_from_ground_state`. Prints the ground-state report and writes
-    ``ground_state-<label>.{txt,json}`` (into ``report_dir``) before it returns. The arguments are
-    :func:`calc_spectroscopy`'s.
+    ``ground_state-<label>.{txt,json}`` (into ``report_dir``) before it returns. With a ``restart``
+    (:class:`~impurityModel.ed.restart.RestartFolder`) the ground state is taken from there when it holds the one of
+    this calculation, else solved and stored there. The other arguments are :func:`calc_spectroscopy`'s.
     """
     config.assert_uniform(comm)  # collective: a rank-divergent env knob is an error, not a deadlock
     # Replicated input: a malformed value raises on every rank before any collective.  The default is on.
@@ -538,13 +535,37 @@ def solve_spectroscopy_ground_state(
         model, requests, auto_block_structure=auto_block_structure, hOp=hOp, report=report
     )
     l_core = layout.core_key
+    # Pin the core shell at generation time so it cannot drain into the valence shell (a
+    # 2p^4 d^10 configuration otherwise wins by ~23 eV and zeroes every core-level
+    # spectrum -- see doc/basis_and_restrictions.md). Keyed on the shell the model says is
+    # the core one, not on "the shell with no bath": those agreed only while both were the
+    # same inference, and a core shell that does carry bath states would be left unpinned.
+    frozen_occupations = set() if l_core is None else {l_core}
     # Measure how many physical processes the Hamiltonian contains.
     report(f"Hamiltonian contains {len(hOp)} terms.", level=V_RESULT)
     # Many body basis for the ground state
-    report("Creating the many-body basis ...", level=V_RESULT, flush=True)
+    report("Creating the many-body basis ...", level=V_RESULT)
     tau = basis.tau
-    # What decides which state is found, explicit (A1). Spectra solves at the calc_gs default Slater weight
-    # (0) but builds its restrictions at basis.slater_weight_min. dense_cutoff and the CIPSI tolerances take
+    # None = "as many determinants as fit in RAM". Collective on comm; only the printing depends on the verbosity.
+    cap_policy, _logged = resolve_cap_policy(
+        basis.truncation_threshold,
+        model.n_spin_orbitals,
+        comm=comm,
+        verbose=verbosity,
+        label="ground-state basis",
+        log="derived",
+        connectivity=lambda: measure_gs_connectivity(
+            hOp,
+            impurity_orbitals,
+            (valence_baths, conduction_baths),
+            basis.nominal_occ,
+            comm,
+            frozen_occupations=frozen_occupations,
+            blocks=block_structure.blocks,
+        ),
+    )
+    # What decides which state is found, explicit. Spectra solves at a Slater weight of 0
+    # but builds its restrictions at basis.slater_weight_min. dense_cutoff and the CIPSI tolerances take
     # the values the self-energy takes (P2); chain_restrict stays False on purpose: the chain restriction
     # truncates the initial multiplet and spectra needs it complete (symmetry over energy).
     gs_spec = GroundStateSpec(
@@ -553,9 +574,7 @@ def solve_spectroscopy_ground_state(
         dense_cutoff=config.GS_DENSE_CUTOFF if solver is None else solver.dense_cutoff,
         e_pt2_tol=GS_E_PT2_TOL if basis.e_pt2_tol is None else basis.e_pt2_tol,
         de2_min=GS_DE2_MIN if basis.de2_min is None else basis.de2_min,
-        # None = "as many determinants as fit in RAM", resolved against the per-rank available memory inside
-        # find_ground_state_sector (see memory_estimate).
-        truncation_threshold=basis.truncation_threshold,
+        truncation_threshold=cap_policy,
         # No excitation budget: solve_member appends the bounds observed on the converged ground state; the
         # XAS/PES excited bases inherit them (widened) via spectra/greens_function; RIXS attaches them (rixs.py).
         cost_budget=basis.cost_budget,
@@ -570,21 +589,20 @@ def solve_spectroscopy_ground_state(
             N0=basis.nominal_occ,
             block_structure=block_structure,
             rot_to_spherical=rot_to_spherical,
-            # Pin the core shell at generation time so it cannot drain into the valence shell (a
-            # 2p^4 d^10 configuration otherwise wins by ~23 eV and zeroes every core-level
-            # spectrum -- see doc/basis_and_restrictions.md). Keyed on the shell the model says is
-            # the core one, not on "the shell with no bath": those agreed only while both were the
-            # same inference, and a core shell that does carry bath states would be left unpinned.
-            frozen_occupations=set() if l_core is None else {l_core},
+            frozen_occupations=frozen_occupations,
             # shell_ls and spin_layout None: the stage resolves the spin layout from the full operator.
         ),
         spec=gs_spec,
         slater_weight_min=0,  # the solve's amplitude floor (restrictions use basis.slater_weight_min, above)
         comm=comm,
     )
-    gs = solve_ground_state_stage(
-        problem, verbose=verbosity, report_files=ReportFiles.for_label(cluster_label, report_dir)
-    )
+
+    def solve():
+        return solve_ground_state_stage(
+            problem, verbose=verbosity, report_files=ReportFiles.for_label(cluster_label, report_dir)
+        )
+
+    gs = solve() if restart is None else restart.ground_state(problem, basis.truncation_threshold, solve)
     return SpectroscopyGroundState(gs=gs, requests=tuple(requests), shells=layout, basis_options=basis, solver=solver)
 
 
@@ -613,7 +631,6 @@ def spectroscopy_from_ground_state(sgs, *, verbosity=V_RESULT, release=False):
 
     def spectra_of(member_es, member_psis, member_basis):
         """One member's spectra; the one-sector run and every ensemble member share it."""
-        clear_masks(hOp)
         target = SpectraTarget(
             hOp=hOp,
             psis=member_psis,
@@ -622,40 +639,36 @@ def spectroscopy_from_ground_state(sgs, *, verbosity=V_RESULT, release=False):
             basis=member_basis,
             occ_cutoff=basis.occ_cutoff,
             slater_weight_min=basis.slater_weight_min,
-            verbose=verbosity >= 1,
+            verbose=verbosity,
             gf_pt2_tol=(SolverOptions() if solver is None else solver).resolved_gf_pt2_tol,
             layout=layout,
         )
-        # One GF scope over the member's PES/XAS/RIXS stages: they share its pinned caps, and the ground-state
-        # basis keeps none of them.
-        with gf_run_scope(member_basis):
-            return run_techniques(target, requests)
+        return run_techniques(target, requests)
 
     report.banner("Spectra", level=V_RESULT)
     report(f"Considering {len(es)} eigenstate(s) for the spectra.", level=V_RESULT)
-    report("Calculating spectra ...", level=V_RESULT, flush=True)
+    report("Calculating spectra ...", level=V_RESULT)
     member_results = [None] * len(gs.members)
     for member in sorted(gs.members, key=lambda m: m.visit_index):
         member_results[member.realised_index] = spectra_of(member.es, member.states, member.basis)
         if release:
             gs.release(member, by="spectroscopy_from_ground_state")
-    failure = None  # a rank-0 verdict: raising on rank 0 alone would leave the others in the Barrier below
-    if len(member_results) == 1:  # one member: its spectra are the file
-        datasets = member_results[0]
-    else:
-        datasets = {}
-        if rank == 0:
-            try:
-                weights = [m["weight"] for m in ensemble["members"]]
-                datasets = merge_spectra_datasets(member_results, weights)
-                if len(weights) > 1:  # one member: the file is the one-sector file, bit for bit
-                    datasets["ensemble/weights"] = np.asarray(weights)
-                    datasets["ensemble/e0"] = np.asarray([m["e0"] for m in ensemble["members"]])
-                    datasets["ensemble/total"] = np.asarray([m["total"] for m in ensemble["members"]])
-            except Exception as exc:
-                failure = f"merging the sector-ensemble spectra failed: {exc!r}"
 
-    raise_together(comm, failure, UnphysicalGreensFunctionError)
+    def merged():
+        """The spectra file's datasets on rank 0, ``{}`` elsewhere."""
+        if len(member_results) == 1:  # one member: its spectra are the file, bit for bit
+            return member_results[0]
+        if rank != 0:
+            return {}
+        weights = [m["weight"] for m in ensemble["members"]]
+        datasets = merge_spectra_datasets(member_results, weights)
+        if len(weights) > 1:
+            datasets["ensemble/weights"] = np.asarray(weights)
+            datasets["ensemble/e0"] = np.asarray([m["e0"] for m in ensemble["members"]])
+            datasets["ensemble/total"] = np.asarray([m["total"] for m in ensemble["members"]])
+        return datasets
+
+    datasets = on_every_rank(comm, merged)
     if comm is not None:
         comm.Barrier()
     report("\nDone.", level=V_RESULT)

@@ -8,22 +8,18 @@ self-energy run: :math:`\lVert\beta\rVert` jumped from :math:`\mathcal{O}(1)` to
 from corrupted blocks (a silent correctness failure).
 
 Root cause: the off-diagonal block is the QR factor of the residual block
-:math:`W_p` via Cholesky of the Gram matrix :math:`M = W_p^\dagger W_p`.  When the block
+:math:`W_p`, and it was computed by a Cholesky factorization of the Gram matrix
+:math:`M = W_p^\dagger W_p`.  When the block
 becomes nearly rank deficient (its columns nearly parallel, as happens when the Krylov
-space approaches an invariant subspace), :math:`M` is ill-conditioned and a *single*
-Cholesky-QR is numerically unstable: :math:`Q_{i+1} = W_p \beta_i^{-1}` loses
+space approaches an invariant subspace), :math:`M` is ill-conditioned and the
+factorization is unstable: :math:`Q_{i+1} = W_p \beta_i^{-1}` loses
 orthonormality by :math:`\mathcal{O}(\kappa(M)\,\varepsilon)` (up to :math:`\mathcal{O}(1)`),
-so :math:`HQ_{i+1}` blows up and the recurrence diverges.  The deflation tolerance was also
-inconsistent between the Cholesky fast path and the ``eigh`` fallback.
+so :math:`HQ_{i+1}` blows up and the recurrence diverges.
 
-Fix (``BlockLanczosArray.pyx``):
+What prevents it now:
 
-* ``_cholesky_or_deflate`` uses a single, eigenvalue-consistent deflation floor
-  (:math:`\lambda_k < \varepsilon\,\lambda_{\max}`) on both paths, bounding the retained
-  block's condition number to :math:`\lesssim 1/\sqrt{\varepsilon}`.
-* both kernels add a CholeskyQR2 second pass (``_cholesky_qr2``) that recomputes the Gram
-  from the *actual* (high-dimensional) vectors and re-orthonormalizes once more, restoring
-  orthonormality to machine precision.
+* ``TSQR.tsqr`` factorizes the block itself, not its Gram matrix, and decides its rank from the
+  singular values.
 * a ``BETA_BLOWUP_FACTOR`` safeguard truncates the run at the last trustworthy block should
   a divergence ever slip through.
 
@@ -38,34 +34,23 @@ import scipy.linalg as la
 from impurityModel.ed.BlockLanczosCore import (
     block_lanczos,
 )
+from impurityModel.ed.gf_convergence import _gf_mesh_from_range
 from impurityModel.ed.greens_function import (
-    _gf_sample_mesh,
     _greens_function_change,
     _sanitize_continued_fraction,
     _trim_blocks,
-    build_qr,
     calc_G,
 )
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant
-from impurityModel.test.support.lanczos_fixtures import MockBasis
+from impurityModel.test.support.lanczos_fixtures import MockBasis, build_qr
 
 SQRT_EPS = np.sqrt(np.finfo(float).eps)
 
 
-def _ill_conditioned_block(n, p, sep, rng):
-    """Block (n x p) of orthonormal columns, but with column 1 made nearly parallel to
-    column 0 (separation ``sep``) so the Gram ``M`` has condition number ~ ``1/sep**2``
-    while staying above the rank-deficiency floor (``lambda_min/lambda_max ~ sep**2``)."""
-    Qb = la.qr(rng.standard_normal((n, p)) + 1j * rng.standard_normal((n, p)), mode="economic")[0]
-    Wp = Qb.copy()
-    if p >= 2:
-        Wp[:, 1] = Wp[:, 0] + sep * Wp[:, 1]
-    return Wp
-
-
-# --------------------------------------------------------------------------- #
-# Unit level: the block-QR numerics                                            #
-# --------------------------------------------------------------------------- #
+def _gf_sample_mesh(alphas, delta):
+    """A fixed mesh over the range of the diagonal entries of ``alphas``, as the convergence monitor builds it."""
+    ritz = np.concatenate([np.real(np.diagonal(a)) for a in alphas])
+    return _gf_mesh_from_range(ritz.min(), ritz.max(), delta)[0]
 
 
 # --------------------------------------------------------------------------- #

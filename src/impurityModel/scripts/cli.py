@@ -1,11 +1,9 @@
 """Umbrella command-line interface: ``impurityModel <subcommand> ...``.
 
-``run`` drives any calculation from a TOML input file and is the intended entry point;
-``init`` and ``schema`` make that format discoverable without reading the source. The
-per-calculation sub-commands (``selfenergy``, ``susceptibility``) remain as the
-argparse interface they always were, and the plot sub-commands (``plot-spectra``,
-``plot-rixs``) are delegated to the existing plot mains. Also reachable as
-``python -m impurityModel``.
+``run`` drives any calculation from a TOML input file; ``init`` and ``schema`` make that format discoverable without
+reading the source. ``selfenergy`` and ``susceptibility`` print the input file for a command line of the two former
+commands, and the plot sub-commands (``plot-spectra``, ``plot-rixs``) are delegated to the existing plot mains. Also
+reachable as ``python -m impurityModel``.
 
 MPI note: argument parsing runs identically on every rank (no rank-gated collectives here);
 the sub-command ``run`` functions own all MPI work, keeping collectives unconditional.
@@ -14,21 +12,18 @@ the sub-command ``run`` functions own all MPI work, keeping collectives uncondit
 import argparse
 import sys
 
-from impurityModel.scripts import run_cmd
-from impurityModel.scripts import selfenergy as selfenergy_cmd
-from impurityModel.scripts import susceptibility as susceptibility_cmd
+from mpi4py import MPI
+
+from impurityModel.scripts import _convert, run_cmd
+from impurityModel.scripts._program import run_program
 
 # name -> (add_arguments, run, one-line help)
 _SUBCOMMANDS = {
     "run": (run_cmd.add_arguments, run_cmd.run, "Run any calculation from a TOML input file."),
     "init": (run_cmd.add_init_arguments, run_cmd.init, "Print a commented starter input file."),
     "schema": (run_cmd.add_schema_arguments, run_cmd.show_schema, "Print the input-file key reference."),
-    "selfenergy": (selfenergy_cmd.add_arguments, selfenergy_cmd.run, "Calculate the impurity self-energy."),
-    "susceptibility": (
-        susceptibility_cmd.add_arguments,
-        susceptibility_cmd.run,
-        "Calculate dynamical impurity susceptibilities.",
-    ),
+    "selfenergy": _convert.subcommand("selfenergy"),
+    "susceptibility": _convert.subcommand("susceptibility"),
 }
 
 
@@ -66,5 +61,10 @@ def main(argv=None):
     return args._run(args)
 
 
+def program():
+    """The installed ``impurityModel`` program: :func:`main`, and an error on any rank ends the job on all of them."""
+    return run_program(main, MPI.COMM_WORLD)
+
+
 if __name__ == "__main__":
-    main()
+    sys.exit(program())

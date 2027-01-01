@@ -23,13 +23,16 @@ from impurityModel.ed.average import energy_cut
 from impurityModel.ed.BlockLanczosCore import block_inner, block_normalize
 from impurityModel.ed.degeneracy import degenerate_groups
 from impurityModel.ed.DistributedSparseMatrix import DistributedSparseMatrix
-from impurityModel.ed.memory_estimate import gs_krylov_blocks
+from impurityModel.ed.memory_estimate import (
+    LOWEST_KRYLOV_BLOCKS,
+    fewest_krylov_blocks,
+    gs_krylov_blocks,
+    most_retained_blocks,
+)
 from impurityModel.ed.mpi_root import on_root
 from impurityModel.ed.trlm import STATUS_CONVERGED, Window, _deflate, trlm
 
 _U64 = (1 << 64) - 1
-#: Salt separating the imaginary part's hash stream from the real part's (the splitmix64 "golden
-#: gamma" of a second stream), shared by every hash-seeded start block.
 #: Solver for a ``Lowest`` eigenpair above the dense size. ``"auto"``: Davidson with the diagonal
 #: preconditioner inside a certified class expansion, thick-restart Lanczos everywhere else (Davidson needed
 #: 2-4x fewer matrix-vector products on the NiO 10-bath d6 cycles, but it stays in the symmetry sector of its
@@ -39,6 +42,8 @@ _U64 = (1 << 64) - 1
 _LOWEST_SOLVER = "auto"
 _LOWEST_SOLVERS = ("auto", "davidson", "trlm")
 
+#: Salt separating the imaginary part's hash stream from the real part's (the splitmix64 "golden
+#: gamma" of a second stream), shared by every hash-seeded start block.
 _IMAG_STREAM_SALT = 0xD1B54A32D192ED03
 #: Well-spread odd multiplier deriving a column's salt from (round, column): the 64-bit PCG LCG constant.
 _SALT_MULTIPLIER = 0x5851F42D4C957F2D
@@ -114,28 +119,29 @@ class EigenResult:
     """The low spectrum of one operator on one basis.
 
     ``e`` ascending and ``vecs`` ``(n_local, len(e))``: the states inside the window followed by
-    one bracket state just above it (``n_in`` counts the former). ``certified`` is True when
+    one bracket state just above it (``n_in`` counts the former). Who takes the states over as a ``ManyBodyState``
+    block puts it in ``states``, with the ``cutoff`` its amplitudes were pruned at, and ``vecs`` to ``None``: they are
+    held once. ``certified`` is True when
     every in-window level is shown complete (see :func:`solve_window`). ``max_multiplicity`` is
-    the largest degenerate group in the window. ``generation`` is the ``Basis.generation`` the
+    the largest degenerate group in the window. ``krylov_columns`` is how many Krylov vectors a window
+    solve had room for at most. ``generation`` is the ``Basis.generation`` the
     result belongs to and ``manifold`` the request it answers (:class:`Lowest` or :class:`Within`);
     a consumer re-solves when the generation no longer matches or it needs more than the request covered.
     """
 
     e: np.ndarray
-    vecs: np.ndarray
+    vecs: np.ndarray | None
     n_in: int
     certified: bool
     max_multiplicity: int
     status: str
+    krylov_columns: int = 0
     generation: int | None = None
     manifold: Lowest | Within | None = None
+    states: object = None
+    cutoff: float = 0.0
 
 
-#: Singular values of ``F_G^H W`` below this are not counted as warm overlap with a level. ``F`` is
-#: only ``tol``-accurate, so the product carries O(tol) mixing from neighbouring levels; counting
-#: that noise would inflate the reachable-copies estimate and certify a level with missing copies,
-#: while undercounting only triggers the (safe) fallback.
-_OVERLAP_RANK_FLOOR = 1e-6
 #: Fallback rounds before a still-saturating level is reported uncertified.
 _MAX_FALLBACK_ROUNDS = 3
 
@@ -334,27 +340,18 @@ def _global_gram_rank(W, mpi, comm, floor=1e-10):
     return int(np.count_nonzero(w > floor * max(float(w.max()), 1.0)))
 
 
-def _level_overlap_ranks(F, groups, W, mpi, comm, floor):
-    """``rank(F_G^H W)`` for every group ``G`` of columns of ``F``: how many copies the warm block reaches."""
-    if W.shape[1] == 0 or not groups:
-        return [0] * len(groups)
-    M = block_inner(F, W, mpi, comm)  # (n_in, w), Allreduced: replicated
-    return [int(np.count_nonzero(np.linalg.svd(M[g], compute_uv=False) > floor)) for g in groups]
-
-
 def solve_window(
     h_op,
     comm,
     hashes,
     *,
-    warm,
     max_energy,
     deg_tol,
     tol,
     num_wanted,
     n_global,
     n_random=4,
-    max_keep=None,
+    max_columns=None,
     max_restarts=100,
     verbose=False,
 ):
@@ -364,18 +361,18 @@ def solve_window(
     it retains as many Ritz vectors as the window needs, so the multiplicity of the levels inside
     need not be known beforehand.
 
-    **Start block.** The ``warm`` columns (a previous result's eigenvectors, possibly empty) plus
-    ``n_random`` generic columns: the all-positive hash vector :func:`cold_vector` and zero-centred
-    :func:`random_block` columns. They are rank-independent and have full support, so every charge
-    sector is reachable from them whatever the warm block spans.
+    **Start block.** ``n_random`` generic columns: the all-positive hash vector :func:`cold_vector`
+    and zero-centred :func:`random_block` columns. They do not depend on the number of ranks and have
+    full support, so every charge sector is reachable from them. States known from an earlier solve
+    would not help: the solve goes on until the lowest state *above* the window has converged too, and
+    that one is not among them. On NiO with ten bath levels (13 states in the window, 20,000
+    determinants) 4 generic columns took 728 products with a vector, and the 13 states beside them 850,
+    in a Krylov space of 204 columns instead of 80.
 
-    **Certificate.** A block Krylov space started from ``Q0`` meets the eigenspace of a level
-    ``lam`` in ``range(P_lam Q0)``, of dimension ``min(g, rank(P_lam W) + R)`` for ``g`` copies,
-    ``W`` the warm columns and ``R`` generic random ones. Having found ``k`` converged copies, the
-    level is therefore complete when ``k < rank(F^H W) + R``: otherwise the Krylov space was
-    saturated and copies may be missing. Probabilistic (the random columns are generic), and it
-    assumes the copies of an exactly degenerate level converge together. ``rank`` counts singular
-    values above ``max(1e-6, 100 tol)``.
+    **Certificate.** A block Krylov space started from ``R`` generic columns holds ``min(g, R)`` of the
+    ``g`` copies of a level. A level of which fewer than ``R`` converged copies were found is therefore
+    complete; otherwise the Krylov space was saturated and copies may be missing. Probabilistic (the
+    columns are generic), and it assumes the copies of an exactly degenerate level converge together.
 
     **Fallback**, only for a saturated level: lock the converged in-window vectors, restart from
     ``2 k_max`` fresh random columns in their orthogonal complement with the same absolute window,
@@ -387,7 +384,6 @@ def solve_window(
         ``DistributedSparseMatrix`` (or coercible) of the operator on the current basis.
     hashes : ndarray of uint64, ``(n_local,)``
         The routing hash of every locally owned determinant, in row order.
-    warm : ndarray ``(n_local, w)`` or None
     max_energy, deg_tol, tol : float
         Window width above the lowest state, degeneracy tolerance, residual tolerance.
     num_wanted : int
@@ -395,9 +391,11 @@ def solve_window(
     n_global : int
         Dimension of the operator (bounds the Krylov depth).
     n_random : int
-        Generic columns ``R`` in the start block.
-    max_keep : int, optional
-        Ceiling on retained vectors; reaching it returns ``certified=False``.
+        Generic columns ``R`` in the start block: one more than the copies of the widest level, for a
+        solve without a fallback.
+    max_columns : int, optional
+        The most Krylov vectors there is memory for. A solve that cannot do with them ends uncertified with status
+        ``"ceiling"``, and what it has found so far. The smallest solve there is, of five blocks, is always tried.
 
     Returns
     -------
@@ -405,65 +403,46 @@ def solve_window(
         Collective on ``comm``; every field is replicated except ``vecs`` (row-distributed).
     """
     mpi = comm is not None and getattr(comm, "size", 1) > 1
-    n_local = len(hashes)
-    warm = np.zeros((n_local, 0), dtype=complex) if warm is None else np.ascontiguousarray(warm, dtype=complex)
-    n_random = max(1, int(n_random))
 
-    def start_block(with_warm):
-        cols = [warm] if with_warm else []
-        cols.append(cold_vector(hashes))
-        if n_random > 1:
-            cols.append(random_block(hashes, n_random - 1, 0))
-        return np.ascontiguousarray(np.hstack(cols))
-
-    def krylov_depth(width, wanted, n_locked):
+    def run(psi0, wanted, locked=None, window=None, max_columns=None):
         # The room is the complement of the locked set: sizing on the whole space over-asks a fallback.
-        return gs_krylov_blocks(n_global - n_locked, width, wanted)
-
-    def run(psi0, wanted, locked=None, window=None):
+        room = n_global - (0 if locked is None else locked.shape[1])
         return trlm(
             psi0,
             h_op,
             comm,
             num_wanted=wanted,
-            max_subspace_blocks=krylov_depth(psi0.shape[1], wanted, 0 if locked is None else locked.shape[1]),
+            max_subspace_blocks=gs_krylov_blocks(room, psi0.shape[1], wanted),
             tol=tol,
             max_restarts=max_restarts,
             verbose=verbose,
             locked=locked,
             window=window or Window(max_energy, deg_tol),
-            max_keep=max_keep,
+            max_columns=max_columns,
         )
 
-    with_warm = warm.shape[1] > 0
-    psi0 = start_block(with_warm)
-    try:
-        q0, _ = block_normalize(psi0, mpi, comm, 0.0)
-    except ValueError:  # BlockBreakdown, rank-symmetric: decided by the replicated TSQR factor
-        with_warm = False
-        psi0 = start_block(False)
-        q0, _ = block_normalize(psi0, mpi, comm, 0.0)
-    rank_w = _global_gram_rank(warm, mpi, comm) if with_warm else 0
-    if mpi:  # rank 0's count on every rank, like `rank_c` below: it sizes `r_eff`, which gates the fallback rounds
-        rank_w = comm.bcast(rank_w, root=0)
-    r_eff = max(0, q0.shape[1] - rank_w)
+    fewest = fewest_krylov_blocks(1) + 1  # with the residual block
+
+    start = [cold_vector(hashes)]
+    if n_random > 1:
+        start.append(random_block(hashes, int(n_random) - 1, 0))
+    q0, _ = block_normalize(np.ascontiguousarray(np.hstack(start)), mpi, comm, 0.0)
+    generic = q0.shape[1]  # fewer than asked for in a space that has no more dimensions
     wanted = max(1, min(int(num_wanted), n_global - 1))
-    res = run(q0, wanted)
+    if max_columns is not None:
+        max_columns = max(max_columns, fewest * generic)
+        # What the solve retains at first is what can be retained; if the window holds more, it says so.
+        wanted = min(wanted, generic * most_retained_blocks(max_columns // generic - 1))
+    res = run(q0, wanted, max_columns=max_columns)
     e, vecs, n_in = res.eigvals, res.eigvecs, res.n_in
     certified = res.status in STATUS_CONVERGED
-    status = res.status
+    status, columns = res.status, res.columns
     if len(e) == 0:
-        return EigenResult(e, vecs, 0, False, 0, status)
+        return EigenResult(e, vecs, 0, False, 0, status, columns)
 
-    floor = max(_OVERLAP_RANK_FLOOR, 100.0 * tol)
+    # `e` is replicated, and with it what decides whether the fallback rounds (collectives) run.
     groups = degenerate_groups(e[:n_in], deg_tol)
-    ranks = _level_overlap_ranks(vecs[:, :n_in], groups, warm if with_warm else warm[:, :0], mpi, comm, floor)
-    if mpi:
-        # `saturated` decides whether the fallback rounds (collectives) run. The ranks are counted by a rank-local
-        # SVD of an Allreduced matrix against a floor, and MPI does not promise a bitwise-identical Allreduce
-        # result on every rank: rank 0 counts for everyone.
-        ranks = comm.bcast(ranks, root=0)
-    saturated = [len(g) >= c + r_eff for g, c in zip(groups, ranks)]
+    saturated = [len(g) >= generic for g in groups]
     k_max = max((len(g) for g in groups), default=0)
 
     rounds = 0
@@ -471,7 +450,7 @@ def solve_window(
         rounds += 1
         e0 = float(e[0])
         top = max(e0 + max_energy, float(e[n_in - 1])) + deg_tol
-        locked = np.ascontiguousarray(vecs[:, :n_in])
+        locked = vecs[:, :n_in]
         win = Window(top - e0, deg_tol, e0=e0)
         # The fresh block lives in the complement of the locked vectors, so it is sized on that: no wider
         # than the complement is (a block wider than the room left made trlm refuse its own depth, which was
@@ -487,39 +466,37 @@ def solve_window(
         if rank_c == 0:
             saturated = []  # the complement is exhausted: nothing left to miss
             break
+        left = None if max_columns is None else max_columns - vecs.shape[1]
+        if left is not None and left < fewest * r_new:
+            certified, status = False, "ceiling"
+            break
         try:
-            res2 = run(fresh, r_new, locked=locked, window=win)
+            res2 = run(fresh, r_new, locked=locked, window=win, max_columns=left)
         except ValueError:
             # trlm raises on replicated data only (a breakdown of the TSQR factor, or a depth it cannot use),
             # so every rank takes this branch together. Either way the complement was not searched.
             certified = False
             break
         certified = res2.status in STATUS_CONVERGED
-        status = res2.status
+        status, columns = res2.status, max(columns, locked.shape[1] + res2.columns)
         e_new, v_new, n_new = res2.eigvals[: res2.n_in], res2.eigvecs[:, : res2.n_in], res2.n_in
         bracket_e = res2.eigvals[n_new : n_new + 1]
         bracket_v = res2.eigvecs[:, n_new : n_new + 1]
-        keep_bracket = bracket_e.size and (e.size <= n_in or bracket_e[0] < e[n_in])
-        e_all = np.concatenate([e[:n_in], e_new])
-        v_all = np.hstack([vecs[:, :n_in], v_new])
-        order = np.argsort(e_all, kind="stable")
-        e_all, v_all = e_all[order], np.ascontiguousarray(v_all[:, order])
-        if keep_bracket:
-            e_br, v_br = bracket_e, bracket_v
-        else:
-            e_br, v_br = e[n_in : n_in + 1], vecs[:, n_in : n_in + 1]
-        e = np.concatenate([e_all, e_br])
-        vecs = np.hstack([v_all, v_br])
-        n_in = len(e_all)
+        if not (bracket_e.size and (e.size <= n_in or bracket_e[0] < e[n_in])):
+            bracket_e, bracket_v = e[n_in : n_in + 1], vecs[:, n_in : n_in + 1]
+        inside = np.concatenate([e[:n_in], e_new])
+        order = np.append(np.argsort(inside, kind="stable"), np.arange(len(inside), len(inside) + len(bracket_e)))
+        e = np.concatenate([inside, bracket_e])[order]
+        vecs = np.ascontiguousarray(np.hstack([vecs[:, :n_in], v_new, bracket_v])[:, order])
+        n_in = len(inside)
         groups = degenerate_groups(e[:n_in], deg_tol)
         k_max = max((len(g) for g in groups), default=0)
         # Copies found in the complement are certified against the fresh columns alone: ``k_new < R'``.
         new_groups = degenerate_groups(e_new, deg_tol)
         saturated = [len(g) >= r_new for g in new_groups]
 
-    return EigenResult(
-        e, vecs, n_in, bool(certified and not any(saturated)), max((len(g) for g in groups), default=0), status
-    )
+    multiplicity = max((len(g) for g in groups), default=0)
+    return EigenResult(e, vecs, n_in, bool(certified and not any(saturated)), multiplicity, status, columns)
 
 
 #: Most search vectors :func:`davidson_lowest` holds (``V`` and ``H V`` each); at the cap it restarts
@@ -560,11 +537,6 @@ def _rank_offsets(n_local, comm):
     counts = np.empty(comm.size, dtype=np.int64)
     comm.Allgather(np.array([n_local], dtype=np.int64), counts)
     return int(np.sum(counts[: comm.rank])), counts
-
-
-def _local_diagonal(h_op, offset):
-    """The diagonal entries of ``h_op``'s local columns, ``(n_local,)`` (``offset`` is kept for the callers)."""
-    return np.asarray(h_op.diagonal()).real
 
 
 def _gather_sum(local, comm):
@@ -612,13 +584,12 @@ def davidson_lowest(h_op, comm, start, *, tol, max_vectors=None, max_iter=None):
     h_op = DistributedSparseMatrix.coerce(h_op, comm)
     start = np.ascontiguousarray(start, dtype=complex)
     n_local = start.shape[0]
-    offset, _counts = _rank_offsets(n_local, comm)
-    diag = _local_diagonal(h_op, offset)
+    diag = np.asarray(h_op.diagonal()).real
     scale = float(np.max(np.abs(diag))) if diag.size else 0.0
     if comm is not None:
         scale = comm.allreduce(scale, op=MPI.MAX)
     tol = max(float(tol), _DAVIDSON_TOL_ULPS * np.finfo(float).eps * scale)
-    plan = h_op.exchange_plan(1, "davidson")  # after _local_diagonal, which unbinds
+    plan = h_op.exchange_plan(1, "davidson")
 
     max_vectors = max(int(DAVIDSON_MAX_VECTORS if max_vectors is None else max_vectors), 3)
     max_iter = int(DAVIDSON_MAX_ITER if max_iter is None else max_iter)
@@ -816,7 +787,7 @@ def solve_lowest(
         h_op,
         comm,
         num_wanted=1,
-        max_subspace_blocks=gs_krylov_blocks(n_global, q0.shape[1], 1),
+        max_subspace_blocks=LOWEST_KRYLOV_BLOCKS,
         tol=tol,
         max_restarts=max_restarts,
         verbose=verbose,
@@ -829,4 +800,5 @@ def solve_lowest(
         bool(n and res.status in STATUS_CONVERGED),
         1,
         res.status,
+        res.columns,
     )

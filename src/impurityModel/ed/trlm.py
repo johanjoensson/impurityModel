@@ -29,21 +29,24 @@ from mpi4py import MPI
 from impurityModel.ed.BlockLanczosCore import (
     BREAKDOWN_TOL,
     DEFAULT_EIGEN_TOL,
+    DenseKrylovStore,
     _build_full_T,
     block_apply,
     block_cols,
-    block_combine,
-    block_inner,
     block_normalize,
     block_orthogonalize,
+    block_tsqr,
     eigh_block_tridiagonal,
+    project_small_columns,
 )
 from impurityModel.ed.degeneracy import absorb_degenerate_tail
 from impurityModel.ed.DistributedSparseMatrix import DistributedSparseMatrix
+from impurityModel.ed.memory_estimate import fewest_krylov_blocks, most_retained_blocks
 from impurityModel.ed.solver_trace import note as _trace_note
 from impurityModel.ed.solver_trace import timed as _trace_timed
+from impurityModel.ed.utils import V_DEBUG, Reporter
 
-__all__ = ["CollectiveDesync", "CorruptRitzVectors", "TRLMResult", "Window", "thick_restart_block_lanczos", "trlm"]
+__all__ = ["CollectiveDesync", "CorruptRitzVectors", "TRLMResult", "Window", "trlm"]
 
 #: Continuation blocks between mid-restart convergence checks. One check is a dense ``eigh`` of the
 #: current ``T``; one block is a matvec plus two CGS passes against the whole basis. Checking every
@@ -163,56 +166,6 @@ def trim_trailing_beta(betas, m_act):
     return betas[: m_act - 1] if len(betas) == m_act else betas
 
 
-class KrylovColumnStore:
-    """Append-only column store for the Krylov basis of one TRLM restart.
-
-    A preallocated C-ordered buffer whose filled prefix is handed out as a view: numpy passes the strided
-    view to BLAS through its leading dimension, so products against it are bit-identical to ones against a
-    concatenated copy, and appending a block copies that block and nothing else. The buffer is kept across
-    restarts and reallocated only when a restart asks for more columns than it holds. :attr:`columns` taken
-    before :meth:`reset` is overwritten by the next restart's columns, so callers drop it first.
-    """
-
-    def __init__(self):
-        self._buf = None
-        self._filled = 0
-
-    def reset(self, like, capacity, row_hint=None):
-        """Empty the store, with room for ``capacity`` columns shaped like the block ``like``."""
-        self._filled = 0
-        n_rows = like.shape[0]
-        if self._buf is None or self._buf.shape[0] != n_rows or self._buf.shape[1] < capacity:
-            self._buf = None  # free the old buffer before allocating the new one
-            self._buf = np.empty((n_rows, capacity), dtype=complex)
-
-    def append(self, block):
-        """Copy the columns of ``block`` in after the ones already stored."""
-        w = block.shape[1]
-        if self._filled + w > self._buf.shape[1]:
-            grown = np.empty((self._buf.shape[0], max(2 * self._buf.shape[1], self._filled + w)), dtype=complex)
-            grown[:, : self._filled] = self._buf[:, : self._filled]
-            self._buf = grown
-        self._buf[:, self._filled : self._filled + w] = block
-        self._filled += w
-
-    @property
-    def columns(self):
-        """A view of the filled prefix."""
-        return self._buf[:, : self._filled]
-
-    def project(self, wp, mpi=False, comm=None):
-        """One classical Gram-Schmidt pass of ``wp`` against the stored columns.
-
-        Returns ``(wp - Q O, O)`` with ``O = Q^H wp`` taken *before* the pass and summed over ranks, so the
-        first of two passes also yields the Lanczos ``alpha`` (its last rows). Collective on ``comm``: one
-        ``Allreduce`` of the ``(n_cols, p)`` overlaps, on every rank.
-        """
-        Q = self.columns
-        overlaps = block_inner(Q, wp, mpi, comm)
-        wp, _ = block_orthogonalize(wp, Q, overlaps=overlaps, mpi=mpi, comm=comm)
-        return wp, overlaps
-
-
 class StagnationMonitor:
     """Windowed no-progress detector for the restart loop.
 
@@ -270,18 +223,24 @@ class Window:
         return n_in, (max(edge, float(theta[n_in - 1])) if n_in else edge)
 
 
+#: A Ritz value counts as an eigenvalue in the window when its residual is below this part of the window's width.
+_CERTAIN = 0.1
+
+
 class TRLMResult(NamedTuple):
     """``eigvals`` ascending, ``eigvecs`` ``(n_local, len(eigvals))``, exit ``status``, and ``n_in``.
 
     ``n_in`` is the number of returned pairs inside the window (``None`` in count mode); the one
     pair after them is the bracket. In window mode ``status in STATUS_CONVERGED`` certifies that the
-    in-window pairs reached ``tol`` and the bracket sits above them.
+    in-window pairs reached ``tol`` and the bracket sits above them. ``columns`` is how many Krylov
+    vectors the solve had room for at most.
     """
 
     eigvals: np.ndarray
     eigvecs: np.ndarray
     status: str
     n_in: int | None
+    columns: int
 
 
 def _assess(theta, res, tol, window, n_converge):
@@ -315,33 +274,24 @@ class CorruptRitzVectors(FloatingPointError):
     ``LinAlgError`` several calls later with nothing left to say where it came from."""
 
 
-def _ritz_vectors(Q, Y, site, comm):
-    """``Q @ Y``, checked on every rank; **collective** (one ``Allreduce``) when ``comm`` is given.
+def _largest(x):
+    """The largest magnitude in ``x``; ``nan`` if there is one."""
+    with np.errstate(all="ignore"):
+        return float(np.max(np.abs(x))) if x.size else 0.0
 
-    Raises :class:`CorruptRitzVectors` on *every* rank when any rank's rows are damaged, each naming
-    what it holds itself: whether its ``Q`` rows and its copy of ``Y`` are sound, and whether redoing
-    the product without BLAS gives a sound answer (then the product is at fault, not its inputs).
-    """
-    vecs = block_combine(Q, Y, 0.0)
+
+def _damage(Q, Y, product):
+    """What is wrong with ``product = Q Y``, some rows of an orthonormal block; ``None`` if every entry is as small as
+    that allows.
+
+    Names the input that was damaged before, and if both are sound, whether the product done again without BLAS is
+    (then the first product is at fault, not its inputs)."""
+    peak = _largest(product)
+    if peak <= RITZ_ENTRY_MAX:
+        return None
     with np.errstate(all="ignore"):
-        peak = float(np.max(np.abs(vecs))) if vecs.size else 0.0
-    bad = np.array([0 if peak <= RITZ_ENTRY_MAX else 1], dtype=np.int64)
-    worst = bad
-    if comm is not None:
-        worst = np.empty_like(bad)
-        comm.Allreduce(bad, worst, op=MPI.MAX)
-    if not worst[0]:
-        return vecs
-    rank = comm.rank if comm is not None else 0
-    if not bad[0]:
-        raise CorruptRitzVectors(
-            f"TRLM {site}: another rank holds damaged Ritz vectors; rank {rank}'s {vecs.shape} rows are sound."
-        )
-    with np.errstate(all="ignore"):
-        q_peak = float(np.max(np.abs(Q))) if Q.size else 0.0
-        y_peak = float(np.max(np.abs(Y))) if Y.size else 0.0
         again = np.einsum("ij,jk->ik", np.ascontiguousarray(Q), np.ascontiguousarray(Y), optimize=False)
-        again_peak = float(np.max(np.abs(again))) if again.size else 0.0
+    q_peak, y_peak, again_peak = _largest(Q), _largest(Y), _largest(again)
     if not q_peak <= RITZ_ENTRY_MAX:
         cause = "this rank's rows of the Lanczos basis were already damaged"
     elif not y_peak <= RITZ_ENTRY_MAX:
@@ -353,50 +303,70 @@ def _ritz_vectors(Q, Y, site, comm):
         )
     else:
         cause = "both inputs look sound but their product is not, with or without BLAS"
-    raise CorruptRitzVectors(
-        f"TRLM {site}: damaged Ritz vectors on rank {rank}: max |entry| {peak:.3g} in a {vecs.shape} block that should "
-        f"be orthonormal (basis {Q.shape} max {q_peak:.3g}, rotation {Y.shape} max {y_peak:.3g}, product redone "
-        f"without BLAS max {again_peak:.3g}); {cause}."
+    return (
+        f"max |entry| {peak:.3g} in {product.shape} rows of a block that should be orthonormal (basis {Q.shape} max "
+        f"{q_peak:.3g}, rotation {Y.shape} max {y_peak:.3g}, product redone without BLAS max {again_peak:.3g}); "
+        f"{cause}."
     )
 
 
-def _extract(T, Q, dim, num_wanted, comm, window):
-    """Ritz pairs of the leading ``dim`` x ``dim`` block of ``T`` formed from ``Q[:, :dim]``.
+def _ritz_vectors(store, Y, comm):
+    """The Krylov basis of ``store`` combined by ``Y``, as an array that takes the place of the basis.
+
+    **Collective** (one ``Allreduce``) when ``comm`` is given: every rank raises :class:`CorruptRitzVectors` when the
+    rows of any are damaged, each naming what it holds itself (:func:`_damage`)."""
+    with np.errstate(all="ignore"):  # what is wrong is said below
+        damage = store.rotate(Y, _damage)
+    bad = np.array([damage is not None], dtype=np.int64)
+    if comm is not None:
+        worst = np.empty_like(bad)
+        comm.Allreduce(bad, worst, op=MPI.MAX)
+        bad = worst
+    rank = comm.rank if comm is not None else 0
+    if damage is not None:
+        raise CorruptRitzVectors(f"TRLM: damaged Ritz vectors on rank {rank}: {damage}")
+    if bad[0]:
+        raise CorruptRitzVectors(f"TRLM: another rank holds damaged Ritz vectors; the rows of rank {rank} are sound.")
+    return store.array()
+
+
+def _extract(T, store, dim, num_wanted, comm, window):
+    """Ritz pairs of the leading ``dim`` x ``dim`` block of ``T``, formed from the first ``dim`` columns of ``store``,
+    which is empty afterwards.
 
     ``num_wanted`` lowest pairs (count mode), or the window plus its bracket. The ``eigh`` runs on
     rank 0 and is broadcast so every rank forms identical Ritz vectors.
     """
     theta, S = sp.eigh(T[:dim, :dim])
     theta, S = _root_bcast(comm, "extract", (dim,), (theta, S))
+    return _lowest_pairs(theta, S, store, num_wanted, comm, window)
+
+
+def _lowest_pairs(theta, S, store, num_wanted, comm, window):
+    """``(energies, vectors, n_in)`` of the ``num_wanted`` lowest pairs, or of the window's and its bracket."""
     if window is None:
         n_ret, n_in = num_wanted, None
     else:
         n_in, _ = window.split(theta)
         n_ret = min(len(theta), n_in + 1)
     wanted = np.argsort(theta)[:n_ret]
-    return theta[wanted], _ritz_vectors(Q[:, 0:dim], S[:, wanted], "extract", comm), n_in
+    return theta[wanted], _ritz_vectors(store, S[:, wanted], comm), n_in
 
 
-def _extract_invariant_subspace(alphas, betas_off, widths, Q_basis, num_wanted, comm, window, m_actual, m, q_m):
+def _extract_invariant_subspace(alphas, betas_off, widths, store, num_wanted, comm, window, m_actual, m, q_m):
     """Terminal early exit for the initial sweep when the block-Krylov space is **closed**.
 
     Closed means the sweep returned fewer blocks than asked (``m_actual < m``) or stored no trailing
     residual block (``q_m is None``). Its Ritz pairs are then exact, ``T`` is block-tridiagonal and
     the banded solver suffices. **Block deflation is not closure**: a rank-deficient residual
     narrows the block but leaves a live residual block, and the restart loop is what converges the
-    pairs then. Returns the result, or ``None`` when the restart loop should run.
+    pairs then. Returns :func:`_lowest_pairs`, or ``None`` when the restart loop should run.
     """
     if not (m_actual < m or q_m is None):
         return None
     theta, S = eigh_block_tridiagonal(alphas, betas_off, block_widths=widths)
     theta, S = _root_bcast(comm, "invariant_subspace_sweep", (len(theta),), (theta, S))
-    if window is None:
-        n_ret, n_in = num_wanted, None
-    else:
-        n_in, _ = window.split(theta)
-        n_ret = min(len(theta), n_in + 1)
-    wanted = np.argsort(theta)[:n_ret]
-    return TRLMResult(theta[wanted], block_combine(Q_basis, S[:, wanted], 0.0), "invariant_subspace_sweep", n_in)
+    return _lowest_pairs(theta, S, store, num_wanted, comm, window)
 
 
 def _deflate(wp, locked, mpi, comm):
@@ -426,7 +396,7 @@ def trlm(
     num_converge=None,
     locked=None,
     window=None,
-    max_keep=None,
+    max_columns=None,
 ):
     """Thick-restart block Lanczos for the lowest eigenpairs of ``h_op``.
 
@@ -449,16 +419,18 @@ def trlm(
         Count mode: pairs returned. Window mode: the initial number of retained Ritz vectors
         (``nkeep`` grows from it as the window demands).
     max_subspace_blocks : int
-        Krylov depth ``m`` in blocks; must exceed ``ceil(num_wanted / p)``.
+        Krylov depth ``m`` in blocks; must exceed ``ceil(num_wanted / p)``. In window mode it grows by two blocks for
+        every block more that is retained: a solve that builds few new blocks between restarts stagnates.
     num_converge : int, optional
         Count mode: how many of the lowest pairs must reach ``tol`` (default all).
     locked : ndarray (n_local, L), optional
         Orthonormal columns; the solve is restricted to their orthogonal complement.
     window : Window, optional
         Window mode, see the module docstring.
-    max_keep : int, optional
-        Window mode: ceiling on retained vectors. Reaching it ends the solve with status
-        ``"ceiling"`` -- the window is then *not* certified whole.
+    max_columns : int, optional
+        Window mode: the most Krylov vectors there is memory for. The depth is cut to that. When the window holds more
+        states than such a depth can retain (:func:`~impurityModel.ed.memory_estimate.fewest_krylov_blocks`), or the
+        solve does not converge at it, the status is ``"ceiling"`` -- the window is then *not* certified whole.
 
     Returns
     -------
@@ -466,10 +438,10 @@ def trlm(
         May hold fewer pairs than requested when the space closes on an invariant subspace.
         Callers must use ``len(eigvals)``.
     """
+    say = Reporter.on(comm, verbose)
     from impurityModel.ed.BlockLanczosCore import block_lanczos
 
     mpi = comm is not None and getattr(comm, "size", 1) > 1
-    rank0 = (not mpi) or comm.rank == 0
     h_op = DistributedSparseMatrix.coerce(h_op, comm)
 
     psi0 = np.ascontiguousarray(psi0 if psi0.ndim == 2 else np.reshape(psi0, (-1, 1)), dtype=complex)
@@ -483,37 +455,53 @@ def trlm(
     m = max_subspace_blocks
     if m <= k_blocks:
         raise ValueError("max_subspace_blocks must be strictly greater than ceil(num_wanted / p).")
-    continuation = m - k_blocks
+    spare = max(1, m - 2 * k_blocks)
+
+    def depth(k, at_least):
+        """``(blocks, blocks wanted)`` of a sweep that retains ``k`` blocks; the first is what fits ``max_columns``."""
+        wanted = max(at_least, 2 * k + spare)
+        return (wanted if max_columns is None else min(wanted, max_columns // p - 1)), wanted
+
+    if window is not None:
+        m = max(k_blocks + 1, depth(k_blocks, m)[0])
+    short = m < max_subspace_blocks
     n_converge = num_wanted if num_converge is None else max(1, min(int(num_converge), num_wanted))
 
     # --- Initial sweep ---------------------------------------------------
-    alphas, betas, Q_basis, widths, _status = block_lanczos(
+    # The Krylov space is what a solve needs most memory for. One buffer holds it: allocated here for the m blocks of
+    # the sweep and its residual, filled by the sweep, rotated in place by every restart, which then goes on in it, and
+    # taken over by the result. No view of it is kept.
+    columns = (m + 1) * p
+    store = DenseKrylovStore(psi0.shape[0], capacity=columns)
+    alphas, betas, _, widths, _status = block_lanczos(
         psi0=psi0,
         h_op=h_op,
         converged=lambda a, b, **kw: False,
         max_iter=m,
-        verbose=verbose,
+        verbose=say.enabled(V_DEBUG),
         reort=True,
         return_widths=True,
         return_status=True,
         comm=comm,
         locked=locked,
+        krylov_store=store,
     )
+    del _
     m_actual = len(alphas)
     if m_actual == 0:
         raise RuntimeError("Block Lanczos produced zero iterations.")
     # The sweep can shrink blocks (rank-deficient beta -> deflation), so the subspace dimension is
     # sum(widths), not m_actual * p.
-    total = width_synced_total(Q_basis, widths, m_actual, p, "TRLM initial sweep")
-    if verbose and rank0 and total < m_actual * p:
-        print(f"[TRLM] Sweep deflated to dim {total} (< {m_actual * p}); continuing to the restart loop.", flush=True)
-    q_m = Q_basis[:, total:].copy() if block_cols(Q_basis) > total else None
-    Q_basis = Q_basis[:, 0:total]
+    total = width_synced_total(store.columns, widths, m_actual, p, "TRLM initial sweep")
+    if total < m_actual * p:
+        say(f"[TRLM] Sweep deflated to dim {total} (< {m_actual * p}); continuing to the restart loop.", level=V_DEBUG)
+    q_m = store.columns[:, total:].copy() if len(store) > total else None
     betas_off = trim_trailing_beta(betas, m_actual)
 
-    closed = _extract_invariant_subspace(alphas, betas_off, widths, Q_basis, num_wanted, comm, window, m_actual, m, q_m)
+    closed = _extract_invariant_subspace(alphas, betas_off, widths, store, num_wanted, comm, window, m_actual, m, q_m)
     if closed is not None:
-        return closed
+        vals, vecs, n_in = closed
+        return TRLMResult(vals, vecs, "invariant_subspace_sweep", n_in, columns)
 
     # The thick restart builds an arrowhead T (a spike couples the retained block to the residual),
     # which is not banded, so this path keeps the dense T_full.
@@ -530,11 +518,10 @@ def trlm(
     done = False
     status = "restart_cap"
     n_in = None
-    store = KrylovColumnStore()
-    row_hint = psi0.shape[0]
 
     for restart in range(max_restarts):
-        check_width_sync(Q_basis, cur_widths, f"TRLM restart {restart}", exact=True)
+        # The residual block of the first sweep is still stored; the restarts keep theirs aside.
+        check_width_sync(store.columns, cur_widths, f"TRLM restart {restart}", exact=restart > 0)
         D = int(sum(cur_widths))
         p_last = cur_widths[len(cur_widths) - 1]
         theta, S = sp.eigh(T_full[:D, :D])
@@ -547,11 +534,9 @@ def trlm(
         t_scale = float(np.max(np.abs(theta))) if theta.size else 1.0
         stop_beta = max(float(tol), BREAKDOWN_TOL * t_scale)
 
-        if verbose and rank0:
-            print(
-                f"[TRLM] Restart {restart:3d} | MinEigval={theta[0]:.6f} | Metric={metric:.2e} | n_in={n_in}",
-                flush=True,
-            )
+        say(
+            f"[TRLM] Restart {restart:3d} | MinEigval={theta[0]:.6f} | Metric={metric:.2e} | n_in={n_in}", level=V_DEBUG
+        )
 
         done = metric < tol
         stagnated = monitor.update(restart, metric)
@@ -567,48 +552,48 @@ def trlm(
             break
 
         if window is not None:
-            # The window holds more states than are being retained: retain more. T_full and the
-            # store are reallocated every restart, so growing costs nothing already built.
+            # The window holds more states than are being retained: retain more.
             want = n_in + 1 + p
             if want > nkeep:
                 new_blocks = int(np.ceil(want / p))
-                if max_keep is not None and new_blocks * p > max_keep:
-                    status = "ceiling"
-                    break
-                k_blocks, nkeep = new_blocks, new_blocks * p
-                m = max(m, k_blocks + continuation)
-                monitor = StagnationMonitor()
+                deeper, unlimited = depth(new_blocks, m)
+                if deeper < min(unlimited, fewest_krylov_blocks(new_blocks)):
+                    # As many Ritz values as that would not fit, but early on there may be more of them in the window
+                    # than eigenvalues. Each has an eigenvalue within its residual: those that are certain count.
+                    new_blocks = max(k_blocks, most_retained_blocks(deeper))
+                    certain = int(np.count_nonzero(res[:n_in] < _CERTAIN * window.max_energy))
+                    if mpi:
+                        (certain,) = _root_bcast(comm, "certain", (restart, D), (certain,))
+                    if certain + 1 > new_blocks * p:
+                        status = "ceiling"
+                        break
+                if new_blocks > k_blocks:
+                    k_blocks, nkeep = new_blocks, new_blocks * p
+                    monitor = StagnationMonitor()
+                m, short = deeper, deeper < unlimited
 
         keep = np.argsort(theta)[:nkeep]
+        k_ret = len(keep)  # less than nkeep when the whole subspace is
         Y_k = S[:, keep]
-        Y_last = Y_k[D - p_last : D, :]
-        # The retained block X = Q Y inherits Q's orthonormality; normalizing it only removes the
-        # O(eps) drift. It cannot lose rank (Q is orthonormal, Y has orthonormal columns).
-        Q_ret, _ = block_normalize(block_combine(Q_basis[:, 0:D], Y_k, 0.0), mpi, comm, 0.0)
-        k_ret = block_cols(Q_ret)
-        if k_ret != len(keep):
-            raise RuntimeError(f"TRLM: retained Ritz block lost rank ({k_ret} of {len(keep)}) at restart {restart}.")
-        T_lead = np.asarray(np.diag(theta[keep]), dtype=complex)
-        cross = beta_res @ Y_last  # (p_resid, k_ret)
-        # The carried-over residual block q_m is already the whole residual: (I - P) H Q_ret =
-        # q_m beta_res Y_last has rank <= p_resid.
+        cross = beta_res @ Y_k[D - p_last : D, :]  # (p_resid, k_ret)
+        # The carried-over residual block q_m is already the whole residual: (I - P) H Q Y_k = q_m cross has
+        # rank <= p_resid.
 
         dim = k_ret + (m - k_blocks) * p_resid
         _trace_note(
             "trlm_restart", restart=int(restart), k_ret=int(k_ret), p_resid=int(p_resid), dim=int(dim), n_in=n_in
         )
         T_full = np.zeros((dim, dim), dtype=complex)
-        T_full[:k_ret, :k_ret] = T_lead
-
-        # The old basis is dead (Q_ret is a fresh array) and may be a view of the store's buffer,
-        # which reset overwrites: drop it first so a growing reallocation does not hold two buffers.
-        Q_basis = None
-        store.reset(Q_ret, dim, row_hint=row_hint)
-        store.append(Q_ret)
-        store.append(q_m)
-        Q_basis = store.columns
+        T_full[:k_ret, :k_ret] = np.diag(theta[keep])
         T_full[k_ret : k_ret + p_resid, :k_ret] = cross
         T_full[:k_ret, k_ret : k_ret + p_resid] = np.conj(cross.T)
+
+        # The retained block Q Y_k is as orthonormal as Q: Y_k has orthonormal columns, so a restart adds rounding and
+        # nothing grows. It takes the place of Q in the store.
+        store.rotate(Y_k)
+        store.reserve(dim)
+        columns = max(columns, dim)
+        store.append_block(q_m)
 
         cur_widths = [k_ret, p_resid]
         off = k_ret
@@ -621,21 +606,22 @@ def trlm(
                 wp = block_apply(h_op, q1, None, mpi, 0.0)
             # CGS2 against the stored basis. The first pass's overlaps, taken before it projects,
             # are Q^H H q1, so their last w1 rows are alpha_i.
-            wp, overlaps = store.project(wp, mpi, comm)
+            wp, overlaps = store.project(wp, comm if mpi else None)
             T_full[off : off + w1, off : off + w1] = overlaps[overlaps.shape[0] - w1 :, :]
-            wp, _ = store.project(wp, mpi, comm)
+            wp, _ = store.project(wp, comm if mpi else None)
             wp = _deflate(wp, locked, mpi, comm)
 
             try:
-                q_next, beta_i = block_normalize(wp, mpi, comm, 0.0)
+                q_next, beta_i, width, sv = block_tsqr(wp, mpi, comm)
+                if width > 0:
+                    q_next, beta_i, _ = project_small_columns(q_next, beta_i, sv, store, locked, mpi, comm, t_scale)
             except (sp.LinAlgError, ValueError):
                 q_next = None
 
             if q_next is None or np.linalg.norm(beta_i, ord=2) <= stop_beta:
-                if verbose and rank0:
-                    print(f"[TRLM] Invariant subspace found during restart at block {i}.", flush=True)
-                vals, vecs, n_in = _extract(T_full, Q_basis, off + w1, num_wanted, comm, window)
-                return TRLMResult(vals, vecs, "invariant_subspace_continuation", n_in)
+                say(f"[TRLM] Invariant subspace found during restart at block {i}.", level=V_DEBUG)
+                vals, vecs, n_in = _extract(T_full, store, off + w1, num_wanted, comm, window)
+                return TRLMResult(vals, vecs, "invariant_subspace_continuation", n_in, columns)
 
             D_now = off + w1
             if i < m - 1 and D_now > nkeep and (i - k_blocks + 1) % CONTINUATION_CHECK_EVERY == 0:
@@ -648,15 +634,14 @@ def trlm(
                 if mpi:
                     (done_now,) = _root_bcast(comm, "continuation_check", (restart, i, D_now), (bool(done_now),))
                 if done_now:
-                    vals, vecs, n_in = _extract(T_full, Q_basis, D_now, num_wanted, comm, window)
-                    return TRLMResult(vals, vecs, "continuation_converged", n_in)
+                    vals, vecs, n_in = _extract(T_full, store, D_now, num_wanted, comm, window)
+                    return TRLMResult(vals, vecs, "continuation_converged", n_in, columns)
 
             w_next = block_cols(q_next)
             if i < m - 1:
                 T_full[off + w1 : off + w1 + w_next, off : off + w1] = beta_i
                 T_full[off : off + w1, off + w1 : off + w1 + w_next] = np.conj(beta_i.T)
-                store.append(q_next)
-                Q_basis = store.columns
+                store.append_block(q_next)
                 cur_widths.append(w_next)
                 off += w1
                 w1 = w_next
@@ -666,56 +651,8 @@ def trlm(
                 q_m = q_next
                 p_resid = w_next
 
-    vals, vecs, n_in = _extract(T_full, Q_basis, int(sum(cur_widths)), num_wanted, comm, window)
-    if verbose and rank0:
-        print(f"[TRLM] Final eigvals:\n{vals}", flush=True)
-    return TRLMResult(vals, vecs, status, n_in)
-
-
-def thick_restart_block_lanczos(
-    psi0,
-    h_op,
-    basis,
-    num_wanted: int,
-    max_subspace_blocks: int,
-    tol: float = DEFAULT_EIGEN_TOL,
-    max_restarts: int = 100,
-    verbose: bool = False,
-    slaterWeightMin: float = 0,
-    num_converge=None,
-    locked=None,
-):
-    """Count-mode :func:`trlm` returning ``(eigvals, eigvecs)``; ``comm`` is read off ``basis``."""
-    comm = getattr(basis, "comm", None)
-    res = trlm(
-        psi0,
-        h_op,
-        comm,
-        num_wanted=num_wanted,
-        max_subspace_blocks=max_subspace_blocks,
-        tol=tol,
-        max_restarts=max_restarts,
-        verbose=verbose,
-        num_converge=num_converge,
-        locked=locked,
-    )
-    return res.eigvals, res.eigvecs
-
-
-def _thick_restart_block_lanczos_array(
-    psi0, h_op, basis, num_wanted, max_subspace_blocks, tol, max_restarts, verbose, comm, num_converge=None, locked=None
-):
-    """Count-mode :func:`trlm` with an explicit ``comm``, returning ``(eigvals, eigvecs)``."""
-    res = trlm(
-        psi0,
-        h_op,
-        comm,
-        num_wanted=num_wanted,
-        max_subspace_blocks=max_subspace_blocks,
-        tol=tol,
-        max_restarts=max_restarts,
-        verbose=verbose,
-        num_converge=num_converge,
-        locked=locked,
-    )
-    return res.eigvals, res.eigvecs
+    if short and status not in STATUS_CONVERGED:
+        status = "ceiling"
+    vals, vecs, n_in = _extract(T_full, store, int(sum(cur_widths)), num_wanted, comm, window)
+    say(f"[TRLM] Final eigvals:\n{vals}", level=V_DEBUG)
+    return TRLMResult(vals, vecs, status, n_in, columns)

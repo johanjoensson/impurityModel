@@ -4,8 +4,9 @@ import numpy as np
 import pytest
 
 from impurityModel.ed.average import energy_cut
-from impurityModel.ed.groundstate import SectorRecord
 from impurityModel.ed.sector_ensemble import plan_ensemble, sector_weights
+from impurityModel.ed.sector_search import SectorRecord
+from impurityModel.test.support import sectors
 
 TAU = 2e-3
 
@@ -126,9 +127,10 @@ def test_a_capped_winner_alone_is_a_one_member_ensemble_not_a_refusal():
 # --- the walk's extension hook, on the toy model of test_mixed_valence_is_off (collective) ---------------------
 from mpi4py import MPI  # noqa: E402
 
-from impurityModel.ed import groundstate, gs_ensemble  # noqa: E402
+from impurityModel.ed import gs_ensemble  # noqa: E402
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator  # noqa: E402
 from impurityModel.test.support.comms import COMMS  # noqa: E402
+from impurityModel.test.support.ground_state import solve_ground_state  # noqa: E402
 
 IMPURITY = {0: [[0, 1]]}
 BATHS = ({0: [[2, 3]]}, {0: [[4, 5]]})
@@ -147,13 +149,13 @@ def _toy():
 def test_the_walk_solves_the_totals_the_plan_asks_for_and_every_rank_agrees(comm):
     kw = dict(slaterWeightMin=1e-12, truncation_threshold=np.inf, verbose=False, comm=comm)
     tau = 0.4  # window 3.7: N_imp = 1 (0.9 above) and N_imp = 2 (1.8 above) are inside
-    plain = groundstate.find_ground_state_sector(_toy(), IMPURITY, BATHS, {0: 0}, **kw)
+    plain = sectors.find_ground_state_sector(_toy(), IMPURITY, BATHS, {0: 0}, **kw)
     assert sorted(r.total for r in plain.solved) == [0, 1]  # the plain walk stops at the winner's neighbours
 
     def extend(solved):
         return plan_ensemble(solved, tau, attainable=lambda t: 0 <= t <= 2).needs
 
-    wide = groundstate.find_ground_state_sector(_toy(), IMPURITY, BATHS, {0: 0}, more_totals=extend, **kw)
+    wide = sectors.find_ground_state_sector(_toy(), IMPURITY, BATHS, {0: 0}, more_totals=extend, **kw)
     assert sorted(r.total for r in wide.solved) == [0, 1, 2]
     plan = plan_ensemble(wide.solved, tau, attainable=lambda t: 0 <= t <= 2)
     assert plan.needs == () and [m.total for m in plan.members] == [0, 1, 2]
@@ -190,7 +192,7 @@ def test_the_ensemble_weights_are_the_exact_grand_canonical_sector_weights_and_e
             kept.append((member.total, np.array(state.es)))
             return member.total
 
-    result = gs_ensemble.solve_charge_sector_ensemble(h_op, imp, bath, N0, mixed_valence=True, visitor=Keep(), **kw)
+    result = sectors.solve_charge_sector_ensemble(h_op, imp, bath, N0, mixed_valence=True, visitor=Keep(), **kw)
     realised = result.realised
     assert result.visited == [m.total for m in result.members] == [m for m, _ in kept]
     assert sorted(result.visited) == expected
@@ -245,7 +247,7 @@ def test_attainable_pins_a_window_group_at_the_walks_filling_not_the_nominal_one
 
     monkeypatch.setattr(gs_ensemble, "plan_ensemble", spy)
     with pytest.raises(Stop):
-        gs_ensemble.solve_charge_sector_ensemble(
+        sectors.solve_charge_sector_ensemble(
             None, imp, ({}, {}), nominal, mixed_valence=True, visitor=None, tau=0.1, slaterWeightMin=0,
             frozen_occupations=SeedWindow({0}),
         )  # fmt: skip
@@ -288,10 +290,8 @@ def test_the_switched_off_ensemble_is_solve_ground_states_state(comm, index):
             seen.append(np.array(state.es))
             return member.total
 
-    result = gs_ensemble.solve_charge_sector_ensemble(
-        h_op, imp, bath, dict(N0), mixed_valence=False, visitor=Keep(), **kw
-    )
-    reference = groundstate.solve_ground_state(h_op, imp, bath, dict(N0), **kw)
+    result = sectors.solve_charge_sector_ensemble(h_op, imp, bath, dict(N0), mixed_valence=False, visitor=Keep(), **kw)
+    reference = solve_ground_state(h_op, imp, bath, dict(N0), **kw)
     assert len(result.members) == 1 and list(result.weights) == [1.0] and result.refused_reason is None
     assert len(seen) == 1 and seen[0] == pytest.approx(np.asarray(reference.es), abs=1e-9)
     assert result.visited == [sum(reference.occupation.values())]
@@ -308,7 +308,7 @@ def test_only_the_ensemble_asks_the_walk_to_solve_edge_sectors(comm, mixed_valen
 
     h_op, imp, bath, N0, *_ = pinned_model(20261016, 3)
     seen = []
-    real = groundstate.find_ground_state_sector
+    real = gs_ensemble.find_ground_state_sector
 
     def spy(*args, **kwargs):
         seen.append(kwargs.get("more_totals"))
@@ -320,7 +320,7 @@ def test_only_the_ensemble_asks_the_walk_to_solve_edge_sectors(comm, mixed_valen
         def visit(self, member, state):
             return member.total
 
-    gs_ensemble.solve_charge_sector_ensemble(
+    sectors.solve_charge_sector_ensemble(
         h_op,
         imp,
         bath,

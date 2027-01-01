@@ -4,7 +4,7 @@ row's summed amplitude (``apply_and_redistribute``, ``block_apply``), not on the
 The oracle is a serial ``apply_block(v, cutoff)`` over the whole block, which sees every row's
 whole sum. The multi-rank tests split the input rows over the ranks by position, not by owner, so
 determinants reached from rows on different ranks arrive as partial sums -- the case the cut is
-about. ``test_gf_apply_row_chunking.py`` covers the block-Lanczos step itself.
+about.
 """
 
 import itertools
@@ -14,14 +14,16 @@ import pytest
 from mpi4py import MPI
 
 from impurityModel.ed import spectra
+from impurityModel.ed.basis_restrictions import ShellChanges
 from impurityModel.ed.BiCGSTAB import _make_matmat, block_bicgstab
 from impurityModel.ed.BlockLanczosCore import apply_and_redistribute, block_apply, matvec_cut_after_sum
-from impurityModel.ed.gf_primitives import _CappedBasisProxy
-from impurityModel.ed.gf_solvers import block_Green
+from impurityModel.ed.gf_primitives import SupportPolicy
+from impurityModel.ed.gf_recurrence import block_Green
 from impurityModel.ed.gf_units import enumerate_gf_units
 from impurityModel.ed.greens_function import calc_G
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import KeyFilter, ManyBodyOperator, ManyBodyState, SlaterDeterminant, applyOp, inner
+from impurityModel.ed.thermal_states import ThermalStates
 
 _multirank = pytest.mark.skipif(MPI.COMM_WORLD.size == 1, reason="needs input rows on more than one rank")
 
@@ -29,13 +31,8 @@ _IMP = {0: [[0, 1]]}
 _BATHS = ({0: [[2, 3]]}, {0: [[4, 5]]})
 
 # Cutoffs at which this model's H v has rows whose per-rank partials fall below the cutoff while
-# their sums do not, at 2, 3 and 4 ranks and in both forms (before_sum then loses them; checked below).
+# their sums do not, at 2, 3 and 4 ranks and in both forms (a cut before the sum loses them; checked below).
 _CUTOFFS = (0.4, 0.7)
-
-
-@pytest.fixture(autouse=True)
-def _knob_unset(monkeypatch):
-    monkeypatch.delenv("MATVEC_PRUNE", raising=False)
 
 
 def _det(occupied):
@@ -100,7 +97,9 @@ def test_the_cut_is_after_the_sum_whenever_something_is_summed(monkeypatch):
 
 def test_no_redistribute_is_the_plain_apply():
     H, block = _siam_6(), ManyBodyState.from_states(_states())
-    _assert_rows_match(_rows(apply_and_redistribute(H, block, None, 0.3, False)), _rows(H.apply_block(block, 0.3)))
+    _assert_rows_match(
+        _rows(apply_and_redistribute(H, block, None, 0.3, False, None)), _rows(H.apply_block(block, 0.3))
+    )
 
 
 def _distributed(comm):
@@ -124,7 +123,7 @@ def _list_reference(cutoff):
 
 def _block_result(cutoff, comm):
     out = apply_and_redistribute(
-        _siam_6(), ManyBodyState.from_states(_my_share(_states(), comm)), _distributed(comm), cutoff, True
+        _siam_6(), ManyBodyState.from_states(_my_share(_states(), comm)), _distributed(comm), cutoff, True, None
     )
     return _gathered(_rows(out), comm)
 
@@ -153,9 +152,9 @@ def _initial_keys():
 def _capped_matvec(cutoff, cap, comm=None):
     """One matvec through a capping proxy (redistribute=True, as BiCGSTAB/GMRES
     call it on a capped unit), the input rows split over ``comm``'s ranks by position."""
-    proxy = _CappedBasisProxy(Basis(_IMP, _BATHS, initial_basis=_initial_keys(), verbose=False, comm=comm), cap=cap)
+    proxy = SupportPolicy(Basis(_IMP, _BATHS, initial_basis=_initial_keys(), verbose=False, comm=comm), cap=cap)
     states = _states() if comm is None else _my_share(_states(), comm)
-    out = apply_and_redistribute(_siam_6(), ManyBodyState.from_states(states), proxy, cutoff, True)
+    out = apply_and_redistribute(_siam_6(), ManyBodyState.from_states(states), proxy, cutoff, True, None)
     rows = _rows(out) if comm is None else _gathered(_rows(out), comm)
     return rows, proxy.frozen, proxy.cap_hit, proxy.retained_size
 
@@ -200,12 +199,12 @@ def test_a_capping_proxy_admits_the_same_rows_on_any_layout(cutoff, cap):
 
 
 def _frozen_matvec(cutoff, comm=None, n_chunks=1):
-    """One matvec through a proxy frozen at its initial content (the BiCGSTAB/GMRES ``_frozen_proxy`` shape)."""
+    """One matvec through a policy frozen at its initial content."""
     initial = _initial_keys()
-    proxy = _CappedBasisProxy(Basis(_IMP, _BATHS, initial_basis=initial, verbose=False, comm=comm), cap=len(initial))
+    proxy = SupportPolicy(Basis(_IMP, _BATHS, initial_basis=initial, verbose=False, comm=comm), cap=len(initial))
     assert proxy.frozen
     states = _states() if comm is None else _my_share(_states(), comm)
-    out = apply_and_redistribute(_siam_6(), ManyBodyState.from_states(states), proxy, cutoff, True, n_chunks)
+    out = apply_and_redistribute(_siam_6(), ManyBodyState.from_states(states), proxy, cutoff, True, None, n_chunks)
     return (_rows(out) if comm is None else _gathered(_rows(out), comm)), proxy
 
 
@@ -217,7 +216,7 @@ def test_a_frozen_proxy_applies_through_the_filter_of_its_support(monkeypatch, c
     comm = MPI.COMM_WORLD
     filtered, proxy = _frozen_matvec(cutoff, comm, n_chunks)
     assert proxy.apply_filter is not None
-    monkeypatch.setattr(_CappedBasisProxy, "apply_filter", property(lambda self: None, lambda self, v: None))
+    monkeypatch.setattr(SupportPolicy, "apply_filter", property(lambda self: None, lambda self, v: None))
     unfiltered, _ = _frozen_matvec(cutoff, comm, n_chunks)
     assert filtered
     _assert_rows_match(filtered, unfiltered)
@@ -308,9 +307,9 @@ def _det12(occupied):
 
 
 def _model12():
-    """12 spin-orbitals, two impurity orbitals hybridizing with ten bath orbitals: large enough that
-    block_Green's basis-expansion probe stops short of the sector at these cutoffs (the 6-orbital
-    model's probe reaches it whole and cannot discriminate)."""
+    """12 spin-orbitals, two impurity orbitals hybridizing with ten bath orbitals: large enough that a
+    recurrence stops short of the sector at these cutoffs (on the 6-orbital model it reaches it whole and cannot
+    discriminate)."""
     terms = {((o, "c"), (o, "a")): -1.0 + 0.3 * o for o in range(12)}
     for a in (0, 1):
         for b in range(2, 12):
@@ -336,17 +335,18 @@ def _block_green(comm, cutoff):
     if comm is not None:
         seeds = basis.redistribute_psis(*seeds)
     omega = np.linspace(-6.0, 6.0, 25)
-    alphas, betas, r = block_Green(_model12(), seeds, basis, 0.2, False, slaterWeightMin=cutoff, verbose=False)
-    return calc_G(alphas, betas, r, omega, 0.0, 0.2), basis.size
+    alphas, betas, r, report = block_Green(_model12(), seeds, basis, 0.2, False, slaterWeightMin=cutoff, verbose=False)
+    info = vars(report)
+    return calc_G(alphas, betas, r, omega, 0.0, 0.2), info["retained_size"]
 
 
 @pytest.mark.mpi
 @_multirank
 @pytest.mark.parametrize("cutoff", (0.2, 0.4))
-def test_the_block_green_probe_does_not_depend_on_the_rank_count(cutoff):
+def test_the_green_function_does_not_depend_on_the_rank_count(cutoff):
     g, size = _block_green(MPI.COMM_WORLD, cutoff)
     g_serial, size_serial = _block_green(None, cutoff)
-    assert size == size_serial
+    assert size == size_serial < 924, "premise: the cutoff keeps the recurrence from reaching the whole sector"
     np.testing.assert_allclose(g, g_serial, rtol=1e-10, atol=1e-12)
 
 
@@ -359,7 +359,7 @@ def _many_term_op():
 
 
 def _seed_columns(comm, cutoff):
-    """Every unit's seed columns, summed over the ranks (so a before_sum run's partials add up too)."""
+    """Every unit's seed columns, summed over the ranks."""
     psis, basis = (_states(), None) if comm is None else (_my_share(_states(), comm), _distributed(comm))
     _units, unit_seeds, _windows = enumerate_gf_units(
         [([_many_term_op()], 0.1)], psis, [None], None, cutoff, basis=basis
@@ -417,7 +417,7 @@ def test_a_row_whose_partials_cancel_is_dropped_after_the_sum():
     *_, cancelled = _cancelling_seed()
     reference = _rows(_siam_6().apply_block(_split_seed(None), 0.0))
     assert not set(cancelled) & set(reference)
-    got = _gathered(_rows(apply_and_redistribute(_siam_6(), _split_seed(comm), _sector(comm), 0.0, True)), comm)
+    got = _gathered(_rows(apply_and_redistribute(_siam_6(), _split_seed(comm), _sector(comm), 0.0, True, None)), comm)
     _assert_rows_match(got, reference)
 
 
@@ -440,20 +440,11 @@ def _spectrum(comm, cutoff):
         (psi,) = basis.redistribute_psis(psi)
     window = {0: (2, 2)}
     return spectra.calc_spectra(
-        _siam_6(),
+        ThermalStates(_siam_6(), [psi], [e0], 0.01, basis, slater_weight_min=cutoff, occ_cutoff=1e-12),
         [_many_term_op()],
-        [psi],
-        [e0],
-        tau=0.01,
-        w=np.linspace(-8, 8, 81),
-        delta=0.3,
-        basis=basis,
-        slaterWeightMin=cutoff,
-        verbose=False,
-        occ_cutoff=1e-12,
-        dN_imp=window,
-        dN_val=window,
-        dN_con=window,
+        np.linspace(-8, 8, 81),
+        0.3,
+        ShellChanges(window, window, window),
     )
 
 

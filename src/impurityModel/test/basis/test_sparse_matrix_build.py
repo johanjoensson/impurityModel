@@ -3,7 +3,7 @@ r"""``basis_transcription.build_sparse_matrix``: the matrix, its layout, and its
 The build assembles the column blocks directly (images arrive one ket at a time, so the entries are
 already grouped by column). These tests pin that against an oracle that shares no code with it -- the full
 operator applied to every determinant in Python and indexed by position -- and pin the memory
-the frozen-basis fit check (``gf_solvers._CSR_BYTES_PER_ELEMENT``) relies on:
+the frozen-basis fit check (``memory_estimate.stored_columns_bytes``) relies on:
 
 * every rank's stored columns equal the oracle's, whatever the rank count, including ranks that own
   no determinant;
@@ -20,7 +20,7 @@ import pytest
 from mpi4py import MPI
 
 from impurityModel.ed import DistributedSparseMatrix as sparse_matrix_module
-from impurityModel.ed import basis_transcription, gf_solvers
+from impurityModel.ed import basis_transcription, memory_estimate
 from impurityModel.ed.basis_transcription import basis_filter, build_sparse_matrix
 from impurityModel.ed.DistributedSparseMatrix import DistributedSparseMatrix
 from impurityModel.ed.manybody_basis import Basis
@@ -112,6 +112,7 @@ def _dense_columns(basis, op, keep):
         batch=basis_transcription._SPARSE_BUILD_BATCH,
         keep_frontier=False,
         keep=keep,
+        window=None,
     )
     matrix.admit_keys(list(basis.local_basis))
     matrix.build_columns()
@@ -167,8 +168,8 @@ def test_the_result_is_canonical():
 def test_the_matrix_build_peak_stays_below_its_budget(monkeypatch):
     """The build of the frozen-basis operator against what the fit check budgets for it.
 
-    ``gf_solvers._CSR_BYTES_PER_ELEMENT`` per stored element plus the column pointers, and
-    ``_CSR_BATCH_BYTES_PER_ELEMENT`` per element of one build batch: a build that exceeds them
+    ``memory_estimate.stored_columns_bytes`` for the stored columns, and
+    ``MATRIX_BATCH_ELEMENT_BYTES`` per element of one build batch: a build that exceeds them
     makes the check admit a matrix that does not fit. Batches are small, as in production, where
     a batch is a constant next to the matrix. Serial and distributed: the distributed build holds
     the batch's key objects until its collective lookup.
@@ -186,9 +187,8 @@ def test_the_matrix_build_peak_stays_below_its_budget(monkeypatch):
         tracemalloc.stop()
     n_local = len(basis.local_basis)
     budget = (
-        m.nnz * gf_solvers._CSR_BYTES_PER_ELEMENT
-        + 8 * (n_local + 1)
-        + basis_transcription._SPARSE_BUILD_BATCH * gf_solvers._CSR_BATCH_BYTES_PER_ELEMENT
+        memory_estimate.stored_columns_bytes(n_local, m.nnz)
+        + basis_transcription._SPARSE_BUILD_BATCH * memory_estimate.MATRIX_BATCH_ELEMENT_BYTES
     )
     assert m.nnz > 20_000 / comm.size, "the fixture must be large enough for a per-element figure to mean anything"
     assert peak <= budget, f"{peak / m.nnz:.1f} B/element peak exceeds the {budget / m.nnz:.1f} the fit check budgets"
@@ -246,7 +246,6 @@ def test_columns_from_plans_are_the_same_matrix(monkeypatch, n_dets, batch):
     monkeypatch.setenv("MATVEC_APPLY_PLAN", "0")
     one_by_one = build_sparse_matrix(basis, op)
     monkeypatch.setenv("MATVEC_APPLY_PLAN", "1")
-    monkeypatch.setattr(sparse_matrix_module, "applyOp", None)
     monkeypatch.setattr(DistributedSparseMatrix, "_images", None)
     planned = build_sparse_matrix(basis, op)
     assert planned.nnz == one_by_one.nnz and planned.n_applied == len(basis.local_basis)

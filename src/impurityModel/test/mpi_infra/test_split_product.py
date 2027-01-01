@@ -18,9 +18,9 @@ import pytest
 from mpi4py import MPI
 
 from impurityModel.ed import DistributedSparseMatrix as matrix_module
-from impurityModel.ed import split_product
+from impurityModel.ed import memory_estimate, split_product
 from impurityModel.ed.DistributedSparseMatrix import DistributedSparseMatrix
-from impurityModel.ed.ManyBodyUtils import SlaterDeterminant
+from impurityModel.ed.ManyBodyUtils import OccupationWindow, SlaterDeterminant
 from impurityModel.test.basis.test_discovered_matrix import _admitted, _owned
 from impurityModel.test.basis.test_sparse_matrix_build import _operator
 from impurityModel.test.support.comms import COMMS
@@ -37,9 +37,7 @@ def _determinants(n, comm, words=1):
 
 
 def _matrix(comm, n=150, words=1, limits=None):
-    op = _operator()
-    op.set_restrictions(limits)
-    matrix = DistributedSparseMatrix(op, words, comm)
+    matrix = DistributedSparseMatrix(_operator(), words, comm, window=OccupationWindow(limits))
     matrix.grow(_determinants(n, comm, words))
     return matrix
 
@@ -74,13 +72,18 @@ def _columns(matrix):
     own = [tuple(map(int, det)) for det in matrix.keys_of(np.arange(matrix.n_k_local))]
     everywhere = [own] if matrix.comm is None else matrix.comm.allgather(own)
     columns = {}
-    for first, indptr, packed, values in matrix._segments:
+    values, diagonal = matrix._values_now(), matrix.diagonal()
+    for first, indptr, packed, numbers in matrix._segments:
         owner, slot = matrix._decode(packed)
         rows = [everywhere[r][s] for r, s in zip(owner.tolist(), slot.tolist(), strict=True)]
         for i, (a, b) in enumerate(pairwise(indptr.tolist())):
-            column = dict(zip(rows[a:b], values[a:b].tolist(), strict=True))
+            column = dict(zip(rows[a:b], values[numbers[a:b]].tolist(), strict=True))
             assert len(column) == b - a, "a row comes twice"
-            columns[own[matrix.p_to_k_slot()[first + i]]] = column
+            det = own[matrix.p_to_k_slot()[first + i]]
+            assert det not in column, "the diagonal is not among the others"
+            if diagonal[first + i]:
+                column[det] = complex(diagonal[first + i])
+            columns[det] = column
     assert len(columns) == matrix.n_p_local
     return columns
 
@@ -92,9 +95,7 @@ def _columns(matrix):
 def test_columns_from_plans_hold_the_same_elements(comm, batch, words, limits, refused, monkeypatch):
     def built(plan):
         monkeypatch.setenv("MATVEC_APPLY_PLAN", plan)
-        op = _operator()
-        op.set_restrictions(limits)
-        matrix = DistributedSparseMatrix(op, words, comm, batch=batch)
+        matrix = DistributedSparseMatrix(_operator(), words, comm, batch=batch, window=OccupationWindow(limits))
         for n in (20, 150):
             matrix.grow(_determinants(n, comm, words))
         return matrix
@@ -200,12 +201,12 @@ def test_a_large_block_goes_through_in_rounds(comm, monkeypatch):
 def test_a_rank_without_determinants_takes_part(without, monkeypatch):
     comm = MPI.COMM_WORLD
     empty = {"first": [0], "last": [comm.size - 1], "all but one": list(range(1, comm.size))}[without]
-    matrix = DistributedSparseMatrix(_operator(), 1, comm)
+    matrix = DistributedSparseMatrix(_operator(), 1, comm, window=None)
     matrix.grow([] if comm.rank in empty else _determinants(200, comm))
     assert (matrix.n_p_local == 0) == (comm.rank in empty)
     for width in (1, 4):
         _agree(_both(matrix, width, monkeypatch))
-    nothing = DistributedSparseMatrix(_operator(), 1, comm)
+    nothing = DistributedSparseMatrix(_operator(), 1, comm, window=None)
     nothing.grow([])
     assert _both(nothing, 2, monkeypatch)[1].shape == (0, 2)
 
@@ -258,7 +259,7 @@ def test_a_rank_without_memory_for_its_plan_is_an_error_on_all_of_them(monkeypat
 def test_a_rank_without_memory_for_its_columns_is_an_error_on_all_of_them(plan, monkeypatch):
     comm = MPI.COMM_WORLD
     monkeypatch.setenv("MATVEC_APPLY_PLAN", plan)
-    matrix = DistributedSparseMatrix(_operator(), 1, comm)
+    matrix = DistributedSparseMatrix(_operator(), 1, comm, window=None)
     name = "_planned_images" if plan == "1" else "_images"
     images, calls = getattr(matrix, name), []
 
@@ -279,7 +280,7 @@ def test_an_operator_that_no_longer_fits_the_columns_is_not_used(comm, monkeypat
     """The stored columns are what the operator did when they were made. If it now reaches a determinant they do not,
     on any rank, they decide."""
     matrix = _matrix(comm, 150, limits=LIMITS)
-    matrix.hop.set_restrictions(None)
+    matrix.window = None
     stored, computed = _both(matrix, 3, monkeypatch, refused=True)
     np.testing.assert_array_equal(computed, stored)
 
@@ -290,10 +291,9 @@ def test_a_width_that_differs_between_ranks_is_an_error_on_all_of_them(monkeypat
     comm = MPI.COMM_WORLD
     matrix = _matrix(comm)
     monkeypatch.setenv("MATVEC_APPLY_PLAN", "1")
-    for _ in ("when the plan is made", "later"):
-        with pytest.raises(RuntimeError, match="block width disagrees"):
-            matrix.matvec(_block(matrix, 1 + (comm.rank == 0)), rows="all")
-        matrix.matvec(_block(matrix, 3), rows="all")
+    with pytest.raises(RuntimeError, match="block width disagrees"):
+        matrix.matvec(_block(matrix, 1 + (comm.rank == 0)), rows="all")
+    matrix.matvec(_block(matrix, 3), rows="all")
 
 
 @pytest.mark.parametrize("comm", COMMS)
@@ -311,9 +311,8 @@ def test_what_the_products_keep_is_counted_and_freed_when_the_growth_is_over(com
 def _pair(comm, sizes, monkeypatch, words=1, limits=None, width=3):
     """``(stored, bare)``: a matrix that stores its columns and one that grows without, on the same determinants."""
     monkeypatch.setenv("MATVEC_APPLY_PLAN", "1")
-    op = _operator()
-    op.set_restrictions(limits)
-    stored, bare = (DistributedSparseMatrix(op, words, comm, plan_width=w) for w in (0, width))
+    op, window = _operator(), OccupationWindow(limits)
+    stored, bare = (DistributedSparseMatrix(op, words, comm, plan_width=w, window=window) for w in (0, width))
     for n in sizes:
         for matrix in (stored, bare):
             matrix.grow(_determinants(n, comm, words))
@@ -348,7 +347,7 @@ def test_a_matrix_can_grow_without_its_columns(comm, words, limits, monkeypatch)
         assert bare.columns_pending, "a product over all of K needs no column"
         assert stored.pending_bytes == 0
         with monkeypatch.context() as patch:
-            patch.setattr(matrix_module, "_ELEMENT_BYTES", 10**6)  # the plan is larger than so few columns are
+            patch.setattr(memory_estimate, "MATRIX_ELEMENT_BYTES", 10**6)  # the plan is larger than so few columns are
             to_come = 10**6 * stored.nnz - bare._split.nbytes - bare._buffers.nbytes
             assert bare.pending_bytes >= max(0, to_come), "the memory guard has to see the columns coming"
 
@@ -387,7 +386,7 @@ def test_the_columns_come_when_something_needs_them(comm, ask, monkeypatch):
 @pytest.mark.parametrize("words, limits", [(1, None), (2, LIMITS)], ids=["free", "limited"])
 def test_the_end_of_the_growth_builds_the_columns_within_the_basis(comm, words, limits, monkeypatch):
     stored, bare = _pair(comm, (40, 150), monkeypatch, words, limits)
-    order = bare.p_keys()
+    order = list(bare.p_keys())
     looked_up = []
     real = DistributedSparseMatrix._gather_tables
     monkeypatch.setattr(
@@ -396,7 +395,7 @@ def test_the_end_of_the_growth_builds_the_columns_within_the_basis(comm, words, 
     assert stored.drop_frontier() and bare.drop_frontier()
     assert not any(looked_up), "no table as long as all of K on every rank"
     assert not bare.columns_pending and bare._buffers.nbytes == 0
-    assert bare.p_keys() == order and bare.n_k_local == bare.n_p_local
+    assert list(bare.p_keys()) == order and bare.n_k_local == bare.n_p_local
     assert bare.nnz == stored.nnz > 0 or bare.n_p_local == 0
     for rows in ("P", "all"):
         _same_rows(stored, bare, lambda m, x, rows=rows: m.matvec(x, rows=rows))
@@ -446,7 +445,7 @@ def test_a_rank_without_determinants_grows_without_columns(without, monkeypatch)
     comm = MPI.COMM_WORLD
     empty = {"first": [0], "last": [comm.size - 1], "all but one": list(range(1, comm.size))}[without]
     monkeypatch.setenv("MATVEC_APPLY_PLAN", "1")
-    stored, bare = (DistributedSparseMatrix(_operator(), 1, comm, plan_width=w) for w in (0, 3))
+    stored, bare = (DistributedSparseMatrix(_operator(), 1, comm, plan_width=w, window=None) for w in (0, 3))
     for n in (40, 200):
         for matrix in (stored, bare):
             matrix.grow([] if comm.rank in empty else _determinants(n, comm))
@@ -460,7 +459,9 @@ def test_a_rank_without_determinants_grows_without_columns(without, monkeypatch)
 @pytest.mark.parametrize("comm", COMMS)
 def test_a_matrix_stores_its_columns_without_the_switch(comm, monkeypatch):
     monkeypatch.setenv("MATVEC_APPLY_PLAN", "0")
-    matrix = DistributedSparseMatrix(_operator(), 1, comm, plan_width=3)
+    matrix = DistributedSparseMatrix(_operator(), 1, comm, plan_width=3, window=None)
     matrix.grow(_determinants(60, comm))
     assert not matrix.columns_pending and (matrix.nnz > 0 or matrix.n_p_local == 0)
-    assert not DistributedSparseMatrix(_operator(), 1, comm, keep_frontier=False, plan_width=3).columns_pending
+    assert not DistributedSparseMatrix(
+        _operator(), 1, comm, keep_frontier=False, plan_width=3, window=None
+    ).columns_pending

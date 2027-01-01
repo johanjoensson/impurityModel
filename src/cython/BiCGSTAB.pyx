@@ -12,9 +12,8 @@ Solves ``A X = Y`` for a block right-hand side, on the same two representations 
 block-Lanczos kernels support: dense ``numpy`` arrays and hash-distributed
 ``ManyBodyState`` blocks. It is the memory-flat alternative to block Lanczos for
 resolvent evaluation -- it carries a fixed handful of vectors instead of a retained
-Krylov basis, and has no orthogonality to lose -- which is what the per-frequency
-Green's-function driver is built on. Today its production caller is the RIXS
-intermediate-state resolvent (``spectra._rixs_driver``).
+Krylov basis, and has no orthogonality to lose. Its production caller is the RIXS
+intermediate-state resolvent (``rixs._R1SolverChain``, through ``gf_solvers.solve_shifted_block``).
 """
 
 import numpy as np
@@ -55,7 +54,7 @@ def _make_matmat(A, basis, double slaterWeightMin, bint is_arr, bint mpi):
     ``ManyBodyOperator.apply_block`` per call, routed through
     ``basis.redistribute_block`` when distributed **or** when the basis enforces a
     determinant cap (``caps_growth`` -- the per-frequency Green's function's
-    ``_CappedBasisProxy`` binds inside ``redistribute_block``, so it must see every
+    ``SupportPolicy`` binds inside ``redistribute_block``, so it must see every
     matvec output even in a serial run, where redistribution itself is a no-op).
 
     Every matvec also answers the GF unit queue (:func:`work_queue.queue_progress`): a
@@ -91,7 +90,7 @@ def _make_matmat(A, basis, double slaterWeightMin, bint is_arr, bint mpi):
 
         def matmat(v):
             queue_progress()
-            return apply_and_redistribute(A, v, basis, slaterWeightMin, mpi or caps)
+            return apply_and_redistribute(A, v, basis, slaterWeightMin, mpi or caps, basis.window)
 
     return matmat
 
@@ -149,11 +148,6 @@ class _SupportTracker:
         self.global_seen_size[0] = len(self.seen_mask)
         if self.mpi:
             self.comm.Allreduce(MPI.IN_PLACE, self.global_seen_size, op=MPI.SUM)
-
-    @property
-    def seen_size(self):
-        """Global count of determinants the solve has touched (the Krylov-dimension bound)."""
-        return self.global_seen_size[0]
 
 
 def block_bicgstab(A, x0, y, basis, double slaterWeightMin, atol=1e-8, rtol=1e-12, max_iter=np.inf, info=None):
@@ -228,9 +222,6 @@ def block_bicgstab(A, x0, y, basis, double slaterWeightMin, atol=1e-8, rtol=1e-1
     cdef double y_scale
     cdef double r0_scale
     comm = basis.comm if mpi else None
-
-    if not is_arr and hasattr(A, "set_restrictions"):
-        A.set_restrictions(basis.restrictions)
 
     matmat = _make_matmat(A, basis, slaterWeightMin, is_arr, mpi)
 
@@ -391,7 +382,7 @@ def _block_bicgstab_core(
         return xi, 0, last_norms, True
 
     # Determinant bookkeeping (sparse path): the shared width-0 mask tracker feeds the
-    # `it * n < seen_size` Krylov-exhaustion bound and offers newly discovered
+    # `it * n < global_seen_size` Krylov-exhaustion bound and offers newly discovered
     # determinants to the basis. Dense solves have no support to track and an infinite
     # exhaustion bound.
     if not is_arr:

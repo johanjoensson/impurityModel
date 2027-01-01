@@ -22,7 +22,7 @@ from .test_fixed_dc import common_kwargs
 
 def test_hooks_are_inert_outside_a_tracing_block():
     """The production path must pay nothing: every hook short-circuits on a single None test."""
-    assert not solver_trace.is_active()
+    assert solver_trace._ACTIVE is None
     with solver_trace.timed("sector_solve") as fields:
         fields["n_dets"] = 7
     solver_trace.note("sector_cache_hit")
@@ -73,7 +73,7 @@ def test_tracing_refuses_to_nest():
             pass
         # The refusal must not damage the enclosing trace.
         solver_trace.note("sector_cache_hit")
-    assert solver_trace.is_active() is False
+    assert solver_trace._ACTIVE is None
     assert outer.count("sector_cache_hit") == 1
 
 
@@ -87,7 +87,7 @@ def test_labels_do_not_outlive_their_block_and_the_trace_is_restored():
     assert labelled["mu"] == 1.0
     assert "mu" not in unlabelled
     # And the module is left with no active trace, so a later block starts clean.
-    assert not solver_trace.is_active()
+    assert solver_trace._ACTIVE is None
 
 
 def test_chi_is_the_slope_of_the_closest_pair_straddling_the_answer():
@@ -340,7 +340,7 @@ def test_mu_verdict_reports_a_nan_resolution_as_undefined_not_as_a_measured_zero
 def test_a_rung_degenerate_on_one_estimator_is_dropped_not_adjudicated():
     """`delta_sum == 0` makes the gap criterion's band infinite while `tol`/`criterion_chi` may
     still be finite. An earlier version preferred the finite one -- which silently resolved a
-    disagreement `dc_criteria` deliberately *records* (`delta_sum_vs_chi`), and let that rung's
+    disagreement `dc_gap` deliberately *records* (`delta_sum_vs_chi`), and let that rung's
     mu back into the spread, exactly what the infinite-resolution drop exists to prevent."""
     row = {"cap": 1000, "mu": 0.1, "mu_tol": float("inf"), "tol": 1e-3, "criterion_chi": -0.5}
     resolution, source = dc_diagnostics._row_resolution(row)
@@ -762,11 +762,7 @@ def test_the_direct_invocation_forwards_the_communicator_and_the_remaining_knobs
     A dropped `comm=` is the worst of them: every rank of `mpiexec -n 6 python -m ...` would then
     run its own independent serial search, six times the work for one answer, with no error and a
     green suite. The cap defaults differ per branch (`DEFAULT_CAPS` vs `DEFAULT_CONVERGENCE_CAPS`)
-    and swapping them is equally quiet. `iteration` is the same class and arguably worse:
-    `run_dc_search`'s docstring exists because `nio_15`'s last iteration is a runaway whose DFT
-    reference occupation is 1.54 against a nominal 8, so a dropped `iteration=` silently
-    benchmarks a diverging iterate. The excitation-budget axis of the sweep is gone with the
-    budget itself.
+    and swapping them is equally quiet.
     """
     seen = {}
     sentinel = object()
@@ -775,10 +771,9 @@ def test_the_direct_invocation_forwards_the_communicator_and_the_remaining_knobs
         dc_diagnostics, "occupation_convergence_sweep", lambda key, mu, **kw: seen.update(key=key, mu=mu, **kw)
     )
 
-    dc_diagnostics.main(["dc_diagnostics", "smo"], {"DC_DIAG_VERBOSITY": "2", "DC_DIAG_ITERATION": "3"}, comm=sentinel)
+    dc_diagnostics.main(["dc_diagnostics", "smo"], {"DC_DIAG_VERBOSITY": "2"}, comm=sentinel)
     assert seen["comm"] is sentinel
     assert seen["verbosity"] == 2
-    assert seen["iteration"] == 3
     # No caps on the command line means the ladder's own default, not the sweep's.
     assert seen["caps"] == list(dc_diagnostics.DEFAULT_CAPS)
 
@@ -788,14 +783,13 @@ def test_the_direct_invocation_forwards_the_communicator_and_the_remaining_knobs
         {
             "DC_DIAG_MODE": "occupation_convergence",
             "DC_DIAG_MU": "0.41",
-            "DC_DIAG_ITERATION": "3",
             "DC_DIAG_VERBOSITY": "2",
         },
         comm=sentinel,
     )
     assert seen["comm"] is sentinel
     # Both branches, not just the ladder: each forwards these separately.
-    assert seen["iteration"] == 3 and seen["verbosity"] == 2
+    assert seen["verbosity"] == 2
     assert seen["caps"] == list(dc_diagnostics.DEFAULT_CONVERGENCE_CAPS)
     # ... and the two defaults are actually different, or the assertions above prove nothing.
     assert list(dc_diagnostics.DEFAULT_CAPS) != list(dc_diagnostics.DEFAULT_CONVERGENCE_CAPS)

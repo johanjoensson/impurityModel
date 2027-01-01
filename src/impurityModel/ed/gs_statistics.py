@@ -7,22 +7,28 @@ derived diagnostics (charge fluctuations, participation ratio / entropy, natural
 occupations).
 
 The density-matrix-based expectation values (``<N>``, ``<Lz>``, ``<L.S>``, ``<S^2>`` ...)
-live in :mod:`impurityModel.ed.observables`; this module is complementary and consumes the
-already-gathered eigenstates (``full_psis`` on rank 0 of :func:`calc_gs`).
+live in :mod:`impurityModel.ed.observables`; this module is complementary. Every rank makes one pass over its own
+rows of the eigenstates and only small partial results are gathered on rank 0, never a state.
 """
 
 import json
-import zlib
 from collections import defaultdict
 from math import comb
 
 import numpy as np
 from mpi4py import MPI
 
-from impurityModel.ed import product_state_representation as psr
 from impurityModel.ed.degeneracy import degenerate_groups
+from impurityModel.ed.density_matrices import (
+    amplitudes,
+    hash_words,
+    key_words,
+    occupations_by_slices,
+    occupied,
+    work_bytes,
+)
 from impurityModel.ed.ManyBodyUtils import ManyBodyState
-from impurityModel.ed.mpi_comm import graph_alltoall
+from impurityModel.ed.mpi_comm import exchange_rows
 from impurityModel.ed.utils import format_index_ranges
 
 
@@ -33,11 +39,6 @@ def _boltzmann_weights(es, tau):
         return es
     weights = np.exp(-(es - np.min(es)) / tau)
     return weights / np.sum(weights)
-
-
-def _channel_occupied(bits, indices):
-    """Occupied spin-orbital indices (from ``indices``) in a determinant ``bits``."""
-    return [orb for orb in indices if bits[orb]]
 
 
 def _sorted_weight_rows(weight_map, total, weight_cutoff):
@@ -125,78 +126,70 @@ def _participation(weight_map, total):
     return {"effective_number": inv_participation, "entropy": entropy}
 
 
-def _local_partials(basis, psis, weights):
-    """Single local pass over the rank-local states.
+def _local_partials(basis, psis, weights, top_k):
+    """This rank's part of the statistics of the states ``psis``, whose determinants it owns.
 
-    Returns per-state config buckets, the thermally-weighted config buckets, and the
-    rank-local determinant thermal-weights (+ occupation info). After
-    ``redistribute_psis``/``redistribute_block`` each determinant is owned by exactly
-    one rank, so the local determinant weights are globally complete for the
-    determinants this rank owns.
-
-    ``psis`` is a ``ManyBodyState`` (one shared-support block, one column per
-    state; a plain ``list[ManyBodyState]`` is accepted too and converted once). Pure
-    support iteration with no inner products, so this is one pass over the block's
-    rows instead of ``width`` separate per-state dict traversals -- a genuine
-    algorithmic win, not just a container change (Phase 6a of the state-unification
-    refactor; see doc/plans/manybodystate_block_unification.md).
+    Returns the weight of every configuration ``(n_imp, n_val, n_con)`` in each state and in the thermal average, the
+    thermal weight of every determinant, and for the ``top_k`` heaviest ``(weight, (configuration, occupied impurity,
+    valence and conduction orbitals))``.
     """
-    if not isinstance(psis, ManyBodyState):
-        psis = ManyBodyState.from_states(list(psis))
     n_orb = basis.num_spin_orbitals
-    imp_idx = basis.impurity_spin_orbital_indices
-    val_idx = basis.valence_spin_orbital_indices
-    con_idx = basis.conduction_spin_orbital_indices
-
-    state_configs = [defaultdict(float) for _ in range(psis.width)]
-    thermal_config = defaultdict(float)
-    local_det = {}  # det-bytes -> thermal weight
-    local_det_info = {}  # det-bytes -> (config, occupied-per-channel)
-
-    for state, row in psis.items():
-        key = bytes(state.to_bytearray())
-        bits = psr.bytes2bitarray(key, n_orb)
-        config = (bits[imp_idx].count(), bits[val_idx].count(), bits[con_idx].count())
-        local_det_info[key] = (
-            config,
-            _channel_occupied(bits, imp_idx),
-            _channel_occupied(bits, val_idx),
-            _channel_occupied(bits, con_idx),
+    channels = [
+        np.asarray(indices, dtype=np.int64)
+        for indices in (
+            basis.orbitals.impurity_indices,
+            basis.orbitals.valence_indices,
+            basis.orbitals.conduction_indices,
         )
-        det_weight = 0.0
-        for n in range(psis.width):
-            p = abs(row[n]) ** 2
-            state_configs[n][config] += p
-            thermal_config[config] += weights[n] * p
-            det_weight += weights[n] * p
-        local_det[key] = det_weight
-    return state_configs, thermal_config, local_det, local_det_info
+    ]
+    words, amps = key_words(psis, n_orb), amplitudes(psis)
+    per_config = {}  # configuration -> its weight in each state
+    det_weights = np.empty(len(words))
+    for rows, bits in occupations_by_slices(words, n_orb):
+        counts = np.stack([bits[:, orbitals].sum(axis=1, dtype=np.int64) for orbitals in channels], axis=1)
+        found, which = np.unique(counts @ [(n_orb + 1) ** 2, n_orb + 1, 1], return_inverse=True)
+        populations = amps[rows].real ** 2 + amps[rows].imag ** 2
+        sums = np.zeros((len(found), psis.width))
+        np.add.at(sums, which, populations)
+        for code, part in zip(found.tolist(), sums):
+            config = (code // (n_orb + 1) ** 2, code // (n_orb + 1) % (n_orb + 1), code % (n_orb + 1))
+            per_config[config] = per_config.get(config, 0.0) + part
+        det_weights[rows] = populations @ weights
+    state_configs = [{config: float(part[n]) for config, part in per_config.items()} for n in range(psis.width)]
+    thermal_config = {config: float(part @ weights) for config, part in per_config.items()}
+
+    top = np.argsort(-det_weights, kind="stable")[:top_k]
+    heaviest = []
+    for weight, bits in zip(det_weights[top].tolist(), occupied(words[top], n_orb)):
+        filled = [[int(orb) for orb in orbitals if bits[orb]] for orbitals in channels]
+        heaviest.append((weight, (tuple(map(len, filled)), *filled)))
+    return state_configs, thermal_config, det_weights, heaviest
 
 
 def gs_statistics_partials(basis, psis, es, tau, top_k=10):
-    """The merged (global) partial results of :func:`compute_gs_statistics`, before they are assembled.
+    """One member's occupation statistics before they are assembled: small partial results, merged on rank 0.
 
     Collective. Computed with the Boltzmann weights of *this* ``es`` (so for one charge-sector member, the
     member-normalised weights); :func:`assemble_gs_statistics` rescales members onto the weights of their union.
-    Returns the partials on rank 0 and ``None`` on the other ranks of a distributed basis.
+    ``top_k`` is the number of determinants kept. Returns the partials on rank 0 and ``None`` on the other ranks of
+    a distributed basis.
     """
+    if not isinstance(psis, ManyBodyState):
+        psis = ManyBodyState.from_states(list(psis))
     weights = _boltzmann_weights(es, tau)
-    state_configs, thermal_config, local_det, local_det_info = _local_partials(basis, psis, weights)
+    state_configs, thermal_config, lw, local_top = _local_partials(basis, psis, weights, top_k)
 
     # Determinant participation/entropy from scalar partials. Each determinant is owned
     # by a single rank, so summing these scalars across ranks is exact.
-    lw = np.fromiter(local_det.values(), dtype=float, count=len(local_det))
     local_sum_w = float(lw.sum())
     local_sum_w2 = float(np.sum(lw**2))
     local_sum_wlogw = float(np.sum(lw * np.log(lw))) if lw.size else 0.0
-    local_ranked = sorted(local_det.items(), key=lambda kv: kv[1], reverse=True)[:top_k]
-    local_top = [(w, local_det_info[key]) for key, w in local_ranked]
-    local_n_dets = len(local_det)
+    local_n_dets = len(lw)
 
     if basis.is_distributed:
         comm = basis.comm
-        gathered_state_configs = comm.gather([dict(c) for c in state_configs], root=0)
-        gathered_thermal = comm.gather(dict(thermal_config), root=0)
+        gathered_state_configs = comm.gather(state_configs, root=0)
+        gathered_thermal = comm.gather(thermal_config, root=0)
         gathered_top = comm.gather(local_top, root=0)
         sum_w = comm.reduce(local_sum_w, root=0)
         sum_w2 = comm.reduce(local_sum_w2, root=0)
@@ -233,9 +226,9 @@ def gs_statistics_partials(basis, psis, es, tau, top_k=10):
 def channel_indices_of(basis):
     """The impurity / valence / conduction spin-orbital index lists a statistics dict records."""
     return {
-        "impurity": [int(i) for i in basis.impurity_spin_orbital_indices],
-        "valence": [int(i) for i in basis.valence_spin_orbital_indices],
-        "conduction": [int(i) for i in basis.conduction_spin_orbital_indices],
+        "impurity": [int(i) for i in basis.orbitals.impurity_indices],
+        "valence": [int(i) for i in basis.orbitals.valence_indices],
+        "conduction": [int(i) for i in basis.orbitals.conduction_indices],
     }
 
 
@@ -256,11 +249,14 @@ def assemble_gs_statistics(
     ``partials[k]`` was computed with member ``k``'s own normalised weights and ``scales[k]`` is that member's
     share of the union's thermal weight, so the union's partials are the scaled sums: configuration weights add,
     determinants are owner-disjoint across members (different ``N``), ``sum_w`` scales by ``c``, ``sum_w2`` by
-    ``c**2`` and ``sum_wlogw`` by ``c (S + ln c * sum_w)``. A scale of exactly 1 (one member) multiplies nothing,
-    so the lone member's statistics are bit-identical to :func:`compute_gs_statistics`.
+    ``c**2`` and ``sum_wlogw`` by ``c (S + ln c * sum_w)``. A scale of exactly 1 (one member) multiplies nothing.
 
     ``es`` are the union's energies *sorted ascending* and ``order`` the permutation from the members' concatenated
     states to that order (``None``: the concatenation is already in order), which the per-state rows follow.
+    ``thermal_rho`` is the thermal single-particle density matrix, replicated, and ``impurity_indices`` the impurity
+    spin-orbitals in it. ``top_k`` rows are kept in the per-state and determinant tables; configurations below the
+    weight ``weight_cutoff`` are summed into a ``remaining`` row. The dict is JSON-serialisable
+    (:func:`save_gs_statistics`).
     """
     if len(partials) == 1 and scales[0] == 1.0:
         merged = partials[0]
@@ -300,69 +296,6 @@ def assemble_gs_statistics(
         top_k,
         weight_cutoff,
         channel_indices=channel_indices,
-    )
-
-
-def compute_gs_statistics(
-    basis,
-    psis,
-    es,
-    tau,
-    thermal_rho,
-    impurity_indices,
-    top_k=10,
-    weight_cutoff=1e-3,
-):
-    """Compute occupation-weight statistics for the thermal ground state.
-
-    Computed in a distributed fashion: each rank makes a single pass over its local
-    states and the small per-rank partial results are reduced/gathered on rank 0 (the
-    config space is tiny, and only each rank's top-``top_k`` determinant candidates plus
-    scalar participation partials are exchanged). The full state vectors are **not**
-    gathered. This is a collective call.
-
-    Parameters
-    ----------
-    basis : Basis
-        The ground-state basis (provides the flat orbital-index lists,
-        ``num_spin_orbitals``, ``comm`` and ``is_distributed``).
-    psis : ManyBodyState or list of ManyBodyState
-        The rank-local low-energy eigenstates (as redistributed onto ``basis``), one
-        column/element per state.
-    es : array_like
-        The corresponding eigen-energies.
-    tau : float
-        Thermal energy scale used for the Boltzmann weights.
-    thermal_rho : np.ndarray
-        Thermally-averaged single-particle density matrix (computational basis),
-        replicated on every rank.
-    impurity_indices : list of int
-        Flat list of impurity spin-orbital indices into ``thermal_rho``.
-    top_k : int, default 10
-        Number of rows to keep in the per-state and top-determinant tables.
-    weight_cutoff : float, default 1e-3
-        Fractional-weight threshold below which configurations are collapsed into a
-        ``remaining`` row in the thermal configuration table.
-
-    Returns
-    -------
-    stats : dict or None
-        Structured statistics on rank 0 (JSON-serialisable via
-        :func:`save_gs_statistics`); ``None`` on the other ranks.
-    """
-    partials = gs_statistics_partials(basis, psis, es, tau, top_k)
-    if partials is None:
-        return None
-    return assemble_gs_statistics(
-        [partials],
-        [1.0],
-        es,
-        tau,
-        thermal_rho,
-        impurity_indices,
-        channel_indices_of(basis),
-        top_k=top_k,
-        weight_cutoff=weight_cutoff,
     )
 
 
@@ -485,67 +418,20 @@ def _assemble_stats(
     }
 
 
-def _combination_rank(positions):
-    """Colex rank of a k-combination given its ascending member positions.
-
-    Bijection from k-subsets of ``{0..n-1}`` to ``[0, C(n,k))`` that needs no lookup
-    table, so every MPI rank indexes impurity configurations identically.
-    """
-    return sum(comb(p, i + 1) for i, p in enumerate(positions))
-
-
-def _unique_rows(rows, index):
-    """Distinct rows of ``rows`` and, for each ``index`` entry, which distinct row it names.
-
-    ``np.unique(axis=0)`` is not defined on a zero-row array, which is reachable: a rank can
-    own no determinants at all (only at three ranks or more, for a hash-distributed basis).
-    """
-    if rows.shape[0] == 0:
-        return rows, np.zeros(0, dtype=np.int64)
-    uniq, inverse = np.unique(rows, axis=0, return_inverse=True)
-    inverse = np.asarray(inverse).reshape(-1)  # numpy >= 2.0 keeps the input's shape here
-    return uniq, inverse[index]
-
-
-def _merge_received(received, key_bytes):
-    """Concatenate the received entry arrays and re-key them on the merged bath configurations.
-
-    The same bath configuration can arrive from several ranks -- that is the point of routing on
-    it -- so the per-sender group ids are local and have to be resolved against the union.
-    """
-    keys, groups, ns, n_es, ms, amps = [], [], [], [], [], []
-    offset = 0
-    for chunk in received:
-        if not chunk or (len(chunk["m"]) == 0 and len(chunk["keys"]) == 0):
-            continue
-        keys.append(chunk["keys"])
-        groups.append(np.asarray(chunk["group"], dtype=np.int64) + offset)
-        offset += len(chunk["keys"])
-        ns.append(chunk["n"])
-        n_es.append(chunk["n_e"])
-        ms.append(chunk["m"])
-        amps.append(chunk["amp"])
-    if not keys:
-        empty_i = np.zeros(0, dtype=np.int64)
-        return (
-            np.zeros((0, key_bytes), dtype=np.uint8),
-            empty_i,
-            np.zeros(0, dtype=np.int16),
-            np.zeros(0, dtype=np.int16),
-            empty_i,
-            np.zeros(0, dtype=complex),
-        )
-    all_keys = np.concatenate(keys)
-    all_groups = np.concatenate(groups)
-    uniq, merged = _unique_rows(all_keys, all_groups)
-    return (
-        uniq,
-        merged,
-        np.concatenate(ns),
-        np.concatenate(n_es),
-        np.concatenate(ms),
-        np.concatenate(amps),
-    )
+def _impurity_configurations(words, imp_idx, n_orb):
+    """The electron count of the impurity in each determinant of ``words``, and which of the configurations with that
+    count it has: the colex rank ``sum_i C(p_i, i + 1)`` of the ascending positions ``p_i`` of its electrons, a number
+    below ``C(n_imp, count)``."""
+    n_imp = len(imp_idx)
+    ranks = np.array([[comb(p, i + 1) for i in range(n_imp)] for p in range(n_imp)], dtype=np.int64)
+    count = np.empty(len(words), dtype=np.int16)
+    which = np.empty(len(words), dtype=np.int64)
+    for rows, bits in occupations_by_slices(words, n_orb):
+        here = bits[:, imp_idx].astype(np.int64)
+        count[rows] = here.sum(axis=1)
+        below = np.cumsum(here, axis=1) - here
+        which[rows] = (here * ranks[np.arange(n_imp), below]).sum(axis=1)
+    return count, which
 
 
 def _rdm_block_bytes(impurity_counts, n_imp, width):
@@ -553,23 +439,25 @@ def _rdm_block_bytes(impurity_counts, n_imp, width):
     return sum(comb(n_imp, n_e) ** 2 for n_e in impurity_counts) * 16 * max(width, 1)
 
 
-def _observed_impurity_counts(psis, imp_idx, n_orb):
-    """The impurity electron counts carried by rank-local determinants with a nonzero row.
-
-    Allocation-free companion to :func:`compute_impurity_rdm`'s main pass, which records the
-    same counts as a by-product of building its groups. Kept in step with that pass: a count
-    is observed exactly when the determinant has at least one nonzero amplitude.
-    """
-    observed = set()
-    for state, row in psis.items():
-        if not np.any(row):
-            continue
-        bits = psr.bytes2bitarray(bytes(state.to_bytearray()), n_orb)
-        observed.add(sum(1 for orb in imp_idx if bits[orb]))
-    return observed
+def _impurity_counts(words, imp_idx, n_orb):
+    """The electron counts of the impurity that occur in the determinants ``words``."""
+    slices = occupations_by_slices(words, n_orb)
+    return set().union(*(np.unique(bits[:, imp_idx].sum(axis=1)).tolist() for _rows, bits in slices))
 
 
-def compute_impurity_rdm(basis, psis, max_bytes=256 * 1024**2):
+def _all_of(comm, found):
+    """The union over the ranks of the set ``found``. Collective."""
+    return found if comm is None else set().union(*comm.allgather(found))
+
+
+def _in_some_state(amps):
+    """Whether a determinant has an amplitude in any of the states."""
+    return np.concatenate(
+        [np.any(amps[lo : lo + (1 << 16)] != 0, axis=1) for lo in range(0, len(amps), 1 << 16)] or [np.zeros(0, bool)]
+    )
+
+
+def compute_impurity_rdm(basis, psis, max_bytes=256 * 1024**2, states_at_once=None):
     r"""Many-body impurity reduced density matrices :math:`\rho_\mathrm{imp} =
     \mathrm{Tr}_\mathrm{bath}|\psi_n\rangle\langle\psi_n|`, one per eigenstate.
 
@@ -577,19 +465,18 @@ def compute_impurity_rdm(basis, psis, max_bytes=256 * 1024**2):
     :math:`N_\mathrm{imp}` (the eigenstates have definite total ``N`` and the bath count
     is fixed within a bath configuration), so only the observed ``N`` blocks are built,
     each of dimension :math:`\binom{n_\mathrm{imp}}{N}` with impurity configurations
-    indexed by their colex combination rank (:func:`_combination_rank`).
+    indexed by their colex combination rank (:func:`_impurity_configurations`).
 
     Distributed evaluation (collective): each rank splits its local determinants into an
-    impurity configuration and a bath-bytes key, the groups are re-shuffled with
-    :func:`mpi_comm.graph_alltoall` keyed on ``crc32(bath_key) % size`` (deterministic
-    across processes, unlike Python's salted ``hash``) so every bath configuration is
-    completed on exactly one rank, the per-group outer products are accumulated locally
-    and the small blocks are ``Allreduce``-d. No state-vector gather.
+    impurity configuration and a bath configuration, whose hash says which rank gets all that
+    share it (:func:`~impurityModel.ed.mpi_comm.exchange_rows`). The per-group outer products are accumulated there
+    and the small blocks are ``Allreduce``-d. No state-vector gather. The states follow a few at a time, as many as
+    there is memory for (:func:`~impurityModel.ed.density_matrices.work_bytes`).
 
     Parameters
     ----------
     basis : Basis
-        Provides ``num_spin_orbitals``, ``impurity_spin_orbital_indices``, ``comm``,
+        Provides ``num_spin_orbitals``, ``orbitals``, ``comm``,
         ``is_distributed``. The ``psis`` must be redistributed onto this basis (each
         determinant owned by exactly one rank).
     psis : ManyBodyState or list of ManyBodyState
@@ -597,6 +484,8 @@ def compute_impurity_rdm(basis, psis, max_bytes=256 * 1024**2):
     max_bytes : int, optional
         Memory guard: if the dense blocks for all states would exceed this, return
         ``None`` instead (e.g. a half-filled f shell with a wide occupation window).
+    states_at_once : int, optional
+        How many states are sent at a time (tests); by default as many as there is memory for.
 
     Returns
     -------
@@ -608,192 +497,70 @@ def compute_impurity_rdm(basis, psis, max_bytes=256 * 1024**2):
         psis = ManyBodyState.from_states(list(psis))
     width = psis.width
     n_orb = basis.num_spin_orbitals
-    imp_idx = sorted(basis.impurity_spin_orbital_indices)
+    imp_idx = sorted(basis.orbitals.impurity_indices)
     n_imp = len(imp_idx)
-    imp_set = set(imp_idx)
-    bath_idx = [i for i in range(n_orb) if i not in imp_set]
-    comm = basis.comm if basis.is_distributed else None
+    comm = basis.comm if basis.is_distributed and basis.comm.size > 1 else None
 
-    # Memory guard, stage 1 -- BEFORE anything large is built. The guard below (which is the
-    # authority, and stays) can only refuse after the local pass and the alltoall have already
-    # run, so on the path where it says "too big" it has spent more than it was protecting:
-    # measured 462.6 MiB/rank to decide against allocating, at a 256 MiB budget (P1-5 in
-    # doc/plans/memory_footprint_audit.md). Stage 1 bounds the blocks over EVERY impurity count
-    # rather than the observed ones, so it needs no pass at all; when that bound fits, the exact
-    # decision cannot differ and nothing else is computed. Only when it does not fit is the
-    # exact `observed_n` worth one allocation-free pass, and then the refusal is free.
-    #
-    # Both stages decide from `guard_width`, not from the local `width`: the trigger below gates
-    # a collective, and a rank-local width would gate it differently on different ranks -- the
-    # deadlock this repo already has on record for a width-0 block on one rank. The rest of the
-    # function assumes the same invariant anyway (the Allreduce loop at the end runs
-    # `range(width)` on every rank), so the max is the value that makes the guard agree with it.
-    guard_width = width if comm is None or comm.size == 1 else comm.allreduce(width, op=MPI.MAX)
-    if _rdm_block_bytes(range(n_imp + 1), n_imp, guard_width) > max_bytes:
-        early_n = _observed_impurity_counts(psis, imp_idx, n_orb)
-        if comm is not None and comm.size > 1:
-            early_n = set().union(*comm.allgather(early_n))
-        if _rdm_block_bytes(early_n, n_imp, guard_width) > max_bytes:
-            return None
+    # The blocks may be too large, which is known before anything large is built. The bound over every impurity count
+    # needs no pass over the determinants; only where it is exceeded do the counts that occur have to be found.
+    # Both decide by `guard_width`, not by this rank's `width`: a decision that differs between ranks is a deadlock.
+    guard_width = width if comm is None else comm.allreduce(width, op=MPI.MAX)
 
-    # Local pass: bath configuration -> [(state, N_imp, imp-config rank, amplitude)].
-    # Each determinant (row) is visited once regardless of width: its impurity
-    # configuration / bath key depend only on its own bit pattern, not on which
-    # column supplied it (Phase 6a of the state-unification refactor). A column's
-    # missing determinants are exact zeros in the block's shared support (documented
-    # ManyBodyState.from_states contract); skipping them here reproduces the old
-    # per-state sparse traversal exactly (a zero-amplitude outer product contributes
-    # nothing to the RDM either way) while avoiding shipping p-fold more entries
-    # through the alltoall below than the sparse states actually held.
-    # Entries are held in flat typed arrays, not Python tuples. A `(n, n_e, m, amp)` tuple plus
-    # its list slot is 120 B live and the alltoall materialises every entry a second time on the
-    # receiving side, which measured ~400 B of peak per entry; the same four fields packed are
-    # 23 B, and all of them are fixed-width. Pickle is not the problem -- a distinct entry goes
-    # on the wire in 33 B against 23 B packed -- so this is about never building the objects.
-    # See P1-5 in doc/plans/memory_footprint_audit.md.
-    amps = np.asarray(psis)
-    if amps.ndim == 1:
-        amps = amps[:, np.newaxis]
-    nonzero = amps != 0
-    keep = np.any(nonzero, axis=1)
-    n_keep = int(keep.sum())
+    def too_large(counts):
+        return _rdm_block_bytes(counts, n_imp, guard_width) > max_bytes
 
-    # bitarray.tobytes() pads the last byte, so a bath key is exactly this wide. The same width
-    # has to be used for grouping and for routing: group on one width and crc32 on another and
-    # entries land on a rank that files them under a different key -- wrong answers, no crash.
-    key_bytes = (len(bath_idx) + 7) // 8
-
-    bath_keys = np.zeros((n_keep, key_bytes), dtype=np.uint8)
-    row_n_e = np.zeros(n_keep, dtype=np.int16)
-    row_m = np.zeros(n_keep, dtype=np.int64)
-    kept = 0
-    for r, (state, _row) in enumerate(psis.items()):
-        if not keep[r]:
-            continue
-        bits = psr.bytes2bitarray(bytes(state.to_bytearray()), n_orb)
-        imp_positions = [k for k, orb in enumerate(imp_idx) if bits[orb]]
-        row_n_e[kept] = len(imp_positions)
-        row_m[kept] = _combination_rank(imp_positions)
-        bath_key = bits[bath_idx].tobytes()
-        if len(bath_key) != key_bytes:
-            raise AssertionError(f"bath key is {len(bath_key)} B, expected {key_bytes}")
-        bath_keys[kept] = np.frombuffer(bath_key, dtype=np.uint8)
-        kept += 1
-
-    # One entry per (determinant, nonzero column), in row-major order.
-    ent_row, ent_col = np.nonzero(nonzero)
-    kept_of_row = np.cumsum(keep) - 1
-    ent_kept = kept_of_row[ent_row]
-    ent_n = ent_col.astype(np.int16)
-    ent_n_e = row_n_e[ent_kept]
-    ent_m = row_m[ent_kept].astype(np.int32)  # m < comb(n_imp, n_e), far inside int32
-    ent_amp = amps[ent_row, ent_col]
-    observed_n = set(np.unique(ent_n_e).tolist())
-
-    uniq_keys, ent_group = _unique_rows(bath_keys, ent_kept)
-    ent_group = ent_group.astype(np.int32)
-    # The int64 row/column index arrays are 24 B per entry between them and are finished with;
-    # holding them through the alltoall would cost more than the entry payload itself.
-    del ent_row, ent_col, ent_kept, nonzero, keep, bath_keys, row_n_e, row_m
-
-    if comm is not None and comm.size > 1:
-        dest = np.array(
-            [zlib.crc32(uniq_keys[g].tobytes()) % comm.size for g in range(len(uniq_keys))],
-            dtype=np.int64,
-        )
-        ent_dest = dest[ent_group] if len(ent_group) else np.zeros(0, dtype=np.int64)
-        send = []
-        for d in range(comm.size):
-            groups_here = np.nonzero(dest == d)[0]
-            local_id = np.full(len(uniq_keys), -1, dtype=np.int64)
-            local_id[groups_here] = np.arange(len(groups_here))
-            pick = ent_dest == d
-            send.append(
-                {
-                    "keys": uniq_keys[groups_here],
-                    "group": local_id[ent_group[pick]].astype(np.int32),
-                    "n": ent_n[pick],
-                    "n_e": ent_n_e[pick],
-                    "m": ent_m[pick],
-                    "amp": ent_amp[pick],
-                }
-            )
-        del ent_dest, ent_group, ent_n, ent_n_e, ent_m, ent_amp  # now held only by `send`
-        received = graph_alltoall(send, comm)
-        del send
-        uniq_keys, ent_group, ent_n, ent_n_e, ent_m, ent_amp = _merge_received(received, key_bytes)
-        del received
-        observed_n = set().union(*comm.allgather(observed_n))
-
-    # Memory guard on the dense blocks (identical decision on every rank: observed_n is
-    # the allgathered union).
-    dims = {n_e: comb(n_imp, n_e) for n_e in observed_n}
-    # Retained as the authority: stage 1 can only have let us through, never in, so this cannot
-    # refuse something stage 1 accepted unless the two disagree about `observed_n` -- in which
-    # case the allocation is still guarded rather than merely predicted.
-    if _rdm_block_bytes(observed_n, n_imp, guard_width) > max_bytes:
+    words, amps = key_words(psis, n_orb), amplitudes(psis)
+    keep = np.flatnonzero(_in_some_state(amps))
+    if too_large(range(n_imp + 1)) and too_large(_all_of(comm, _impurity_counts(words[keep], imp_idx, n_orb))):
         return None
+    n_e, m = _impurity_configurations(words[keep], imp_idx, n_orb)
+    observed = _all_of(comm, set(np.unique(n_e).tolist()))
 
-    state_blocks = [{n_e: np.zeros((dims[n_e], dims[n_e]), dtype=complex) for n_e in observed_n} for _ in range(width)]
-    # One outer product per (bath configuration, state, N_imp). Sorting brings each of those to
-    # a contiguous run, so the segment walk replaces the per-group Python dict the tuple form
-    # needed. `m` last in the key makes the duplicate check below a neighbour comparison.
-    order = np.lexsort((ent_m, ent_n_e, ent_n, ent_group))
-    seg_group, seg_n, seg_n_e = ent_group[order], ent_n[order], ent_n_e[order]
-    seg_m, seg_amp = ent_m[order], ent_amp[order]
+    # Every determinant goes to the rank that its bath configuration belongs to; its amplitudes follow, some states at
+    # a time. `keep` is in the order in which they are sent.
+    bath = words[keep]
+    for orb in imp_idx:
+        bath[:, orb // 64] &= ~(np.uint64(1) << np.uint64(63 - orb % 64))
+    counts = None
+    if comm is not None:
+        dest = (hash_words(bath) % np.uint64(comm.size)).astype(np.int64)
+        order = np.argsort(dest, kind="stable")
+        counts = np.bincount(dest, minlength=comm.size)
+        keep = keep[order]
+        bath, n_e, m = exchange_rows(comm, counts, bath[order], n_e[order], m[order])
 
+    # The determinants of one bath configuration and impurity count are a run of the sorted ones.
+    order = np.lexsort((m, n_e, *bath.T))
+    bath, n_e, m = bath[order], n_e[order], m[order]
     starts = np.ones(len(order), dtype=bool)
-    starts[1:] = (seg_group[1:] != seg_group[:-1]) | (seg_n[1:] != seg_n[:-1]) | (seg_n_e[1:] != seg_n_e[:-1])
-    # `np.ix_` ASSIGNS rather than accumulates on a repeated index, so a duplicate
-    # (bath configuration, state, N_imp, imp-config) would silently drop a contribution instead
-    # of summing it. Distinct impurity configurations within a bath group cannot collide and one
-    # rank owns each determinant, so this cannot fire -- which is exactly why it is cheap to
-    # check and worth checking: the tuple form never relied on the property, this form does.
-    if len(order) > 1:
-        repeated = (~starts[1:]) & (seg_m[1:] == seg_m[:-1])
-        if repeated.any():
-            raise AssertionError("duplicate impurity configuration within one bath group; RDM would drop a term")
+    starts[1:] = (bath[1:] != bath[:-1]).any(axis=1) | (n_e[1:] != n_e[:-1])
+    if np.any(~starts[1:] & (m[1:] == m[:-1])):
+        # Each determinant is owned by one rank. Adding to repeated indices would lose a term.
+        raise AssertionError("duplicate impurity configuration within one bath group; RDM would drop a term")
+    del bath
+    begin = np.flatnonzero(starts)
+    runs = list(zip(begin.tolist(), np.append(begin[1:], len(order)).tolist())) if len(order) else []
 
-    begin = np.nonzero(starts)[0]
-    end = np.append(begin[1:], len(order))
-    for s_i, e_i in zip(begin, end):
-        idx = seg_m[s_i:e_i]
-        block_amps = seg_amp[s_i:e_i]
-        state_blocks[seg_n[s_i]][seg_n_e[s_i]][np.ix_(idx, idx)] += np.outer(block_amps, block_amps.conj())
-
-    if comm is not None and comm.size > 1:
-        for n in range(width):
-            for n_e in sorted(observed_n):
-                comm.Allreduce(MPI.IN_PLACE, state_blocks[n][n_e], op=MPI.SUM)
-    return state_blocks
-
-
-def compute_entanglement_entropy(basis, psis, es, tau, max_bytes=256 * 1024**2, top_k=8):
-    r"""Impurity-bath entanglement from the many-body impurity RDM (collective call).
-
-    For each **pure** eigenstate the von Neumann entropy of
-    :math:`\rho_\mathrm{imp} = \mathrm{Tr}_\mathrm{bath}|\psi_n\rangle\langle\psi_n|`
-    is the genuine impurity-bath entanglement entropy
-    :math:`S_n = -\sum_i \lambda_i \ln\lambda_i` (0 for a product state,
-    :math:`\ln 2` for an impurity-bath Bell singlet). Additionally the entropy of the
-    *thermal* impurity RDM :math:`\sum_n w_n \rho^{(n)}_\mathrm{imp}` is reported — for
-    a mixed state this is the impurity entropy (entanglement + thermal mixing), not an
-    entanglement measure; the mixture entropy :math:`-\sum_n w_n \ln w_n` is included
-    for comparison.
-
-    Returns
-    -------
-    dict or None
-        ``None`` when the RDM memory guard tripped. Keys: ``per_state_entropy``,
-        ``per_state_norm`` (:math:`\sum\lambda`, should be 1), ``spectrum_top`` (largest
-        RDM eigenvalues per state), ``sector_weights`` (per state,
-        :math:`\mathrm{Tr}\,\rho[N]` — matches the impurity marginal),
-        ``thermal_entropy``, ``mixture_entropy``, ``n_imp_sectors``.
-    """
-    state_blocks = compute_impurity_rdm(basis, psis, max_bytes=max_bytes)
-    if state_blocks is None:
-        return None
-    return entanglement_from_blocks(state_blocks, es, tau, top_k=top_k)
+    blocks = {count: np.zeros((width, comb(n_imp, count), comb(n_imp, count)), dtype=complex) for count in observed}
+    if states_at_once is None:
+        most_rows = max(len(keep), len(order))
+        if comm is not None:
+            most_rows = comm.allreduce(most_rows, op=MPI.MAX)
+        # Sent, received, sorted.
+        states_at_once = max(1, work_bytes(comm) // (3 * 16 * max(1, most_rows)))
+    for first in range(0, width, states_at_once):
+        states = slice(first, min(first + states_at_once, width))
+        part = amps[keep, states]
+        if comm is not None:
+            (part,) = exchange_rows(comm, counts, part)
+        part = part[order]
+        for lo, hi in runs:
+            idx, a = m[lo:hi], part[lo:hi].T
+            blocks[int(n_e[lo])][states, idx[:, None], idx] += a[:, :, None] * a[:, None, :].conj()
+    if comm is not None:
+        for count in sorted(observed):
+            comm.Allreduce(MPI.IN_PLACE, blocks[count], op=MPI.SUM)
+    return [{count: block[n] for count, block in blocks.items()} for n in range(width)]
 
 
 def entanglement_partials(state_blocks, es, tau, degeneracy_tol=None):
@@ -804,7 +571,7 @@ def entanglement_partials(state_blocks, es, tau, degeneracy_tol=None):
     the weights). ``None`` (the memory guard tripped) in, ``None`` out.
 
     With ``degeneracy_tol`` the member's degenerate manifolds (:func:`~impurityModel.ed.degeneracy.degenerate_groups`)
-    also get the spectrum of their *mean* RDM, ``manifold_eigvals``: a state inside a manifold has no entropy of its
+    also get the spectrum of their *mean* RDM (``"manifolds"``): a state inside a manifold has no entropy of its
     own (it depends on the basis the solver happened to return), the manifold's mixture has.
     """
     if state_blocks is None:
@@ -834,12 +601,29 @@ def entanglement_partials(state_blocks, es, tau, degeneracy_tol=None):
 
 
 def assemble_entanglement(partials, scales, order, es, tau, top_k=8):
-    """The :func:`compute_entanglement_entropy` result from the members' :func:`entanglement_partials`.
+    r"""Impurity-bath entanglement from the members' many-body impurity density matrices.
+
+    For each **pure** eigenstate the von Neumann entropy of
+    :math:`\rho_\mathrm{imp} = \mathrm{Tr}_\mathrm{bath}|\psi_n\rangle\langle\psi_n|` is the impurity-bath
+    entanglement entropy :math:`S_n = -\sum_i \lambda_i \ln\lambda_i`: 0 for a product state, :math:`\ln 2` for an
+    impurity-bath singlet. The entropy of the *thermal* density matrix :math:`\sum_n w_n \rho^{(n)}_\mathrm{imp}`
+    holds entanglement and thermal mixing together, so it is not a measure of entanglement; the mixture entropy
+    :math:`-\sum_n w_n \ln w_n` is there to compare it with.
+    ``partials`` are the members' :func:`entanglement_partials`.
 
     Per-state data are concatenated in member order and permuted by ``order`` (``None``: as is); ``es`` are the
     union's energies in that order and ``scales[k]`` is member ``k``'s share of the union weight. A sector a
     member never observed counts as a zero block of the dimension another member built, as one
-    :func:`compute_impurity_rdm` over the union would have produced. Any ``None`` partial gives ``None``.
+    :func:`compute_impurity_rdm` over the union would have produced. Any ``None`` partial (the memory guard tripped)
+    gives ``None``.
+
+    Returns
+    -------
+    dict or None
+        Keys: ``per_state_entropy``, ``manifold_entropy``, ``per_state_norm`` (:math:`\sum\lambda`, should be 1),
+        ``spectrum_top`` (the ``top_k`` largest eigenvalues per state), ``sector_weights`` (per state,
+        :math:`\mathrm{Tr}\,\rho[N]`, equal to the impurity marginal), ``thermal_entropy``, ``mixture_entropy``,
+        ``n_imp_sectors``.
     """
     partials = list(partials)
     if any(p is None for p in partials):
@@ -896,11 +680,6 @@ def assemble_entanglement(partials, scales, order, es, tau, top_k=8):
     }
 
 
-def entanglement_from_blocks(state_blocks, es, tau, top_k=8):
-    """The :func:`compute_entanglement_entropy` result from one list of per-state RDM blocks; no collective."""
-    return assemble_entanglement([entanglement_partials(state_blocks, es, tau)], [1.0], None, es, tau, top_k=top_k)
-
-
 def _print_config_table(rows, remaining, file, indent=""):
     """Print a weight-sorted (imp, val, con) configuration table."""
     print(
@@ -924,7 +703,7 @@ def _print_config_table(rows, remaining, file, indent=""):
 
 
 def print_gs_statistics(stats, file=None, verbose=1):
-    """Pretty-print the statistics returned by :func:`compute_gs_statistics`.
+    """Pretty-print the statistics returned by :func:`assemble_gs_statistics`.
 
     ``verbose >= 2`` prints the top Slater determinants with their full per-channel
     occupation lists; the default prints the compact hole/particle notation (valence
@@ -985,7 +764,10 @@ def print_gs_statistics(stats, file=None, verbose=1):
             file=file,
         )
     elif "entanglement" in stats:
-        print("\nImpurity-bath entanglement: skipped (impurity RDM exceeds the memory guard)", file=file)
+        print(
+            "\nImpurity-bath entanglement: skipped (the impurity density matrix does not fit in the memory there is)",
+            file=file,
+        )
 
     nat = stats["natural_orbital_occupations"]
     print("\nImpurity natural-orbital occupations (thermal):", file=file)

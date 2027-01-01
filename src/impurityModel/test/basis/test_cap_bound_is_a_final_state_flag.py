@@ -5,8 +5,10 @@ the kept basis re-admitted, the discarded PT2 mass is zero) must not read as ``[
 a cap that dropped weight or candidate mass must.
 """
 
+import itertools
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 from mpi4py import MPI
 
@@ -14,6 +16,7 @@ from impurityModel.ed.eigensolvers import Within
 from impurityModel.ed.groundstate import GS_DE2_MIN
 from impurityModel.ed.truncation_flags import cap_ever_hit, is_cap_bound
 from impurityModel.test.restrictions.test_cipsi_memory_budget_guard import (  # noqa: F401
+    _det,
     _fresh_warning_latch,
     _hamiltonian,
     _make_solver,
@@ -76,8 +79,6 @@ def test_a_selection_on_the_snapshot_basis_marks_the_snapshot_cap_bound():
     The snapshot is taken before the cycle's selection runs, so it first carries the previous cycle's flag;
     ``note_selection_on_snapshot`` folds in the selection that ran on the snapshotted basis itself.
     """
-    import numpy as np
-
     from impurityModel.ed.cipsi_budget import CapRefiner
 
     solver = _make_solver(MPI.COMM_SELF, truncation_threshold=None)
@@ -118,7 +119,7 @@ def test_one_capped_cycle_below_the_asked_accuracy_ends_the_refinement():
     """UO2, 2026-12: at a constant 229k determinants two more cycles moved the energy by under 1e-7, 20 s each."""
     from impurityModel.ed.cipsi_budget import CapRefiner
 
-    basis = SimpleNamespace(local_basis=[], n_bytes=1)
+    basis = SimpleNamespace(packed_keys=lambda: None, size=1)
     churn = [-12.10540, -12.105399911, -12.105400005, -12.105400010]  # at the cap: +8.9e-8, then -9e-8 steps
     fine = CapRefiner(e_tol=1e-8, max_cycles=10)
     settled = CapRefiner(e_tol=1e-5, max_cycles=10, patience=1)
@@ -129,8 +130,29 @@ def test_one_capped_cycle_below_the_asked_accuracy_ends_the_refinement():
 
 
 @pytest.mark.parametrize("comm", COMMS)
+def test_a_basis_above_a_cap_lowered_since_is_not_put_back(comm):
+    """Memory may lower the cap while a refinement goes on. The best basis so far may then be too large."""
+    from impurityModel.ed.cipsi_budget import CapRefiner
+
+    for cap, size in ((10, 6), (6, 6), (5, 5)):
+        basis = _make_solver(comm, truncation_threshold=10).basis
+        dets = [_det(occupied) for occupied in itertools.combinations(range(6), 3)][:6]
+        basis.clear()
+        basis.add_states(dets if comm.rank == 0 else [])
+        refiner = CapRefiner(e_tol=1e-9, max_cycles=5)
+        refiner.observe(basis, -1.0, None, np.array([-1.0]), 1)
+        basis.clear()
+        basis.add_states(dets[:5] if comm.rank == 0 else [])
+        basis.truncation_threshold = cap
+        restored = refiner.restore_if_worse(basis, -0.5)
+        assert basis.size == size
+        assert (restored is not None) == (size == 6)
+        assert restored is None or (restored[0] is None and restored[1] == [-1.0])
+
+
+@pytest.mark.parametrize("comm", COMMS)
 def test_the_refiner_settles_at_e_pt2_tol_when_it_is_the_larger(comm, monkeypatch):
-    from impurityModel.ed import cipsi_solver
+    from impurityModel.ed import cipsi_expansion
     from impurityModel.ed.cipsi_budget import CapRefiner
 
     seen = []
@@ -140,7 +162,7 @@ def test_the_refiner_settles_at_e_pt2_tol_when_it_is_the_larger(comm, monkeypatc
             seen.append((e_tol, patience))
             super().__init__(e_tol, max_cycles, patience)
 
-    monkeypatch.setattr(cipsi_solver, "CapRefiner", Recording)
+    monkeypatch.setattr(cipsi_expansion, "CapRefiner", Recording)
     for e_pt2_tol, expected in ((None, (1e-8, 2)), (1e-12, (1e-8, 2)), (1e-5, (1e-5, 1))):
         solver = _make_solver(comm, truncation_threshold=6)
         solver.basis.verbose = False

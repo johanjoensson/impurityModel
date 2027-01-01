@@ -1,20 +1,20 @@
 # Interpreting the ground-state report
 
-When `calc_gs` (`impurityModel.ed.groundstate`) finishes, rank 0 prints a terse run
+When the ground-state stage finishes, rank 0 prints a terse run
 record (below). What follows depends on the verbosity (`impurityModel.ed.utils`):
 
 | verbosity | stdout |
 |---|---|
 | default (`V_RESULT`) | the terse run record |
 | `-v` (`V_SUMMARY`) | the record plus a compact physics summary (about 20 lines: manifold table, occupations, moments, correlation, screening, entanglement, convergence) |
-| `-vv` (`V_DETAIL`) | the full report described on this page, with the full bath density matrix and the per-trial occupation-search energies |
+| `-vv` (`V_DETAIL`) | the full report described on this page, with the full bath density matrix, and each symmetry class of the occupation search |
+| `-vvv` (`V_DEBUG`) | the same, with every expansion cycle and the memory of each phase |
 
 The full report is also written to a file at **every** verbosity when the caller passes
 `report_files` (`gs_report.ReportFiles`, e.g. `ReportFiles.for_label("Ni")`): the text
 to `ground_state-<label>.txt` and the machine-readable record to
 `ground_state-<label>.json`, beside the `.dat` files of the same label. The default
-(`report_files=None`) writes nothing; the old `stats_path=` argument is a deprecated
-alias for a JSON-only `ReportFiles`. The `[run] verbosity` key of the input file is
+(`report_files=None`) writes nothing. The `[run] verbosity` key of the input file is
 honoured, with `-v` on the command line as an override. Convergence warnings print on
 stdout (so they reach the file a driver redirects) as well as on stderr.
 The report and its files are complete when the ground-state stage ends, before any Green's
@@ -72,7 +72,7 @@ energies) and `observables.thermal_observable_value` (Casimirs, spin correlation
 
 These lines are printed while the ground-state sector and variational basis are being
 determined, before any observables. Everything in this section prints at `-v`, except
-the per-trial `seed basis` detail lines, which print at `-vv`.
+the per-trial `seed basis` detail lines, which print at `-vvv`.
 
 ### The orbital-group legend
 
@@ -123,7 +123,7 @@ Ground state: impurity occupation 8, E_GS = -293.3141
 ```
 
 The impurity occupation sector is chosen either from a cheap unrestricted Hartree–Fock
-seed (`groundstate.hartree_fock_seed_occupation`) or, when the seed is rejected, from an
+seed (`sector_search.hartree_fock_seed_occupation`) or, when the seed is rejected, from an
 explicit scan over occupations, and either way is refined by a walk over neighbouring
 sectors. Each row of the table is one sector actually solved variationally, for its lowest
 energy alone (the walk claims nothing about a sector's degeneracy); the lowest
@@ -143,18 +143,18 @@ per-group, so it gets its own `grp <i>` column in the table and is repeated in t
 result line. Sectors are deduplicated, so each distinct solve prints exactly one row
 however many times the walk revisited it.
 
-At `-vv` each row is preceded by the basis actually generated for that sector:
+At `-vvv` each row is preceded by the basis actually generated for that sector:
 
 ```text
     seed basis: 120 determinants, 17 electrons, impurity occupation 7
-      per group -- 0: imp 0-6, val 4, con 0 (7 cfg); 1: imp 0-4, val 6, con 0 (5 cfg)
+      per group -- 0: imp 0-6, val 4, con 0; 1: imp 0-4, val 6, con 0
 ```
 
 — the determinant count and conserved electron number of the seed, the total impurity
 occupation window it spans, and per group the impurity/valence/conduction occupation
 windows enumerated together with how many occupation patterns that came to.
 
-The full report (`-v` and above) starts with a full-width `Ground-state report` banner;
+The full report (`-vv` and above) starts with a full-width `Ground-state report` banner;
 every further part of it is introduced by a `-- <section> ----` rule (*Thermal
 expectation values*, *Eigenstates*, *Correlation strength*, *Screening*, *Configurations
 & entanglement*, *Density matrices*), in that fixed order. The overview under the banner
@@ -193,42 +193,30 @@ threshold (`de2_min`, off by default) bounds each omitted determinant but not th
 cannot converge the energy: on a SIAM checked against exact diagonalization, `de2_min = 1e-8`
 alone stopped 4.3e-7 above the exact ground state. `gs_info["convergence"]` and the JSON
 record `{"residual_pt2", "residual_is_current", "e_pt2_tol", "converged", "limited_by"}`.
-When a cap, the memory guard or a `de2_min` floor stops the expansion first, a `WARNING` gives
+When a cap, the memory limit or a `de2_min` floor stops the expansion first, a `WARNING` gives
 the residual. The energies are still variational upper bounds, and the residual estimates how far
 above the converged ones they lie. After a binding cap the residual was measured before the last
 truncation (`residual_is_current` is false), so the kept basis may carry more than it shows. A truncation record is stored in `gs_info["truncation"]` and in the JSON (`null` when no cap cycle
-ran) whenever the cap was reached at any point or the memory guard limited the expansion. Its `cap_bound` key
+ran) whenever the cap was reached at any point or memory limited the expansion. Its `cap_bound` key
 (JSON schema version 3) is the final state: true when the returned basis was truncated with weight above
-tolerance, or still misses candidate PT2 mass, or was held by the memory guard. A cap that was reached and
+tolerance, or still misses candidate PT2 mass, or was held by the memory limit. A cap that was reached and
 whose truncation was re-admitted with nothing lost (a transient) has `cap_bound` false, and the
 report does not flag it `[cap-bound]`.
 
 ## Block structure
 
 ```text
-Block structure:
- 0   +   +   +   +   +   +   +   +   +
- +   0   +   +   +   +   +   +   +   +
- +   +   2   +   +   +   +   +   +   +
- ...
+Block structure: 10 block(s), 2 inequivalent: 4 x 1-orbital, 6 x 1-orbital
 ```
+
+How the impurity orbitals split into blocks that do not couple, neither directly, nor through the
+bath, nor through the interaction. Blocks that are equal by symmetry are solved once. Here the ten
+$3d$ spin-orbitals are ten blocks of one orbital, of which two have to be solved: one for the four
+$e_g$ and one for the six $t_{2g}$ spin-orbitals.
 
 `impurity spin-orbitals` (in the overview above) is the sorted list of impurity
 spin-orbital indices in the computational basis — the order in which every
 impurity-block matrix in this report (density matrices, spherical rotation) is sliced.
-
-The matrix (`block_structure.print_block_structure`) shows the symmetry blocking of the
-impurity one-particle space used by the Green's-function machinery. Entry $(i,j)$ is:
-
-- an integer — orbitals $i$ and $j$ belong to a common symmetry block, and the number
-  labels the *inequivalent parent* block: blocks related by symmetry (identical,
-  transposed, or particle-hole conjugated) print the same number, so the set of distinct
-  integers is the set of blocks that actually have to be solved;
-- `+` — coupling between $i$ and $j$ is forbidden by symmetry.
-
-In the example the ten $3d$ spin-orbitals split into ten $1\times 1$ blocks with only
-two inequivalent labels, 0 ($e_g$-type) and 2 ($t_{2g}$-type): cubic symmetry with
-spin degeneracy leaves two independent orbital flavours.
 
 ## Thermal expectation values
 
@@ -396,7 +384,7 @@ $\tau$ is a Curie term only when the operator commutes with $H$ inside the manif
 which holds for $S_z$ under an SU(2)/collinear layout but not for $L_z$ on a cubic
 orbital singlet; the charge variance stays available as the impurity-occupation variance
 in the marginals. For the full frequency-resolved response use
-`impurityModel susceptibility`.
+a `[susceptibility]` run.
 
 ```{note}
 The `<E>` row is the **absolute** thermal energy
@@ -517,7 +505,7 @@ z-parts (labelled `Sz_imp...Sz_b`), consistent with the flagged full value.
 ## Ground-state statistics block
 
 Everything between the `====` separators is produced by
-`gs_statistics.compute_gs_statistics` / `print_gs_statistics` from the determinant
+`gs_statistics.assemble_gs_statistics` / `print_gs_statistics` from the determinant
 amplitudes of the eigenstates (computed distributed; no state vectors are gathered).
 These statistics resolve *how the wavefunction is built out of Slater determinants* —
 complementary to the density-matrix observables above.
@@ -672,7 +660,7 @@ Impurity-bath entanglement (many-body impurity RDM):
   impurity RDM spectrum (state 0, largest): 0.9612  0.0269  0.0110  0.0009
 ```
 
-Produced by `gs_statistics.compute_entanglement_entropy` from the **many-body impurity
+Produced by `gs_statistics.assemble_entanglement` from the **many-body impurity
 reduced density matrix** $\rho_\mathrm{imp} = \mathrm{Tr}_\mathrm{bath}
 |\psi_n\rangle\langle\psi_n|$, built distributed (determinants regrouped by bath
 configuration; $\rho_\mathrm{imp}$ is block-diagonal in $N_\mathrm{imp}$, so even f

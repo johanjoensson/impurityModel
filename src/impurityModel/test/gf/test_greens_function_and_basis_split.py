@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 from mpi4py import MPI
 
+from impurityModel.ed.basis_restrictions import ShellChanges
 from impurityModel.ed.basis_split import split_basis_and_redistribute_psi
 from impurityModel.ed.greens_function import (
     calc_Greens_function_with_offdiag,
@@ -11,7 +12,10 @@ from impurityModel.ed.greens_function import (
 )
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant
+from impurityModel.ed.options import Meshes
+from impurityModel.ed.thermal_states import ThermalStates
 from impurityModel.test.support.gf_switches import gf_tuning
+from impurityModel.test.support.memory import stage_may_take
 
 
 def _redistribute_as_width1(basis, psis):
@@ -193,431 +197,102 @@ def test_basis_split_and_redistribute_block_mpi():
     split_basis = None
 
 
-@pytest.mark.mpi
-def test_memory_budget_caps_unit_split_mpi(monkeypatch):
-    """A tiny memory budget must force the unit split down to a single color."""
-    from impurityModel.ed import memory_estimate as me
-    from impurityModel.ed.gf_units import run_units_distributed
-
-    comm = MPI.COMM_WORLD
-    if comm.size < 2:
-        pytest.skip("This test requires at least 2 MPI ranks")
-
+def _four_determinants(comm, cap):
+    """One electron in four spin-orbitals: a basis of four determinants with the cap ``cap``, and a function that makes
+    a seed of the first ``n`` of them."""
     states = [b"\x80", b"\x40", b"\x20", b"\x10"]
     basis = Basis(
         impurity_orbitals={0: [[0, 1, 2, 3]]},
         bath_states=({0: [[]]}, {0: [[]]}),
         initial_basis=states,
         comm=comm,
-        truncation_threshold=100,
+        truncation_threshold=cap,
     )
-    # Every rank must build the SAME representation (a width-1 block): run_units_distributed
-    # funnels unit_seeds through split_basis_and_redistribute_psi, which requires width == 1
-    # on every rank's psis. A bare ManyBodyState({}) placeholder on the non-owning rank is the
-    # width-0 polymorphic zero, which would trip that width guard on that rank only -- an
-    # asymmetric exception against the owning rank's real width-1 state, reaching the same
-    # collective. Explicit width=1 avoids that.
-    psi = ManyBodyState.from_states(
-        [ManyBodyState({SlaterDeterminant.from_bytes(states[0]): 1.0} if comm.rank == 0 else {}, width=1)]
-    )
-    unit_seeds = [[psi], [psi]]
-    unit_weights = np.array([1.0, 1.0])
+    here = comm is None or comm.rank == 0
 
-    observed: list[int] = []
+    def seed(n):
+        rows = {SlaterDeterminant.from_bytes(state): 1.0 for state in states[:n]} if here else {}
+        return ManyBodyState(rows, width=1)
 
-    def kernel(split_basis, u, seeds):
-        size = split_basis.comm.size if split_basis.comm is not None else 1
-        observed.append(size)
-        return size
+    return basis, seed
 
-    # Generous budget: two equal units on >=2 ranks split into two colors, each smaller
-    # than the full communicator.  (Margin 1: the queue's default margin of 2 keeps two units on one colour.)
-    monkeypatch.setattr("impurityModel.ed.basis_split._QUEUE_COLOR_MARGIN", 1.0)
-    monkeypatch.setattr(me, "available_bytes_per_rank", lambda c: 2**60)
-    run_units_distributed(basis, unit_seeds, unit_weights, kernel)
-    assert all(size < comm.size for size in observed)
 
-    # Tiny budget: the memory cap forces a single color (the unified basis on all ranks).
-    observed.clear()
-    monkeypatch.setattr(me, "available_bytes_per_rank", lambda c: 1)
-    run_units_distributed(basis, unit_seeds, unit_weights, kernel)
-    assert observed and all(size == comm.size for size in observed)
+#: An electron hops between the first two of the four spin-orbitals.
+_HOPPING = {((0, "c"), (1, "a")): 1.0, ((1, "c"), (0, "a")): 1.0}
 
 
 @pytest.mark.mpi
-def test_run_units_distributed_tightens_cap_to_the_units_own_rank_count_mpi(monkeypatch):
-    """A unit basis must not inherit the job-wide cap verbatim once split onto fewer ranks.
-
-    Before this fix, `split_basis` kept the caller's `truncation_threshold` -- sized for the
-    whole communicator -- unchanged after landing on a smaller color; each color's unit could
-    then grow ~n_colors x past what its own rank count affords (doc/plans/dc_smo_memory.md,
-    "GF unit memory": a 40M cap sized for 128 ranks, unchanged on a 5-rank color, predicted a
-    4.1 GiB unit peak that a per-unit-sized cap would have caught).
+@pytest.mark.parametrize(
+    "policy, cap",
+    [
+        pytest.param({"gs": 10}, np.inf, id="no cap"),
+        pytest.param({"gs": 10, "gf": 500}, 500, id="a cap for the units alone"),
+        pytest.param({"gs": 500, "gf": 500, "from_memory": False}, 500, id="a cap for everything"),
+        pytest.param(None, 10, id="a basis built directly"),
+    ],
+)
+def test_every_unit_has_the_cap_that_was_asked_for(policy, cap, monkeypatch):
+    """However little memory there is, and whatever the ground state was held to (10 here): a ground state of 120
+    determinants once froze every SrMnO3 unit at 120 and made Sigma acausal. Afterwards the basis is as it was, also
+    when the units ran on it itself: the next spectrum computed from it would go by the cap and the limit of this one.
     """
-    from impurityModel.ed import memory_estimate as me
-    from impurityModel.ed.gf_units import run_units_distributed
-
-    comm = MPI.COMM_WORLD
-    if comm.size < 2:
-        pytest.skip("This test requires at least 2 MPI ranks")
-
-    states = [b"\x80", b"\x40", b"\x20", b"\x10"]
-    inherited_cap = 10**9  # sized for the whole communicator; must never be loosened
-    basis = Basis(
-        impurity_orbitals={0: [[0, 1, 2, 3]]},
-        bath_states=({0: [[]]}, {0: [[]]}),
-        initial_basis=states,
-        comm=comm,
-        truncation_threshold=inherited_cap,
-    )
-    psi = ManyBodyState.from_states(
-        [ManyBodyState({SlaterDeterminant.from_bytes(states[0]): 1.0} if comm.rank == 0 else {}, width=1)]
-    )
-    unit_seeds = [[psi], [psi]]
-    unit_weights = np.array([1.0, 1.0])
-    observed_caps: list[float] = []
-    observed_ranks: list[int] = []
-
-    def kernel(split_basis, u, seeds):
-        observed_caps.append(float(split_basis.truncation_threshold))
-        observed_ranks.append(split_basis.comm.size if split_basis.comm is not None else 1)
-
-    # A budget generous enough to split into two colors (so ranks_per_color < comm.size) but
-    # not so generous that the per-unit cap fails to bind below `inherited_cap`.
-    budget_per_rank = 4 * 2**20
-    monkeypatch.setattr(me, "available_bytes_per_rank", lambda c: budget_per_rank)
-    run_units_distributed(basis, unit_seeds, unit_weights, kernel, verbose=False)
-
-    assert observed_caps, "kernel never ran"
-    for cap, ranks in zip(observed_caps, observed_ranks):
-        assert cap < inherited_cap, "the unit cap must be tightened, not inherited verbatim"
-        # The process's real resident set (hundreds of MiB) dwarfs the 4 MiB budget, so the
-        # resident-adjusted headroom sits on its floor, `(1 - s) * s * available` -- the same
-        # budget any over-resident process gets. (It used to fall back to `s * available`, i.e.
-        # the unadjusted cap, which made the heaviest process the most generously sized.)
-        assert cap == pytest.approx(
-            me.max_unit_dets_within_budget(basis.num_spin_orbitals, 1, None, ranks, comm, resident_bytes=10**15),
-            rel=0.01,
-        )
-
-
-@pytest.mark.mpi
-def test_run_units_distributed_never_runs_a_color_that_cannot_afford_the_cap_mpi(monkeypatch):
-    """At 3 ranks and 2 equal units `_pack_units` would give one color 2 ranks and the other 1.
-    With a cap a 2-rank color affords and a 1-rank color does not, the old mean-rank color rule
-    split anyway and then *lowered* the 1-rank color's cap -- the unit that landed there ran at
-    less than the cap. The color count is now cut until every color's real rank count affords the
-    cap, so both units run on one color at exactly the cap.
-    """
-    from types import SimpleNamespace
-
-    from impurityModel.ed import gf_units as gu
-    from impurityModel.ed import memory_estimate as me
-    from impurityModel.ed.gf_units import run_units_distributed
-
-    comm = MPI.COMM_WORLD
-    if comm.size != 3:
-        pytest.skip("This test needs the specific 2-vs-1 rank split _pack_units gives at 3 ranks")
-
-    # Pinned inputs, not ambient ones. `run_units_distributed` folds `current_rss_bytes()` into
-    # the budget as `resident_bytes`, and the real value drifts with how much of the suite has
-    # already run in this process -- enough to move a color's cap across `inherited_cap` and
-    # flake this test (observed: 194,431 instead of 200,000 when run deep in the full suite).
-    # `gf_units` binds `current_rss_bytes` via `from ... import`, so it must be patched there,
-    # not on the `memory_estimate` module object. `APPLY_ROW_CHUNKS` is pinned because
-    # `estimate_gf_peak_bytes` now reads it (the chunking credit on the fanout term).
-    available, resident = 800 * 2**20, 237 * 2**20
-    monkeypatch.setenv("APPLY_ROW_CHUNKS", "4")
-    monkeypatch.setattr(me, "available_bytes_per_rank", lambda c: available)
-    monkeypatch.setattr(gu, "resident_set_bytes", lambda: resident)
-
-    # Derive the operating point from the model instead of hard-coding one. An earlier version
-    # hard-coded 200,000, which silently stopped discriminating the moment the fanout constant
-    # was re-measured (the window below moved out from under it). `inherited_cap` has to sit
-    # strictly above what a 1-rank color can afford and at or below what a 2-rank color can (the
-    # `splits_into_2` bound keeps the geometry the old mean-rank rule would have split).
-    stub = SimpleNamespace(size=comm.size)
-    afford_1 = me.max_unit_dets_within_budget(4, 1, None, 1, stub, resident_bytes=resident)
-    afford_2 = me.max_unit_dets_within_budget(4, 1, None, 2, stub, resident_bytes=resident)
-    splits_into_2 = me.max_unit_dets_within_budget(4, 1, None, 1, stub)  # no resident: the looser bound
-    lo, hi = afford_1, min(afford_2, splits_into_2)
-    assert lo < hi, (
-        f"this test's premise no longer holds: no cap both tightens a 1-rank color ({afford_1:,}) "
-        f"and leaves a 2-rank color alone ({afford_2:,}) while still splitting into 2 colors "
-        f"({splits_into_2:,}). Re-derive the geometry rather than deleting the test."
-    )
-    inherited_cap = (lo + hi) // 2
-
-    states = [b"\x80", b"\x40", b"\x20", b"\x10"]
-    basis = Basis(
-        impurity_orbitals={0: [[0, 1, 2, 3]]},
-        bath_states=({0: [[]]}, {0: [[]]}),
-        initial_basis=states,
-        comm=comm,
-        truncation_threshold=inherited_cap,
-    )
-    psi = ManyBodyState.from_states(
-        [ManyBodyState({SlaterDeterminant.from_bytes(states[0]): 1.0} if comm.rank == 0 else {}, width=1)]
-    )
-    unit_seeds = [[psi], [psi]]
-    unit_weights = np.array([1.0, 1.0])
-
-    def kernel(split_basis, u, seeds):
-        ranks = split_basis.comm.size if split_basis.comm is not None else 1
-        return (ranks, float(split_basis.truncation_threshold))
-
-    # reduce_fn is None, so the per-unit results (each color runs a DIFFERENT unit here) are
-    # gathered onto rank 0 in global unit order -- a rank-local side-effect list (as the test
-    # above uses) only sees the units ITS OWN color ran, which is exactly one of the two here.
-    results = run_units_distributed(basis, unit_seeds, unit_weights, kernel, verbose=False)
-
-    if comm.rank == 0:
-        assert all(ranks >= 2 for ranks, _ in results), ("a color that cannot afford the cap ran", results)
-        assert all(cap == inherited_cap for _, cap in results), ("a unit ran below the cap", results)
-
-
-@pytest.mark.mpi
-def test_run_units_distributed_does_not_mutate_the_callers_basis_cap_mpi(monkeypatch):
-    """ADVERSARIAL REVIEW (added by review, currently FAILING): the per-unit cap tightening
-    must not reach back into the caller's own basis.
-
-    ``split_basis_and_redistribute_psi`` returns the *caller's* ``basis`` object itself
-    whenever the packing collapses to a single color (``_pack_units`` returns
-    ``(None, None)`` at ``n_colors <= 1``; also the ``len(priorities) <= 1`` early return).
-    ``run_units_distributed`` then executes
-    ``split_basis.truncation_threshold = min(cap, unit_cap)`` on that same object, so a
-    Green's-function memory probe permanently rewrites the ground-state basis's cap. Callers
-    that reuse one basis for several spectra (``spectroscopy.calc_spectroscopy`` calls
-    ``calc_spectra`` for IPS/PS/XAS/NIXS/RIXS on the same object) ratchet it down further on
-    every call.
-
-    Worse, at a stable memory budget the tightening can only bind when the split collapsed to
-    one color: whenever ``max_colors_within_budget`` returned >= 2 it already checked that the
-    inherited cap fits at that color's rank count, and ``estimate_gf_peak_bytes`` is monotone
-    non-increasing in ``ranks``, so ``max_unit_dets_within_budget`` at the same (or larger)
-    rank count returns >= cap and the ``min`` is inert -- which is exactly what
-    ``test_max_colors_and_max_unit_dets_compose_without_double_counting`` asserts. The
-    remaining binding case is budget drift between the two ``available_bytes_per_rank``
-    probes, which lands on a genuine split basis but is driven by transient memory noise.
-    """
-    from impurityModel.ed import memory_estimate as me
-    from impurityModel.ed.gf_units import run_units_distributed
-
-    comm = MPI.COMM_WORLD
-    if comm.size < 2:
-        pytest.skip("This test requires at least 2 MPI ranks")
-
-    states = [b"\x80", b"\x40", b"\x20", b"\x10"]
-    inherited_cap = 10**9
-    basis = Basis(
-        impurity_orbitals={0: [[0, 1, 2, 3]]},
-        bath_states=({0: [[]]}, {0: [[]]}),
-        initial_basis=states,
-        comm=comm,
-        truncation_threshold=inherited_cap,
-    )
-    psi = ManyBodyState.from_states(
-        [ManyBodyState({SlaterDeterminant.from_bytes(states[0]): 1.0} if comm.rank == 0 else {}, width=1)]
-    )
-    # A budget so small that max_colors_within_budget falls through to 1 color -- the only
-    # regime in which the new per-unit tightening binds at all.
-    monkeypatch.setattr(me, "available_bytes_per_rank", lambda c: 4 * 2**20)
-
-    aliased: list[bool] = []
-
-    def kernel(split_basis, u, seeds):
-        aliased.append(split_basis is basis)
-
-    run_units_distributed(basis, [[psi], [psi]], np.array([1.0, 1.0]), kernel, verbose=False)
-
-    assert aliased and all(aliased), "precondition: this budget must collapse the split to one color"
-    assert basis.truncation_threshold == inherited_cap, (
-        "run_units_distributed permanently lowered the CALLER's truncation_threshold "
-        f"({inherited_cap:,} -> {basis.truncation_threshold:,}); the GF unit cap must not "
-        "outlive the GF phase"
-    )
-
-
-def _policy_basis(comm, gs_cap, policy):
-    """A 4-determinant basis whose own cap was lowered to ``gs_cap`` (as the ground-state memory
-    guard does) and which carries the driver's resolved ``policy`` (as find_ground_state_sector
-    attaches it), plus two identical width-1 unit seeds."""
-    states = [b"\x80", b"\x40", b"\x20", b"\x10"]
-    basis = Basis(
-        impurity_orbitals={0: [[0, 1, 2, 3]]},
-        bath_states=({0: [[]]}, {0: [[]]}),
-        initial_basis=states,
-        comm=comm,
-        truncation_threshold=gs_cap,
-    )
-    basis.cap_policy = policy
-    rank0 = comm is None or comm.rank == 0
-    psi = ManyBodyState.from_states(
-        [ManyBodyState({SlaterDeterminant.from_bytes(states[0]): 1.0} if rank0 else {}, width=1)]
-    )
-    return basis, [[psi], [psi]], np.array([1.0, 1.0])
-
-
-@pytest.mark.mpi
-@pytest.mark.skipif(MPI.COMM_WORLD.size == 1, reason="the unit split only runs on more than one rank")
-def test_a_user_gf_cap_is_exact_whatever_the_budget_mpi(monkeypatch):
-    """A cap the user set is final for every GF unit: neither the ground state's lowered cap nor
-    a budget that affords almost nothing may shrink it."""
-    from impurityModel.ed import memory_estimate as me
-    from impurityModel.ed.gf_units import run_units_distributed
-
-    comm = MPI.COMM_WORLD
-    user_cap = 10**9
-    basis, seeds, weights = _policy_basis(comm, 10, me.CapPolicy(gs=user_cap, gf=user_cap, from_memory=False))
-    observed = []
-    monkeypatch.setattr(me, "available_bytes_per_rank", lambda c: 4 * 2**20)
-    run_units_distributed(
-        basis, seeds, weights, lambda b, u, s: observed.append(float(b.truncation_threshold)), verbose=False
-    )
-    assert observed and all(c == user_cap for c in observed), observed
-    assert basis.truncation_threshold == 10, "the ground-state basis keeps its own cap"
-
-
-@pytest.mark.mpi
-@pytest.mark.skipif(MPI.COMM_WORLD.size == 1, reason="the unit split only runs on more than one rank")
-def test_an_auto_gf_cap_does_not_inherit_a_lowered_ground_state_cap_mpi(monkeypatch):
-    """The ground-state guard held the ground state at 10 determinants; the GF units must be sized
-    from the resolved GF cap and their own memory, not from those 10 (the SrMnO3 round-9 acausal
-    Sigma: a 120-determinant ground state froze every GF unit at 120)."""
-    from impurityModel.ed import memory_estimate as me
-    from impurityModel.ed.gf_units import run_units_distributed
-
-    comm = MPI.COMM_WORLD
-    basis, seeds, weights = _policy_basis(comm, 10, me.CapPolicy(gs=10**9, gf=10**9, from_memory=True))
-    observed = []
-    monkeypatch.setattr(me, "available_bytes_per_rank", lambda c: 4 * 2**20)
-    run_units_distributed(
-        basis, seeds, weights, lambda b, u, s: observed.append(float(b.truncation_threshold)), verbose=False
-    )
-    assert observed and all(c > 10 for c in observed), observed
-    assert all(c < 10**9 for c in observed), "an auto cap is still sized to the unit's memory"
-
-
-@pytest.mark.mpi
-@pytest.mark.skipif(MPI.COMM_WORLD.size == 1, reason="the unit split only runs on more than one rank")
-def test_an_auto_gf_cap_is_one_number_sized_for_the_gf_path_mpi(monkeypatch):
-    """Auto (`gf=None`): every unit runs under the one cap the smallest color can afford -- equal
-    treatment whatever color a unit lands on -- and the ground-state cap (10 here, as if the GS
-    guard had lowered it) plays no part."""
-    from impurityModel.ed import memory_estimate as me
-    from impurityModel.ed.gf_units import run_units_distributed
-
-    comm = MPI.COMM_WORLD
-    basis, seeds, weights = _policy_basis(comm, 10, me.CapPolicy(gs=10, gf=None, from_memory=True))
-    observed = []
-    monkeypatch.setattr(me, "available_bytes_per_rank", lambda c: 4 * 2**20)
-    run_units_distributed(
-        basis,
-        seeds,
-        weights,
-        lambda b, u, s: observed.append((float(b.truncation_threshold), b.comm.size if b.comm else 1)),
-        verbose=False,
-    )
-    caps = comm.allgather([c for c, _ in observed])
-    flat = [c for per_rank in caps for c in per_rank]
-    assert flat and len(set(flat)) == 1, f"units got different caps: {caps}"
-    assert flat[0] > 10
-    smallest = min(r for _, r in observed)
-    assert flat[0] <= me.max_unit_dets_within_budget(basis.num_spin_orbitals, 1, None, smallest, comm)
-
-
-@pytest.mark.mpi
-@pytest.mark.skipif(MPI.COMM_WORLD.size == 1, reason="the unit split only runs on more than one rank")
-def test_auto_gf_colors_are_cut_until_every_unit_affords_the_ground_state_support_mpi(monkeypatch):
-    """The concurrency floor is the ground-state basis's size (a unit's seeds are at least its
-    support), not the ground-state *cap*. With a floor only the whole communicator can afford,
-    every unit must run on one color; with a floor any color affords, the packing is left alone."""
-    from types import SimpleNamespace
-
-    from impurityModel.ed import gf_units as gu
-    from impurityModel.ed import memory_estimate as me
-
-    comm = MPI.COMM_WORLD
-    monkeypatch.setattr(me, "available_bytes_per_rank", lambda c: 4 * 2**20)
-    monkeypatch.setattr(gu, "resident_set_bytes", lambda: 0)
-    probe, _, _ = _policy_basis(comm, 10, None)
-    nso = probe.num_spin_orbitals
-    whole = me.max_unit_dets_within_budget(nso, 1, None, comm.size, comm, resident_bytes=0)
-    weights = np.ones(6)
-
-    def fake(size):
-        return SimpleNamespace(
-            comm=comm,
-            size=size,
-            num_spin_orbitals=nso,
-            split_threshold=1.0,
-            cap_policy=me.CapPolicy(gs=10**12, gf=None, from_memory=True),
-        )
-
-    assert gu._colors_affording(fake(whole), weights, 1, None) == 1
-    assert gu._colors_affording(fake(1), weights, 1, None) == min(comm.size, len(weights))
-
-
-def test_an_auto_gf_cap_is_sized_serially_too(monkeypatch):
-    from impurityModel.ed import memory_estimate as me
-    from impurityModel.ed.gf_units import run_units_distributed
-
-    basis, seeds, weights = _policy_basis(None, 10, me.CapPolicy(gs=10, gf=None, from_memory=True))
-    monkeypatch.setattr(me, "available_bytes_per_rank", lambda c: 4 * 2**20)
-    observed = []
-    run_units_distributed(basis, seeds, weights, lambda b, u, s: observed.append(b.truncation_threshold))
-    assert len(set(observed)) == 1 and 10 < observed[0] < np.inf
-    assert basis.truncation_threshold == 10
-
-
-@pytest.mark.mpi
-def test_every_gf_stage_of_a_calculation_runs_at_one_auto_cap(monkeypatch):
-    """IPS, PS, XAS and each adaptive RIXS round are separate GF stages on one ground-state basis,
-    and the resident set grows between them. Re-sizing per stage would run parts of one spectrum
-    at different caps; the first stage's cap is pinned for the calculation instead. Runs serially
-    and at -n 2/3."""
-    from impurityModel.ed import gf_units as gu
-    from impurityModel.ed import memory_estimate as me
+    from impurityModel.ed.cap_policy import CapPolicy
     from impurityModel.ed.gf_units import run_units_distributed
 
     comm = MPI.COMM_WORLD if MPI.COMM_WORLD.size > 1 else None
-    basis, seeds, weights = _policy_basis(comm, 10, me.CapPolicy(gs=10, gf=None, from_memory=True))
-    monkeypatch.setattr(me, "available_bytes_per_rank", lambda c: 4 * 2**20)
-    resident = {"bytes": 0}
-    monkeypatch.setattr(gu, "resident_set_bytes", lambda: resident["bytes"])
-    stages = []
-    for grown in (0, 1 * 2**20):
-        resident["bytes"] = grown
-        observed = []
-        run_units_distributed(
-            basis, seeds, weights, lambda b, u, s, observed=observed: observed.append(float(b.truncation_threshold))
-        )
-        stages.append(observed)
-    first = set(stages[0])
-    assert len(first) == 1 and first == set(stages[1]), stages
+    monkeypatch.setattr("impurityModel.ed.basis_split._QUEUE_COLOR_MARGIN", 1.0)
+    basis, seed = _four_determinants(comm, 10)
+    basis.cap_policy = None if policy is None else CapPolicy(**policy)
+    for room, alone in ((1, False), (2**60, True)):
+        stage_may_take(monkeypatch, room)
+        seen = []
+
+        def kernel(split_basis, u, seeds, seen=seen):
+            seen.append((split_basis.truncation_threshold, split_basis.memory_limit.growth, split_basis is basis))
+
+        run_units_distributed(basis, [[seed(1)], [seed(1)]], np.ones(2), kernel, hOp=ManyBodyOperator(_HOPPING))
+        assert seen and all(entry == (cap, room, comm is None or not alone) for entry in seen), seen
+        assert basis.truncation_threshold == 10 and basis.memory_limit is None
 
 
-def test_the_serial_gf_path_uses_the_gf_cap_and_restores_the_ground_state_cap():
-    """Serially there is no split, so the kernels clone the ground-state basis itself: the GF cap
-    has to be on it while they run, and gone afterwards."""
-    from impurityModel.ed.gf_units import run_units_distributed
-    from impurityModel.ed.memory_estimate import CapPolicy
+@pytest.mark.mpi
+@pytest.mark.skipif(MPI.COMM_WORLD.size == 1, reason="one rank never splits into colors")
+@pytest.mark.parametrize("cap, seeds_everywhere", [(np.inf, True), (50, True), (np.inf, False)])
+def test_there_are_only_as_many_groups_as_have_room_for_a_unit(cap, seeds_everywhere, monkeypatch):
+    """For a unit of the size to expect: the cap where there is one, else four times the largest set of seeds. A
+    determinant takes one byte here, which the ranks of a group share. It does not matter whether the groups take the
+    units from a queue or, for want of memory for everybody's seeds, have them given out beforehand."""
+    from impurityModel.ed import gf_units
+    from impurityModel.ed.gf_solvers import mean_fanout
 
-    basis, seeds, weights = _policy_basis(None, 10, CapPolicy(gs=500, gf=500, from_memory=False))
-    observed = []
-    run_units_distributed(basis, seeds, weights, lambda b, u, s: observed.append(b.truncation_threshold))
-    assert observed == [500, 500]
-    assert basis.truncation_threshold == 10
+    comm = MPI.COMM_WORLD
+    monkeypatch.setattr("impurityModel.ed.basis_split._QUEUE_COLOR_MARGIN", 1.0)
+    asked = []
 
+    def need(n_dets, ranks, fanout, width):
+        asked.append((n_dets, fanout, width))
+        return n_dets / ranks
 
-def test_a_basis_without_a_policy_keeps_its_own_cap_serial():
-    """Bases built directly (spectra, RIXS, tests) carry no policy: nothing changes for them."""
-    from impurityModel.ed.gf_units import run_units_distributed
+    monkeypatch.setattr(gf_units, "unit_need_bytes", need)
+    monkeypatch.setattr(gf_units, "_QUEUE_SEED_HEADROOM_SHARE", 1e9 if seeds_everywhere else 0.0)
+    ranks = []
 
-    basis, seeds, weights = _policy_basis(None, 10, None)
-    observed = []
-    run_units_distributed(basis, seeds, weights, lambda b, u, s: observed.append(b.truncation_threshold))
-    assert observed == [10, 10]
+    def kernel(split_basis, u, seeds):
+        ranks.append(split_basis.comm.size)
+
+    basis, seed = _four_determinants(comm, cap)
+    unit_seeds = [[seed(1)] for _ in range(2 * comm.size)]
+    unit_seeds[1] = [seed(3), seed(4)]
+    expected = 4 * 7 if np.isinf(cap) else 50
+    hop = ManyBodyOperator(_HOPPING)
+    fanout = mean_fanout(basis, hop)
+    for part in range(1, comm.size + 2):
+        # A rank may take what ``part`` ranks need for a unit together, so a group has at least that many.
+        stage_may_take(monkeypatch, expected / part)
+        gf_units.run_units_distributed(basis, unit_seeds, np.ones(2 * comm.size), kernel, hOp=hop)
+        n_groups = round(comm.allreduce(1.0 / ranks.pop()))
+        assert n_groups == max(1, comm.size // part), part
+    assert set(asked) == {(expected, fanout, 2)}
 
 
 @pytest.mark.mpi
@@ -748,20 +423,19 @@ def test_split_sends_each_seed_only_to_the_color_of_its_unit_mpi():
 @pytest.mark.skipif(MPI.COMM_WORLD.size == 1, reason="one rank never splits into colors")
 @pytest.mark.parametrize(
     "share, scheduler, one_shot_price",
-    [(1e30, "queue", 0), (0.0, "static", 0), (1e-6, "static", 10**12)],
+    [(1e30, "queue", 0), (0.0, "static", 0), (1e-6, "static", 10**15)],
 )
 def test_the_queue_falls_back_to_static_when_its_seeds_do_not_fit_mpi(
     monkeypatch, capsys, share, scheduler, one_shot_price
 ):
-    """The queue sends every color every seed; past ``_QUEUE_SEED_HEADROOM_SHARE`` of the headroom
-    the run takes the static assignment, says so, and every unit still gets its own whole seeds."""
+    """The queue sends every color every seed; past ``_QUEUE_SEED_HEADROOM_SHARE`` of what each rank may
+    take the run takes the static assignment, says so, and every unit still gets its own whole seeds."""
     from impurityModel.ed import gf_units
-    from impurityModel.ed import memory_estimate as me
 
     comm = MPI.COMM_WORLD
     # two equal units: the default margin keeps one colour
     monkeypatch.setattr("impurityModel.ed.basis_split._QUEUE_COLOR_MARGIN", 1.0)
-    monkeypatch.setattr(me, "available_bytes_per_rank", lambda c: 2**60)  # room for one color per unit
+    stage_may_take(monkeypatch, 2**60)  # room for one color per unit
     monkeypatch.setattr(gf_units, "_QUEUE_SEED_HEADROOM_SHARE", share)
     if one_shot_price:
         # The queue is priced on the seeds it HOLDS plus one batch in transit. A psi is never split across
@@ -789,13 +463,13 @@ def test_the_queue_falls_back_to_static_when_its_seeds_do_not_fit_mpi(
         return split_basis.comm.allreduce(norm2, op=MPI.SUM)
 
     capsys.readouterr()
-    results = gf_units.run_units_distributed(basis, unit_seeds, np.array([1.0, 1.0]), kernel)
+    results = gf_units.run_units_distributed(basis, unit_seeds, np.array([1.0, 1.0]), kernel, hOp=None)
     out = capsys.readouterr().out
     if comm.rank == 0:
         assert results == pytest.approx([1.0 + 0.25, 4.0 + 0.25])
-        assert f"color(s), {scheduler};" in out
+        assert f"group(s) of ranks, {scheduler};" in out
         assert ("static instead of queue" in out) == (scheduler == "static")
-        assert ("/rank held; resident" in out) == (scheduler == "queue")
+        assert ("/rank held; each rank may take" in out) == (scheduler == "queue")
 
 
 def test_seed_batches_are_whole_psis_within_the_budget():
@@ -928,17 +602,10 @@ def test_calc_Greens_function_with_offdiag_serial():
     tOp = ManyBodyOperator({((0, "a"),): 1.0})
 
     alphas, betas, r = calc_Greens_function_with_offdiag(
-        hOp=hOp,
-        tOps=[tOp],
-        psis=[psi],
-        es=[0.5],
-        block_basis=basis,
-        delta=0.01,
-        dN=1,
-        occ_cutoff=1e-6,
-        slaterWeightMin=0.0,
-        verbose=False,
-        sparse=False,
+        ThermalStates(hOp, [psi], [0.5], 1.0, basis, occ_cutoff=1e-6),
+        [tOp],
+        0.01,
+        ShellChanges.within(1, basis.impurity_orbitals),
     )
 
     # alphas/betas are now ragged: one entry per state, each a list of variable-dim
@@ -976,17 +643,10 @@ def test_calc_Greens_function_with_offdiag_mpi():
     tOp = ManyBodyOperator({((0, "a"),): 1.0})
 
     alphas, betas, r = calc_Greens_function_with_offdiag(
-        hOp=hOp,
-        tOps=[tOp],
-        psis=[psi],
-        es=[0.5],
-        block_basis=basis,
-        delta=0.01,
-        dN=1,
-        occ_cutoff=1e-6,
-        slaterWeightMin=0.0,
-        verbose=False,
-        sparse=False,
+        ThermalStates(hOp, [psi], [0.5], 1.0, basis, occ_cutoff=1e-6),
+        [tOp],
+        0.01,
+        ShellChanges.within(1, basis.impurity_orbitals),
     )
 
     if comm.rank == 0:
@@ -1025,17 +685,10 @@ def test_calc_Greens_function_with_offdiag_mpi_sparse():
     tOp = ManyBodyOperator({((0, "a"),): 1.0})
 
     alphas, betas, r = calc_Greens_function_with_offdiag(
-        hOp=hOp,
-        tOps=[tOp],
-        psis=[psi],
-        es=[0.5],
-        block_basis=basis,
-        delta=0.01,
-        dN=1,
-        occ_cutoff=1e-6,
-        slaterWeightMin=0.0,
-        verbose=False,
-        sparse=True,
+        ThermalStates(hOp, [psi], [0.5], 1.0, basis, occ_cutoff=1e-6),
+        [tOp],
+        0.01,
+        ShellChanges.within(1, basis.impurity_orbitals),
     )
 
     if comm.rank == 0:
@@ -1095,19 +748,13 @@ def test_calc_map_mpi():
     from impurityModel.ed.spectra import calc_map
 
     gs = calc_map(
-        hOp=hOp,
-        tOpsIn=tOpsIn,
-        tOpsOut=tOpsOut,
-        psis=psis,
-        Es=np.array([0.5, 0.6]),
-        tau=tau,
-        wIns=wIns,
-        wLoss=wLoss,
-        delta1=delta1,
-        delta2=delta2,
-        basis=basis,
-        verbose=False,
-        slaterWeightMin=0.0,
+        ThermalStates(hOp, psis, np.array([0.5, 0.6]), tau, basis, occ_cutoff=1e-6),
+        tOpsIn,
+        tOpsOut,
+        wIns,
+        wLoss,
+        delta1,
+        delta2,
         l_core=1,
         l_valence=2,
     )
@@ -1126,48 +773,6 @@ def test_calc_map_mpi():
         np.testing.assert_allclose(flat.real, 0.0, atol=1e-10)
 
     basis = None
-
-
-def test_dense_greens_function_basis_expansion():
-    """The dense (non-sparse) GF path that expands the basis runs (regression for the
-    block_green_impl call that was missing its `reort` argument)."""
-
-    def _sd(occ, n=4):
-        b = bytearray((n + 7) // 8)
-        for o in occ:
-            b[o // 8] |= 1 << (7 - o % 8)
-        return SlaterDeterminant.from_bytes(bytes(b))
-
-    # Hopping that connects orbitals so the Krylov/basis expansion actually iterates.
-    hop = {}
-    for a, b in ((0, 1), (2, 3)):
-        hop[((a, "c"), (b, "a"))] = -0.5
-        hop[((b, "c"), (a, "a"))] = -0.5
-    hOp = ManyBodyOperator(hop)
-    psi = ManyBodyState({_sd([0, 3]): 1.0})
-    tOp = ManyBodyOperator({((0, "a"),): 1.0})
-    basis = Basis(
-        impurity_orbitals={0: [[0, 1, 2, 3]]},
-        bath_states=({0: [[]]}, {0: [[]]}),
-        initial_basis=[bytes(_sd([0, 3]).to_bytearray())],
-        comm=MPI.COMM_SELF,
-    )
-    alphas, _betas, _r = calc_Greens_function_with_offdiag(
-        hOp=hOp,
-        tOps=[tOp],
-        psis=[psi],
-        es=[0.0],
-        block_basis=basis,
-        delta=0.01,
-        dN=2,
-        occ_cutoff=1e-6,
-        slaterWeightMin=0.0,
-        verbose=False,
-        sparse=False,
-    )
-    # Ragged return: one entry per state, each a list of (block) 2D arrays.
-    assert len(alphas) == 1
-    assert all(a.shape == (1, 1) for a in alphas[0])
 
 
 @pytest.mark.mpi
@@ -1204,17 +809,10 @@ def test_mpi_load_balancing_gf_split_vs_unified():
             psi = ManyBodyState(width=1)
         (psi,) = _redistribute_as_width1(basis, [psi])
         return calc_Greens_function_with_offdiag(
-            hOp=hOp,
-            tOps=tOps,
-            psis=[psi],
-            es=[-0.5],
-            block_basis=basis,
-            delta=0.01,
-            dN=1,
-            occ_cutoff=1e-6,
-            slaterWeightMin=0.0,
-            verbose=False,
-            sparse=True,
+            ThermalStates(hOp, [psi], [-0.5], 1.0, basis, occ_cutoff=1e-6),
+            tOps,
+            0.01,
+            ShellChanges.within(1, basis.impurity_orbitals),
         )
 
     a_split, b_split, r_split = run(1e9)  # force maximal split
@@ -1259,22 +857,7 @@ def test_get_Greens_function_split_threshold_invariant_mpi():
             psis = [ManyBodyState(width=1), ManyBodyState(width=1)]
         psis = _redistribute_as_width1(basis, psis)
         _, gs_real, _ = get_Greens_function(
-            matsubara_mesh=None,
-            omega_mesh=omega,
-            psis=psis,
-            es=es,
-            tau=1.0,
-            basis=basis,
-            hOp=hOp,
-            delta=0.1,
-            blocks=[[0], [1]],
-            verbose=False,
-            verbose_extra=False,
-            reort=None,
-            dN=1,
-            occ_cutoff=1e-6,
-            slaterWeightMin=0.0,
-            sparse=True,
+            ThermalStates(hOp, psis, es, 1.0, basis, occ_cutoff=1e-6), Meshes(None, omega, 0.1), [[0], [1]], dN=1
         )
         return gs_real
 
@@ -1371,7 +954,7 @@ def test_basis_hash_distribution_partitions_and_stays_sparse():
 def test_calc_spectra_split_threshold_invariant_mpi():
     """``calc_spectra`` returns the same spectra no matter how the (tOp x eigenstate) work
     units are distributed across ranks (``split_threshold``) or how many eigenstates share one
-    wide block-Lanczos recurrence (``GF_EIGENSTATE_GROUP``) -- the flat single-split scheme
+    wide block-Lanczos recurrence (``gf_units._EIGENSTATE_GROUP``) -- the flat single-split scheme
     shared with the self-energy path only changes the parallel layout, not the result."""
     from impurityModel.ed.spectra import calc_spectra
 
@@ -1397,20 +980,11 @@ def test_calc_spectra_split_threshold_invariant_mpi():
         psis = _redistribute_as_width1(basis, psis)
         with gf_tuning(eigenstate_group=group):
             gs = calc_spectra(
-                hOp,
+                ThermalStates(hOp, psis, es, 1.0, basis, occ_cutoff=1e-6),
                 tOps,
-                psis,
-                es,
-                1.0,
                 w,
-                basis,
                 0.1,
-                0.0,
-                False,
-                1e-6,
-                {0: (1, 1)},
-                {0: (1, 0)},
-                {0: (0, 1)},
+                ShellChanges({0: (1, 1)}, {0: (1, 0)}, {0: (0, 1)}),
             )
         return gs
 
@@ -1454,19 +1028,13 @@ def test_calc_map_win_chunk_invariant_mpi():
         os.environ["GF_RIXS_WIN_CHUNK"] = str(chunk)
         try:
             gs = calc_map(
-                hOp=hOp,
-                tOpsIn=tOpsIn,
-                tOpsOut=tOpsOut,
-                psis=psis,
-                Es=np.array([0.5, 0.6]),
-                tau=1.0,
-                wIns=wIns,
-                wLoss=wLoss,
-                delta1=0.1,
-                delta2=0.1,
-                basis=basis,
-                verbose=False,
-                slaterWeightMin=0.0,
+                ThermalStates(hOp, psis, np.array([0.5, 0.6]), 1.0, basis, occ_cutoff=1e-6),
+                tOpsIn,
+                tOpsOut,
+                wIns,
+                wLoss,
+                0.1,
+                0.1,
                 l_core=1,
                 l_valence=2,
             )
@@ -1535,34 +1103,3 @@ def test_split_payload_grouping_preserves_enumeration_order_per_destination():
         np.testing.assert_array_equal(rows, np.flatnonzero(dest == g))
         assert list(rows) == sorted(rows), "rows within a destination must stay in table order"
     assert sum(len(rows) for rows in groups.values()) == dest.size
-
-
-@pytest.mark.mpi
-def test_the_gf_units_charge_shared_memory_over_the_whole_calculations_ranks_on_the_node(monkeypatch):
-    """With ``GF_SHARED_MEMORY_PER_NODE`` the kernels measure inside the accounting block, over the full communicator's
-    ranks on the node (a colour counts only its own); without it, and after the stage, they measure ``VmRSS``."""
-    from impurityModel.ed import memory_estimate as me
-    from impurityModel.ed.gf_units import run_units_distributed
-
-    comm = MPI.COMM_WORLD
-    states = [b"\x80", b"\x40", b"\x20", b"\x10"]
-    basis = Basis(
-        impurity_orbitals={0: [[0, 1, 2, 3]]},
-        bath_states=({0: [[]]}, {0: [[]]}),
-        initial_basis=states,
-        comm=comm,
-    )
-    psi = ManyBodyState.from_states(
-        [ManyBodyState({SlaterDeterminant.from_bytes(states[0]): 1.0} if comm.rank == 0 else {}, width=1)]
-    )
-    expected = me.ranks_per_node(comm) if comm.size > 1 else 1
-    for knob, want in (("0", None), ("1", expected)):
-        monkeypatch.setenv("GF_SHARED_MEMORY_PER_NODE", knob)
-        seen = []
-
-        def kernel(split_basis, u, seeds, seen=seen):
-            seen.append(me._SHARED_MEMORY_RANKS[0])
-
-        run_units_distributed(basis, [[psi], [psi]], np.array([1.0, 1.0]), kernel, verbose=False)
-        assert seen and all(s == want for s in seen), (knob, seen)
-        assert me._SHARED_MEMORY_RANKS[0] is None

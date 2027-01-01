@@ -62,7 +62,7 @@ def _basis_and_solver():
         slater_weight_min=1e-10,
         tau=0.05,
     )
-    solver = SolverOptions(dense_cutoff=500, sparse_green=True)
+    solver = SolverOptions(dense_cutoff=500)
     return basis, solver
 
 

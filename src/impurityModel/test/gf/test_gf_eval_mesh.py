@@ -1,6 +1,6 @@
 r"""The Green's-function convergence monitor must test ``G`` where the caller evaluates it.
 
-`_make_gf_convergence_monitor`'s original mesh came from `_gf_converged_mesh`: the resolved Ritz
+`ConvergenceMonitor`'s original mesh came from `_gf_converged_mesh`: the resolved Ritz
 band, on the line :math:`\omega + i\delta`. It therefore converged the **real-axis** resolvent at
 broadening ``delta`` whether or not a real-axis mesh had been requested, and over the whole band
 rather than the window the caller asked about. A Matsubara point :math:`i\omega_n` sits a distance
@@ -14,7 +14,7 @@ Matsubara axis -- and the monitor tests there instead.
 Two properties these tests exist to protect, both of which a naive implementation gets wrong:
 
 * **Cost.** The production real mesh is ~2000 points and the Matsubara one ~375. The monitor's
-  continued-fraction rebuild is the single largest cost of the recurrence (~53% for reort=NONE),
+  continued-fraction rebuild was the single largest cost of the recurrence (~53%),
   so the meshes must be subsampled to `_GF_MONITOR_POINTS` per axis, not passed verbatim.
 * **One axis must not mask the other.** The measure is relative,
   :math:`\max|\Delta G| / \max|G|`. At :math:`T = 0.002`, :math:`|G| \sim 1/\pi T \approx 159` on
@@ -27,15 +27,15 @@ import numpy as np
 import scipy.linalg as la
 
 from impurityModel.ed.BlockLanczosCore import block_lanczos
+from impurityModel.ed.gf_convergence import ConvergenceMonitor
 from impurityModel.ed.greens_function import (
     _GF_MONITOR_POINTS,
     DEFAULT_GF_TOL,
     _gf_eval_meshes,
     _gf_rel_tol,
-    _make_gf_convergence_monitor,
-    build_qr,
     calc_G,
 )
+from impurityModel.test.support.lanczos_fixtures import build_qr
 
 _DELTA = 0.2
 _TAU = 0.002
@@ -165,8 +165,8 @@ def test_a_matsubara_only_run_stops_far_earlier_and_stays_exact():
         )
         return a, b
 
-    matsubara_aware, _f1, _d1, _dg1 = _make_gf_convergence_monitor(_DELTA, 0.0, eval_meshes=eval_meshes)
-    band_wide, _f2, _d2, _dg2 = _make_gf_convergence_monitor(_DELTA, 0.0)
+    matsubara_aware = ConvergenceMonitor(_DELTA, 0.0, eval_meshes=eval_meshes)
+    band_wide = ConvergenceMonitor(_DELTA, 0.0)
 
     a_m, b_m = run(matsubara_aware)
     a_w, _b_w = run(band_wide)

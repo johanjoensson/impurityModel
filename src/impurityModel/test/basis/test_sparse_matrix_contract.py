@@ -107,7 +107,7 @@ def test_the_matrix_built_on_a_basis_is_the_operator_in_the_bases_order(comm):
     basis = _basis([dets[i] for i in order[:40]], comm)
     op = _operator()
     new = build_sparse_matrix(basis, op)
-    assert new.p_keys() == list(basis.local_basis), "P slots follow the basis' key order"
+    assert list(new.p_keys()) == list(basis.local_basis), "P slots follow the basis' key order"
     assert new.shape == (basis.size, len(basis.local_basis)) and new.col_offset == basis.offset
     oracle = _oracle_columns(basis, op, comm)
     np.testing.assert_allclose(new.to_scipy().toarray(), oracle, atol=1e-13)

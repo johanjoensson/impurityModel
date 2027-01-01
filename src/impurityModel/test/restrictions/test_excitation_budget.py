@@ -2,7 +2,7 @@
 
 ``basis_restrictions.excitation_budget_restriction`` turns a "max total bath excitations"
 budget into a single weighted restriction consumed by
-``ManyBodyOperator.set_weighted_restrictions``. Reference occupation: valence baths filled,
+``ManyBodyUtils.OccupationWindow``. Reference occupation: valence baths filled,
 conduction baths empty; a hole in a filled-valence orbital or an electron in an
 empty-conduction orbital each costs one (default), and the budget caps their sum.
 """
@@ -14,7 +14,7 @@ import pytest
 from mpi4py import MPI
 
 from impurityModel.ed.basis_restrictions import build_weighted_restrictions, excitation_budget_restriction
-from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant
+from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, OccupationWindow, SlaterDeterminant
 
 
 def _sd(occ, n=8):
@@ -60,8 +60,8 @@ def test_budget_filters_by_excitation_order():
 
     for budget in (0, 1, 2, 3, 4):
         rest = excitation_budget_restriction(_BATHS, budget=budget)
-        n_total.set_weighted_restrictions([rest])
-        survivors = [_occset(d) for d, _ in n_total(psi).items()]
+        window = OccupationWindow(None, [rest])
+        survivors = [_occset(d) for d, _ in n_total(psi, 0, window).items()]
         assert survivors, f"budget {budget} kept nothing"
         assert all(_excitations(o) <= budget for o in survivors), budget
         # Everything within budget is kept (the mask is exact, not a superset).
@@ -78,8 +78,8 @@ def test_budget_infinite_is_noop():
     all_dets = {frozenset(_occset(d)) for d, _ in n_total(psi).items()}
 
     rest = excitation_budget_restriction(_BATHS, budget=8)  # max cost = 4 holes + 4 electrons
-    n_total.set_weighted_restrictions([rest])
-    survivors = {frozenset(_occset(d)) for d, _ in n_total(psi).items()}
+    window = OccupationWindow(None, [rest])
+    survivors = {frozenset(_occset(d)) for d, _ in n_total(psi, 0, window).items()}
     assert survivors == all_dets
 
 
@@ -119,7 +119,7 @@ def test_budget_composes_in_basis_expand():
         impurity_orbitals=imp,
         bath_states=_BATHS,
         initial_basis=list(seed),
-        weighted_restrictions=[budget1],
+        window=OccupationWindow(None, [budget1]),
         verbose=False,
     )
     restricted.expand(op)
@@ -181,7 +181,7 @@ def _siam_with_baths():
 
 
 def _run_calc_gs(weighted_restrictions):
-    from impurityModel.ed.gs_calc import calc_gs
+    from impurityModel.test.support.ground_state import calc_gs
 
     Hop, imp, bath, bs = _siam_with_baths()
     basis_setup = dict(
@@ -235,7 +235,7 @@ def _nio_selfenergy(monkeypatch, derived_bounds):
     dense `eigh` branch on the full (~13k-determinant) excited-state basis; TRLM converge to the same
     eigenpairs iteratively for a fraction of the cost.
     """
-    import impurityModel.ed.groundstate as gs_module
+    import impurityModel.ed.gs_ensemble as gs_module
     from impurityModel.ed.selfenergy import calc_selfenergy
     from impurityModel.test.support._nio_workload import as_calc_selfenergy_args, build_selfenergy_inputs
 
@@ -481,7 +481,8 @@ def test_the_chain_zones_are_the_windows_in_data_form():
     assert {o for k in mid for o in k} == set(z.intermediate)
     assert all(z.a[o] >= z.a_head for o in z.head) and all(z.a[o] < z.a_head for o in z.intermediate + z.deep)
     assert all(z.a[o] < z.a_deep for o in z.deep) and all(z.a[o] >= z.a_deep for o in z.intermediate)
-    assert z.p_deep == 0.0 and z.p_intermediate == 0.0, "a perfectly filled chain has no excitation weight"
+    weights = (z.p_intermediate, *(z.excitation_weight[o] for o in z.deep))
+    assert not any(weights), "a perfectly filled chain has no excitation weight"
     one = format_chain_zones(zones)
     assert f"head {len(z.head)} sites" in one and f"deep {len(z.deep)} sites" in one and "deep boundary a <" in one
     detail = format_chain_zones(zones, verbose=True)
@@ -522,5 +523,6 @@ def test_a_zone_record_weighs_each_window_by_its_own_direction_and_lists_only_em
     assert filled.kind == "filled" and filled.head == (1,) and filled.partial == ()
     assert empty.kind == "empty" and empty.head == () and empty.intermediate == (4,) and empty.deep == (5,)
     assert filled.p_intermediate == pytest.approx(0.001 + 0.002)
-    assert empty.p_intermediate == pytest.approx(0.01) and empty.p_deep == pytest.approx(0.02)
+    assert empty.p_intermediate == pytest.approx(0.01)
+    assert sum(empty.excitation_weight[o] for o in empty.deep) == pytest.approx(0.02)
     assert empty.a[5] == pytest.approx(np.exp(-10.5)) and empty.a[5] < empty.a_deep <= empty.a[4]

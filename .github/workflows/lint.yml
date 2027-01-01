@@ -20,6 +20,6 @@ jobs:
           # deterministic and Black's AST safety check can parse the output.
           python-version: "3.11"
       # Runs `pre-commit run --all-files`, i.e. the exact hooks in
-      # .pre-commit-config.yaml (Black + cython-lint). If any file isn't
+      # .pre-commit-config.yaml (Black). If any file isn't
       # formatted, Black reformats it and the job fails with the diff.
       - uses: pre-commit/action@v3.0.1

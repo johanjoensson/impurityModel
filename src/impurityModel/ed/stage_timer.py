@@ -20,7 +20,7 @@ def _timed(name):
     try:
         yield
     finally:
-        from impurityModel.ed.memory_estimate import current_rss_bytes
+        from impurityModel.ed.node_memory import current_rss_bytes
 
         now = time.perf_counter()
         entry = _STAGES.setdefault(name, [0.0, 0, 0])

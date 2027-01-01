@@ -7,12 +7,9 @@ the Green's-function seed support at the mercy of whichever rotation the eigenso
 and hence of the MPI rank count. That guarantee is the reason five separate loops in the
 ground-state search grow their eigenstate request.
 
-Every existing test of it runs the **dense** branch (``basis.size < dense_cutoff``):
-``test_ground_state_symmetry.py`` and ``test_groundstate.py`` both diagonalise exactly, and
-``test_eigenstate_cold_retry.py`` replaces the eigensolver with a fake. So the guarantee had
-never been exercised on the restarted-Lanczos path that production takes, which is also the only
-path where ``_energy_cut_indices`` runs at all -- the dense branch applies a hard
-``es - min(es) <= e_max`` mask (``eigensolvers.py``) with no manifold-absorbing step.
+``test_ground_state_symmetry.py`` and ``test_groundstate.py`` run the **dense** branch
+(``basis.size < dense_cutoff``) and diagonalise exactly. Here the guarantee is tested on the
+restarted-Lanczos path that production takes.
 
 Both the expansion and the final solve run at ``dense_cutoff=DENSE_CUTOFF`` here, so the whole
 CIPSI walk goes through TRLM. Expanding densely and only solving through Krylov would show that
@@ -52,13 +49,13 @@ MANIFOLD = 3
 
 @pytest.fixture(scope="module")
 def expanded():
-    """The cubic d-shell walked all the way through TRLM, with its warm start left in place.
+    """The cubic d-shell walked all the way through TRLM.
 
     Module-scoped: the expansion is ~25 s and both tests want the same converged basis. Every
     rank builds it, collectively, at first use -- the same call the tests would make themselves.
     """
     _h_op, h_full, impurity_orbitals, bath_states = cubic_d_shell(n_bath_sets=1)
-    basis = Basis(
+    basis = Basis.from_occupation(
         impurity_orbitals,
         bath_states,
         nominal_impurity_occ={0: 2},
@@ -88,22 +85,16 @@ def test_the_krylov_branch_returns_the_whole_ground_manifold_and_stops_at_the_cu
         f"{DENSE_CUTOFF}: this test would silently run the dense branch, which is the one case "
         "it exists to avoid"
     )
-    assert solver.psi_refs is not None, "expand left no warm start; the block width premise is moot"
-    # `get_eigenvectors` appends one cold full-support column to the warm block, so the Lanczos
-    # block width is len(psi_refs) + 1. It has to exceed the multiplicity: a block-Krylov space
-    # satisfies dim(K(H, V) intersect E_lambda) <= rank(P_lambda V) <= p at any subspace depth,
-    # restarts included (see test_no_ghost_bands.py), so a narrower block cannot represent the
-    # whole manifold however hard it works.
-    # `.width`: `len()` on the block counts its determinants, not its columns.
-    width = solver.psi_refs.width + 1
-    assert width > MANIFOLD, f"block width {width} cannot hold a {MANIFOLD}-fold manifold"
+    # The block has to be wider than the multiplicity: a block-Krylov space satisfies
+    # dim(K(H, V) intersect E_lambda) <= rank(P_lambda V) <= p at any subspace depth, restarts included
+    # (see test_no_ghost_bands.py), so a narrower one cannot represent the whole manifold however hard it works.
+    assert solver.n_random > MANIFOLD, f"{solver.n_random} columns cannot hold a {MANIFOLD}-fold manifold"
 
     uncut, _ = solver.get_eigenvectors(
         h_full,
         Within(50 * CUT),
         dense_cutoff=DENSE_CUTOFF,
         slaterWeightMin=SLATER_WEIGHT_MIN,
-        psi_refs=solver.psi_refs,
     )
     uncut = np.sort(np.asarray(uncut).real)
     gaps = uncut - uncut[0]
@@ -117,7 +108,6 @@ def test_the_krylov_branch_returns_the_whole_ground_manifold_and_stops_at_the_cu
         Within(CUT),
         dense_cutoff=DENSE_CUTOFF,
         slaterWeightMin=SLATER_WEIGHT_MIN,
-        psi_refs=solver.psi_refs,
     )
 
     # `.width`: `len()` on the returned block is its rank-local determinant count.
@@ -137,7 +127,7 @@ def test_the_krylov_and_dense_branches_agree_on_the_manifold(expanded):
     and the comparison would fail for a reason that has nothing to do with the Krylov path.
     """
     solver, h_full = expanded
-    kwargs = dict(slaterWeightMin=SLATER_WEIGHT_MIN, psi_refs=solver.psi_refs)
+    kwargs = dict(slaterWeightMin=SLATER_WEIGHT_MIN)
 
     krylov, _ = solver.get_eigenvectors(h_full, Within(50 * CUT), dense_cutoff=DENSE_CUTOFF, **kwargs)
     dense, _ = solver.get_eigenvectors(h_full, Within(50 * CUT), dense_cutoff=10 * len(solver.basis), **kwargs)

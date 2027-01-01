@@ -1,3 +1,4 @@
+import dataclasses
 import os
 
 import numpy as np
@@ -7,7 +8,6 @@ from mpi4py import MPI
 from impurityModel.ed.block_structure import BlockStructure
 from impurityModel.ed.greens_function import (
     build_full_greens_function,
-    build_qr,
     calc_G,
     calc_thermally_averaged_G,
     get_Greens_function,
@@ -15,6 +15,8 @@ from impurityModel.ed.greens_function import (
 )
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant
+from impurityModel.ed.options import Meshes
+from impurityModel.ed.thermal_states import ThermalStates
 from impurityModel.test.support.gf_switches import gf_tuning
 
 
@@ -76,15 +78,6 @@ def test_build_full_greens_function_exceptions():
     b2_2d = np.array([[1.0, 0.5], [0.5, 2.0]])
     with pytest.raises(RuntimeError):
         build_full_greens_function([b1_2d, b2_2d, b2_2d], bs)  # wrong length
-
-
-def test_build_qr():
-    mat = np.array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]])
-    q, r = build_qr(mat)
-    assert q.shape == (3, 2)
-    assert r.shape == (2, 2)
-    assert np.allclose(q @ r, mat)
-    assert np.allclose(q.T @ q, np.eye(2))
 
 
 def test_calc_G():
@@ -159,22 +152,10 @@ def test_get_Greens_function():
     es = [0.5]
 
     gs_mat, gs_real, _report = get_Greens_function(
-        matsubara_mesh=matsubara_mesh,
-        omega_mesh=omega_mesh,
-        psis=[psi],
-        es=es,
-        tau=tau,
-        basis=basis,
-        hOp=hOp,
-        delta=delta,
-        blocks=blocks,
-        verbose=False,
-        verbose_extra=False,
-        reort=None,
+        ThermalStates(hOp, [psi], es, tau, basis, occ_cutoff=1e-6),
+        Meshes(matsubara_mesh, omega_mesh, delta),
+        blocks,
         dN=1,
-        occ_cutoff=1e-6,
-        slaterWeightMin=0.0,
-        sparse=False,
     )
 
     assert len(gs_mat) == 1
@@ -204,22 +185,9 @@ def test_get_Greens_function_matsubara_none():
     es = [0.5]
 
     gs_mat, _gs_real, _report = get_Greens_function(
-        matsubara_mesh=matsubara_mesh,
-        omega_mesh=omega_mesh,
-        psis=[psi],
-        es=es,
-        tau=tau,
-        basis=basis,
-        hOp=hOp,
-        delta=delta,
-        blocks=blocks,
-        verbose=True,
-        verbose_extra=True,
-        reort=None,
-        dN=None,
-        occ_cutoff=1e-6,
-        slaterWeightMin=0.0,
-        sparse=True,
+        ThermalStates(hOp, [psi], es, tau, basis, verbose=True, occ_cutoff=1e-6),
+        Meshes(matsubara_mesh, omega_mesh, delta),
+        blocks,
     )
 
     if gs_mat is not None and len(gs_mat) > 0:
@@ -227,7 +195,7 @@ def test_get_Greens_function_matsubara_none():
 
 
 def test_get_Greens_function_eigenstate_grouping():
-    """The eigenstate-grouping knob (``GF_EIGENSTATE_GROUP``) is a mathematical
+    """Eigenstate grouping (``gf_units._EIGENSTATE_GROUP``) is a mathematical
     reorganization, not an approximation: stacking ``g`` thermal states into one wide
     block-Lanczos recurrence (width ``g * n_ops``) and reading each state's own ``n_ops``
     columns of the seed projection must reproduce the per-eigenstate (``g = 1``) Green's
@@ -257,7 +225,7 @@ def test_get_Greens_function_eigenstate_grouping():
     state_bytes = [b"\x80", b"\x40"]
     es = [0.3, 0.7]
 
-    def run(group, sparse):
+    def run(group):
         basis = Basis(
             impurity_orbitals={0: [[0, 1]]},
             bath_states=({0: [[]]}, {0: [[]]}),
@@ -267,33 +235,16 @@ def test_get_Greens_function_eigenstate_grouping():
         psis = [ManyBodyState({SlaterDeterminant.from_bytes(b): 1.0}) for b in state_bytes]
         with gf_tuning(eigenstate_group=group):
             _, gs_real, _ = get_Greens_function(
-                matsubara_mesh=None,
-                omega_mesh=omega_mesh,
-                psis=psis,
-                es=list(es),
-                tau=1.0,
-                basis=basis,
-                hOp=_hop(),
-                delta=0.1,
-                blocks=blocks,
-                verbose=False,
-                verbose_extra=False,
-                reort=None,
+                ThermalStates(_hop(), psis, list(es), 1.0, basis, occ_cutoff=1e-6),
+                Meshes(None, omega_mesh, 0.1),
+                blocks,
                 dN=1,
-                occ_cutoff=1e-6,
-                slaterWeightMin=0.0,
-                sparse=sparse,
             )
         return gs_real[0]
 
-    for sparse in (False, True):
-        g1 = run(1, sparse)
-        g2 = run(2, sparse)
-        assert g1.shape == (len(omega_mesh), 2, 2)
-        assert np.allclose(g1, g2, atol=1e-6, rtol=1e-5), (
-            f"grouped (g=2) GF differs from per-eigenstate (g=1), sparse={sparse}: "
-            f"max|diff|={np.max(np.abs(g1 - g2)):.2e}"
-        )
+    g1, g2 = run(1), run(2)
+    assert g1.shape == (len(omega_mesh), 2, 2)
+    np.testing.assert_allclose(g2, g1, atol=1e-6, rtol=1e-5)
 
 
 def test_get_Greens_function_eigenstate_grouping_with_bath():
@@ -333,22 +284,10 @@ def test_get_Greens_function_eigenstate_grouping_with_bath():
         psis = [ManyBodyState({SlaterDeterminant.from_bytes(b): 1.0}) for b in state_bytes]
         with gf_tuning(eigenstate_group=group):
             _, gs_real, _ = get_Greens_function(
-                matsubara_mesh=None,
-                omega_mesh=omega_mesh,
-                psis=psis,
-                es=list(es),
-                tau=1.0,
-                basis=basis,
-                hOp=_hop(),
-                delta=0.1,
-                blocks=blocks,
-                verbose=False,
-                verbose_extra=False,
-                reort=None,
+                ThermalStates(_hop(), psis, list(es), 1.0, basis, occ_cutoff=1e-6),
+                Meshes(None, omega_mesh, 0.1),
+                blocks,
                 dN=1,
-                occ_cutoff=1e-6,
-                slaterWeightMin=0.0,
-                sparse=True,
             )
         return gs_real[0]
 
@@ -437,22 +376,10 @@ def test_get_Greens_function_per_state_restrict_matches_ensemble():
         psis = [ManyBodyState({SlaterDeterminant.from_bytes(b): 1.0}) for b in state_bytes]
         with gf_tuning(per_state_restrict=per_state):
             _, gs_real, _ = get_Greens_function(
-                matsubara_mesh=None,
-                omega_mesh=omega_mesh,
-                psis=psis,
-                es=list(es),
-                tau=1.0,
-                basis=basis,
-                hOp=_hop(),
-                delta=0.1,
-                blocks=blocks,
-                verbose=False,
-                verbose_extra=False,
-                reort=None,
+                ThermalStates(_hop(), psis, list(es), 1.0, basis, occ_cutoff=1e-6),
+                Meshes(None, omega_mesh, 0.1),
+                blocks,
                 dN=1,
-                occ_cutoff=1e-6,
-                slaterWeightMin=0.0,
-                sparse=True,
             )
         return gs_real[0]
 
@@ -481,22 +408,7 @@ def test_get_Greens_function_mesh_is_none():
         )
         psi = ManyBodyState({SlaterDeterminant.from_bytes(states[0]): 1.0})
         return get_Greens_function(
-            matsubara_mesh=mmesh,
-            omega_mesh=omesh,
-            psis=[psi],
-            es=[0.5],
-            tau=1.0,
-            basis=basis,
-            hOp=hOp,
-            delta=0.1,
-            blocks=[[0]],
-            verbose=False,
-            verbose_extra=False,
-            reort=None,
-            dN=1,
-            occ_cutoff=1e-6,
-            slaterWeightMin=0.0,
-            sparse=False,
+            ThermalStates(hOp, [psi], [0.5], 1.0, basis, occ_cutoff=1e-6), Meshes(mmesh, omesh, 0.1), [[0]], dN=1
         )
 
     # No Matsubara axis requested -> gs_matsubara is None, real axis still built.
@@ -512,7 +424,7 @@ def test_get_Greens_function_mesh_is_none():
 
 def test_get_Greens_function_reports_solver_own_verdict(monkeypatch):
     """The ``lanczos`` diagnostic must report the solver's *own* runtime verdict (threaded out
-    via ``block_Green_sparse``'s ``info`` dict through ``_block_green_group`` and aggregated in
+    via ``block_Green``'s report through ``_block_green_group`` and aggregated in
     ``get_Greens_function``), not a silent "converged" fallback.
 
     Regression for the reporting bug this module fixes: the old ``check_lanczos_convergence``
@@ -520,25 +432,23 @@ def test_get_Greens_function_reports_solver_own_verdict(monkeypatch):
     ``_lanczos_convergence_summary`` measured a different (band-wide) quantity than the runtime
     monitor decided on. Here the real block-Lanczos run is left untouched (the returned
     coefficients are genuine and downstream ``G`` is unaffected -- see the causality/sum-rule
-    checks below) and only the ``info`` dict populated by ``block_Green_sparse`` is overwritten
+    checks below) and only the report of ``block_Green`` is overwritten
     after the fact, to a value the tiny fixture's own real recurrence would never produce on its
     own. If ``conv_stats`` were not actually wired end-to-end (e.g. a mismatched ``block_i`` key
     silently falling back to the aggregation's default), this forced value would never reach the
     report and this test would not catch it.
     """
     import impurityModel.ed.gf_engine as gf_engine_mod
-    from impurityModel.ed.gf_solvers import block_Green_sparse as real_block_Green_sparse
+    from impurityModel.ed.gf_recurrence import block_Green as real_block_Green_sparse
 
     forced = {"converged": False, "d_g": 0.0234, "n_blocks": 17, "tol": 1e-9}
 
-    def fake_block_Green_sparse(*args, info=None, **kwargs):
-        result = real_block_Green_sparse(*args, info=info, **kwargs)
-        if info is not None:
-            info.update(forced)
-        return result
+    def fake_block_Green_sparse(*args, **kwargs):
+        *result, report = real_block_Green_sparse(*args, **kwargs)
+        return *result, dataclasses.replace(report, **forced)
 
-    # _block_green_group (gf_engine) resolves block_Green_sparse from its own module.
-    monkeypatch.setattr(gf_engine_mod, "block_Green_sparse", fake_block_Green_sparse)
+    # _block_green_group (gf_engine) resolves block_Green from its own module.
+    monkeypatch.setattr(gf_engine_mod, "block_Green", fake_block_Green_sparse)
 
     omega_mesh = np.linspace(-1.0, 1.0, 5)
     hOp = ManyBodyOperator({((0, "c"), (0, "a")): 0.5})
@@ -552,22 +462,7 @@ def test_get_Greens_function_reports_solver_own_verdict(monkeypatch):
     psi = ManyBodyState({SlaterDeterminant.from_bytes(states[0]): 1.0})
 
     _gs_mat, _gs_real, report = get_Greens_function(
-        matsubara_mesh=None,
-        omega_mesh=omega_mesh,
-        psis=[psi],
-        es=[0.5],
-        tau=1.0,
-        basis=basis,
-        hOp=hOp,
-        delta=0.1,
-        blocks=[[0]],
-        verbose=False,
-        verbose_extra=False,
-        reort=None,
-        dN=1,
-        occ_cutoff=1e-6,
-        slaterWeightMin=0.0,
-        sparse=True,
+        ThermalStates(hOp, [psi], [0.5], 1.0, basis, occ_cutoff=1e-6), Meshes(None, omega_mesh, 0.1), [[0]], dN=1
     )
 
     (lanczos,) = [d for d in report.diagnostics if d.name == "lanczos"]
@@ -575,7 +470,6 @@ def test_get_Greens_function_reports_solver_own_verdict(monkeypatch):
     assert lanczos.value == pytest.approx(0.0234)
     assert "17 block(s)" in lanczos.message
     assert "max_iter" not in lanczos.message and "max_iter" not in lanczos.suggestion
-    assert lanczos.needs_more_iterations
 
     band_names = [d.name for d in report.diagnostics]
     assert "lanczos_band" in band_names
@@ -584,7 +478,7 @@ def test_get_Greens_function_reports_solver_own_verdict(monkeypatch):
 
 def test_the_gf_reort_argument_is_validated():
     """A float reached the kernels untranslated once, where no reort branch matched it (review ledger C8)."""
-    from impurityModel.ed.gf_solvers import _gf_reort
+    from impurityModel.ed.gf_recurrence import _gf_reort
 
     assert _gf_reort(None) is False
     assert _gf_reort(True) is True
