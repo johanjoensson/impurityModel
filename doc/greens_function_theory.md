@@ -164,8 +164,8 @@ largest amplitudes, and the round is repeated. What the budget leaves out is rep
 residual second-order energy. The MPI layout is one hash-owner per determinant
 (`routing_hash() % n_ranks`), and *all* selection decisions derive from
 globally reduced quantities. Scores that agree to 1e-4 are kept or left out together, so rounding
-does not decide between them and the basis does not depend on the number of ranks; where a budget
-has room for a part of such a group only, the order of the determinants decides.
+does not separate equivalent determinants, and the basis is in general the same on any number of
+ranks. Where a budget has room for only a part of such a group, the order of the determinants decides.
 
 ### 2.2 The block-Lanczos eigensolver
 
