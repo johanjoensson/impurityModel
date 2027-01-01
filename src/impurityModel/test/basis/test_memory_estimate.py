@@ -14,7 +14,7 @@ from impurityModel.ed.ManyBodyUtils import ManyBodyOperator
 from impurityModel.ed.memory_estimate import GsConnectivity
 from impurityModel.ed.node_memory import MemoryLimit
 from impurityModel.ed.packed_keys import PackedKeys
-from impurityModel.test.support.memory import PretendProcess, resident_peak
+from impurityModel.test.support.memory import PretendProcess, in_a_fresh_process, resident_peak
 from impurityModel.test.support.sectors import find_ground_state_sector
 
 
@@ -26,15 +26,21 @@ def _random_keys(n_spin_orbitals, n_dets):
     return PackedKeys(np.unique(words, axis=0))
 
 
-@pytest.mark.parametrize("n_spin_orbitals", [44, 120])
-def test_a_basis_takes_what_it_is_priced_at(n_spin_orbitals):
+def _bytes_taken_per_determinant(n_spin_orbitals):
     keys = _random_keys(n_spin_orbitals, 300_000)
     one_group = {0: [list(range(n_spin_orbitals))]}
     basis = Basis(one_group, ({0: [[]]}, {0: [[]]}), initial_basis=[], verbose=False)
     _, taken = resident_peak(lambda: basis.add_states(keys))
     assert basis.size == len(keys)
-    price = len(keys) * me.basis_bytes_per_determinant(n_spin_orbitals)
-    assert 0.7 * price < taken < 1.2 * price, taken / len(keys)
+    return taken / len(keys)
+
+
+@pytest.mark.parametrize("n_spin_orbitals", [44, 120])
+def test_a_basis_takes_what_it_is_priced_at(n_spin_orbitals):
+    """In a process of its own: after other tests it took up to 1.8 times as much, in holes they left in the heap."""
+    taken = in_a_fresh_process(_bytes_taken_per_determinant, n_spin_orbitals)
+    price = me.basis_bytes_per_determinant(n_spin_orbitals)
+    assert 0.7 * price < taken < 1.2 * price
 
 
 def test_the_price_of_a_basis_shrinks_with_the_number_of_ranks(monkeypatch):

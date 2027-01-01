@@ -17,7 +17,7 @@ from impurityModel.ed.density_matrices import build_density_matrices, group_rows
 from impurityModel.ed.ManyBodyUtils import ManyBodyState, SlaterDeterminant
 from impurityModel.ed.mpi_comm import graph_alltoall_block
 from impurityModel.ed.node_memory import MemoryLimit
-from impurityModel.test.support.memory import resident_peak
+from impurityModel.test.support.memory import in_a_fresh_process, resident_peak
 from impurityModel.test.support.reference_density_matrices import reference_density_matrices
 
 N_ORB = 11  # two bytes: signs and bit order across a byte boundary
@@ -225,18 +225,26 @@ def test_the_determinants_may_be_unpacked_a_few_at_a_time(monkeypatch):
         np.testing.assert_allclose(pieces, whole, atol=1e-10)
 
 
-def test_the_density_matrices_take_no_more_memory_than_there_is(monkeypatch):
-    """They took up to 31 kB for a determinant, where the solve before them needs 2 kB. In a container of 1 GiB that
-    killed a NiO calculation after its ground state was found."""
+def _density_matrix_peaks(rooms):
+    """What building them takes at most, for each size of the room there is for it."""
     basis, block = _many_determinants(20_000, 4)
     build_density_matrices(basis, block)  # the libraries take their own memory once
-    taken = []
-    for room in (8 * 2**20, 64 * 2**20):
-        monkeypatch.setattr(
-            density_matrices, "settle_memory_limit", lambda comm, room=room: MemoryLimit(0, growth=4 * room)
-        )
-        _rho, peak = resident_peak(lambda: build_density_matrices(basis, block))
-        taken.append(peak)
+    peaks = []
+    for room in rooms:
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(
+                density_matrices, "settle_memory_limit", lambda comm, room=room: MemoryLimit(0, growth=4 * room)
+            )
+            peaks.append(resident_peak(lambda: build_density_matrices(basis, block))[1])
+    return peaks
+
+
+def test_the_density_matrices_take_no_more_memory_than_there_is():
+    """They took up to 31 kB for a determinant, where the solve before them needs 2 kB. In a container of 1 GiB that
+    killed a NiO calculation after its ground state was found."""
+    rooms = [8 * 2**20, 64 * 2**20]
+    taken = in_a_fresh_process(_density_matrix_peaks, rooms)
+    for room, peak in zip(rooms, taken):
         assert peak < 1.5 * room + 12 * 2**20
     assert taken[0] < 0.5 * taken[1]
 

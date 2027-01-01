@@ -280,8 +280,11 @@ def test_stepping_with_the_matvec_output_accumulates_H_X(deflating, drop):
 
 
 def test_dropping_shifts_gives_their_memory_back():
-    """Also when the process has a hole in its heap where the accumulator would fit."""
-    rows, n_z, w = 20_000, 40, 4
+    """Also when the process has a hole in its heap where the accumulator would fit.
+
+    A copy of what stays in one of the two chunks would be an eighth of ``taken``. The rows on their way take up to
+    12 MB whatever the size, so the chunks are large enough for a tenth to be well above that."""
+    rows, n_z, w = 40_000, 40, 4
     leave_a_hole_in_the_heap()
     g = ShiftedGalerkin(np.arange(n_z) + 0.1j, rows)
     g.step(np.ones((rows, w), dtype=complex), np.eye(w, dtype=complex))

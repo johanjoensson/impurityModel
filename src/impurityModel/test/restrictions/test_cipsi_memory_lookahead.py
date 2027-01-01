@@ -30,7 +30,7 @@ from impurityModel.ed.node_memory import MemoryLimit, Room, current_rss_bytes, r
 from impurityModel.ed.utils import Reporter
 from impurityModel.test.support.comms import COMMS
 from impurityModel.test.support.cubic_d_shell import cubic_d_shell
-from impurityModel.test.support.memory import resident_peak
+from impurityModel.test.support.memory import resident_peak, skip_under_a_sanitizer
 
 IMPURITY_ORBITALS = {0: [[0, 1]]}
 BATH_STATES = ({0: [[2, 3]]}, {0: [[4, 5]]})
@@ -319,6 +319,7 @@ def test_a_round_is_asked_about_the_solve_that_comes_next(monkeypatch):
 @pytest.mark.parametrize("capped", [False, True], ids=["growing", "at the cap"])
 def test_a_window_solve_starts_without_the_states_of_the_one_before(monkeypatch, capped):
     """With hundreds of states in the window they take as much memory as the vectors of the solve."""
+    skip_under_a_sanitizer()
     layout = {0: [list(range(4))]}, ({0: [list(range(4, 11))]}, {0: [list(range(11, 18))]})
     basis = Basis.from_occupation(*layout, nominal_impurity_occ={0: 2}, comm=None, verbose=False)
     basis.add_states([_det(occ) for occ in itertools.combinations(range(18), 8)])
