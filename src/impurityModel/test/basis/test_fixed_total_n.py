@@ -67,7 +67,6 @@ def test_basis_holds_a_single_total_electron_number():
     basis = generate_initial_basis(
         SpinOrbitals(impurity_orbitals, bath_states),
         nominal_impurity_occ={0: 1},
-        verbose=False,
     )
 
     histogram = _total_n_histogram(basis)
@@ -85,7 +84,6 @@ def test_the_impurity_occupation_is_pinned_without_a_window():
     basis = generate_initial_basis(
         SpinOrbitals(impurity_orbitals, bath_states),
         nominal_impurity_occ={0: 1},
-        verbose=False,
     )
     occupations = {bin(bytes(det.to_bytearray())[0] & impurity_mask).count("1") for det in basis}
 
@@ -103,7 +101,6 @@ def test_the_split_impurity_path_also_fixes_the_total():
     basis = generate_initial_basis(
         SpinOrbitals(impurity_orbitals, bath_states),
         nominal_impurity_occ={0: 1, 1: 3},
-        verbose=False,
     )
 
     impurity_occupations, totals = _occupations_and_totals(basis, impurity_orbs=[0, 1, 2, 3, 4, 5], n_orbitals=16)
