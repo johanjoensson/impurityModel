@@ -120,6 +120,32 @@ def test_unit_sector_dimensions_reads_the_electron_count_from_any_rank():
     assert comm.allgather(dims.tolist()) == [dims.tolist()] * comm.size
 
 
+def test_windows_too_entangled_to_count_leave_the_order_to_the_weights(monkeypatch):
+    """A NiO calculation with 20 bath states per orbital stopped here: its windows were too many to count."""
+    from impurityModel.ed import gf_units
+
+    monkeypatch.setattr(gf_units, "_DIMENSION_MAX_STATES", 0)
+    orders = []
+    open_queue = gf_units._open_queue
+
+    def recording_open_queue(groups, order):
+        orders.append(order.tolist())
+        return open_queue(groups, order)
+
+    monkeypatch.setattr(gf_units, "_open_queue", recording_open_queue)
+    basis, psi = _basis_and_seed()
+    n_units = 3 * MPI.COMM_WORLD.size
+    seeds = [[psi]] * n_units
+    windows = [{frozenset({0, 1}): (0, 1)}] * n_units
+    assert gf_units.unit_sector_dimensions(seeds, windows, basis) is None, "premise: the count gives up"
+    results = run_units_distributed(
+        basis, seeds, np.linspace(1.0, 2.0, n_units), lambda b, u, s: u, unit_windows=windows, hOp=None
+    )
+    assert orders == [list(range(n_units))[::-1]]  # heaviest first
+    if MPI.COMM_WORLD.rank == 0:
+        assert results == list(range(n_units))
+
+
 def test_a_host_color_that_runs_out_first_still_answers_the_other_colors():
     """Rank 0's color finishes its units at once while the others are still computing. Rank 0 must
     keep answering their fetches before it enters the collectives that follow the loop; otherwise
