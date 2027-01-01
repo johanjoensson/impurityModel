@@ -254,11 +254,12 @@ def _residual_norm(workload, excited_basis, z, x, y):
 
     ``applyOp`` is rank-local: a rank's amplitudes scatter contributions onto determinants
     other ranks own. Those must be summed (``redistribute_psis``) *before* the per-determinant
-    residual is squared, or the norm double-counts partial contributions.
+    residual is squared, or the norm double-counts partial contributions. The operator is applied inside the
+    basis's occupation limits, as the solver does: what leaves them is not part of the system it solved.
     """
     shift = z + workload["e0"]
     a_op = shift - workload["h"]
-    ax = excited_basis.redistribute_psis(*[applyOp(a_op, xi, SLATER_WEIGHT_MIN) for xi in x])
+    ax = excited_basis.redistribute_psis(*[applyOp(a_op, xi, SLATER_WEIGHT_MIN, excited_basis.window) for xi in x])
     total = sum((axi - yi).norm2() for axi, yi in zip(ax, y))
     if excited_basis.comm is not None:
         total = excited_basis.comm.allreduce(total, op=MPI.SUM)
