@@ -654,10 +654,9 @@ def run_units_distributed(
 
         units = groups.units
         if use_queue:
-            if unit_windows is None:
-                order = queue_order(unit_weights)
-            else:
-                order = queue_order(unit_sector_dimensions(unit_seeds, unit_windows, basis), tiebreak=unit_weights)
+            # None: no windows, or too entangled to count (on every rank alike); the weights rank the units then.
+            dims = None if unit_windows is None else unit_sector_dimensions(unit_seeds, unit_windows, basis)
+            order = queue_order(unit_weights) if dims is None else queue_order(dims, tiebreak=unit_weights)
             queue, units = _open_queue(groups, order)
         units = _run_group_units(units, run_unit, queue, groups.basis.comm, comm)
         if queue is not None:
