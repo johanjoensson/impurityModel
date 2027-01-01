@@ -554,6 +554,35 @@ def check_divergence(double beta_norm, double alpha_norm, bint first_step,
     return diverged, t_norm_max, h_norm_est
 
 
+#: A residual block with a singular value below this fraction of the operator's scale is projected a second time.
+REPROJECT_BELOW = 1e-3
+
+
+def project_small_columns(object q, object beta, object sv, object store, object locked, bint mpi, object comm,
+                          double h_scale):
+    """Project a factored residual block ``q @ beta`` once more when one of its columns was very small.
+
+    The residual is orthogonal to the stored basis to rounding *of the operator's scale*. Normalizing divides by the
+    singular values ``sv``, so a column of size 1e-9 comes out orthogonal to 1e-7 only, and everything built on it stays
+    so. Projecting the normalized block removes that. Full reorthogonalization only: ``store`` must hold the whole basis.
+
+    Returns ``(q, beta, k)``, where ``k`` is the width that is left (0: the block lay in the stored space, ``q`` and
+    ``beta`` are ``None``). Collective on ``comm`` when it acts. Each rank decides that from ``sv`` and ``h_scale``,
+    which must therefore be the same to the last bit on all of them.
+    """
+    cdef int k = block_cols(q)
+    if float(sv[k - 1]) >= REPROJECT_BELOW * h_scale:
+        return q, beta, k
+    q = apply_full_reort(q, store, mpi, comm)
+    if locked is not None and block_cols(locked) > 0:
+        for _ in range(2):
+            q = block_add_scaled(q, locked, -block_inner(locked, q, mpi, comm))
+    q, again, k, _ = block_tsqr(q, mpi, comm, 1.0)
+    if k <= 0:
+        return None, None, 0
+    return q, again @ beta, k
+
+
 def factor_residual(object wp, bint mpi, object comm, double h_scale, double deflate_tol=-1.0):
     """TSQR-factor the residual block (phase 5), shared by both kernels -- ``block_tsqr``
     under a name that matches the algorithmic step. The three-way active_k

@@ -35,7 +35,9 @@ from impurityModel.ed.BlockLanczosCore import (
     block_cols,
     block_normalize,
     block_orthogonalize,
+    block_tsqr,
     eigh_block_tridiagonal,
+    project_small_columns,
 )
 from impurityModel.ed.degeneracy import absorb_degenerate_tail
 from impurityModel.ed.DistributedSparseMatrix import DistributedSparseMatrix
@@ -610,7 +612,9 @@ def trlm(
             wp = _deflate(wp, locked, mpi, comm)
 
             try:
-                q_next, beta_i = block_normalize(wp, mpi, comm, 0.0)
+                q_next, beta_i, width, sv = block_tsqr(wp, mpi, comm)
+                if width > 0:
+                    q_next, beta_i, _ = project_small_columns(q_next, beta_i, sv, store, locked, mpi, comm, t_scale)
             except (sp.LinAlgError, ValueError):
                 q_next = None
 

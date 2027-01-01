@@ -169,6 +169,13 @@ def lanczos_step(
         # truncated result as exact; active_k == 0 is a real rank-deficient residual (the Krylov
         # space is closed) => invariant subspace.
         return None, alpha_i, None, 0.0, -1, True
+    if active_k > 0 and reort:
+        # The scale decides whether the ranks project again, so it is taken by comparisons alone: a norm computed on
+        # each rank can differ in its last bit.
+        q_next, beta_i, active_k = project_small_columns(
+            q_next, beta_i, sv_i, store, locked, mpi, comm,
+            max(float(sv_i[0]), float(np.max(np.abs(alpha_i.real))), float(np.max(np.abs(alpha_i.imag)))),
+        )
     if active_k == 0:
         return None, alpha_i, None, 0.0, 0, True
     cdef double beta_norm = float(sv_i[0])

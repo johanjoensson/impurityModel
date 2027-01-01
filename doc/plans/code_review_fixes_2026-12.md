@@ -68,6 +68,8 @@ was measured. Timings are from a laptop (8 logical cores, 15 GB) unless it says 
 - Still open: that class's state leaves the class and ends above the lowest one of its symmetry. Two other classes
   find the lowest one. A state that only such a class could find would be missed.
 - Fixed: under a restriction that treats the two spins of an orbital differently the ground state could be missed.
+- Eigenvectors stay orthogonal to rounding when a Lanczos block has a nearly dependent column (1e-7 before this fix, in a
+  small model). The energies of the stored NiO and SrMnO3 problems did not change.
 - Classes outside the thermal window are not converged for nothing. At a binding cap NiO's energies move by about 1e-6 Ry.
 - The check for a truncated thermal ensemble and the retry the documents promised never worked and are gone: the
   ground-state solve certifies the window itself.

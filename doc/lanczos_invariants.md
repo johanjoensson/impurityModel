@@ -149,7 +149,7 @@ TRLM (`ed/trlm.py`, array blocks only) fully reorthogonalizes every new vector a
 thick-restart coefficients are exact up to roundoff and cost nothing: the retained block's projected
 operator is `diag(theta_keep)`, the spike is `β_res @ Y_last`, and the carried-over residual block `q_m` is
 already the whole residual (rank `≤ p`) by the recurrence identity `H Q = Q T + q_m β_res E_last^H`. There is
-no Rayleigh-Ritz rebuild arm; a retained block that lost rank raises. `T_full` is still sized off `p_resid`
+no Rayleigh-Ritz rebuild arm, and the retained block is not normalized again. `T_full` is still sized off `p_resid`
 (the actual residual width), never off the constant `p`, so a deflating residual cannot overrun it.
 
 The `locked` projection (restricting a solve to the complement of converged vectors) runs *after* the
@@ -158,6 +158,15 @@ basis carries an O(eps) locked component, and any projection done before the CGS
 
 **Window mode** (`trlm.Window`) retains as many Ritz vectors as an energy window needs and converges the
 in-window pairs plus one bracket pair above the edge; see `doc/plans/gs_redesign.md`.
+
+## A very small residual column is projected twice
+
+The projections leave the residual orthogonal to the stored basis to rounding of the *operator's* scale. Normalizing
+divides by the singular values, so a column of size 1e-9 ends up orthogonal to 1e-7 only. Such columns are ordinary:
+most solves of the stored NiO and SrMnO3 ground-state stages have one in their first sweep, down to 1e-10. With full
+reorthogonalization, `project_small_columns` therefore projects the normalized block once more, and factors it again,
+when a singular value is below `REPROJECT_BELOW` of the scale. The decision starts collectives: both numbers it compares
+must be the same to the last bit on every rank, so no norm that a rank computed itself may go in.
 
 ## Compiler directives
 
