@@ -11,6 +11,7 @@ from impurityModel.ed.basis_restrictions import (
     excitation_bound_restrictions,
     get_effective_excitation_bounds,
 )
+from impurityModel.ed.cipsi_budget import SolveMemory
 from impurityModel.ed.cipsi_solver import DEFAULT_E_PT2_TOL, CIPSISolver
 from impurityModel.ed.eigensolvers import Lowest, Within
 from impurityModel.ed.gs_connectivity import measure_gs_connectivity
@@ -418,6 +419,7 @@ def solve_sector(
             # so for it they only warn. A run that stays under budget is unaffected either way.
             memory_budget_bytes=expand_memory_budget(comm, CapPolicy.coerce(truncation_threshold)),
             memory_policy=_memory_policy(truncation_threshold),
+            solve_memory=SolveMemory(),
         )
         if memory_estimate.SECTOR_CERTIFY:
             store = plan_store

@@ -1,14 +1,16 @@
 """The ranking cap of a sector certification (``GS_RANKING_CAP``): pass 1 ranks every class under a small cap,
 pass 2 continues only the contenders under the full one."""
 
+import weakref
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 from mpi4py import MPI
 
-from impurityModel.ed import sector_certify
+from impurityModel.ed import cipsi_solver, sector_certify
 from impurityModel.ed.cipsi_solver import CIPSISolver
+from impurityModel.ed.manybody_basis import PackedKeys
 from impurityModel.ed.sector_certify import (
     RANK_FLOOR,
     CertificationJob,
@@ -156,6 +158,69 @@ def test_pass_1_stops_at_the_ranking_cap_pass_2_reaches_the_full_cap_and_the_win
     assert float(np.min(es)) == pytest.approx(float(np.min(uncapped)), abs=1e-9)
 
 
+@pytest.mark.parametrize("comm", COMMS)
+@pytest.mark.parametrize("peak_in_pass_2", [10, 2000], ids=["short in pass 1", "short in both"])
+def test_a_class_that_memory_stops_in_pass_1_is_bounded_like_one_at_the_ranking_cap(comm, peak_in_pass_2, monkeypatch):
+    """Its energy may be far from converged, so its own PT2 does not bound it. Pass 2 improves it at the size it has:
+    a first solve that takes little is no reason to let it grow again."""
+    h_op = _hamiltonian()
+    basis = _seed(h_op, comm)
+    plan = certification_plan(h_op, basis)
+    ranking, seen, real = [False], [], sector_certify._expand_job
+
+    def spy(*args, rank=False, **kwargs):
+        ranking[0] = rank
+        out = real(*args, rank=rank, **kwargs)
+        ranking[0] = False
+        seen.append((rank, out[0]))
+        return out
+
+    monkeypatch.setattr(sector_certify, "_expand_job", spy)
+    monkeypatch.setattr(cipsi_solver, "reset_peak_rss", lambda: True)
+    monkeypatch.setattr(cipsi_solver, "resident_set_bytes", lambda: 10)
+    monkeypatch.setattr(cipsi_solver, "peak_resident_set_bytes", lambda: 2000 if ranking[0] else peak_in_pass_2)
+    es, *_, verdicts = certify_sector(
+        h_op, basis, plan, expand_kwargs=EXPAND | {"memory_budget_bytes": 1000}, dense_cutoff=1000, slater_weight_min=0,
+        ranking_cap=1000,
+    )  # fmt: skip
+    pass_1 = [v for ranked, v in seen if ranked]
+    assert pass_1 and all(v.ranked and v.memory_bound and v.bound_source == "memory" for v in pass_1)
+    tails = [sector_certify.RANK_KAPPA * v.cap_pt2 for v in pass_1]
+    assert min(tails) > 0.1 and [v.energy - v.lower for v in pass_1] == pytest.approx(tails)
+    winning = min(verdicts, key=lambda v: v.energy)
+    before = next(v for v in pass_1 if v.job == winning.job)
+    assert not winning.ranked and winning.memory_bound and winning.n_dets == before.n_dets
+    assert float(np.min(es)) == winning.energy <= before.energy + 1e-12
+
+
+@pytest.mark.parametrize("cut, votes", [([], 4), ([1], 5), ([0, 1, 2, 3, 4, 5, 6], 7)], ids=["none", "one", "all"])
+def test_rounds_that_memory_cut_short_do_not_settle_a_class(cut, votes, monkeypatch):
+    """Their drops are small because their steps are."""
+    h_op = _hamiltonian()
+    basis = _seed(h_op, None)
+    plan = certification_plan(h_op, basis)
+    energies = [-1.0, -1.0005, -1.0009, -1.0012, -1.0014, -1.0015, -1.00155]
+    voted = []
+
+    def scripted(self, H, manifold, **_):
+        _es, self.psi_refs = self.get_eigenvectors(H, manifold)
+        self.stopped_early, self.truncation_report = False, None
+        self.convergence_report = {"residual_pt2": 0.0, "converged": False}
+        for i, energy in enumerate(energies):
+            left_out = {"n_admitted": 3, "memory_admit_cap": 3} if i in cut else {"n_admitted": 9}
+            self.last_selection = {"n_candidates": 9, "scored_pt2": 0.0, "residual_pt2": 0.0} | left_out
+            voted.append(i)
+            if self.cycle_hook(self, np.array([energy]), self.psi_refs):
+                self.stopped_early = True
+                break
+
+    monkeypatch.setattr(CIPSISolver, "expand", scripted)
+    verdict = sector_certify._expand_job(
+        h_op, basis, plan, plan.jobs[0], {}, EXPAND, 1000, 0, None, rank=True, ranking_cap=1000
+    )[0]
+    assert len(voted) == votes and verdict.ranked == (votes < len(energies))
+
+
 @pytest.mark.mpi
 @pytest.mark.parametrize("cap, ranking_cap", [(700, 100), (894, 100)])
 def test_a_cubic_d6_level_keeps_all_fifteen_states_when_its_classes_are_ranked_under_a_small_cap(
@@ -216,14 +281,23 @@ def test_a_cubic_d6_level_keeps_all_fifteen_states_when_its_classes_are_ranked_u
 
 def test_a_pass_2_solve_replaces_the_pass_1_solve_of_the_same_class_even_when_it_is_not_lower(monkeypatch):
     """The ranking-cap basis is small; the continued one is the basis a caller grows from, so it is returned even if
-    its energy came out a hair above the capped one's (noise on a basis that cannot be worse variationally)."""
+    its energy came out a hair above the capped one's (noise on a basis that cannot be worse variationally). The one it
+    replaces is gone when it starts: both together would take memory for nothing."""
     jobs = [CertificationJob(None, (0,), None, 1)]
     plan = CertificationPlan(jobs, {}, [], False, {})
+    from_pass_1 = []
+
+    class Marker(SimpleNamespace):
+        pass  # unlike SimpleNamespace itself, it can be referred to weakly
 
     def fake_expand_job(h_op, basis, plan, job, finished, *args, rank=False, keys=None, window=None, **_):
         verdict = _capped(job, -1.0, 0.02) if rank else ClassVerdict(job, -1.0 + 1e-10, 200, 0.0, False, False)
-        marker = SimpleNamespace(_keys={}, weighted_restrictions=None, truncation_threshold=100 if rank else 1000)
+        marker = Marker(_keys={}, weighted_restrictions=None, truncation_threshold=100 if rank else 1000)
         marker.pass_2 = not rank
+        if rank:
+            from_pass_1.append(weakref.ref(marker))
+        else:
+            assert from_pass_1[0]() is None
         return verdict, np.array([verdict.energy]), None, marker, None
 
     monkeypatch.setattr(sector_certify, "_expand_job", fake_expand_job)
@@ -279,7 +353,7 @@ def test_a_selection_round_reports_its_whole_pt2_with_the_residual_and_the_disca
     solver._allreduce_sum = lambda value: value
     solver._top_k_mask = lambda scores, keys, k: CIPSISolver._top_k_mask(solver, scores, keys, k)
     scores = np.array([5e-2, 3e-2, 1e-2, 4e-3, 1e-7])
-    keys = [bytes([k]) for k in range(len(scores))]
+    keys = PackedKeys(np.arange(len(scores), dtype=np.uint64)[:, None])
     mask = scores >= 1e-6
     _admitted, stats = CIPSISolver._admit_top(solver, scores, mask, 2, keys)
     assert stats["scored_pt2"] == pytest.approx(scores.sum())

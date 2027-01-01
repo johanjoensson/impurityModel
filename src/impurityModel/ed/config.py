@@ -359,8 +359,8 @@ GS_RANKING_CAP = Knob(
     default="auto",
     group="groundstate",
     doc="""Determinant cap under which the sector certifier first *ranks* its symmetry classes. Pass 1 stops
-    a class once its basis reaches this size (the cap binds only there: nothing is truncated) and bounds
-    what it may still fall to; pass 2 continues only the classes that can still win, from their pass-1
+    a class once its basis reaches this size, or what memory allows if that is less (nothing is truncated),
+    and bounds what it may still fall to; pass 2 continues only the classes that can still win, from their pass-1
     determinants, under the full ``truncation_threshold``. On a cap-bound system (a metal) every class
     otherwise runs to the full cap before any is compared. ``auto`` (default): ``max(cap // 8, 20000)``,
     never above the cap; ``off`` ranks at the full cap (no pass-1 stop); an integer sets it. A class
@@ -421,7 +421,7 @@ GS_SELECTION_CHUNK = Knob(
     peak-setter -- `_apply_block_and_redistribute` reaches **5,508 MiB** absolute against
     `_score_candidates`' 4,747. **At `GS_APPLY_ROW_CHUNKS=8` that inverts**: the apply drops to
     4,323 MiB and `_score_candidates` becomes the high-water mark at 4,778, with
-    `_candidate_overlaps_and_energies` next at 4,114. So on a workload whose `p` is in the
+    `_candidates_of` next at 4,114. So on a workload whose `p` is in the
     hundreds, set the apply chunking first; this knob is then the one acting on the peak, and
     its remaining headroom is the ~660 MiB between those two sites. Measured at 128 ranks, cap
     2,745,510 (`doc/plans/dc_smo_memory.md`, round 9 step 7). Chunking happens on
@@ -481,6 +481,9 @@ GS_MEMORY_BUDGET_SAFETY = Knob(
     selection round, measures that round's own transient, and caps the admission so the *next*
     round -- whose cost scales with the basis this admission creates and with the reference-block
     width -- is predicted to fit; when it binds, the affordable size becomes the fixed budget. It
+    also keeps the next eigensolve inside, going by the most that one of the sector's has taken per
+    determinant (`cipsi_budget.SolveMemory`): that limits how far one round grows the basis, never to
+    less than a tenth, and does not become the fixed budget, since the next solve measures it. The look-ahead
     exists because the after-the-fact trip-wire cannot catch an expansion that admits everything:
     the basis grows 5-10x per cycle, so the crashed SrMnO3 run read 2.4 GiB against a 2.5 GiB
     budget and was killed at 5.8 GiB one cycle later. The **after-the-fact** trip-wire stays as a
@@ -488,8 +491,11 @@ GS_MEMORY_BUDGET_SAFETY = Knob(
     basis size. The two overlap by construction -- the look-ahead reports a `"budget"`-reason zero
     only when the round's starting RSS is already over budget, and the trip-wire's `peak_rss` is
     never below that -- so in that case the backstop has always fired first. Both only ever
-    *tighten* a memory-derived cap, never loosen it, never touch a cap the user set, and a run
-    that stays under budget is bit-identical to one without the guard.""",
+    *tighten* a memory-derived cap, never loosen it and never touch a cap the user set. Until one of
+    them binds, the run is the one it would be without the guard. The look-ahead can bind below the
+    budget: it goes by an estimate, and prices the next round for every state the solve may return,
+    spare ones included. A symmetry class that memory stops while the classes are ranked is bounded
+    like one at the ranking cap (`GS_RANKING_CAP`), and if it can still win, improved at the size it has.""",
 )
 
 
@@ -511,6 +517,46 @@ GS_MATVEC_EXCHANGE_BYTES = Knob(
     the production exchange (`GS_MAX_BLOCK_WIDTH=5`, 28 neighbours) is ~3 MiB and runs in one round,
     and the exchange is bandwidth-bound so extra rounds cost little down to a few MiB. Clamped at
     1 GiB at the call site so `Neighbor_alltoallv`'s C-int element counts cannot overflow.""",
+)
+
+
+MATVEC_DIRECT_READS = Knob(
+    name="MATVEC_DIRECT_READS",
+    kind="bool",
+    default=True,
+    group="groundstate",
+    doc="""Compute the stored-matrix product on a fixed basis by reading the other ranks' vectors instead of sending
+    partial sums. The stored `P H P` is Hermitian, so a rank gets its own rows from the columns it already stores
+    once it can read the whole input vector, and the ranks of a node keep one copy of that together in `/dev/shm`
+    (rows from other nodes are sent once per node). Measured on Dardel, two groups of 64 ranks on a node, four
+    vectors: CrI3 455 to 73 ms per product, UO2 100 to 8.9 ms, SrMnO3 81 to 9.0 ms. It applies to the ground-state
+    eigensolvers and to every Green's-function recurrence on a finished basis; while a basis grows the product is
+    unchanged. The copy is bounded by `GS_MATVEC_EXCHANGE_BYTES` per rank of the node. Without shared memory, or when
+    the stored matrix turns out not to be Hermitian, the product falls back to sending. `0` always sends: the results
+    differ by rounding (another order of summation), and with a communicator over tens of nodes sending can be the
+    cheaper one, because every node receives the whole vector.""",
+)
+
+
+MATVEC_APPLY_PLAN = Knob(
+    name="MATVEC_APPLY_PLAN",
+    kind="bool",
+    default=True,
+    group="groundstate",
+    doc="""Work out what the operator does to many determinants at once: which rows it connects, with which sign and
+    coefficient, and which rank owns each. Three things use such a plan. The columns of the stored matrix, of the ground
+    state and of the Green's functions, are built from one, where otherwise the operator is applied to one determinant
+    after the other. A round of the ground state's selection finds its candidates with one, in about half the memory.
+    And while the basis of a Green's function grows, `H x` is computed from the plan instead of from the stored matrix:
+    a product only adds up amplitudes, and sends each row of the result once, where the stored matrix sends partial sums
+    for every row of the whole space. The matrix is not stored at all until the basis is final: the plan takes its place
+    in memory. Measured on Dardel, groups of 64 ranks, four vectors: such a product 1450 to 243 ms for CrI3, 4145 to 218
+    ms for UO2, and 310 and 206 ms per growth step to make the plan. The operator's occupation restrictions hold. `0`
+    applies the operator to one determinant after the other and computes the products from the stored matrix. So does an
+    operator plans do not work for: an interaction beyond the first 64 orbitals, more than 256 orbitals in all, more
+    than 65,535 different hopping amplitudes, or as many different occupations of the interacting orbitals on one rank.
+    The results of the two differ by rounding (another order of summation). The buffers of a product are bounded by
+    8 MiB, or `GS_MATVEC_EXCHANGE_BYTES` if that is less.""",
 )
 
 
@@ -610,6 +656,8 @@ KNOBS: dict[str, Knob] = _register(
     GS_CERTIFY_WINDOW_FACTOR,
     GS_SELECTION_CHUNK,
     GS_MATVEC_EXCHANGE_BYTES,
+    MATVEC_DIRECT_READS,
+    MATVEC_APPLY_PLAN,
     APPLY_ROW_CHUNKS,
     GS_NUM_WANTED,
     GS_MEMORY_BUDGET_SAFETY,

@@ -17,9 +17,14 @@ from impurityModel.ed.gf_recurrence import block_Green_discovered as _block_Gree
 from impurityModel.test.gf.test_gf_support_freeze import _exact_sector_g, _g
 from impurityModel.test.support.comms import COMMS
 from impurityModel.test.support.gf_chain_fixtures import run_chain
+from impurityModel.test.support.testtol import ORACLE_GF_TOL, solver_atol
 
 #: The recurrence with the discovered-key matrix (``"auto"`` takes the cheaper retained mode without a consumer).
 block_Green_discovered = functools.partial(_block_Green_discovered, matrix_mode="discovered")
+
+#: Two recurrences that both stop at ``ORACLE_GF_TOL`` (``run_chain``) are each 1e-9 to 6e-9 from the exact resolvent,
+#: and rounding decides at which block they stop; so they agree to a few times that tolerance, not to it.
+STOPPED_ATOL = solver_atol(ORACLE_GF_TOL)
 
 
 @pytest.fixture(autouse=True)
@@ -41,7 +46,7 @@ def _both(comm, **kw):
 @pytest.mark.parametrize("cap", [10**9, 2500, 900])
 def test_the_continued_fraction_equals_the_sparse_kernels(comm, cap):
     (a0, b0, r0, i0), (a1, b1, r1, i1) = _both(comm, cap=cap)
-    np.testing.assert_allclose(_g((a1, b1, r1, i1)), _g((a0, b0, r0, i0)), atol=1e-9)
+    np.testing.assert_allclose(_g((a1, b1, r1, i1)), _g((a0, b0, r0, i0)), atol=STOPPED_ATOL)
     assert i1["retained_size"] == i0["retained_size"]
     assert i1["cap_hit"] == i0["cap_hit"]
     assert i1["engine"] == "discovered"
@@ -109,6 +114,26 @@ def test_every_matvec_mode_gives_the_same_green_function(comm, mode, kw):
 
 
 @pytest.mark.parametrize("comm", COMMS)
+@pytest.mark.parametrize("kw", [{"cap": 2500}, {"cap": 10**9, "slater_min": 1e-3}, {"cap": 10**9, "prune_tol": 2e-2}])
+def test_growing_by_the_operator_gives_the_same_green_function(comm, kw, monkeypatch):
+    """``MATVEC_APPLY_PLAN``: the products of the growing basis computed from the operator, not the stored columns."""
+    from impurityModel.ed import stage_timer
+
+    monkeypatch.setattr(stage_timer, "_PROF", True)
+    monkeypatch.setenv("MATVEC_APPLY_PLAN", "0")
+    ref = run_chain(comm, kernel=block_Green_discovered, matrix_mode="discovered", **kw)
+    monkeypatch.setenv("MATVEC_APPLY_PLAN", "1")
+    stage_timer._STAGES.clear()
+    got = run_chain(comm, kernel=block_Green_discovered, matrix_mode="discovered", **kw)
+    stages = {name: calls for name, (_sec, calls, _rss) in stage_timer._STAGES.items()}
+    assert stages["split_sum"] >= stages["matvec_all"] > 0 and "scatter_all" not in stages
+    # One plan for each basis; the last one is final once the cap has cut it, and may see no such product.
+    assert 0 < stages["split_plan"] <= stages["matvec_all"] + got[3]["cap_hit"]
+    np.testing.assert_allclose(_g(got), _g(ref), atol=STOPPED_ATOL)
+    assert got[3]["retained_size"] == ref[3]["retained_size"] and got[3]["cap_hit"] == ref[3]["cap_hit"]
+
+
+@pytest.mark.parametrize("comm", COMMS)
 def test_block_green_sparse_runs_the_recurrence_on_a_matrix(comm, monkeypatch):
     """``block_Green_sparse`` is the recurrence: by default it prices the matvec mode (the retained mode without a
     consumer of the frontier rows), and ``set_gf_switches(matrix_mode=...)`` forces one."""
@@ -126,18 +151,18 @@ def test_block_green_sparse_runs_the_recurrence_on_a_matrix(comm, monkeypatch):
 @pytest.mark.parametrize("mode", ["discovered", "retained"])
 def test_the_stage_table_names_the_recurrences_stages(comm, mode, monkeypatch):
     """``IMPMOD_MATVEC_PROF`` stage names are read by the measurement harness, so they are pinned."""
-    from impurityModel.ed import DistributedSparseMatrix as discovered_matrix
+    from impurityModel.ed import stage_timer
 
-    monkeypatch.setattr(discovered_matrix, "_PROF", True)
-    discovered_matrix._STAGES.clear()
+    monkeypatch.setattr(stage_timer, "_PROF", True)
+    stage_timer._STAGES.clear()
     run_chain(comm, kernel=block_Green_discovered, matrix_mode=mode, cap=2500)
-    names = set(discovered_matrix._STAGES)
+    names = set(stage_timer._STAGES)
     assert {"apply", "step_dense", "tsqr"} <= names
     if mode == "discovered":
         assert "matvec_all" in names
     else:
         assert {"grow_apply", "grow_keys", "decide", "build_columns", "frozen_kernel"} <= names
-    assert all(calls > 0 and sec >= 0.0 for sec, calls, _rss in discovered_matrix._STAGES.values())
+    assert all(calls > 0 and sec >= 0.0 for sec, calls, _rss in stage_timer._STAGES.values())
 
 
 @pytest.fixture

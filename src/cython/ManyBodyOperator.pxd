@@ -5,9 +5,11 @@ from libcpp.vector cimport vector
 from libcpp.pair cimport pair
 from libc.stdint cimport int64_t, uint8_t, uint64_t
 from libcpp.complex cimport complex
+from libcpp.memory cimport unique_ptr
 cimport cython
 
 from ManyBodyBlockState cimport ManyBodyBlockState
+from SplitApply cimport Plan as SplitPlan
 
 cdef extern from "ManyBodyOperator.cpp" nogil:
     pass
@@ -51,6 +53,8 @@ cdef extern from "ManyBodyOperator.h" nogil:
         ManyBodyBlockState apply(const ManyBodyBlockState&, double)
         ManyBodyBlockState apply(const ManyBodyBlockState&, double, const KeyBloom*)
         vector[ManyBodyBlockState.Value] diagonal(const ManyBodyBlockState&)
+        unique_ptr[SplitPlan] split_plan(const uint64_t*, size_t, size_t, size_t, const KeyBloom*) except +
+        void split_diagonal(const uint64_t*, size_t, size_t, mapped_type*) except + nogil
 
         mapped_type constant()
         void set_constant(mapped_type)

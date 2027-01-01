@@ -18,7 +18,8 @@ import numpy as np
 import pytest
 from mpi4py import MPI
 
-from impurityModel.ed.cipsi_solver import CIPSISolver, _score_candidates
+from impurityModel.ed import cipsi_solver
+from impurityModel.ed.cipsi_solver import CIPSISolver, _Reached, _score_candidates, _score_reached
 from impurityModel.ed.degeneracy import degenerate_groups
 from impurityModel.ed.manybody_basis import Basis
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState, SlaterDeterminant
@@ -58,6 +59,23 @@ def test_score_candidates_matches_the_unchunked_formula(seed, chunk_size):
     expected = _reference_score(overlaps, e_ref, e_Dj, groups)
     actual = _score_candidates(overlaps, e_ref, e_Dj, groups, chunk_size=chunk_size)
     np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.parametrize("at_once", [1, 24, 60, 1 << 17])
+def test_candidates_are_scored_in_pieces(at_once, monkeypatch):
+    """The other axis: pieces of the candidates, whose couplings are rows of a larger block, give the same scores."""
+    rng = np.random.default_rng(2)
+    p, n_rows = 6, 50
+    e_ref = np.array([0.0, 0.0, 0.5, 1.0, 1.0, 1.0])
+    groups = degenerate_groups(e_ref, tol=1e-9)
+    couplings = rng.normal(size=(n_rows, 2 * p)).view(complex)
+    rows = rng.permutation(n_rows)[:31]
+    energies = rng.normal(size=31) * 5
+    monkeypatch.setattr(cipsi_solver, "_SCORED_AT_ONCE", at_once)
+    reached = _Reached(couplings, rows, candidates=None, energies=energies, n_rows=n_rows)
+    np.testing.assert_array_equal(
+        _score_reached(reached, e_ref, groups), _score_candidates(couplings[rows].T, e_ref, energies, groups)
+    )
 
 
 def test_score_candidates_handles_empty_candidates():
@@ -112,7 +130,7 @@ def _psi_ref_and_e_ref(basis_dets):
 @pytest.mark.parametrize("chunk_size", [1, 2, 4])
 def test_determine_new_dj_is_unaffected_by_gs_selection_chunk_serial(chunk_size, monkeypatch):
     """End-to-end: the actual selection path (through `_apply_block_and_redistribute` and
-    `_candidate_overlaps_and_energies`, not the isolated formula above) must admit the same
+    `_candidates_of`, not the isolated formula above) must admit the same
     determinants regardless of GS_SELECTION_CHUNK. Both calls run inside this one test so the
     comparison never depends on parametrization order."""
     solver, basis_dets = _make_solver(None)

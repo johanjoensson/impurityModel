@@ -242,6 +242,27 @@ cdef class ManyBodyState:
         return out
 
     @staticmethod
+    def from_packed_keys(const uint64_t[::1] buf, size_t chunks_per_state):
+        """``(block, rows)`` for determinants packed flat in ``buf`` (any order, repeats allowed): a width-0 block of
+        the distinct ones, and the row each packed one has in it (``int64``).
+
+        The object-free :meth:`from_keys`: one sort gives both the block and the rows, so a caller that numbers new
+        determinants needs neither a ``SlaterDeterminant`` per key nor a second lookup."""
+        if chunks_per_state == 0 or buf.shape[0] % <Py_ssize_t>chunks_per_state != 0:
+            raise ValueError(f"{buf.shape[0]} words are not whole determinants of {chunks_per_state} words")
+        cdef size_t n = <size_t>buf.shape[0] // chunks_per_state
+        rows = np.empty(<Py_ssize_t>n, dtype=np.int64)
+        cdef int64_t[::1] view = rows
+        cdef vector[ManyBodyBlockState_cpp.Value] amps
+        cdef ManyBodyState out = ManyBodyState.__new__(ManyBodyState)
+        if n > 0:
+            with nogil:
+                out.b = ManyBodyBlockState_cpp(
+                    FlatKeyStore_cpp.from_packed(&buf[0], n, chunks_per_state, &view[0]), amps, <size_t>0
+                )
+        return out, rows
+
+    @staticmethod
     def from_states(list states):
         """Build the block from a list of width-1 ``ManyBodyState``s over their
         union support.
@@ -382,26 +403,19 @@ cdef class ManyBodyState:
             view[i] = <int64_t>self.b.find_row(sd.s)
         return out
 
-    def find_rows_packed(self, uint64_t[:] buf, size_t chunks_per_state):
+    def find_rows_packed(self, const uint64_t[::1] buf, size_t chunks_per_state):
         """Row indices for determinants packed flat in ``buf``, ``rows()`` for a miss.
 
         The point is what it does *not* allocate: the queries stay as raw chunks, so a routed
-        lookup never materializes a ``SlaterDeterminant`` per received determinant. One scratch
-        key is reused for every probe.
+        lookup never materializes a ``SlaterDeterminant`` per received determinant.
         """
         cdef Py_ssize_t n = 0 if chunks_per_state == 0 else (buf.shape[0] // <Py_ssize_t>chunks_per_state)
         out = np.empty(n, dtype=np.int64)
         if n == 0:
             return out
         cdef int64_t[::1] view = out
-        cdef SlaterDeterminant_cpp[uint64_t] key
-        key.resize(chunks_per_state)
-        cdef Py_ssize_t i, c, base
-        for i in range(n):
-            base = i * <Py_ssize_t>chunks_per_state
-            for c in range(<Py_ssize_t>chunks_per_state):
-                key[c] = buf[base + c]
-            view[i] = <int64_t>self.b.find_row(key)
+        with nogil:
+            self.b.key_store().find_many(&buf[0], <size_t>n, chunks_per_state, &view[0])
         return out
 
     def find_rows_in(self, ManyBodyState other):
@@ -973,6 +987,19 @@ cdef class ManyBodyState:
             sd = SlaterDeterminant()
             sd.s = self.b.key(r)
             out.append(sd)
+        return out
+
+    def packed_keys(self, size_t chunks_per_state):
+        """The determinants in row order as one flat ``uint64`` array, ``chunks_per_state`` words each (a copy): what
+        :meth:`find_rows_packed` and :meth:`from_packed_keys` read. Raises when the stored keys are another size."""
+        cdef const FlatKeyStore_cpp* store = &self.b.key_store()
+        cdef size_t n_words = store.data().size()
+        if n_words > 0 and store.chunks() != chunks_per_state:
+            raise ValueError(f"the determinants have {store.chunks()} words, not {chunks_per_state}")
+        out = np.empty(<Py_ssize_t>n_words, dtype=np.uint64)
+        cdef uint64_t[::1] view = out
+        if n_words > 0:
+            memcpy(&view[0], store.data().data(), n_words * sizeof(uint64_t))
         return out
 
     def combine_columns(self, Y):

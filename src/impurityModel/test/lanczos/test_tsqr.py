@@ -329,13 +329,29 @@ def test_block_tsqr_forwards_the_rank_floor():
 
 
 def test_tsqr_breakdown_is_relative_to_scale():
-    """Breakdown asks "is this block zero *against something*"; deflation does not."""
+    """Breakdown asks "is this block zero *against something*"."""
     A = 1e-9 * _block(50, 3, seed=41)
     # Against its own O(1) scale the block is alive...
     assert tsqr(A, scale=1.0)[2] == 3
     # ...and against an operator norm of 1e6 it is numerically zero.
     assert tsqr(A, scale=1e6)[2] == 0
     assert tsqr(np.zeros((50, 3), dtype=complex))[2] == 0
+
+
+def test_a_direction_that_is_noise_against_scale_is_dropped_from_a_small_block():
+    """A residual block of an almost closed Krylov space: small itself, with one direction of rounding noise.
+
+    The noise is far above ``DEFLATE_TOL`` times the block's own size. Kept, it cost the Krylov basis its
+    orthogonality: the eigensolver raised "retained Ritz block lost rank" or returned states that do not exist."""
+    rng = _rng(43)
+    u = np.linalg.qr(rng.standard_normal((50, 3)) + 1j * rng.standard_normal((50, 3)))[0]
+    s = np.array([1e-8, 4e-9, 2e-14])
+    assert s[2] > 100 * DEFLATE_TOL * s[0]
+    A = u * s
+    Q, beta, k, _sv = tsqr(A, scale=400.0)
+    assert k == 2
+    np.testing.assert_allclose(Q.conj().T @ Q, np.eye(2), atol=1e-12)
+    np.testing.assert_allclose(Q @ beta, A, atol=BREAKDOWN_TOL * 400.0)
 
 
 def test_tsqr_breakdown_threshold():

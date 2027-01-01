@@ -39,9 +39,10 @@ def _plan(basis, psis):
 
 
 def _solve(plan, basis, subset=None):
+    # Pruned as get_Greens_function prunes by default: other growth settings are another solve, equal only to rounding.
     return gfm._gf_solve_units(
         plan, basis, _hyb_hop(), MATSUBARA, OMEGA, ES, KW["delta"], None, True, KW["slaterWeightMin"], False,
-        subset=subset,
+        subset=subset, gf_prune_tol=gfm.DEFAULT_GF_PRUNE_TOL,
     )  # fmt: skip
 
 

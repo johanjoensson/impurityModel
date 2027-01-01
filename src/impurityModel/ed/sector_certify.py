@@ -123,6 +123,12 @@ def _ranking_remaining(energies):
     return max(drops) * rho / (1.0 - rho) + RANK_FLOOR
 
 
+def _memory_cut(selection):
+    """Whether a selection round (its ``last_selection``) had to leave out candidates because of memory."""
+    cap = (selection or {}).get("memory_admit_cap")
+    return cap is not None and cap < selection["n_candidates"] and selection["n_admitted"] < selection["n_candidates"]
+
+
 @dataclass(frozen=True)
 class CertificationJob:
     """One class expansion: the seed states of ``seed_class`` inside the hard label ``(two_sz, parity)``."""
@@ -165,14 +171,15 @@ class ClassVerdict:
     #: state, a weaker but sound bound); empty otherwise. They are the class's penalised Ritz values, measured from
     #: its own penalised lowest, not from ``energy``.
     levels: tuple = ()
-    #: Pass 1 stopped this class when its basis reached this size (:func:`effective_ranking_cap`), and pass 2 did
-    #: not continue it: ``energy`` is an upper bound at that size, ``lower`` what it may still fall to. ``None``
-    #: for a class that converged, settled, or was continued at the full cap.
+    #: Pass 1 stopped this class when its basis reached this size (:func:`effective_ranking_cap`, or what memory
+    #: allowed if that was less), and pass 2 did not continue it: ``energy`` is an upper bound at that size, ``lower``
+    #: what it may still fall to. ``None`` for a class that converged, settled, or was continued at the full cap.
     ranking_cap: int | None = None
     #: Where ``energy``'s error bar comes from: ``"converged"`` (the expansion's own residual PT2), ``"settled"``
-    #: (:func:`_ranking_remaining`), ``"ranking cap"`` (:func:`_cap_tail`) or ``"leaked"`` (its state left its class).
+    #: (:func:`_ranking_remaining`), ``"ranking cap"`` or ``"memory"`` (:func:`_cap_tail`) or ``"leaked"`` (its state
+    #: left its class).
     bound_source: str = "converged"
-    #: For a class stopped at the ranking cap: the Epstein-Nesbet PT2 of the round that grew it to the cap
+    #: For a class stopped at the ranking cap or by memory: the Epstein-Nesbet PT2 of its last selection round
     #: (``scored_pt2``), which :func:`sector_lower_bound` bounds the sector by. ``nan`` otherwise.
     cap_pt2: float = float("nan")
 
@@ -457,13 +464,16 @@ def _expand_job(
     window=None,
     occupation_orbitals=None,
     ranking_cap=None,
+    memory_cap=None,
 ):
     """One class expansion: ``(verdict, es, psis, class_basis, solver)`` (collective).
 
-    ``rank`` stops it once settled (pass 1, :func:`_ranking_remaining`); ``keys`` continues it from
+    ``rank`` stops it once settled (pass 1, :func:`_ranking_remaining`), which only rounds that memory did not cut
+    short can tell: a small step gives a small drop. ``keys`` continues it from
     those determinants instead of its seed (pass 2). With ``ranking_cap`` a ranking class is also stopped
     when its basis reaches that size (nothing is truncated), bounded by :func:`_cap_tail`; the basis
     carries the cap only for this expansion, so a pass 2 clone from the seed basis runs at the full one.
+    A class that memory stops before that gets the same bound. Pass 2 improves it at the size it has: ``memory_cap``.
 
     ``window`` (a thermal window width) makes a finished class report the energies of its basis within it of
     its lowest state (:func:`_class_window_levels`, review C7), which the verdict counts.
@@ -483,7 +493,7 @@ def _expand_job(
         class_basis.truncation_threshold = ranking_cap
     solver = CIPSISolver(class_basis)
     solver.stop_at_cap = capped
-    at_cap = [False]
+    stopped_by = [None]  # "ranking cap" or "memory", for a class that one of them stopped
     # The penalty holds the expansion in its class, so the faster solver that stays in its start's
     # symmetry sector is the right one there (``eigensolvers._LOWEST_SOLVER = "auto"``). A whole-label job has no
     # penalty: it is a plain expansion inside the hard label, where spin and orbital traps remain
@@ -495,9 +505,17 @@ def _expand_job(
         cls = class_plan.classes[job.seed_class]
         solver.matrix_hook = seed_sectors.ClassPenalty(class_plan, cls)
     energies = []
+    uncut = [0]  # rounds in a row that memory did not cut short
     remaining = [None]
     weight = [1.0]
     cap_pt2 = [float("nan")]
+
+    def rank_as_it_is(selection, what):
+        """The class goes no further while it is ranked: bound it by its last selection round, a standard PT2
+        estimate of its basis, and continue it only if it can still win."""
+        remaining[0] = _cap_tail(energies, selection)
+        cap_pt2[0] = abs(float((selection or {}).get("scored_pt2", (selection or {}).get("residual_pt2")) or 0.0))
+        stopped_by[0] = what
 
     def hook(sv, e_ref, psi_refs):
         e0 = float(np.min(e_ref))
@@ -508,26 +526,26 @@ def _expand_job(
             previous = energies[len(energies) - 1] if energies else np.inf
             stop = _has_leaked(weight[0], e0, previous, finished.get((job.two_sz, job.parity), ()))
         energies.append(e0)
+        uncut[0] = 0 if _memory_cut(sv.last_selection) else uncut[0] + 1
         if not stop and rank:
-            remaining[0] = _ranking_remaining(energies)
+            remaining[0] = _ranking_remaining(energies) if uncut[0] >= RANK_PATIENCE else None
             stop = remaining[0] is not None
             if not stop and capped and sv.basis.size >= ranking_cap:
-                # The cap first binds: rank on what the basis gives (the last selection round is a standard
-                # PT2 estimate of it), continue only if it can still win.
-                remaining[0] = _cap_tail(energies, sv.last_selection)
-                selection = sv.last_selection or {}
-                cap_pt2[0] = abs(float(selection.get("scored_pt2", selection.get("residual_pt2")) or 0.0))
-                at_cap[0] = True
+                rank_as_it_is(sv.last_selection, "ranking cap")
                 stop = True
         return stop
 
     if cls is not None or rank:
         solver.cycle_hook = hook
     with solver_trace.timed("class_expand", label=(job.two_sz, job.parity), seed_class=job.seed_class) as fields:
-        solver.expand(h_op, Lowest(), **expand_kwargs)
+        solver.expand(h_op, Lowest(), memory_cap=memory_cap, **expand_kwargs)
         fields["n_dets"] = len(class_basis)
         fields["stopped_early"] = bool(solver.stopped_early)
         fields["ranking_cap"] = int(ranking_cap) if capped else None
+    report = solver.truncation_report or {}
+    converged = (solver.convergence_report or {}).get("converged")
+    if capped and not solver.stopped_early and report.get("memory_bound") and not converged:
+        rank_as_it_is(solver.last_selection, "memory")
     solver.cycle_hook = None
     solver.stop_at_cap = False
     levels = ()
@@ -544,7 +562,6 @@ def _expand_job(
             h_op, Lowest(), dense_cutoff=dense_cutoff, slaterWeightMin=slater_weight_min, psi_refs=solver.psi_refs
         )
     energy = float(np.min(es)) if len(es) else np.inf
-    report = solver.truncation_report or {}
     residual = float((solver.convergence_report or {}).get("residual_pt2") or 0.0)
     if occupation_orbitals is None:
         impurity = [orb for blocks in basis.impurity_orbitals.values() for block in blocks for orb in block]
@@ -553,7 +570,7 @@ def _expand_job(
     # Collective (one Allreduce), entered on every rank: `psis.width` is replicated.
     n_imp = float(state_occupations(class_basis, psis, impurity).sum(axis=1)[0]) if psis.width else float("nan")
     # The hook's last verdict decided why the expansion stopped (rank 0's, broadcast by `expand`).
-    ranked = bool(solver.stopped_early) and remaining[0] is not None
+    ranked = remaining[0] is not None and (bool(solver.stopped_early) or stopped_by[0] == "memory")
     tail = remaining[0] if ranked else 0.0
     # Left its class, whether or not the leak test stopped it: its energy is another class's state's.
     # Only the first class to reach a state leaks into it unstopped -- nothing had finished there yet
@@ -570,9 +587,9 @@ def _expand_job(
         ranked,
         energy - tail if ranked else float("nan"),
         levels,
-        int(ranking_cap) if ranked and at_cap[0] else None,
-        "leaked" if leaked else ("ranking cap" if ranked and at_cap[0] else ("settled" if ranked else "converged")),
-        cap_pt2[0] if ranked and at_cap[0] else float("nan"),
+        None if stopped_by[0] is None else min(int(ranking_cap), len(class_basis)),
+        "leaked" if leaked else (stopped_by[0] or "settled") if ranked else "converged",
+        cap_pt2[0],
     )
     if comm is not None:
         fields = comm.bcast(fields, root=0)
@@ -662,10 +679,16 @@ def certify_sector(
         nonlocal best
         job = plan.jobs[k]
         t_class = time.perf_counter()
+        memory_cap = None
+        if not ranking:
+            if verdict_of[k].bound_source == "memory":
+                memory_cap = verdict_of[k].n_dets
+            if best[1] == k:  # this solve replaces that one, whose states and basis only take room meanwhile
+                best = (best[0], k, None, None, None, None)
         verdict, es, psis, class_basis, solver = _expand_job(
             h_op, basis, plan, job, finished, expand_kwargs, dense_cutoff, slater_weight_min, comm,
             rank=ranking, keys=start, window=within, occupation_orbitals=occupation_orbitals,
-            ranking_cap=ranking_cap if ranking else None,
+            ranking_cap=ranking_cap if ranking else None, memory_cap=memory_cap,
         )  # fmt: skip
         verdict_of[k] = verdict
         timings.setdefault(k, []).append(time.perf_counter() - t_class)

@@ -142,6 +142,7 @@ import glob  # noqa: E402
 for _stale in glob.glob(os.path.join("src", "impurityModel", "ed", "DistributedSparseMatrix.*.so")):
     os.remove(_stale)
 _mpi_utils_src = os.path.join(_cython_src_dir, "MpiUtils.cpp")
+_split_apply_src = os.path.join(_cython_src_dir, "SplitApply.cpp")
 
 # ---------------------------------------------------------------------------
 # Cython directives -- centralized here, deliberately
@@ -185,10 +186,13 @@ ext_modules = [
         sources=[
             os.path.join(_cython_src_dir, "ManyBodyUtils.pyx"),
             _mpi_utils_src,
+            _split_apply_src,
         ],
         depends=[
             os.path.join(_cython_src_dir, "_slater_state.pxi"),
             os.path.join(_cython_src_dir, "_operator.pxi"),
+            os.path.join(_cython_src_dir, "_split_apply.pxi"),
+            os.path.join(_cython_src_dir, "_key_index.pxi"),
             os.path.join(_cython_src_dir, "_mpi_pack.pxi"),
             os.path.join(_cython_src_dir, "_krylov_store.pxi"),
             os.path.join(_cython_src_dir, "_block_state.pxi"),

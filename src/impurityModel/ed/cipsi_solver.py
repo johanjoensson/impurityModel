@@ -1,4 +1,5 @@
 import itertools
+from typing import NamedTuple
 
 import numpy as np
 from mpi4py import MPI
@@ -10,7 +11,7 @@ from impurityModel.ed.basis_transcription import (
     build_state,
     iter_local_operator_images,
 )
-from impurityModel.ed.cipsi_budget import CapRefiner, MemoryGuard
+from impurityModel.ed.cipsi_budget import CapRefiner, MemoryGuard, SolveMemory
 from impurityModel.ed.degeneracy import absorb_degenerate_tail, degenerate_groups
 from impurityModel.ed.DistributedSparseMatrix import DistributedSparseMatrix
 from impurityModel.ed.eigensolvers import (
@@ -25,27 +26,35 @@ from impurityModel.ed.eigensolvers import (
 )
 from impurityModel.ed.manybody_basis import (
     Basis,
+    PackedKeys,
     collective_mass_cutoff,
     collective_top_k_mask,
 )
-from impurityModel.ed.ManyBodyUtils import ManyBodyOperator, ManyBodyState
+from impurityModel.ed.ManyBodyUtils import KeyIndex, ManyBodyOperator, ManyBodyState, split_diagonal
 from impurityModel.ed.memory_estimate import (
+    WINDOW_KRYLOV_COPIES,
     emit_memory_warning,
     format_bytes,
+    gs_krylov_blocks,
     memory_warnings_quiet,
     peak_resident_set_bytes,
     peak_rss_bytes,
+    release_freed_heap,
     reset_peak_rss,
     resident_set_bytes,
     rss_breakdown,
 )
 from impurityModel.ed.solver_trace import note as _trace_note
 from impurityModel.ed.solver_trace import timed as _trace_timed
+from impurityModel.ed.split_product import rows_reached
 from impurityModel.ed.utils import Heartbeat
 
 #: Headroom, in states, on the number of eigenstates one CIPSI cycle asks the eigensolver to retain
 #: initially (:func:`_manifold_request`). The window solve grows its retention past it on demand.
 _EIGENSTATE_PAD = 10
+
+#: Stands in for the peak of a rank that cannot measure it: larger than any, so a maximum over the ranks keeps it.
+_NOT_MEASURED = 1 << 62
 
 #: Largest share of the expansion's per-rank memory budget the kept Hamiltonian matrix may take.
 #: :meth:`CIPSISolver._build_h_matrix` keeps the last matrix through the selection round so the next
@@ -221,10 +230,7 @@ def _score_candidates(overlaps, e_ref, e_Dj, groups, chunk_size=None):
     (``doc/plans/dc_smo_memory.md``): the temporaries this function needs live only for one
     batch's rows (``de``, ``de2``, ``mask``, all ``(batch_width, n_Dj)``) rather than for the
     whole ``p``, at the cost of processing ``overlaps`` in ``ceil(p / chunk_size)`` passes
-    instead of one. ``overlaps`` and ``e_Dj`` themselves are **not** chunked here -- they come
-    from :meth:`CIPSISolver._candidate_overlaps_and_energies`'s single, unchanged diagonal-probe
-    pass, which is unsound to chunk (the probe needs the full candidate support to see every
-    candidate-candidate coupling).
+    instead of one. :func:`_score_reached` cuts the other axis, the candidates.
 
     Parameters
     ----------
@@ -249,16 +255,41 @@ def _score_candidates(overlaps, e_ref, e_Dj, groups, chunk_size=None):
     scores = np.zeros(n_Dj, dtype=float)
     for batch in _chunk_groups(groups, chunk_size):
         idx = np.fromiter(itertools.chain.from_iterable(batch), dtype=np.intp)
-        de = np.maximum(np.abs(e_ref[idx, None] - e_Dj[None, :]), 1e-12)
-        ov = overlaps[idx]
-        de2 = np.zeros(ov.shape, dtype=float)
-        mask = np.abs(ov) > 1e-12
-        de2[mask] = np.square(np.abs(ov[mask])) / de[mask]
+        size = np.abs(overlaps[idx])
+        de2 = np.square(size)
+        de2 /= np.maximum(np.abs(e_ref[idx, None] - e_Dj[None, :]), 1e-12)
+        de2[~(size > 1e-12)] = 0.0
         offset = 0
         for g in batch:
             width = len(g)
             np.maximum(scores, de2[offset : offset + width].sum(axis=0), out=scores)
             offset += width
+    return scores
+
+
+class _Reached(NamedTuple):
+    """What ``H`` makes of the reference states on one rank, and the candidates among it: what the basis lacks."""
+
+    couplings: np.ndarray  #: ``(rows, p)``, ``<D|H|psi_i>`` of every determinant ``D`` reached
+    rows: np.ndarray  #: the candidates' rows in it
+    candidates: PackedKeys  #: the candidates, in no order that anything may rely on
+    energies: np.ndarray  #: ``<D|H|D>`` of each
+    n_rows: int  #: how many rows have a coupling
+
+
+#: Couplings that are scored at a time. The temporaries then stay in the cache, and the candidates' couplings are never
+#: copied as a whole: with hundreds of reference states that copy was among the largest arrays of the round.
+_SCORED_AT_ONCE = 1 << 17
+
+
+def _score_reached(reached, e_ref, groups, chunk_size=None):
+    """:func:`_score_candidates` of every candidate of ``reached`` (a :class:`_Reached`), some at a time."""
+    scores = np.empty(len(reached.rows))
+    step = max(2, _SCORED_AT_ONCE // len(e_ref))
+    for lo in range(0, len(scores), step):
+        part = slice(lo, lo + step)
+        couplings = np.ascontiguousarray(reached.couplings[reached.rows[part]].T)
+        scores[part] = _score_candidates(couplings, e_ref, reached.energies[part], groups, chunk_size=chunk_size)
     return scores
 
 
@@ -304,7 +335,7 @@ def _manifold_request(n_kept, prev_kept):
     return n_kept + max(_EIGENSTATE_PAD, 2 * growth)
 
 
-def _memory_growth_bound(budget_bytes, basis_size, p_now, p_next):
+def _memory_growth_bound(budget_bytes, basis_size, p_now, p_next, largest_solve=np.inf):
     """The look-ahead half of ``expand``'s memory guard, as a callable for ``determine_new_Dj``.
 
     A CIPSI selection round's transient memory scales with the candidate space it enumerates,
@@ -325,6 +356,12 @@ def _memory_growth_bound(budget_bytes, basis_size, p_now, p_next):
     Handing it the *free*-memory fraction instead is what pinned the SrMnO3 gap-DC search at its
     seed basis in every sector after the first (``doc/plans/dc_smo_memory.md``, round 9).
 
+    ``largest_solve`` is the largest basis whose eigensolve is predicted to stay inside the budget
+    (:class:`~impurityModel.ed.cipsi_budget.SolveMemory`), ``inf`` when that cannot be told. It bounds
+    the admission too, and is usually the tighter bound: a round holds its candidates packed and works
+    from a plan, often within the memory the eigensolve before it has just freed. It always leaves a tenth
+    of the basis: that much is for the next solve to measure, not for a prediction to refuse.
+
     Returns ``callable(transient_bytes, rss_bytes) -> (int | None, str)``: the affordable
     admission and *why* it came out that way --
 
@@ -335,6 +372,8 @@ def _memory_growth_bound(budget_bytes, basis_size, p_now, p_next):
         affordable *whatever* this round cost.
     ``"transient"``
         headroom is positive and this round's own measured cost is what bounds the next one.
+    ``"eigensolve"``
+        the next eigensolve is the tighter bound, or the only one: this round took nothing measurable.
 
     The caller needs that distinction: only a ``"transient"`` zero is a measurement of *this*
     round. A ``"budget"`` zero is one sample of a ceiling that moves with the other ranks on the
@@ -345,14 +384,18 @@ def _memory_growth_bound(budget_bytes, basis_size, p_now, p_next):
     budget_bytes = float(budget_bytes)
     basis_size = int(basis_size)
 
+    by_solve = None if np.isinf(largest_solve) else max(-(-basis_size // 10), int(largest_solve) - basis_size)
+
     def affordable(transient_bytes, rss_bytes):
         if transient_bytes <= 0:
-            return None, "unmeasured"
+            return (None, "unmeasured") if by_solve is None else (by_solve, "eigensolve")
         headroom = budget_bytes - float(rss_bytes)
         if headroom <= 0.0:
             return 0, "budget"
-        next_max = basis_size * headroom / (float(transient_bytes) * p_ratio)
-        return max(0, int(next_max) - basis_size), "transient"
+        by_round = max(0, int(basis_size * headroom / (float(transient_bytes) * p_ratio)) - basis_size)
+        if by_solve is not None and by_solve < by_round:
+            return by_solve, "eigensolve"
+        return by_round, "transient"
 
     return affordable
 
@@ -462,6 +505,8 @@ class CIPSISolver:
         #: The width of the manifold the previous window solve was warm-started from (``None``: no history),
         #: for the growth margin of the next request (:func:`_manifold_request`). ``expand`` resets it.
         self._prev_kept: int | None = None
+        #: Bytes per rank of the last window solve's Krylov store (:meth:`_krylov_bytes`); 0 after any other solve.
+        self._krylov_held = 0
         # Diagnostics of the latest candidate selection / basis truncation (see
         # determine_new_Dj / truncate); None until the corresponding event happens.
         self.last_selection = None
@@ -559,7 +604,7 @@ class CIPSISolver:
         if target is None:
             target = self.basis.truncation_threshold
         # `psis` is normally the block `get_eigenvectors` returns; a list of width-1 states is
-        # still accepted, the same way `_candidate_overlaps_and_energies` takes either.
+        # still accepted, the same way `_candidates_of` takes either.
         #
         # `.copy()`, NOT the caller's object: `keep_rows` and `prune_rows` below mutate IN
         # PLACE, and `redistribute_block` returns its argument unchanged on a non-distributed
@@ -686,7 +731,7 @@ class CIPSISolver:
         the identical ``prune_rows(0.0)`` after the redistribute below drops it either
         way).
 
-        Returns the merged **block** (not a list): ``_candidate_overlaps_and_energies``
+        Returns the merged **block** (not a list): :meth:`_candidates_of`
         reads it via the buffer protocol (``np.asarray``) instead of iterating
         ``.items()``. ``prune_rows(0.0)`` after the redistribute is what turns an exact
         cross-rank cancellation on every column of a row into that row's removal -- a
@@ -742,63 +787,66 @@ class CIPSISolver:
         merged.prune_rows(0.0)
         return merged
 
-    def _candidate_overlaps_and_energies(self, H, Hpsi_ref, slaterWeightMin: float = 0):
-        """Enumerate the out-of-basis candidates of ``Hpsi_ref`` with couplings and energies.
+    def _candidates_of(self, H, block):
+        """The candidates among the rows of ``block``, ``H`` on the reference states as
+        :meth:`_apply_block_and_redistribute` returns it (a list of width-1 states will do): a :class:`_Reached`.
 
-        The candidate machinery under :func:`_score_candidates`'s Epstein-Nesbet score (the
-        importance denominator is applied on top): this rank's hash-owned candidate
-        determinants ``local_Djs`` (sorted, so rank-independent given ``Hpsi_ref`` is
-        redistributed), the coupling matrix ``overlaps[i, j] = <Dj | H | psi_i>`` read off
-        ``Hpsi_ref``, and the candidate diagonal energies ``e_Dj[j] = <Dj|H|Dj>``.
-
-        ``Hpsi_ref`` is normally the block :meth:`_apply_block_and_redistribute` returns
-        (already redistributed and pruned to its own support); a bare list of width-1
-        states is also accepted (wrapped via ``from_states``) for direct callers. Reading
-        the block via the buffer protocol (``np.asarray``) instead of ``.items()`` avoids
-        allocating a ``SlaterDeterminant`` and a ``Row`` object per row per column -- the
-        dominant Python-level cost of a selection round (measured: 33-43% of the round
-        across two problem sizes, `doc/plans/manybodystate_block_unification.md`'s
-        Phase 9 write-up).
-
-        Rank-local: nothing here communicates. It used to, because ``e_Dj`` was estimated
-        by applying ``H`` to one random-phase superposition of every candidate and reading
-        back the diagonal, which made each rank's estimate depend on the partition and so
-        needed a ``redistribute_psis`` to restore rank-independence. That probe was also an
-        *approximation* -- the superposition contributes ``Re(sum_{k != j} conj(p_j) p_k
-        <Dj|H|Dk>)`` on top of the wanted element, which the random phases scatter the sign
-        of but do not remove. Measured on the SrMnO3 workload it reached 63% of the
-        Epstein-Nesbet denominator, and only 67% of the top-1% admitted set agreed with the
-        exact ranking (``doc/plans/dc_smo_memory.md`` round 9). Epstein-Nesbet needs the
-        diagonal and nothing else, so :meth:`ManyBodyOperator.diagonal` now computes it
-        exactly, for a tenth of the memory and no collective.
+        Rank-local. The energies are the exact diagonal elements (:meth:`ManyBodyOperator.diagonal`), which depend on
+        nothing but the determinant. An estimate from one random superposition of all candidates, which this once was,
+        depended on the partition and got a third of the best 1% wrong on SrMnO3 (``doc/plans/dc_smo_memory.md``,
+        round 9).
         """
         if isinstance(H, dict):
             H = ManyBodyOperator(H)
+        if not isinstance(block, ManyBodyState):
+            block = ManyBodyState.from_states(block)
+        words = self.basis.chunks_per_state
+        keys = block.packed_keys(words)
+        known = KeyIndex(words)
+        known.add(self.basis.packed_keys())
+        rows = np.flatnonzero(known.find(keys) < 0)
+        return _Reached(
+            couplings=np.asarray(block),
+            rows=rows,
+            candidates=PackedKeys(keys.reshape(-1, words)[rows]),
+            energies=np.real(H.diagonal(block))[rows],
+            n_rows=len(block),
+        )
 
-        _contains = self.basis.contains_local
-        blk = Hpsi_ref if isinstance(Hpsi_ref, ManyBodyState) else ManyBodyState.from_states(Hpsi_ref)
+    def _reached_by_plan(self, H, psi_ref, cutoff):
+        """What :meth:`_candidates_of` makes of :meth:`_apply_block_and_redistribute`, from a
+        :class:`~impurityModel.ed.ManyBodyUtils.SplitPlan`; ``None`` on every rank when that is not for ``H``.
 
-        # `keys()` returns the shared support in row (sorted) order -- the same order the
-        # old `sorted({state for hp in Hpsi_ref for state in hp ...})` produced over the
-        # per-state dicts, so no re-sort is needed here (verified by an explicit
-        # `keys() == sorted(...)` assertion in the block/list equivalence test rather than
-        # taken on faith -- SlaterDeterminant's `__lt__` and the C++ key-vector ordering
-        # are the same comparator, but that equivalence is exactly the kind of thing this
-        # campaign has been bitten by before).
-        keys = blk.keys()
-        amps = np.asarray(blk)  # (rows, p) zero-copy buffer-protocol view
-        new_mask = np.fromiter((not _contains(k) for k in keys), dtype=bool, count=len(keys))
-        local_Djs = list(itertools.compress(keys, new_mask))
-        overlaps = np.ascontiguousarray(amps[new_mask].T)  # (p, n_Dj); boolean indexing copies
-        del amps  # release the buffer export before any later mutation of Hpsi_ref
-
-        # The candidate diagonals <Dj|H|Dj>, evaluated directly. `diagonal` reads only the
-        # block's keys, so this needs no state built for the purpose: it runs over the whole
-        # `Hpsi_ref` support (a few percent more determinants than there are candidates) and
-        # the mask selects the candidates out. Purely rank-local -- a determinant's diagonal
-        # element depends on nothing but the determinant.
-        e_Dj = np.real(H.diagonal(blk))[new_mask]
-        return local_Djs, overlaps, e_Dj
+        Every coupling is summed at its determinant's owner before it is cut, as there. One copy of the couplings is
+        all that grows with the number of reference states: a rank sends each row once, some at a time.
+        **Collective**.
+        """
+        basis = self.basis
+        words = basis.chunks_per_state
+        block = psi_ref if isinstance(psi_ref, ManyBodyState) else ManyBodyState.from_states(psi_ref)
+        found = rows_reached(
+            H,
+            block.packed_keys(words),
+            np.asarray(block),
+            words,
+            basis.comm if basis.is_distributed else None,
+            first=basis.packed_keys(),
+        )
+        if found is None:
+            return None
+        index, couplings = found
+        if cutoff > 0.0:
+            _zero_entries_at_most(couplings, cutoff)
+        touched = np.flatnonzero(couplings.any(axis=1))
+        rows = touched[touched >= len(basis.local_basis)]  # the basis has the first ones
+        keys = index.take(rows)
+        return _Reached(
+            couplings=couplings,
+            rows=rows,
+            candidates=PackedKeys(keys.reshape(-1, words)),
+            energies=np.real(split_diagonal(H, keys, words)),
+            n_rows=len(touched),
+        )
 
     def _top_k_mask(self, scores, keys, k):
         """Local mask of the global top ``k`` of ``scores`` (``keys``: this rank's determinants, aligned).
@@ -842,7 +890,7 @@ class CIPSISolver:
                 mask = np.zeros_like(mask)
             else:
                 admitted = np.zeros_like(mask)
-                admitted[mask] = self._top_k_mask(scores[mask], list(itertools.compress(keys, mask)), int(max_new))
+                admitted[mask] = self._top_k_mask(scores[mask], keys.take(mask), int(max_new))
                 discarded_de2_mass = self._allreduce_sum(float(scores[mask & ~admitted].sum()))
                 mask = admitted
         stats = {
@@ -914,13 +962,15 @@ class CIPSISolver:
         if measure:
             rss_start = resident_set_bytes()
             peak_is_own = reset_peak_rss()
-        Hpsi_ref = self._apply_block_and_redistribute(H, psi_ref, slater_cutoff)
+        reached = self._reached_by_plan(H, psi_ref, slater_cutoff) if config.MATVEC_APPLY_PLAN.get() else None
+        if reached is None:
+            reached = self._candidates_of(H, self._apply_block_and_redistribute(H, psi_ref, slater_cutoff))
+        candidates = reached.candidates
         # Global row count of the shared support H|psi_ref> spans (before the not-in-basis
         # filter): the quantity `_apply_block_and_redistribute`'s per-round
         # transient scale with (see doc/plans/dc_smo_memory.md) -- recorded here, once, rather
         # than re-derived by every caller that wants the per-cycle memory/timing picture.
-        hpsi_rows = self._allreduce_sum(len(Hpsi_ref))
-        local_Djs, overlaps, e_Dj = self._candidate_overlaps_and_energies(H, Hpsi_ref, 0)
+        hpsi_rows = self._allreduce_sum(reached.n_rows)
         # Importance = max over reference *manifolds* of the manifold-summed de2, not max over
         # individual reference states. Within a degenerate manifold the eigensolver returns an
         # arbitrary basis (all rotations share the same residual), and `max_i |<Dj|H|psi_i>|^2`
@@ -931,9 +981,9 @@ class CIPSISolver:
         # that eigenspace and is rotation invariant; the shared `|e_i - e_Dj|` denominator makes
         # summing de2 directly equivalent. Reduces to the old max when the spectrum is
         # non-degenerate.
-        if len(local_Djs):
+        if len(candidates):
             groups = degenerate_groups(e_ref, tol=_degeneracy_tol(e_ref, slater_cutoff))
-            scores = _score_candidates(overlaps, e_ref, e_Dj, groups, chunk_size=config.GS_SELECTION_CHUNK.get())
+            scores = _score_reached(reached, e_ref, groups, chunk_size=config.GS_SELECTION_CHUNK.get())
         else:
             scores = np.zeros(0)
         memory_stats = {}
@@ -945,7 +995,7 @@ class CIPSISolver:
             transient = (peak_resident_set_bytes() - rss_start) if peak_is_own else -1
             transient = self._allreduce_max(int(transient))
             # The baseline is the RSS the round *started* from, not the RSS now: at this point
-            # the candidate space (`Hpsi_ref`, `local_Djs`, `overlaps`, `scores`) is still
+            # the candidate space (`reached`, `scores`) is still
             # resident, so "now" already contains most of the transient and would count it
             # twice in the prediction `baseline + transient * growth`. Measured on SrMnO3 at
             # 2 ranks: 953 MiB "now" against a ~600 MiB start, under a 1.2 GiB transient.
@@ -971,9 +1021,9 @@ class CIPSISolver:
             preselect &= scores > collective_mass_cutoff(scores, float(e_pt2_tol), comm)
         if self.orbits is not None:
             # Whole symmetry orbits: collective and unconditional (a rank with no candidates takes part).
-            new_Dj, selection_stats = self.orbits.select_new(self.basis, local_Djs, scores, preselect, max_new)
+            new_Dj, selection_stats = self.orbits.select_new(self.basis, candidates, scores, preselect, max_new)
         else:
-            de2_mask, selection_stats = self._admit_top(scores, preselect, max_new, local_Djs)
+            de2_mask, selection_stats = self._admit_top(scores, preselect, max_new, candidates)
         selection_stats["hpsi_rows"] = hpsi_rows
         # The reference states this round scored, i.e. the states `residual_pt2` covers. Not
         # `psi_refs` after `expand` returns: a capped run exits at the loop head, after an
@@ -982,7 +1032,7 @@ class CIPSISolver:
         selection_stats.update(memory_stats)
         self.last_selection = selection_stats
         if self.orbits is None:
-            new_Dj = set(itertools.compress(local_Djs, de2_mask))
+            new_Dj = set(candidates.take(de2_mask))
 
         return new_Dj
 
@@ -998,6 +1048,8 @@ class CIPSISolver:
         memory_budget_bytes=None,
         e_pt2_tol=DEFAULT_E_PT2_TOL,
         memory_policy="tighten",
+        solve_memory=None,
+        memory_cap=None,
     ):
         """Expand the basis variationally (CIPSI) until it stops growing.
 
@@ -1074,6 +1126,15 @@ class CIPSISolver:
             or lowers the cap; the first time the budget is exceeded a warning is printed on rank
             0 (stdout and stderr, whatever the verbosity) and ``memory_warning`` records it. Must
             be replicated across ranks.
+
+        ``solve_memory``, optional
+            The :class:`~impurityModel.ed.cipsi_budget.SolveMemory` that this expansion shares with others of the
+            same operator, on the same ranks. ``None``: it goes by its own eigensolves only.
+
+        ``memory_cap``, optional
+            The size at which memory has stopped an earlier expansion of this basis. This one starts under that cap,
+            as if it had set it itself: it improves the basis at that size and reports that memory limited it. Must
+            be replicated across ranks.
         """
         if memory_policy not in ("tighten", "warn"):
             raise ValueError(f"memory_policy must be 'tighten' or 'warn', got {memory_policy!r}")
@@ -1094,7 +1155,7 @@ class CIPSISolver:
                     f"memory_budget_bytes is set on {n_budgeted} of {self.basis.comm.size} ranks; it must be "
                     "None on all or an int on all (a rank-local GS_MEMORY_BUDGET_SAFETY read?)"
                 )
-        guard = MemoryGuard(self.basis, memory_budget_bytes, tighten=memory_policy == "tighten")
+        guard = MemoryGuard(self.basis, memory_budget_bytes, tighten=memory_policy == "tighten", memory_cap=memory_cap)
         discarded_total = 0.0
         orbit_stalled = False
         self.stopped_early = False
@@ -1108,6 +1169,10 @@ class CIPSISolver:
         settle_tol = max(float(cap_e_tol), float(e_pt2_tol or 0.0))
         refiner = CapRefiner(settle_tol, max_cap_cycles, patience=1 if settle_tol > float(cap_e_tol) else 2)
         measuring = memory_budget_bytes is not None
+        if measuring:
+            release_freed_heap()
+            solves = SolveMemory() if solve_memory is None else solve_memory
+            solves.start(self._allreduce_max(int(resident_set_bytes())), memory_budget_bytes)
         cap_cycles = 0
         e0 = np.inf
         self.truncation_report = None
@@ -1132,8 +1197,9 @@ class CIPSISolver:
         while True:
             # The eigensolve belongs to the cycle the guard measures: reset the high-water mark here and
             # sample right after, since the selection round resets it again for its own transient.
-            if measuring:
-                reset_peak_rss()
+            if measuring and self.basis.size >= dense_cutoff:
+                release_freed_heap()  # see `SolveMemory`
+            peak_is_own = measuring and reset_peak_rss()
             e_ref, psi_refs = self.get_eigenvectors(
                 H,
                 manifold,
@@ -1146,6 +1212,12 @@ class CIPSISolver:
             eigensolve_peak = (peak_rss_bytes(), peak_resident_set_bytes()) if measuring else (0, 0)
             if len(e_ref) == 0:
                 break
+            if measuring:
+                # The worst rank's peak. A dense solve says nothing about a sparse one, nor does a high-water mark that
+                # some rank could not reset.
+                solve_peak = self._allreduce_max(int(eigensolve_peak[1]) if peak_is_own else _NOT_MEASURED)
+                if self.basis.size >= dense_cutoff and solve_peak < _NOT_MEASURED:
+                    solves.note(self.basis.size, solve_peak, self._krylov_held)
             e0 = float(np.min(e_ref))
             if self.basis.is_distributed:
                 # Rank 0's value on every rank: the refiner's snapshot and its restore (collectives) decide on it,
@@ -1185,9 +1257,12 @@ class CIPSISolver:
             affordable_growth = None
             if measuring:
                 p_now = _psi_ref_width(psi_refs)
-                affordable_growth = _memory_growth_bound(
-                    memory_budget_bytes, old_size, p_now, 1 if lowest else _manifold_request(p_now, self._prev_kept)
-                )
+                p_next = 1 if lowest else _manifold_request(p_now, self._prev_kept)
+                krylov_per_det = 0 if lowest else self._krylov_bytes(p_now, p_next) / old_size
+                largest_solve = solves.largest_basis(old_size, krylov_per_det)
+                if guard.threshold <= max(largest_solve, old_size):
+                    largest_solve = np.inf  # the cap keeps the basis small enough; at the cap it does not grow
+                affordable_growth = _memory_growth_bound(memory_budget_bytes, old_size, p_now, p_next, largest_solve)
             with _trace_timed("cipsi_selection", cycle=cycle) as _sel_event:
                 new_Dj = self.determine_new_Dj(
                     e_ref,
@@ -1244,6 +1319,14 @@ class CIPSISolver:
                 )
             cycle += 1
             guard.after_cycle(charged_peak, anon_rss, shmem_rss)
+
+            if self.stop_at_cap and guard.tightened and self.basis.size + n_new > guard.threshold:
+                # Memory holds this class below its ranking cap. Nothing is swapped at a cap while a class is only
+                # ranked, so this is as far as it gets, and what the round has just picked stays out.
+                discarded_total += self._refuse_admission()
+                guard.note_truncation(self.basis.size + n_new)
+                residual_current = True
+                break
 
             truncated = False
             if guard.capped and not self.stop_at_cap and self.basis.size + n_new > guard.threshold:
@@ -1325,6 +1408,14 @@ class CIPSISolver:
 
         if self.basis.verbose and (self.basis.comm is None or self.basis.comm.rank == 0):
             print(f"After expansion, the basis contains {self.basis.size} elements.", flush=True)
+
+    def _refuse_admission(self):
+        """The last round's admission does not take place after all: correct its record, and return the importance of
+        what now stays out as well."""
+        sel = self.last_selection
+        refused = sel["scored_pt2"] - sel["residual_pt2"]
+        sel.update(n_admitted=0, discarded_de2_mass=sel["discarded_de2_mass"] + refused, residual_pt2=sel["scored_pt2"])
+        return refused
 
     def _cycle_memory(self, eigensolve_peak, cycle):
         """``(charged_peak, peak_rss, anon_rss, shmem_rss, local_min, local_max)`` for the cycle just run, and its
@@ -1562,6 +1653,16 @@ class CIPSISolver:
             return np.zeros((len(self.basis.local_basis), 0), dtype=complex)
         return np.ascontiguousarray(build_distributed_vector(self.basis, states).T)
 
+    def _krylov_bytes(self, n_warm, num_wanted):
+        """Bytes per rank that a window solve on the current basis takes for its Krylov vectors, all copies of them,
+        warm-started from ``n_warm`` states and asked for ``num_wanted``."""
+        cap = config.GS_MAX_BLOCK_WIDTH.get()
+        width = self.n_random + (n_warm if cap is None else min(n_warm, cap))
+        n_dets = len(self.basis)
+        n_ranks = self.basis.comm.size if self.basis.is_distributed else 1
+        columns = WINDOW_KRYLOV_COPIES * width * gs_krylov_blocks(n_dets, width, num_wanted)
+        return 16 * columns * n_dets // n_ranks
+
     def _eig_scale(self):
         """Energies whose magnitude sets the degeneracy tolerance's roundoff term (the last result's)."""
         return self.eig.e if self.eig is not None and len(self.eig.e) else np.zeros(1)
@@ -1634,6 +1735,7 @@ class CIPSISolver:
             n_kept = _psi_ref_width(psi_refs)
             num_wanted = _manifold_request(n_kept, self._prev_kept)
             self._prev_kept = n_kept
+        self._krylov_held = 0
 
         # A certified class expansion's Lowest solves (and its verdict solve) go sparse far below
         # ``dense_cutoff``: there a dense solve is O(n^3) every CIPSI cycle (it was 80% of a NiO d7
@@ -1791,6 +1893,7 @@ class CIPSISolver:
         # converged energies below.
         deg_tol = _degeneracy_tol(self._eig_scale(), slaterWeightMin)
         _trace_note("eigensolve_block_width", p=int(warm.shape[1] + self.n_random), num_wanted=int(num_wanted))
+        self._krylov_held = self._krylov_bytes(warm.shape[1], num_wanted)
         with _trace_timed("eigensolve", n=len(self.basis), window=float(max_energy)):
             eig = solve_window(
                 H_mat,

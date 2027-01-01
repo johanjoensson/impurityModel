@@ -46,7 +46,8 @@ struct SlaterDeterminant : public std::vector<CHUNK> {
    * busiest rank holds 2.6x the mean (logged: local[min,max] = [1,156, 12,224]
    * of mean 4,752). `routing_hash_orbital` removes that coarseness.
    */
-  uint64_t routing_hash_nibble() const {
+  uint64_t routing_hash_nibble() const { return routing_hash_nibble_of(this->data(), this->size()); }
+  static uint64_t routing_hash_nibble_of(const CHUNK *words, size_t n_words) {
     static const std::vector<uint64_t> byte_hash_table = []() {
       std::vector<uint64_t> t(1024 * 256); // Supports up to 8192 orbitals
       std::mt19937_64 rng(
@@ -64,8 +65,8 @@ struct SlaterDeterminant : public std::vector<CHUNK> {
     }();
 
     uint64_t h = 0;
-    const uint8_t *ptr = reinterpret_cast<const uint8_t *>(this->data());
-    size_t num_bytes = this->size() * sizeof(CHUNK);
+    const uint8_t *ptr = reinterpret_cast<const uint8_t *>(words);
+    size_t num_bytes = n_words * sizeof(CHUNK);
     for (size_t i = 0; i < num_bytes; ++i) {
       h += byte_hash_table[i * 256 + ptr[i]];
     }
@@ -86,7 +87,8 @@ struct SlaterDeterminant : public std::vector<CHUNK> {
    * rank counts (240 peers of 240, against 57-80), where a complete graph costs
    * ~7.6 MiB/rank; at GF colour widths (<= 40) the nibble graph is already complete.
    */
-  uint64_t routing_hash_orbital() const {
+  uint64_t routing_hash_orbital() const { return routing_hash_orbital_of(this->data(), this->size()); }
+  static uint64_t routing_hash_orbital_of(const CHUNK *words, size_t n_words) {
     static const std::vector<uint64_t> byte_hash_table = []() {
       std::vector<uint64_t> t(1024 * 256);
       std::mt19937_64 rng(0x0B17A1ED); // fixed: identical on every MPI rank
@@ -106,8 +108,8 @@ struct SlaterDeterminant : public std::vector<CHUNK> {
     }();
 
     uint64_t h = 0;
-    const uint8_t *ptr = reinterpret_cast<const uint8_t *>(this->data());
-    size_t num_bytes = this->size() * sizeof(CHUNK);
+    const uint8_t *ptr = reinterpret_cast<const uint8_t *>(words);
+    size_t num_bytes = n_words * sizeof(CHUNK);
     for (size_t i = 0; i < num_bytes; ++i) {
       h += byte_hash_table[i * 256 + ptr[i]];
     }
@@ -125,7 +127,9 @@ struct SlaterDeterminant : public std::vector<CHUNK> {
    * An unrecognised value aborts rather than silently falling back: a rank
    * that fell back would disagree with the others about who owns what.
    */
-  uint64_t routing_hash() const {
+  uint64_t routing_hash() const { return routing_hash_of(this->data(), this->size()); }
+  /** @brief `routing_hash()` of the determinant whose `n_words` words start at `words`: packed keys need no object. */
+  static uint64_t routing_hash_of(const CHUNK *words, size_t n_words) {
     static const bool orbital = []() {
       const char *mode = std::getenv("IMPURITYMODEL_ROUTING_HASH");
       if (mode == nullptr || *mode == '\0' || std::string(mode) == "nibble")
@@ -138,7 +142,7 @@ struct SlaterDeterminant : public std::vector<CHUNK> {
                    mode);
       std::abort();
     }();
-    return orbital ? routing_hash_orbital() : routing_hash_nibble();
+    return orbital ? routing_hash_orbital_of(words, n_words) : routing_hash_nibble_of(words, n_words);
   }
 
   /**

@@ -23,7 +23,9 @@ WIDTH = 3
 
 @pytest.fixture(autouse=True)
 def _knobs_unset(monkeypatch):
+    """Products are sent, not read (``MATVEC_DIRECT_READS``), unless a test says otherwise."""
     monkeypatch.delenv("GS_MATVEC_EXCHANGE_BYTES", raising=False)
+    monkeypatch.setenv("MATVEC_DIRECT_READS", "0")
 
 
 class _Basis:
@@ -67,10 +69,13 @@ def _matrix(h_local, comm, complete_graph=False):
 @pytest.mark.mpi
 @pytest.mark.parametrize("partition", ["balanced", "empty_last"])
 @pytest.mark.parametrize("form", ["sparse", "dense"])
-def test_block_apply_matches_dense_product(partition, form):
+@pytest.mark.parametrize("reads", ["0", "1"], ids=["sent", "read"])
+def test_block_apply_matches_dense_product(partition, form, reads, monkeypatch):
+    monkeypatch.setenv("MATVEC_DIRECT_READS", reads)
     comm = MPI.COMM_WORLD
     H, V, c0, c1 = _local(comm, partition)
     h_local = _matrix(H[:, c0:c1], comm, form == "dense")
+    assert h_local.exchange_plan(WIDTH).reads == (reads == "1")
     got = block_apply(h_local, np.ascontiguousarray(V[c0:c1]), _Basis(comm), True, 0.0)
     np.testing.assert_allclose(got, (H @ V)[c0:c1], rtol=1e-12, atol=1e-13)
 

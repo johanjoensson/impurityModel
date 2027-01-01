@@ -21,7 +21,13 @@ from impurityModel.ed.basis_transcription import (
 from impurityModel.ed.BlockLanczosCore import BETA_BLOWUP_FACTOR
 from impurityModel.ed.manybody_basis import collective_first_keys, collective_top_k_bounds
 from impurityModel.ed.ManyBodyUtils import ManyBodyState
-from impurityModel.ed.memory_estimate import emit_memory_warning, format_bytes, resident_set_bytes, resident_set_note
+from impurityModel.ed.memory_estimate import (
+    emit_memory_warning,
+    format_bytes,
+    release_freed_heap,
+    resident_set_bytes,
+    resident_set_note,
+)
 
 
 def build_qr(psi):
@@ -226,17 +232,26 @@ class SupportDecisions:
             return value
         return self.comm.allreduce(value, op=MPI.SUM)
 
-    def over_memory_budget(self):
+    def _worst_resident_set(self, to_come):
+        rss = resident_set_bytes() + int(to_come)
+        return rss if self.comm is None or self.comm.size == 1 else self.comm.allreduce(rss, op=MPI.MAX)
+
+    def over_memory_budget(self, to_come=0):
         """Collective (on the color's comm) when the guard is on: is the color's MAX RSS at budget?
+
+        ``to_come`` counts as if it were there: what this rank will hold more of when the growth is over.
+        Memory that was freed but not handed back to the system counts in what is measured, though the next step would
+        use it again: before the answer is yes, every rank hands it back and is measured once more.
 
         Called only on the pre-freeze path, right beside that path's own admission-count
         allreduce, so every rank of the color reaches it equally often. The answer is replicated.
         """
         if self.memory_budget is None or self.memory_warned:
             return False
-        rss = resident_set_bytes()
-        if self.comm is not None and self.comm.size > 1:
-            rss = self.comm.allreduce(rss, op=MPI.MAX)
+        rss = self._worst_resident_set(to_come)
+        if rss >= self.memory_budget:
+            release_freed_heap()
+            rss = self._worst_resident_set(to_come)
         if rss < self.memory_budget:
             return False
         root = self.comm is None or self.comm.rank == 0

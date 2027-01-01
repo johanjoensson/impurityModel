@@ -1,9 +1,10 @@
-"""``ManyBodyOperator.apply_block`` against the independent pure-Python reference (``apply_reference``).
+"""``ManyBodyOperator.apply_block`` and ``diagonal`` against the independent pure-Python reference
+(``apply_reference``).
 
 Fixtures are chosen to hit the places a term-visit rewrite can go wrong: term counts around the 64-term word
-boundary, orbitals either side of the chunk boundary (63/64), raw (non-normal-ordered) strings that revisit an
-orbital, the constant term, terms on orbitals beyond the determinant width, and restrictions that reject some
-input rows while density terms fire on them.
+boundary, orbitals either side of the chunk boundary (63/64), one to four chunks per determinant, raw
+(non-normal-ordered) strings that revisit an orbital, the constant term, terms on orbitals beyond the determinant
+width, and restrictions that reject some input rows while density terms fire on them.
 """
 
 import itertools
@@ -14,7 +15,13 @@ import pytest
 
 from impurityModel.ed.ManyBodyUtils import ManyBodyOperator
 
-from .apply_reference import assert_matches, block_from_orbital_sets, block_to_orbital_sets, reference_apply
+from .apply_reference import (
+    assert_matches,
+    block_from_orbital_sets,
+    block_to_orbital_sets,
+    orbitals_from_chunks,
+    reference_apply,
+)
 
 
 def _random_states(rng, pool, n_states, n_lo, n_hi, p):
@@ -34,7 +41,12 @@ def _check(op, terms, states, n_chunks, restrictions=None, weighted=None):
         op.set_restrictions(restrictions)
     if weighted:
         op.set_weighted_restrictions(weighted)
-    got = block_to_orbital_sets(op.apply_block(block_from_orbital_sets(states, n_chunks), 0.0))
+    block = block_from_orbital_sets(states, n_chunks)
+    for key, value in zip(block.keys(), op.diagonal(block), strict=True):
+        occ = orbitals_from_chunks(tuple(key))
+        alone = reference_apply(terms, {occ: np.ones(1, dtype=complex)}, n_chunks, restrictions, weighted)
+        np.testing.assert_allclose(value, alone[occ][0] if occ in alone else 0.0, atol=1e-13)
+    got = block_to_orbital_sets(op.apply_block(block, 0.0))
     ref = reference_apply(terms, states, n_chunks, restrictions, weighted)
     assert ref, "the fixture produces nothing, so it tests nothing"
     assert_matches(got, ref)
@@ -50,19 +62,20 @@ def _raw_operator(terms):
     return op
 
 
+@pytest.mark.parametrize("n_orb, n_chunks", [(40, 1), (70, 2), (170, 3), (230, 4)])
 @pytest.mark.parametrize("seed", [1, 2, 3])
-def test_canonical_random_hamiltonian_matches_reference(seed):
+def test_canonical_random_hamiltonian_matches_reference(seed, n_orb, n_chunks):
     """Also pins the string-order and sign conventions of the reference itself against the C++ apply."""
     rng = random.Random(seed)
     terms = {}
     for _ in range(40):
-        i, j, k, l = (rng.randrange(0, 70) for _ in range(4))
+        i, j, k, l = (rng.randrange(0, n_orb) for _ in range(4))
         terms[((i, "c"), (j, "a"))] = _coeff(rng)
         terms[((i, "c"), (j, "c"), (k, "a"), (l, "a"))] = _coeff(rng)
         terms[((i, "c"), (i, "a"))] = _coeff(rng)
     op = ManyBodyOperator(terms)
     canonical = op.to_dict()
-    _check(op, canonical, _random_states(rng, list(range(70)), 60, 20, 35, 2), 2)
+    _check(op, canonical, _random_states(rng, list(range(n_orb)), 60, 2 * n_orb // 7, n_orb // 2, 2), n_chunks)
 
 
 @pytest.mark.parametrize("n_hops", [1, 63, 64, 65, 127, 129])

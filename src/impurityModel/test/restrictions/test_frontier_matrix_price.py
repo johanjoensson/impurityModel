@@ -27,12 +27,14 @@ def test_a_build_raises_the_price_to_what_it_measured():
     solver = _grown()
     solver._snapshot_budget = 1 << 40
     H = _hamiltonian()
-    solver._h_matrix = None
-    H_mat = solver._build_h_matrix(H)
-    measured = H_mat.nbytes / (len(solver.basis.local_basis) * solver._frontier_fanout)
-    # Measured at the build; lookup tables built afterwards (the nnz count) add a little.
-    assert solver._frontier_price > cipsi_solver._FRONTIER_BYTES_PER_ENTRY
-    assert solver._frontier_price == pytest.approx(measured, rel=0.1)
+    for price in (1.0, 1000.0):  # less than any matrix costs; more, which stays
+        solver._frontier_price = price
+        solver._h_matrix = None
+        H_mat = solver._build_h_matrix(H)
+        measured = H_mat.nbytes / (len(solver.basis.local_basis) * solver._frontier_fanout)
+        assert 1.0 < measured < 1000.0
+        # Measured at the build; lookup tables built afterwards (the nnz count) add a little.
+        assert solver._frontier_price == pytest.approx(max(price, measured), rel=0.1)
 
 
 def test_a_matrix_priced_at_its_measured_cost_is_not_built_where_it_cannot_be_kept(monkeypatch):

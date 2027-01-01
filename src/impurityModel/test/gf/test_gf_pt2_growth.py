@@ -381,7 +381,8 @@ def test_the_diagonal_of_K_is_computed_once_per_determinant_and_equals_the_uncac
         out = real(self)
         made.append((before, len(out)))
         fresh = np.zeros(self.n_k_local, dtype=complex)
-        fresh[self._slot_of_pos] = self.hop.diagonal(self._kstore)
+        keys, kslots = self.sorted_k()
+        fresh[kslots] = self.hop.diagonal(keys)
         np.testing.assert_array_equal(out, fresh)
         assert not out.flags.writeable
         return out
@@ -449,3 +450,45 @@ def test_the_dropped_frontier_restart_is_bitwise_unchanged_on_every_rank(tau, mo
     assert len(drops) == 1 and drops[0][0] is True
     np.testing.assert_array_equal(g, g_kept)
     assert info["k_over_p"] == info_kept["k_over_p"]
+
+
+@pytest.mark.parametrize("comm", [None, pytest.param(MPI.COMM_WORLD, marks=pytest.mark.mpi)], ids=["serial", "mpi"])
+@pytest.mark.parametrize("cap", [np.inf, 12, 4], ids=["converged", "capped", "capped at the start"])
+@pytest.mark.parametrize("rule", ["second order", "declined", "amplitude"])
+def test_a_unit_with_plans_stores_no_columns_while_it_grows(comm, cap, rule, monkeypatch):
+    """``MATVEC_APPLY_PLAN``: the matrix stays without columns until the growth is over, whichever rule it grows by, and
+    the memory guard is told how much will come. Rows and G are those of a unit that stores them."""
+    from impurityModel.ed import DistributedSparseMatrix as dsm
+    from impurityModel.ed import gf_recurrence
+
+    comm = comm if comm is not None and comm.size > 1 else None
+    tolerances = dict(pt2_tol=None, prune_tol=1e-3) if rule == "amplitude" else dict(pt2_tol=1e-3)
+    if rule == "declined":
+        monkeypatch.setattr(gf_recurrence, "_pt2_accumulator_fits", lambda *args: ("decline", 1, 2, 3))
+    monkeypatch.setattr(dsm, "_ELEMENT_BYTES", 10**4)  # the accumulator is larger than so few columns are
+    seen, credited = [], []
+    real = gf_recurrence._Admission.decide
+
+    def spy(self, *args):
+        matrix, scorer = self.support.matrix, self.support.scorer
+        seen.append((matrix.columns_pending, matrix.nnz, scorer is not None))
+        first_goes = 0 if scorer is None else scorer.nbytes
+        assert self._to_come() == max(0, matrix.pending_bytes - first_goes)
+        credited.append(first_goes and self._to_come())
+        return real(self, *args)
+
+    monkeypatch.setattr(gf_recurrence._Admission, "decide", spy)
+    monkeypatch.setenv("MATVEC_APPLY_PLAN", "0")
+    g, info = _run(cap=cap, comm=comm, **tolerances)
+    assert all(not pending for pending, _nnz, _scorer in seen)
+    n_steps = len(seen)
+    monkeypatch.setenv("MATVEC_APPLY_PLAN", "1")
+    g_plans, info_plans = _run(cap=cap, comm=comm, **tolerances)
+    with_plans = seen[n_steps:]
+    assert len(with_plans) == n_steps
+    assert all(pending and nnz == 0 for pending, nnz, _scorer in with_plans)
+    assert cap == 4 or with_plans
+    if cap == np.inf and rule == "second order":
+        assert any(credited), "no step at which the accumulator makes room for the columns to come"
+    assert _keys(info_plans, comm) == _keys(info, comm)
+    np.testing.assert_allclose(g_plans, g, atol=1e-12)
